@@ -71,8 +71,8 @@ impl VulkanRdnaEngine {
         let m = pack * width;
         let stride = m.div_ceil(256) * 8;
         let count = rows.div_ceil((pack * k) as u64) as usize;
-        // The device always visits all rings. No CPU transform plan or
-        // schedule occupancy analysis is needed for either privacy mode.
+        // The dispatch shape is public. Each wave decides locally whether
+        // the selected privacy mode permits skipping its transform.
         let mut plan = make_plan(program, k, pack, &replay_masks(seed, stride))?;
         let mut digest = digest::Digest::new(*seed);
         let mut telemetry = EngineTelemetry {
@@ -131,7 +131,6 @@ impl FusedTableEngine for VulkanRdnaEngine {
     fn name(&self) -> &'static str {
         "spliff-vulkan-rdna"
     }
-
 
     fn packed_b4(
         &self,

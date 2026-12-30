@@ -6,13 +6,154 @@ import Spliff.ZeroKnowledge.Base
     The standalone B4 branch uses two split-key residuals. The linked
     pre-fold theorems below are conditional on their single-residue
     hypotheses. The two-column hop at the end is historical.
-    Coordinates follow `Spliff.mle` (least significant bit first). -/
+    Coordinates follow `Spliff.mle` (least significant bit first).
+
+    The host selects `folded/hiding/v4`, `folded/hiding/v4/k1024` or
+    `folded/b4/hiding/v2`. It draws `tensor-bin1/v3` after `folded/u-c`
+    and `shared-alpha` after `folded/u-ygz`. B4 also binds `folded/u-z`
+    before `folded/u-0` and draws separate `b4/lo` and `b4/hi` weights.
+    The equations take these challenges as inputs. -/
 namespace Spliff.UnifiedProtocol
 open Spliff.SingleRingZeroBridge Lean.Grind PositiveConeGram.Gates
 open PositiveConeGram.SchwartzZippel
 set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
+
+/-- The three-axis folded projection and the two-prime B4 image. The explicit
+SPLL60 protocol has a separate pair of 256-row projections. -/
+def BIN1_R : Nat := V03.tensorRows
+def B4_RANK : Nat := V03.b4Rank
+def foldedTau : Nat := 18
+def Z_BASE : Int := 181
+
+/-- Z uses one signed W0 digit except on PM60 panels with K > 128. The low
+plane of a split response precedes the high plane for each challenge. -/
+def zPlanes (b4 : Bool) (k : Nat) : Nat :=
+  if k ≤ 128 || b4 then 1 else 2
+
+def zResponse (b4 : Bool) (k h : Nat) (d : Nat → Int) : Int :=
+  if zPlanes b4 k == 1 then d h else d (2*h) + Z_BASE * d (2*h+1)
+
+theorem folded_dimensions :
+    B4_RANK * 2 * 256 = 3072 ∧ BIN1_R / 64 = 12 ∧
+    zPlanes false 128 * foldedTau = 18 ∧ zPlanes false 1024 * foldedTau = 36 ∧
+    zPlanes true 1024 * foldedTau = 18 := by decide
+
+/-- The B4 key stream uses `spliff/b4/key` at index zero. The same Shoup
+pair represents a key coefficient or an odd-root twiddle. The Metal and
+Vulkan butterflies can pass either lazy output to the next high multiply. -/
+theorem b4_shoup (p w x : Nat) (hp : p = 2013265921 ∨ p = 2130706433)
+    (hw : w < p) (hx : x < 2*p) :
+    let k := w * 2^32 / p
+    let q := x * k / 2^32
+    let y := x * w - q * p
+    k < 2^32 ∧ q*p ≤ x*w ∧ y < 2*p ∧ 2*p < 2^32 ∧
+      (if y ≥ p then y - p else y) = x*w % p := by
+  intro k q y
+  have pos : 0 < p := by omega
+  have key : w * 2^32 % p + p*k = w * 2^32 := Nat.mod_add_div _ _
+  have high : x*k % 2^32 + 2^32*q = x*k := Nat.mod_add_div _ _
+  have eq : x * (w * 2^32 % p) + p * (x*k % 2^32) + 2^32 * (q*p) =
+      2^32 * (x*w) := by
+    calc
+      _ = x * (w * 2^32 % p) + p * (x*k % 2^32 + 2^32*q) := by
+        rw [Nat.mul_add, ← Nat.add_assoc]
+        ac_rfl
+      _ = x * (w * 2^32 % p + p*k) := by rw [high, Nat.mul_add]; ac_rfl
+      _ = _ := by rw [key]; ac_rfl
+  have rem := Nat.mul_le_mul (show x ≤ 2^32 by omega)
+    (Nat.le_of_lt (Nat.mod_lt (w * 2^32) pos))
+  have low := Nat.mod_lt (x*k) (show 0 < 2^32 by decide)
+  have bounds : k < 2^32 ∧ q*p ≤ x*w ∧ y < 2*p := by
+    unfold y
+    rcases hp with rfl | rfl <;> omega
+  obtain ⟨hk, hq, hy⟩ := bounds
+  refine ⟨hk, hq, hy, by omega, ?_⟩
+  have decomp : x*w = y + q*p := by unfold y; omega
+  conv => rhs; rw [decomp, Nat.add_mul_mod_self_right]
+  split
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+  · exact (Nat.mod_eq_of_lt (by omega)).symm
+
+/-- Each lane canonicalizes the first input and the Shoup product.
+Both lazy outputs and the intermediate sum before subtraction fit a u32. -/
+theorem b4_butterfly (p w u x : Nat) (hp : p = 2013265921 ∨ p = 2130706433)
+    (hw : w < p) (hu : u < 2*p) (hx : x < 2*p) :
+    let a := if u ≥ p then u - p else u
+    let y := x*w - x * (w * 2^32 / p) / 2^32 * p
+    let b := if y ≥ p then y - p else y
+    a = u % p ∧ b = x*w % p ∧ a+b < 2*p ∧ b ≤ a+p ∧ a+p < 2^32 ∧ a+p-b < 2*p := by
+  intro a y b
+  obtain ⟨_, _, _, size, product⟩ := b4_shoup p w x hp hw hx
+  have canon : a = u % p := by
+    unfold a
+    split
+    · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+    · exact (Nat.mod_eq_of_lt (by omega)).symm
+  have pos : 0 < p := by omega
+  have ha : a < p := canon ▸ Nat.mod_lt u pos
+  have hb : b < p := by rw [show b = x*w % p from product]; exact Nat.mod_lt _ pos
+  exact ⟨canon, product, by omega⟩
+
+/-! ## Three independent Bin1 factors per row -/
+
+/-- One bit of the support and negative masks produced by the tensor
+kernel. Subtracting the negative population after the XOR popcount
+recovers the signed product, even when a factor vanishes. -/
+theorem tensor_mask_bit (a b c : Int) (w : Bool)
+    (ha : a = -1 ∨ a = 0 ∨ a = 1) (hb : b = -1 ∨ b = 0 ∨ b = 1)
+    (hc : c = -1 ∨ c = 0 ∨ c = 1) :
+    let s := a * b
+    let support := decide (s ≠ 0 ∧ c ≠ 0)
+    let neg := decide (if s < 0 then c > 0 else s > 0 ∧ c < 0)
+    (((w ^^ neg) && support).toNat : Int) - neg.toNat = w.toNat * (s * c) := by
+  rcases ha with rfl | rfl | rfl <;> rcases hb with rfl | rfl | rfl <;>
+    rcases hc with rfl | rfl | rfl <;> cases w <;> decide
+
+/-- CUDA and Metal subtract two disjoint populations for the inner axis
+and multiply by the signs of the remaining axes. Metal folds short
+trailing axes into the masks to form complete 32-bit words. -/
+theorem tensor_disjoint_bit (s c : Int) (w : Bool) (hc : c = -1 ∨ c = 0 ∨ c = 1) :
+    s * (((w && decide (c = 1)).toNat : Int) - (w && decide (c = -1)).toNat) =
+      w.toNat * (s * c) := by
+  rcases hc with rfl | rfl | rfl <;> cases w <;> simp
+
+/-- The resident trace fits in 4 GiB across all tables. Each of the K
+columns contributes at most one signed unit per bit to a projection.
+The same bound covers the partial sums before the warp reduction. -/
+theorem tensor_resident_i32 (k words : Nat) (y : Int) (hk : 32 ≤ k)
+    (hsize : words * k * 8 ≤ 2^32) (hy : y.natAbs ≤ words * 64) :
+    y.natAbs ≤ 2^30 ∧ y.natAbs < 2^31 := by
+  have := Nat.mul_le_mul_left words hk
+  omega
+
+/-- Raising to the fifth power expresses 147.8 bits exactly, since 5·147.8 = 739.
+The two estimates count live rows only. Padding Y to 16 rings adds no trials. -/
+theorem tensor_bin1_rates :
+    BIN1_R = 768 ∧ (7 ^ BIN1_R)^5 * 2^739 < (8 ^ BIN1_R)^5 ∧
+    7^1024 * 2^197 < 8^1024 := by
+  decide +kernel
+
+/-- Convert the three-factor bound on the joint pass count into exact
+integer inequalities for the two supported row budgets. -/
+theorem tensor_bin1_clearing (pass draws : Nat → Nat)
+    (pos : ∀ r, 0 < draws r)
+    (count : ∀ r, 8^r * pass r ≤ 7^r * draws r) :
+    (pass BIN1_R)^5 * 2^739 < (draws BIN1_R)^5 ∧
+    pass 1024 * 2^197 < draws 1024 := by
+  have lift (r n k : Nat) (tail : (7^r)^n * 2^k < (8^r)^n) :
+      (pass r)^n * 2^k < (draws r)^n := by
+    have bound := Nat.pow_le_pow_left (count r) n
+    rw [Nat.mul_pow, Nat.mul_pow] at bound
+    apply Nat.lt_of_mul_lt_mul_left (a := (8^r)^n)
+    rw [← Nat.mul_assoc]
+    apply Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ bound)
+    rw [Nat.mul_right_comm]
+    exact Nat.mul_lt_mul_of_pos_right tail (Nat.pow_pos (pos r))
+  refine ⟨lift BIN1_R 5 739 tensor_bin1_rates.2.1, ?_⟩
+  simpa only [Nat.pow_one] using
+    lift 1024 1 197 (by simpa only [Nat.pow_one] using tensor_bin1_rates.2.2)
 
 /-- The four centered digit planes used for X_YGZ reconstruct the exact
 integer Gram entry after restoring the common offset. -/
@@ -164,6 +305,104 @@ private theorem dotBound {n a z : Nat} (A Z : Fin n → Int)
     · rw [Int.natAbs_mul]
       exact Nat.mul_le_mul (ha _) (hz _)
 
+/-! ## Folded response layout -/
+
+/-- The coefficients come from accepted bytes 0 through 254, shifted by 127. -/
+def foldedZ {K : Nat} (w : Fin K → Int) (α : Nat → Fin K → Int) (h : Nat) : Int :=
+  finSum fun i => w i * α h i
+
+private theorem foldedZ_bound {K : Nat} (w : Fin K → Int) (α : Nat → Fin K → Int)
+    (bit : ∀ i, w i = 0 ∨ w i = 1) (small : ∀ h i, (α h i).natAbs ≤ 127) (h : Nat) :
+    (foldedZ w α h).natAbs ≤ K * 127 :=
+  dotBound (a := 1) w (α h) (fun i => by rcases bit i with e | e <;> simp [e]) (small h)
+
+/-- Segment length before packing, with the panel and ring axes already padded. -/
+def zSegment (k panels rings : Nat) := zPlanes false k * foldedTau * panels * rings
+
+/-- At most 128 live columns fit directly in the signed 15-bit interval.
+Holding the padded axes fixed halves the length of each PM60 segment. -/
+theorem folded_z_one_plane {K : Nat} (hk : K ≤ 128) (w : Fin K → Int)
+    (α : Nat → Fin K → Int) (bit : ∀ i, w i = 0 ∨ w i = 1)
+    (small : ∀ h i, (α h i).natAbs ≤ 127) (panels rings : Nat) :
+    zPlanes false K = 1 ∧ 2 * zSegment K panels rings = zSegment 1024 panels rings ∧
+    ∀ h, (foldedZ w α h).natAbs ≤ 16256 ∧ (foldedZ w α h).natAbs ≤ 16383 ∧
+      zResponse false K h (foldedZ w α) = foldedZ w α h := by
+  have one : zPlanes false K = 1 := by simp [zPlanes, hk]
+  refine ⟨one, ?_, fun h => ?_⟩
+  · unfold zSegment
+    rw [one, show zPlanes false 1024 = 2 by decide, Nat.one_mul, ← Nat.mul_assoc, ← Nat.mul_assoc]
+  · have := foldedZ_bound w α bit small h
+    exact ⟨by omega, by omega, by simp [zResponse, one]⟩
+
+/-- Low digit followed by high digit, as in the shifted division in decomp_z_181. -/
+def zSplit181 (z : Nat → Int) (i : Nat) : Int :=
+  let shifted := z (i / 2) + 90 + 90 * Z_BASE
+  (if i % 2 = 0 then shifted % Z_BASE else shifted / Z_BASE) - 90
+
+/-- The raw wide accumulator fits i32. The verifier's linear weights recover
+its full range with a centered low digit and a high digit of magnitude ≤ 718.
+The prover additionally checks the balanced range of the high digit. -/
+theorem folded_z_two_planes (w : Fin 1024 → Int) (α : Nat → Fin 1024 → Int)
+    (bit : ∀ i, w i = 0 ∨ w i = 1) (small : ∀ h i, (α h i).natAbs ≤ 127) :
+    let z := foldedZ w α
+    let d := zSplit181 z
+    zPlanes false 1024 = 2 ∧ ∀ h, (z h).natAbs ≤ 130048 ∧
+      (d (2*h)).natAbs ≤ 90 ∧ (d (2*h+1)).natAbs ≤ 718 ∧
+      zResponse false 1024 h d = z h := by
+  intro z d
+  refine ⟨by decide, fun h => ?_⟩
+  have bound : (z h).natAbs ≤ 1024 * 127 := foldedZ_bound w α bit small h
+  rw [zResponse, ite_eq_right (by decide)]
+  simp only [d, zSplit181, Z_BASE,
+    show (2*h)/2 = h by omega, show (2*h+1)/2 = h by omega,
+    show (2*h)%2 = 0 by omega, show (2*h+1)%2 = 1 by omega, ↓reduceIte,
+    Nat.one_ne_zero]
+  omega
+
+/-- Exact acceptance guard and unique balanced decomposition of the Rust codec.
+In particular the bound on the raw accumulator alone cannot discharge the guard. -/
+theorem z_base181_codec_iff (z : Nat → Int) (h : Nat) :
+    let shifted := z h + 90 + 90 * Z_BASE
+    let d := zSplit181 z
+    (0 ≤ shifted ∧ shifted < Z_BASE * Z_BASE ↔ (z h).natAbs ≤ 16380) ∧
+    ((z h).natAbs ≤ 16380 ↔
+      (d (2*h)).natAbs ≤ 90 ∧ (d (2*h+1)).natAbs ≤ 90 ∧
+      z h = d (2*h) + Z_BASE * d (2*h+1)) ∧
+    ∀ lo hi : Int, lo.natAbs ≤ 90 → hi.natAbs ≤ 90 → z h = lo + Z_BASE * hi →
+      lo = d (2*h) ∧ hi = d (2*h+1) := by
+  simp only [zSplit181, Z_BASE, show (2*h)/2 = h by omega, show (2*h+1)/2 = h by omega,
+    show (2*h)%2 = 0 by omega, show (2*h+1)%2 = 1 by omega, ↓reduceIte, Nat.one_ne_zero]
+  refine ⟨by omega, by omega, ?_⟩
+  intro lo hi hlo hhi he
+  omega
+
+/-- Dense, zero-padded response weights. In the split layout the digit
+selector is the least significant variable of the MLE. -/
+def zPlaneWeight {X : Type} [CommRing X] (k : Nat) (w : Nat → X) (i : Nat) : X :=
+  let padded := fun j => if j < foldedTau then w j else 0
+  if zPlanes false k == 1 then padded i
+  else padded (i / 2) * (if i % 2 = 0 then 1 else 181)
+
+/-- The factor used by eval_z_planes, including padding past response 17. -/
+theorem eval_z_planes {X : Type} [CommRing X] (k : Nat) (w : Nat → X)
+    (x : X) (r : List X) :
+    let weight := mle (fun j => if j < foldedTau then w j else 0) r
+    mle (zPlaneWeight k w) (if k ≤ 128 then r else x :: r) =
+      if k ≤ 128 then weight else weight * (1 - x + x * 181) := by
+  intro weight
+  by_cases hk : k ≤ 128
+  · unfold zPlaneWeight
+    simp [zPlanes, hk, weight]
+  rw [ite_eq_right hk, ite_eq_right hk, mle]
+  have pair : restrictBit x (zPlaneWeight k w) =
+      fun j => (if j < foldedTau then w j else 0) * (1 - x + x * 181) := by
+    funext j
+    simp [restrictBit, zPlaneWeight, zPlanes, hk, show (2*j+1)/2 = j by omega,
+      show (2*j+1)%2 = 1 by omega, Nat.mul_div_cancel_left _ (by decide : 0 < 2)]
+    grind only
+  rw [pair]
+  exact mle_mul_const _ _ _
+
 private theorem liftSmall (a b : Int) (small : (a-b).natAbs < P60 / 2)
     (congr : a % (P60:Int) = b % (P60:Int)) : a = b := by
   have dv := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp congr)
@@ -193,9 +432,56 @@ theorem b4_to_pm60_nowrap_sound {M : Nat} (A Z : Fin M → Int) (C Q p : Int)
   exact ⟨e, Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
     (by rw [show d-C = p*Q by omega, Int.mul_emod_right])⟩
 
+/-- The two NTT roots have order 512. Four products and one canonical
+residue fit a u64. Each split dot, even with signed i16 input and all
+32 stacked panels, lies in the centered interval of the CRT product. -/
+theorem b4_transform_bounds :
+    949217896^256 % 2013265921 = 2013265920 ∧
+    665670555^256 % 2130706433 = 2130706432 ∧
+    4 * 2130706432^2 + 2130706432 < 2^64 ∧
+    2 * (32 * 32768) * 65024 * 32768 < 2013265921 * 2130706433 := by
+  decide +kernel
+
+/-- The CUDA reciprocal product can underestimate the quotient by one.
+The low word of the subtraction therefore contains the full remainder
+before the final conditional subtraction, even when the quotient wraps. -/
+theorem b4_reciprocal (p v : Nat) (hp : p = 2013265921 ∨ p = 2130706433) (hv : v < 2^64) :
+    let q := v * ((2^64 - 1) / p) / 2^64
+    let r := v - q * p
+    q * p ≤ v ∧ r < 2*p ∧ 2*p < 2^32 ∧ (if r ≥ p then r - p else r) = v % p := by
+  intro q r
+  have h : q * p ≤ v ∧ r < 2*p ∧ 2*p < 2^32 := by
+    unfold r q
+    rcases hp with rfl | rfl <;> omega
+  refine ⟨h.1, h.2.1, h.2.2, ?_⟩
+  have eq : v = r + q * p := (Nat.sub_add_cancel h.1).symm
+  conv => rhs; rw [eq, Nat.add_mul_mod_self_right]
+  split
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+  · exact (Nat.mod_eq_of_lt (by omega)).symm
+
+/-- The key transform splits canonical coefficients before applying
+the negacyclic sign. Both moduli have low digit one. -/
+theorem b4_key_digits (p a : Nat) (hp : p = 2013265921 ∨ p = 2130706433) (ha : a < p) :
+    p = 1 + 32768 * (p / 32768) ∧
+    a = a % 32768 + 32768 * (a / 32768) ∧
+    a % 32768 ≤ 32767 ∧ a / 32768 ≤ 65024 := by
+  omega
+
+/-- The host subtracts C·Alpha from the centered low dot before taking
+its balanced remainder. Exact division of the second residual gives q₁. -/
+theorem b4_split_quotient (lo hi image p : Int) (hp : p = 2013265921 ∨ p = 2130706433) :
+    let q₀ := (lo - image + 16384) % 32768 - 16384
+    let t := (lo - image - q₀) / 32768
+    let q := hi + t - (p / 32768) * q₀
+    (-16384 : Int) ≤ q₀ ∧ q₀ < 16384 ∧ lo - image - q₀ - 32768*t = 0 ∧
+    (q % p = 0 → hi + t - (p / 32768) * q₀ - p * (q / p) = 0) := by
+  dsimp only
+  rcases hp with rfl | rfl <;> omega
+
 /-- Standalone coefficient check with a split key. Both key digits carry
-    the negacyclic sign. The image is an unreduced inner product against
-    Alpha. Its digits have radix 2048, the carry radix 4096 and the upper
+    the negacyclic sign. The unreduced inner product uses image coefficients
+    C and the shared Alpha. C has radix 2048, the carry radix 4096 and the upper
     quotient radix 512. Each digit is bounded in magnitude by 16384.
     The two residuals lift separately, even when their weighted sum
     would be too large for the single-residue lemma. -/
@@ -301,6 +587,15 @@ private theorem dotLinear {M : Nat} (A x y : Fin M → Int) (k : Int) :
     simp only [Fin.castSucc, Fin.castAdd, Fin.castLE] at h
     rw [h]
     grind only
+
+/-- Vulkan packs α + 128 into unsigned bytes. For a binary row the
+second sum is its population count, shared by all 18 responses. -/
+theorem folded_z_unsigned_dot {K : Nat} (w : Fin K → Int) (α : Nat → Fin K → Int) (h : Nat) :
+    finSum (fun i => w i * (α h i + 128)) - 128 * finSum w = foldedZ w α h := by
+  have eq := dotLinear w (α h) (fun _ => 1) 128
+  simp only [Int.mul_one] at eq
+  rw [eq, Int.add_sub_cancel]
+  rfl
 
 def prefold {L M : Nat} (γ : Fin L → Int) (Z : Fin L → Fin M → Int) (m : Fin M) :=
   finSum fun l => γ l * Z l m
@@ -416,7 +711,7 @@ private theorem signedShort (b : Bool) (c : Quinary) : PM.short (signedChallenge
   intro i
   cases b <;> simpa [signedChallenge] using c.short i
 
-abbrev R60 := Rq P60 64
+export Spliff.SingleRingZeroBridge (R60)
 
 def response (y x : R60) (b : Bool) (c : Quinary) : R60 :=
   fun j => y j + mulRq P60 64 (intToRq P60 64 (signedChallenge b c)) x j
@@ -537,11 +832,136 @@ theorem mod4_lift_unit_diff (a b : PM.Poly) (ha : ∀ i, (a i).natAbs ≤ 31)
     Nat.le_trans (Int.natAbs_sub_le ..) (Nat.add_le_add (ha j) (hb j))
   exact ⟨bd,(p60_lyubashevsky_seiler 3 δ ⟨i,nz⟩ (fun j => Nat.le_trans (bd j) (by decide))).2⟩
 
+/-! ## Shout and Twist -/
+
+/-- For a binary pointer the linear sum check is equivalent to selecting
+one common address for every value column, including constant columns. -/
+theorem shout_one_chunk_iff {N : Nat} (e : Fin N → Int)
+    (bit : ∀ i, e i = 0 ∨ e i = 1) :
+    ((List.finRange N).map e).sum = 1 ↔
+      ∃ y, (∀ i, e i = 1 ↔ i = y) ∧ ∀ T : Fin N → Int,
+        ((List.finRange N).map (fun i => T i * e i)).sum = T y := by
+  constructor
+  · intro one
+    obtain ⟨y, h, _⟩ := (z_onehot_linear_iff e bit).mp one
+    refine ⟨y, fun i => ?_, fun T => gather T e y h⟩
+    by_cases eq : i = y
+    · simp [eq, h.1]
+    · simp [eq, h.2 i eq]
+  · rintro ⟨_, _, read⟩
+    simpa using read (fun _ => 1)
+
 theorem shout_one_chunk_linear {N : Nat} (T e : Fin N → Int)
     (bit : ∀ i, e i = 0 ∨ e i = 1) (one : ((List.finRange N).map e).sum = 1) :
     ∃ y, e y = 1 ∧ ((List.finRange N).map (fun i => T i * e i)).sum = T y := by
-  obtain ⟨y,h,_⟩ := (z_onehot_linear_iff e bit).mp one
-  exact ⟨y,h.1,gather T e y h⟩
+  obtain ⟨y,h,read⟩ := (shout_one_chunk_iff e bit).mp one
+  exact ⟨y,(h y).mpr rfl,read T⟩
+
+structure ShoutChunk where
+  width : Nat
+  wire : Fin (2^width) → Int
+
+def ShoutChunk.valid (c : ShoutChunk) :=
+  (∀ i, c.wire i = 0 ∨ c.wire i = 1) ∧ ((List.finRange _).map c.wire).sum = 1
+
+def shoutSize : List ShoutChunk → Nat
+  | [] => 1
+  | c :: cs => 2^c.width * shoutSize cs
+
+/-- Tensor contraction with the least significant address chunk first. -/
+def shoutRead : List ShoutChunk → (Nat → Int) → Int
+  | [], T => T 0
+  | c :: cs, T => ((List.finRange _).map fun i =>
+      shoutRead cs (fun j => T (i.val + 2^c.width * j)) * c.wire i).sum
+
+def shoutIndex (cs : List ShoutChunk) := (shoutRead cs (fun i => i)).toNat
+
+/-- The address recovered from the identity column is in range and selects
+every other column, for arbitrarily many chunks of different widths. -/
+theorem shout_multi_chunk (cs : List ShoutChunk) (valid : ∀ c ∈ cs, c.valid) :
+    shoutIndex cs < shoutSize cs ∧ ∀ T, shoutRead cs T = T (shoutIndex cs) := by
+  induction cs with
+  | nil => exact ⟨by decide, fun _ => rfl⟩
+  | cons c cs ih =>
+    obtain ⟨lt, read⟩ := ih fun d hd => valid d (List.mem_cons_of_mem _ hd)
+    obtain ⟨bits, one⟩ := valid c (.head _)
+    obtain ⟨i, _, pick⟩ := (shout_one_chunk_iff c.wire bits).mp one
+    have step (T : Nat → Int) :
+        shoutRead (c :: cs) T = T (i.val + 2^c.width * shoutIndex cs) := by
+      rw [shoutRead, pick, read]
+    have idx : shoutIndex (c :: cs) = i.val + 2^c.width * shoutIndex cs := by
+      unfold shoutIndex at *
+      rw [step, Int.toNat_natCast]
+    rw [idx, shoutSize]
+    refine ⟨?_, step⟩
+    have le := Nat.mul_le_mul_left (2^c.width) lt
+    rw [Nat.mul_succ] at le
+    have := i.isLt
+    omega
+
+/-- The virtual read window shifts only the low chunk. The layout check
+keeps the shifted position in that chunk, so higher chunks are unchanged. -/
+theorem twist_shifted_pointer (c : ShoutChunk) (cs : List ShoutChunk)
+    (valid : ∀ d ∈ c :: cs, d.valid) (shift : Nat)
+    (window : ∀ i, c.wire i = 1 → i.val + shift < 2^c.width) (T : Nat → Int) :
+    ((List.finRange _).map fun i =>
+      (if i.val + shift < 2^c.width then
+        shoutRead cs (fun j => T (i.val + shift + 2^c.width * j)) else 0) * c.wire i).sum =
+        T (shoutIndex (c :: cs) + shift) := by
+  obtain ⟨bits, one⟩ := valid c (.head _)
+  obtain ⟨i, atIndex, pick⟩ := (shout_one_chunk_iff c.wire bits).mp one
+  have read := (shout_multi_chunk _ valid).2 (fun j => T (j + shift))
+  rw [shoutRead, pick] at read
+  rw [pick, ite_eq_left (window i ((atIndex i).mpr rfl)), ← read]
+  exact congrArg (shoutRead cs) (funext fun j => congrArg T (by omega))
+
+/-- Zero-initialized memory immediately before time t. Each access contributes
+its signed increment to exactly one address. -/
+def twistValue (addr : Nat → Nat) (delta : Nat → Int) (t cell : Nat) : Int :=
+  total t fun u => if addr u = cell then delta u else 0
+
+def twistState (addr : Nat → Nat) (write : Nat → Int) : Nat → Nat → Int
+  | 0, _ => 0
+  | t+1, cell => if addr t = cell then write t else twistState addr write t cell
+
+/-- Consistency of the prefix-sum read and increment constraints is equivalent
+to ordinary read-before-write execution. The states agree at every cell,
+including the final state and addresses never touched by the trace. -/
+theorem twist_read_write_iff (n : Nat) (addr : Nat → Nat) (delta read write : Nat → Int) :
+    (∀ t, t < n → read t = twistValue addr delta t (addr t) ∧ delta t = write t - read t) ↔
+    (∀ t, t < n → read t = twistState addr write t (addr t) ∧ delta t = write t - read t) ∧
+    ∀ t, t ≤ n → ∀ cell, twistValue addr delta t cell = twistState addr write t cell := by
+  constructor
+  · intro checked
+    have state (t : Nat) (ht : t ≤ n) (cell : Nat) :
+        twistValue addr delta t cell = twistState addr write t cell := by
+      induction t with
+      | zero => rfl
+      | succ t ih =>
+        obtain ⟨before, increment⟩ := checked t ht
+        rw [twistState]
+        change twistValue addr delta t cell + (if addr t = cell then delta t else 0) = _
+        split
+        · next e => rw [← e, ← before, increment]; omega
+        · rw [Int.add_zero, ih (by omega)]
+    exact ⟨fun t ht => ⟨(checked t ht).1.trans (state t (Nat.le_of_lt ht) _),
+      (checked t ht).2⟩, state⟩
+  · rintro ⟨executed, state⟩ t ht
+    rw [state t (Nat.le_of_lt ht)]
+    exact executed t ht
+
+/-- A read sees the latest write at that address even across interleaved accesses. -/
+theorem twist_last_write (addr : Nat → Nat) (write : Nat → Int) (s t : Nat) (prior : s < t)
+    (quiet : ∀ u, s < u → u < t → addr u ≠ addr s) :
+    twistState addr write t (addr s) = write s := by
+  induction t with
+  | zero => omega
+  | succ t ih =>
+    rw [twistState]
+    by_cases eq : t = s
+    · simp [eq]
+    · rw [ite_eq_right (quiet t (by omega) (by omega))]
+      exact ih (by omega) (fun u hu hut => quiet u hu (by omega))
 
 /-- Each list is a column of a table block. Adding the diagonals of
     their Gram matrices cannot cancel a non-Boolean integer defect. -/
@@ -566,8 +986,150 @@ theorem shared_gram_diagonal_iff (blocks : List (List Int)) :
     obtain ⟨v,hv,hx⟩ := List.mem_flatten.mp hx
     exact h v hv x hx
 
-/-! ## Hotwire -/
+/-! ## Hotwire link equations -/
 open Slot
+
+/-- Restrict a column to its live prefix and extend it by zero. This includes
+the short final cube of the stride protocol. -/
+def linkColumn (count : Nat) (f : Nat → Int) (i : Nat) : E4 :=
+  if i < count then embedE4 (f i) else 0
+
+def linkEval (count : Nat) (f : Nat → Int) := mle (linkColumn count f)
+
+private theorem embedE4_eq {a b : Int} (small : (a-b).natAbs < P60) :
+    embedE4 a = embedE4 b ↔ a = b := by
+  refine ⟨fun h => ?_, fun h => congrArg _ h⟩
+  have zero : embedE4 (a-b) = 0 := by
+    unfold embedE4 at *
+    rw [Int.sub_eq_add_neg, Ring.intCast_add, Ring.intCast_neg, h]
+    grind only
+  exact Int.sub_eq_zero.mp (Int.eq_zero_of_dvd_of_natAbs_lt_natAbs
+    (Int.dvd_of_emod_eq_zero (residueE4 _ zero)) small)
+
+private theorem linkEval_iff (m count : Nat) (fits : count ≤ 2^m) (f g : Nat → Int)
+    (small : ∀ i, i < count → (f i - g i).natAbs < P60) :
+    (∀ r : List E4, r.length = m → linkEval count f r = linkEval count g r) ↔
+      ∀ i, i < count → f i = g i := by
+  unfold linkEval
+  rw [mle_eq_iff]
+  constructor
+  · intro h i hi
+    have e := h i (Nat.lt_of_lt_of_le hi fits)
+    simpa only [linkColumn, hi, ↓reduceIte, embedE4_eq (small i hi)] using e
+  · intro h i _
+    by_cases hi : i < count
+    · simp [linkColumn, hi, h i hi]
+    · simp [linkColumn, hi]
+
+/-- For a fixed false link the equality test accepts on at most
+m·|S|^(m−1) evaluation points. This counts a single limb before batching. -/
+theorem hotwire_false_link_count (S : List E4) (nd : S.Nodup) (m count : Nat)
+    (fits : count ≤ 2^m) (f g : Nat → Int)
+    (bad : ∃ i, i < count ∧ f i ≠ g i ∧ (f i - g i).natAbs < P60) :
+    ((tuples S m).filter fun r => decide (linkEval count f r = linkEval count g r)).length ≤
+      m * S.length ^ (m-1) := by
+  obtain ⟨i, hi, ne, small⟩ := bad
+  let diff := fun j => linkColumn count f j + (-1 : E4) * linkColumn count g j
+  have test (r : List E4) : (linkEval count f r = linkEval count g r) = (mle diff r = 0) := by
+    unfold linkEval diff
+    rw [mle_lin]
+    apply propext
+    grind only
+  simp only [test]
+  apply mle_zero_count_le S nd
+  refine ⟨i, Nat.lt_of_lt_of_le hi fits, ?_⟩
+  have e := mt (embedE4_eq small).mp ne
+  simp only [diff, linkColumn, hi, ↓reduceIte]
+  grind only
+
+/-- One unsigned limb per run. The same repetition index selects the two
+physical rows, even when the start rows and steps differ. -/
+theorem hotwire_copy_stride_iff (m count a b da db : Nat) (fits : count ≤ 2^m)
+    (src dst : Nat → Int)
+    (limbs : ∀ i, i < count → 0 ≤ src (a+i*da) ∧ src (a+i*da) < 2^32 ∧
+      0 ≤ dst (b+i*db) ∧ dst (b+i*db) < 2^32) :
+    (∀ r : List E4, r.length = m →
+      linkEval count (fun i => src (a+i*da)) r = linkEval count (fun i => dst (b+i*db)) r) ↔
+      ∀ i, i < count → src (a+i*da) = dst (b+i*db) := by
+  apply linkEval_iff m count fits
+  intro i hi
+  have := limbs i hi
+  unfold P60
+  omega
+
+/-- PinStride weights the public limb by the mass of the live repetitions.
+The unused suffix contributes zero on both sides. -/
+theorem hotwire_pin_stride_iff (m count a da : Nat) (fits : count ≤ 2^m)
+    (src : Nat → Int) (x : Int) (pin : 0 ≤ x ∧ x < 2^32)
+    (limbs : ∀ i, i < count → 0 ≤ src (a+i*da) ∧ src (a+i*da) < 2^32) :
+    (∀ r : List E4, r.length = m → linkEval count (fun i => src (a+i*da)) r =
+      mle (fun i => if i < count then (1 : E4) else 0) r * embedE4 x) ↔
+      ∀ i, i < count → src (a+i*da) = x := by
+  have mass (r : List E4) : mle (fun i => if i < count then (1 : E4) else 0) r * embedE4 x =
+      linkEval count (fun _ => x) r := by
+    rw [← mle_mul_const]
+    apply congrArg (fun f => mle f r)
+    funext i
+    simp only [linkColumn]
+    split <;> simp only [Semiring.one_mul, Semiring.zero_mul]
+  simp only [mass]
+  apply linkEval_iff m count fits
+  intro i hi
+  have := limbs i hi
+  unfold P60
+  omega
+
+/-- Product forms A(i)B(i) before interpolating. The validated 59-bit
+combined width makes field equality equivalent to exact unsigned multiplication. -/
+theorem hotwire_product_iff (m count u v : Nat) (fits : count ≤ 2^m) (width : u+v ≤ 59)
+    (a b out : Nat → Nat)
+    (limbs : ∀ i, i < count → a i < 2^u ∧ b i < 2^v ∧ out i < 2^(u+v)) :
+    (∀ r : List E4, r.length = m →
+      mle (fun i => linkColumn count (fun j => a j) i * linkColumn count (fun j => b j) i) r =
+        linkEval count (fun i => out i) r) ↔
+      ∀ i, i < count → a i * b i = out i := by
+  have point : (fun i => linkColumn count (fun j => a j) i * linkColumn count (fun j => b j) i) =
+      linkColumn count (fun i => (↑(a i * b i) : Int)) := by
+    funext i
+    simp only [linkColumn, embedE4, Int.natCast_mul, Ring.intCast_mul]
+    split
+    · rfl
+    · exact Semiring.zero_mul _
+  rw [point]
+  have small (i : Nat) (hi : i < count) : ((↑(a i * b i) : Int) - out i).natAbs < P60 := by
+    obtain ⟨ha, hb, ho⟩ := limbs i hi
+    have le := Nat.mul_le_mul (Nat.le_of_lt ha) (Nat.le_of_lt hb)
+    rw [← Nat.pow_add] at le
+    have := Nat.pow_le_pow_right (by decide : 0 < 2) width
+    unfold P60
+    omega
+  simpa only [linkEval, Int.ofNat_inj] using
+    linkEval_iff m count fits (fun i => ↑(a i * b i)) (fun i => out i) small
+
+/-- A virtual operand reads the target memory at the cycle selected by
+the source chunks, before that cycle's increment. The validated offset is
+zero for separate lanes and the word shift for a shared block window. -/
+theorem hotwire_virtual_iff (m count cycles shift : Nat) (fits : count ≤ 2^m)
+    (ptr : Nat → List ShoutChunk) (valid : ∀ i, i < count → ∀ c ∈ ptr i, c.valid)
+    (live : ∀ i, i < count → shoutIndex (ptr i) < cycles)
+    (addr : Nat → Nat) (delta read write dst : Nat → Int)
+    (checked : ∀ t, t < cycles → read t = twistValue addr delta t (addr t) ∧ delta t = write t - read t)
+    (bounded : ∀ i, i < count →
+      let t := shoutIndex (ptr i)
+      (twistState addr write t (addr t + shift) - dst i).natAbs < P60) :
+    (∀ r : List E4, r.length = m →
+      linkEval count (fun i => shoutRead (ptr i) (fun t => twistValue addr delta t (addr t + shift))) r =
+        linkEval count dst r) ↔
+    ∀ i, i < count →
+      let t := shoutIndex (ptr i)
+      twistState addr write t (addr t + shift) = dst i := by
+  have state := ((twist_read_write_iff cycles addr delta read write).mp checked).2
+  have value (i : Nat) (hi : i < count) :
+      shoutRead (ptr i) (fun t => twistValue addr delta t (addr t + shift)) =
+        twistState addr write (shoutIndex (ptr i)) (addr (shoutIndex (ptr i)) + shift) := by
+    rw [(shout_multi_chunk _ (valid i hi)).2, state _ (Nat.le_of_lt (live i hi))]
+  rw [linkEval_iff m count fits _ _ (fun i hi => by rw [value i hi]; exact bounded i hi)]
+  exact forall_congr' fun i => forall_congr' fun hi => by rw [value i hi]
 
 /-- One update per coordinate, as in `lt_prefix_mle`. The accumulator is
     the lower bits' contribution when the remaining high bits tie. -/
@@ -606,14 +1168,6 @@ def cyclePoint (j : Nat) (r : List E) := mle (fun i => if i = j then (1:E) else 
 
 def cycleMass (cycles : List Nat) (r : List E) := (cycles.map (fun j => cyclePoint j r)).sum
 
-private theorem mleZero (r : List E) : mle (fun _ => (0:E)) r = 0 := by
-  induction r with
-  | nil => rfl
-  | cons x xs ih =>
-    rw [mle, show restrictBit x (fun _ => (0:E)) = (fun _ => 0) from
-      funext fun i => by unfold restrictBit; grind only]
-    exact ih
-
 private theorem snocSum (l : List E) (x : E) : (l ++ [x]).sum = l.sum + x := by
   induction l with
   | nil => simp only [List.nil_append, List.sum_cons, List.sum_nil]; grind only
@@ -623,7 +1177,7 @@ private theorem rangeMass (T : Nat) (r : List E) :
     cycleMass (List.range T) r = ltPrefix T r := by
   unfold cycleMass
   induction T with
-  | zero => simp [hotwire_lt_prefix_closed, mleZero]
+  | zero => simp [hotwire_lt_prefix_closed, mle_const]
   | succ T ih =>
     rw [List.range_succ, List.map_append, List.map_cons, List.map_nil, snocSum, ih,
       hotwire_lt_prefix_closed, hotwire_lt_prefix_closed]
@@ -641,30 +1195,6 @@ private theorem permMass {a b : List Nat} (p : a.Perm b) (r : List E) :
   | cons x _ ih => simp only [cycleMass, List.map_cons, List.sum_cons] at *; rw [ih]
   | swap x y l => simp only [cycleMass, List.map_cons, List.sum_cons]; grind only
   | trans _ _ ih jh => exact ih.trans jh
-
-private def corner : Nat → Nat → List E
-  | 0, _ => []
-  | w+1, j => (if j % 2 = 0 then 0 else 1) :: corner w (j/2)
-
-private theorem cornerLength (w j : Nat) : (corner w j).length = w := by
-  induction w generalizing j <;> simp [corner, *]
-
-private theorem cornerEval (w j : Nat) (hj : j < 2^w) (f : Nat → E) :
-    mle f (corner w j) = f j := by
-  induction w generalizing j f with
-  | zero =>
-    have : j = 0 := by omega
-    subst j
-    rfl
-  | succ w ih =>
-    rw [Nat.pow_succ] at hj
-    rw [corner, mle, ih _ (by omega)]
-    unfold restrictBit
-    split
-    · rw [show 2*(j/2) = j by omega]
-      grind only
-    · rw [show 2*(j/2)+1 = j by omega]
-      grind only
 
 private theorem covers {l xs : List Nat} (nd : l.Nodup) (sub : l ⊆ xs)
     (len : l.length = xs.length) : xs.Perm l := by
@@ -698,13 +1228,13 @@ theorem hotwire_cycle_permutation_iff {W T : Nat} (bound : T ≤ 2^W)
     intro j hj
     have lt := List.mem_range.mp hj
     have cube := Nat.lt_of_lt_of_le lt bound
-    have eq := h (corner W j) (cornerLength W j)
-    rw [hotwire_lt_prefix_closed, cornerEval W j cube, ite_eq_left lt] at eq
+    have eq := h (cubeCorner W j) (cubeCorner_length W j)
+    rw [hotwire_lt_prefix_closed, mle_cubeCorner W j cube, ite_eq_left lt] at eq
     apply Classical.byContradiction
     intro missing
-    have zero : cycleMass cycles (corner W j) = 0 := by
+    have zero : cycleMass cycles (cubeCorner W j) = 0 := by
       unfold cycleMass
-      suffices ∀ l : List Nat, j ∉ l → (l.map (fun k => cyclePoint k (corner W j))).sum = 0 from
+      suffices ∀ l : List Nat, j ∉ l → (l.map (fun k => cyclePoint k (cubeCorner W j))).sum = 0 from
         this cycles missing
       intro l
       induction l with
@@ -712,7 +1242,7 @@ theorem hotwire_cycle_permutation_iff {W T : Nat} (bound : T ≤ 2^W)
       | cons k l ih =>
         simp only [List.mem_cons, _root_.not_or]
         rintro ⟨ne, hn⟩
-        rw [List.map_cons, List.sum_cons, ih hn, cyclePoint, cornerEval W j cube, ite_eq_right ne,
+        rw [List.map_cons, List.sum_cons, ih hn, cyclePoint, mle_cubeCorner W j cube, ite_eq_right ne,
           Semiring.add_zero]
     exact (by decide : (1 : F) ≠ 0) (congrArg (fun x : E => x.a.a.a) (eq.symm.trans zero))
   · intro p r _
@@ -1192,18 +1722,19 @@ private theorem sqNorm_le_len_of_bits : ∀ (u : List Int),
     simp only [sqNorm, List.length_cons] at *
     omega
 
-private theorem globalGram_diag_le (panels : List (Nat → List Int)) (a : Nat)
-    (hbits : ∀ p ∈ panels, ∀ x ∈ p a, x = 0 ∨ x = 1)
-    (hlen : ∀ p ∈ panels, (p a).length = (p 0).length) :
-    globalGram panels a a ≤ (((panels.map (fun p => (p 0).length)).sum : Nat) : Int) := by
+private theorem globalGram_le_rows (panels : List (Nat → List Int)) (a b : Nat)
+    (ha : ∀ p ∈ panels, ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hb : ∀ p ∈ panels, ∀ x ∈ p b, x = 0 ∨ x = 1)
+    (hlen : ∀ p ∈ panels, (p a).length = (p b).length) :
+    globalGram panels a b ≤ (((panels.map (fun p => (p a).length)).sum : Nat) : Int) := by
   induction panels with
   | nil => simp [globalGram]
   | cons p ps ih =>
-    have hp := sqNorm_le_len_of_bits (p a) (hbits p (.head _))
-    rw [hlen p (.head _)] at hp
-    have hda : dotList (p a) (p a) = sqNorm (p a) := dotList_self (p a)
-    have hps := ih (fun q hq => hbits q (.tail _ hq)) (fun q hq => hlen q (.tail _ hq))
-    simp only [globalGram, List.map_cons, List.sum_cons, hda, Int.natCast_add] at *
+    have hp := Int.le_trans (dotList_le_sqNorm_of_bits (p a) (p b) (ha p (.head _))
+      (hb p (.head _)) (hlen p (.head _))) (sqNorm_le_len_of_bits (p a) (ha p (.head _)))
+    have hps := ih (fun q hq => ha q (.tail _ hq)) (fun q hq => hb q (.tail _ hq))
+      (fun q hq => hlen q (.tail _ hq))
+    simp only [globalGram, List.map_cons, List.sum_cons, Int.natCast_add] at *
     omega
 
 private theorem globalGram_nonneg_of_bits (panels : List (Nat → List Int)) (a b : Nat)
@@ -1230,10 +1761,74 @@ private theorem sumR_le_const_mul (n : Nat) (f : Nat → Int) (B : Int)
       rw [Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]
     omega
 
-/-- **Zero-wrap modular soundness over `F_{P60}`**: for `1 ≤ L ≤ 1024` and binary panels
-whose total Gram row count `M < 2^32`, the telescoping chain energy satisfies
-`0 ≤ offDiagChainSum L G ≤ 2 (L - 1) M < 2^43 < P60`, so vanishing modulo `P60` is
-strictly equivalent to exact cross-column equality across every panel over `ℤ`. -/
+/-- The folded layout bounds the number of Boolean rows before accumulating
+the triangular Gram matrix in u64. Every entry fits the four digit planes. -/
+theorem globalGram_u64 (panels : List (Nat → List Int)) (a b : Nat)
+    (ha : ∀ p ∈ panels, ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hb : ∀ p ∈ panels, ∀ x ∈ p b, x = 0 ∨ x = 1)
+    (hlen : ∀ p ∈ panels, (p a).length = (p b).length)
+    (hrows : (panels.map (fun p => (p a).length)).sum < P60 / 2) :
+    let g := globalGram panels a b
+    0 ≤ g ∧ g.toNat < P60 / 2 ∧ g.toNat < 2^60 ∧ (UInt64.ofNat g.toNat).toNat = g.toNat := by
+  have := globalGram_le_rows panels a b ha hb hlen
+  have := globalGram_nonneg_of_bits panels a b ha hb
+  dsimp only
+  rw [UInt64.toNat_ofNat']
+  unfold P60 at *
+  rw [Nat.mod_eq_of_lt (show (globalGram panels a b).toNat < 2^64 by omega)]
+  omega
+
+private theorem binary_distance_le : ∀ (u v : List Int),
+    (∀ x ∈ u, x = 0 ∨ x = 1) → (∀ y ∈ v, y = 0 ∨ y = 1) → u.length = v.length →
+    dotList u u + dotList v v - 2 * dotList v u ≤ (u.length : Int)
+  | [], [], _, _, _ => by simp [dotList, listDot]
+  | _ :: _, [], _, _, h => by simp at h
+  | [], _ :: _, _, _, h => by simp at h
+  | x :: xs, y :: ys, hu, hv, h => by
+    have head : x*x + y*y - 2*(y*x) ≤ 1 := by
+      rcases hu x (.head _) with rfl | rfl <;> rcases hv y (.head _) with rfl | rfl <;> decide
+    have tail := binary_distance_le xs ys (fun a ha => hu a (.tail _ ha))
+      (fun b hb => hv b (.tail _ hb)) (by simpa using h)
+    simp only [dotList, listDot, List.length_cons, Int.natCast_add, Int.natCast_one] at *
+    omega
+
+/-- Each adjacent distance counts differing bits, at most one per row.
+This gives the exact layout guard `gram_rows * (uniform_chain - 1) < P60`. -/
+theorem off_diag_chain_folded_no_wrap (L : Nat) (panels : List (Nat → List Int))
+    (hL : 1 ≤ L)
+    (hbits : ∀ p ∈ panels, ∀ a, a < L → ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hlen : ∀ p ∈ panels, ∀ a, a < L → (p a).length = (p 0).length)
+    (hrows : (panels.map (fun p => (p 0).length)).sum * (L - 1) < P60) :
+    0 ≤ offDiagChainSum L (globalGram panels) ∧
+    offDiagChainSum L (globalGram panels) < (P60 : Int) ∧
+    (offDiagChainSum L (globalGram panels) % (P60 : Int) = 0 ↔
+      ∀ p ∈ panels, ∀ a, a < L → p a = p 0) := by
+  have ⟨hNonneg, hEq⟩ := off_diag_chain_column_equality_iff L panels hL hlen
+  let M := (panels.map (fun p => (p 0).length)).sum
+  have term (a : Nat) (ha : a < L - 1) :
+      globalGram panels a a + globalGram panels (a + 1) (a + 1) -
+        2 * globalGram panels (a + 1) a ≤ (M : Int) := by
+    dsimp only [M]
+    clear hNonneg hEq hrows
+    induction panels with
+    | nil => simp [globalGram]
+    | cons p ps ih =>
+      have hp := binary_distance_le (p a) (p (a+1)) (hbits p (.head _) a (by omega))
+        (hbits p (.head _) (a+1) (by omega))
+        ((hlen p (.head _) a (by omega)).trans (hlen p (.head _) (a+1) (by omega)).symm)
+      rw [hlen p (.head _) a (by omega)] at hp
+      have tail := ih (fun q hq => hbits q (.tail _ hq)) (fun q hq => hlen q (.tail _ hq))
+      simp only [globalGram, List.map_cons, List.sum_cons, Int.natCast_add] at *
+      omega
+  have lt : offDiagChainSum L (globalGram panels) < (P60 : Int) := by
+    apply Int.lt_of_le_of_lt (sumR_le_const_mul (L-1) _ M term)
+    rw [Int.mul_comm, ← Int.natCast_mul]
+    exact Int.ofNat_lt.mpr hrows
+  refine ⟨hNonneg, lt, ?_⟩
+  rw [Int.emod_eq_of_lt hNonneg lt]
+  exact hEq
+
+/-- The 32-bit row budget implies the folded layout guard for up to 1024 columns. -/
 theorem off_diag_chain_no_wrap_mod_p60 (L : Nat) (panels : List (Nat → List Int))
     (hL : 1 ≤ L) (hLmax : L ≤ 1024)
     (hbits : ∀ p ∈ panels, ∀ a, a < L → ∀ x ∈ p a, x = 0 ∨ x = 1)
@@ -1243,34 +1838,9 @@ theorem off_diag_chain_no_wrap_mod_p60 (L : Nat) (panels : List (Nat → List In
     offDiagChainSum L (globalGram panels) < (P60 : Int) ∧
     (offDiagChainSum L (globalGram panels) % (P60 : Int) = 0 ↔
       ∀ p ∈ panels, ∀ a, a < L → p a = p 0) := by
-  have ⟨hNonneg, hEq⟩ := off_diag_chain_column_equality_iff L panels hL hlen
-  let MNat : Nat := (panels.map (fun p => (p 0).length)).sum
-  let M : Int := (MNat : Int)
-  have hTermLe (a : Nat) (ha : a < L - 1) :
-      globalGram panels a a + globalGram panels (a + 1) (a + 1) -
-        2 * globalGram panels (a + 1) a ≤ 2 * M := by
-    have hda := globalGram_diag_le panels a
-      (fun p hp => hbits p hp a (by omega)) (fun p hp => hlen p hp a (by omega))
-    have hdb := globalGram_diag_le panels (a + 1)
-      (fun p hp => hbits p hp (a + 1) (by omega)) (fun p hp => hlen p hp (a + 1) (by omega))
-    have hab := globalGram_nonneg_of_bits panels (a + 1) a
-      (fun p hp => hbits p hp (a + 1) (by omega)) (fun p hp => hbits p hp a (by omega))
-    dsimp only [M, MNat]
-    omega
-  have hSumLe : offDiagChainSum L (globalGram panels) ≤ ((L - 1 : Nat) : Int) * (2 * M) :=
-    sumR_le_const_mul (L - 1) _ (2 * M) hTermLe
-  have hMlt : M < (2 ^ 32 : Int) := by
-    dsimp only [M, MNat]; omega
-  have hL1 : ((L - 1 : Nat) : Int) ≤ 1023 := by omega
-  have hMnn : 0 ≤ M := Int.natCast_nonneg MNat
-  have hMulLe : ((L - 1 : Nat) : Int) * (2 * M) ≤ 1023 * (2 * M) :=
-    Int.mul_le_mul_of_nonneg_right hL1 (by omega)
-  have hLtP60 : offDiagChainSum L (globalGram panels) < (P60 : Int) := by
-    have hP60 : (P60 : Int) = 1152921504606846577 := by decide
-    omega
-  refine ⟨hNonneg, hLtP60, ?_⟩
-  rw [Int.emod_eq_of_lt hNonneg hLtP60]
-  exact hEq
+  apply off_diag_chain_folded_no_wrap L panels hL hbits hlen
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul (Nat.le_of_lt hrows)
+    (show L - 1 ≤ 1023 by omega)) (by decide)
 
 /-! ### Nonsymmetric cross-block bilinear Schwartz–Zippel bounds (`Fable §4.2`) -/
 
@@ -1417,7 +1987,7 @@ private theorem sumOverMat_prod_pred_local (S : List Int) (K : Nat) (P : Vec →
     unfold countVec
     rw [Nat.pow_succ, Nat.mul_comm]
 
-private theorem swapSumR (m n : Nat) (f : Nat → Nat → Int) :
+theorem swapSumR (m n : Nat) (f : Nat → Nat → Int) :
     sumR m (fun i => sumR n (f i)) = sumR n (fun j => sumR m (fun i => f i j)) := by
   induction m with
   | zero =>
@@ -4394,6 +4964,18 @@ end Spliff.UnifiedProtocol
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
   Spliff.UnifiedProtocol.gram_four_digits
+  Spliff.UnifiedProtocol.tensor_mask_bit
+  Spliff.UnifiedProtocol.tensor_disjoint_bit
+  Spliff.UnifiedProtocol.tensor_resident_i32
+  Spliff.UnifiedProtocol.folded_z_unsigned_dot
+  Spliff.UnifiedProtocol.globalGram_u64
+  Spliff.UnifiedProtocol.off_diag_chain_folded_no_wrap
+  Spliff.UnifiedProtocol.b4_shoup
+  Spliff.UnifiedProtocol.b4_butterfly
+  Spliff.UnifiedProtocol.b4_transform_bounds
+  Spliff.UnifiedProtocol.b4_reciprocal
+  Spliff.UnifiedProtocol.b4_key_digits
+  Spliff.UnifiedProtocol.b4_split_quotient
   Spliff.UnifiedProtocol.b4_split_to_pm60_nowrap_sound
   Spliff.UnifiedProtocol.spliff_v03_unified_composed_soundness
   Spliff.UnifiedProtocol.spliff_v03_linked_end_to_end_soundness

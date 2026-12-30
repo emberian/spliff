@@ -1,6 +1,6 @@
 //! Shared-key byte decomposition. All four images of every table are
 //! checked before mixing. Replay authenticates the contracted column.
-use super::{dot, Bridge, BridgeError};
+use super::{dot_pairs, Bridge, BridgeError};
 use crate::FoldedTableState;
 use rayon::prelude::*;
 use spliff_core::{
@@ -29,11 +29,17 @@ fn digit(x: i32, plane: usize) -> i32 {
 fn image(key: &BlockKey, z: &[i32], plane: usize) -> Vec<u32> {
     let freq: Vec<_> = z
         .chunks(N)
-        .map(|chunk| spectrum(chunk.iter().map(|&x| digit(x, plane))))
+        .enumerate()
+        .filter(|(_, chunk)| chunk.iter().any(|&x| digit(x, plane) != 0))
+        .map(|(i, chunk)| (i, spectrum(chunk.iter().map(|&x| digit(x, plane)))))
         .collect();
+    // Zero planes still contribute their full canonical image to the hash.
+    if freq.is_empty() {
+        return vec![0; IMAGE];
+    }
     let mut out = Vec::with_capacity(IMAGE);
     for rank in 0..R {
-        let r = dot(&key.native, &freq, rank);
+        let r = dot_pairs(freq.iter().map(|(i, w)| (&key.native[i * R + rank], w)));
         out.extend(r.p1);
         out.extend(r.p2);
     }
@@ -117,10 +123,14 @@ impl PlaneFold {
         let mut z = vec![0; width];
         let mut image = vec![0i64; IMAGE];
         for ((t, images), weights) in states.iter().zip(planes).zip(&signs) {
+            let [a, b, c, d] = weights.map(i32::from);
+            for (v, &coord) in z.iter_mut().zip(&t.folded_z) {
+                *v += a * digit(coord, 0)
+                    + b * digit(coord, 1)
+                    + c * digit(coord, 2)
+                    + d * digit(coord, 3);
+            }
             for (plane, &weight) in weights.iter().enumerate() {
-                for (v, &coord) in z.iter_mut().zip(&t.folded_z) {
-                    *v += i32::from(weight) * digit(coord, plane);
-                }
                 for (v, &x) in image.iter_mut().zip(&images[plane]) {
                     *v += i64::from(weight) * i64::from(x);
                 }
@@ -143,6 +153,7 @@ impl PlaneFold {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dot;
     use super::*;
     use spliff_core::b4::transform;
     fn state(key: &BlockKey, z: Vec<i32>, i: u16) -> FoldedTableState {

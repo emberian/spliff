@@ -62,6 +62,7 @@ impl Plan {
         self.commit_with_privacy(isa, w, stride, active, PrivacyMode::default())
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(super) fn commit_with_privacy(
         &self,
         isa: Isa,
@@ -117,11 +118,52 @@ macro_rules! by_word {
     };
 }
 
+// A singleton X^b evaluates to ψ^((2f+1)b). Cache the spectra in
+// butterfly order so a gathered lane feeds the same vector MAC as an NTT.
+// Row N is the all-zero spectrum for missing lanes and padding.
+fn monomials() -> &'static [Vec<[u32; N]>; 2] {
+    static TABLE: std::sync::OnceLock<[Vec<[u32; N]>; 2]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|q| {
+            let mut powers = [1; 2 * N];
+            for i in 1..2 * N {
+                powers[i] = (u64::from(powers[i - 1]) * u64::from(PSI[q]) % u64::from(P[q])) as u32;
+            }
+            let mut table = vec![[0; N]; N + 1];
+            for (b, row) in table[..N].iter_mut().enumerate() {
+                for (f, x) in row.iter_mut().enumerate() {
+                    *x = powers[((2 * rev(f) + 1) * b) % (2 * N)];
+                }
+            }
+            table
+        })
+    })
+}
+
+// Return early on dense input. This also handles partially covered rings
+// and packed folds which carry no selector metadata.
+#[inline]
+fn singleton_lanes<const L: usize>(columns: [&[u32; 8]; L]) -> Option<[usize; L]> {
+    let mut ids = [N; L];
+    for (id, column) in ids.iter_mut().zip(columns) {
+        for (j, &x) in column.iter().enumerate() {
+            if x != 0 {
+                if *id != N || !x.is_power_of_two() {
+                    return None;
+                }
+                *id = j * 32 + x.trailing_zeros() as usize;
+            }
+        }
+    }
+    Some(ids)
+}
+
 macro_rules! transform {
     ($plan:ident,$w:ident,$stride:ident,$active:ident,$out:ident,$privacy:ident,
-     $lanes:literal,$ty:ty,$empty:expr,$unpack:expr,$select:expr,
+     $lanes:literal,$ty:ty,$empty:expr,$unpack:expr,$gather:expr,$select:expr,
      $store:expr,$splat:expr,$add:expr,$sub:expr,$mul:expr $(, $mac:expr)?) => {{
         let unpack = $unpack;
+        let gather = $gather;
         let select = $select;
         let store = $store;
         let splat = $splat;
@@ -157,44 +199,57 @@ macro_rules! transform {
                     let start = (first + l.min(count - 1)) * $stride + r * 8;
                     $w[start..].first_chunk().unwrap()
                 });
-                if $privacy == PrivacyMode::ZkStructuralZeroSkip
-                    && columns.iter().all(|c| **c == [0; 8])
-                {
-                    continue;
+                let ids = if $privacy == PrivacyMode::ZkStructuralZeroSkip {
+                    if columns.iter().all(|c| **c == [0; 8]) {
+                        continue;
+                    }
+                    singleton_lanes(columns)
+                } else {
+                    None
+                };
+                if ids.is_none() {
+                    unpack(columns, &mut masks);
                 }
-                unpack(columns, &mut masks);
                 for (prime, modulus) in P.into_iter().enumerate() {
                     let p = splat(modulus);
-                    // Fuse stages 0 and 1. For the bit-reversed twiddles
-                    // u=t[1], v=t[2], h=t[3], u²=-1, uv=h and -uh=v.
-                    // Thus v(b+ud)=vb+hd and h(b-ud)=hb+vd. Every
-                    // operand is a bit times a constant, even in stage 1.
-                    let [u, v, h] = [1, 2, 3].map(|i| splat($plan.twiddle[prime * N + i][0]));
-                    const Q: usize = N / 4;
-                    for j in 0..Q {
-                        let a = select(masks[j], splat(1));
-                        let b = masks[j + Q];
-                        let c = select(masks[j + 2 * Q], u);
-                        let d = masks[j + 3 * Q];
-                        let plus = add(a, c, p);
-                        let minus = sub(a, c, p);
-                        let even = add(select(b, v), select(d, h), p);
-                        let odd = add(select(b, h), select(d, v), p);
-                        x[j] = add(plus, even, p);
-                        x[j + Q] = sub(plus, even, p);
-                        x[j + 2 * Q] = add(minus, odd, p);
-                        x[j + 3 * Q] = sub(minus, odd, p);
-                    }
-                    for stage in 2..8 {
-                        let m = 1 << stage;
-                        let half = N / (m * 2);
-                        for i in 0..m {
-                            let t = $plan.twiddle[prime * N + m + i];
-                            for j in i * 2 * half..(i * 2 + 1) * half {
-                                let a = x[j];
-                                let b = mul(x[j + half], t, p);
-                                x[j] = add(a, b, p);
-                                x[j + half] = sub(a, b, p);
+                    if let Some(ids) = ids {
+                        let table = &monomials()[prime];
+                        let spectra = ids.map(|b| &table[b]);
+                        for (f, dst) in x.iter_mut().enumerate() {
+                            *dst = gather(spectra.map(|row| row[f]));
+                        }
+                    } else {
+                        // Fuse stages 0 and 1. For the bit-reversed twiddles
+                        // u=t[1], v=t[2], h=t[3], u²=-1, uv=h and -uh=v.
+                        // Thus v(b+ud)=vb+hd and h(b-ud)=hb+vd. Every
+                        // operand is a bit times a constant, even in stage 1.
+                        let [u, v, h] = [1, 2, 3].map(|i| splat($plan.twiddle[prime * N + i][0]));
+                        const Q: usize = N / 4;
+                        for j in 0..Q {
+                            let a = select(masks[j], splat(1));
+                            let b = masks[j + Q];
+                            let c = select(masks[j + 2 * Q], u);
+                            let d = masks[j + 3 * Q];
+                            let plus = add(a, c, p);
+                            let minus = sub(a, c, p);
+                            let even = add(select(b, v), select(d, h), p);
+                            let odd = add(select(b, h), select(d, v), p);
+                            x[j] = add(plus, even, p);
+                            x[j + Q] = sub(plus, even, p);
+                            x[j + 2 * Q] = add(minus, odd, p);
+                            x[j + 3 * Q] = sub(minus, odd, p);
+                        }
+                        for stage in 2..8 {
+                            let m = 1 << stage;
+                            let half = N / (m * 2);
+                            for i in 0..m {
+                                let t = $plan.twiddle[prime * N + m + i];
+                                for j in i * 2 * half..(i * 2 + 1) * half {
+                                    let a = x[j];
+                                    let b = mul(x[j + half], t, p);
+                                    x[j] = add(a, b, p);
+                                    x[j + half] = sub(a, b, p);
+                                }
                             }
                         }
                     }
@@ -253,6 +308,7 @@ fn scalar(
                 *mask = 0u32.wrapping_sub((word >> i) & 1);
             }
         }),
+        |[x]: [u32; 1]| x,
         |mask, t| mask & t,
         |a, _| [a],
         |x| x,
@@ -301,6 +357,7 @@ unsafe fn neon(
                 }
             }
         ),
+        |x| std::mem::transmute::<[u32; 4], uint32x4_t>(x),
         |mask, t| vandq_u32(mask, t),
         |a, _| std::mem::transmute::<uint32x4_t, [u32; 4]>(a),
         |x| vdupq_n_u32(x),
@@ -331,6 +388,7 @@ macro_rules! transform_256 {
             __m256i,
             _mm256_setzero_si256(),
             by_word!(8, __m256i, $unpack),
+            |x| std::mem::transmute::<[u32; 8], __m256i>(x),
             |mask, t| _mm256_and_si256(mask, t),
             |a, _| std::mem::transmute::<__m256i, [u32; 8]>(a),
             |x: u32| _mm256_set1_epi32(x as i32),
@@ -484,6 +542,7 @@ unsafe fn zen(
         __m512i,
         0u8,
         zen_masks,
+        |x| _mm512_cvtepu32_epi64(std::mem::transmute::<[u32; 8], __m256i>(x)),
         |mask, t| _mm512_maskz_mov_epi64(mask, t),
         |a, modulus: u32| {
             // For x < 2^52, multiplying by floor(2^52 / p) gives a
@@ -513,15 +572,29 @@ pub(super) fn selector_weight<const BITS: usize>(
     len: usize,
     word: impl Fn(usize) -> u64,
 ) -> usize {
+    selector::<BITS>(start, len, word).0
+}
+
+// In the weight-only path the unused position calculation drops out.
+#[inline]
+fn selector<const BITS: usize>(
+    start: usize,
+    len: usize,
+    word: impl Fn(usize) -> u64,
+) -> (usize, usize) {
     let end = start + len;
     let mut count = 0;
+    let mut bit = 0;
     for i in start / BITS..end.div_ceil(BITS) {
         let lo = start.saturating_sub(i * BITS);
         let hi = (end - i * BITS).min(BITS);
         let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
-        count += (word(i) & mask).count_ones() as usize;
+        let x = word(i) & mask;
+        count += x.count_ones() as usize;
+        let present = 0usize.wrapping_sub(usize::from(x != 0));
+        bit |= (i * BITS + x.trailing_zeros() as usize) & present;
     }
-    count
+    (count, bit)
 }
 
 /// Check complete selectors in packed columns before binding a panel.
@@ -533,6 +606,17 @@ pub fn check_selectors(
     stride: usize,
     pack: usize,
     live_rows: Option<usize>,
+) {
+    visit_selectors(spec, w, stride, pack, live_rows, |_, _| {});
+}
+
+pub(super) fn visit_selectors(
+    spec: &spliff_core::TableSpec,
+    w: &[u32],
+    stride: usize,
+    pack: usize,
+    live_rows: Option<usize>,
+    mut visit: impl FnMut(usize, usize),
 ) {
     if spec.onehot_chunks.is_empty() {
         return;
@@ -552,7 +636,10 @@ pub fn check_selectors(
         let mut valid = true;
         for (col, line) in w.chunks_exact(stride).enumerate() {
             for row in 0..pack {
-                let n = selector_weight::<32>(row * width + base, len, |i| u64::from(line[i]));
+                let (n, bit) = selector::<32>(row * width + base, len, |i| u64::from(line[i]));
+                if live_rows.is_some_and(|rows| col * pack + row < rows) {
+                    visit(col, bit);
+                }
                 valid &= match live_rows {
                     Some(rows) => n == usize::from(col * pack + row < rows),
                     None => n <= 1,
@@ -561,6 +648,12 @@ pub fn check_selectors(
         }
         assert!(valid, "invalid one-hot selector");
     }
+}
+
+#[inline]
+pub(super) fn sign_at(pos: &[u32], neg: &[u32], bit: usize) -> i32 {
+    let (word, shift) = (bit / 32, bit % 32);
+    ((pos[word] >> shift) & 1) as i32 - ((neg[word] >> shift) & 1) as i32
 }
 
 /// Decode dense words and ring-local indices for sparse projection.
@@ -596,17 +689,9 @@ impl Selectors {
                 let last = end.min(256 * (ring + 1));
                 let mut pos = vec![0u16; counts.len()];
                 for (c, line) in w.chunks_exact(stride).enumerate() {
-                    let (mut n, mut bit) = (0, 0u16);
-                    for j in first / 32..last.div_ceil(32) {
-                        let mask = (u32::MAX << first.saturating_sub(j * 32))
-                            & (u32::MAX >> (32 - (last - j * 32).min(32)));
-                        let x = line[j] & mask;
-                        n += x.count_ones();
-                        bit |= ((j % 8 * 32) as u16 + x.trailing_zeros() as u16)
-                            & 0u16.wrapping_sub(u16::from(x != 0));
-                    }
-                    counts[c] += n;
-                    pos[c] = bit | (u16::from(n == 0) << 8);
+                    let (n, bit) = selector::<32>(first, last - first, |j| u64::from(line[j]));
+                    counts[c] += n as u32;
+                    pos[c] = if n == 0 { N as u16 } else { (bit % N) as u16 };
                 }
                 indices.push((ring, pos));
                 first = last;
@@ -616,109 +701,35 @@ impl Selectors {
         Some(Self { dense, indices })
     }
 
-    /// J is stored as signed bit planes. Gather the selected sign with
-    /// fixed word loads and register shifts, skipping fully covered words.
+    /// Structural-skip projection. Each live index selects one word per sign
+    /// plane. The addresses depend on the witness.
     pub fn project(&self, masks: &[u32], hot: &spliff_core::b4::OneHotPlan) -> Vec<i32> {
         let stride = hot.mask.len();
         assert!(stride > 0 && masks.len().is_multiple_of(2 * stride));
         assert!(self.dense.len().is_multiple_of(stride));
         let cols = self.dense.len() / stride;
-        let rows = masks.len() / (2 * stride);
         if cols == 0 {
             return Vec::new();
         }
-        let mut y = vec![0; rows.checked_mul(cols).expect("projection size")];
-        let live: Vec<_> = hot.mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| (m != u32::MAX).then_some(i))
-            .collect();
-        for (i, out) in y.chunks_exact_mut(cols).enumerate() {
-            let pos = &masks[i * stride..];
-            let neg = &masks[(i + rows) * stride..];
-            for (dst, line) in out.iter_mut().zip(self.dense.chunks_exact(stride)) {
-                for &j in live.iter() {
-                    *dst += (pos[j] & line[j]).count_ones() as i32
-                        - (neg[j] & line[j]).count_ones() as i32;
-                }
-            }
-            for (r, ids) in &self.indices {
-                for (dst, &b) in out.iter_mut().zip(ids) {
-                    let mut sign = 0;
-                    for j in 0..8 {
-                        let k = 8 * r + j;
-                        let shift = b % 32;
-                        sign += i32::from(b / 32 == j as u16)
-                            * (((pos[k] >> shift) & 1) as i32 - ((neg[k] >> shift) & 1) as i32);
-                    }
-                    *dst += sign;
+        let mut selected = Vec::new();
+        for (r, ids) in &self.indices {
+            assert_eq!(ids.len(), cols);
+            for (col, &b) in ids.iter().enumerate() {
+                if b < N as u16 {
+                    selected.push((col, r * N + usize::from(b)));
                 }
             }
         }
+        let mut y = Vec::new();
+        let plan = crate::panel::CompactProjection::from_mask(stride, &hot.mask, |_| true);
+        plan.project(
+            Isa::detect(),
+            masks,
+            &self.dense,
+            &selected,
+            &mut Vec::new(),
+            &mut y,
+        );
         y
-    }
-}
-
-impl Plan {
-    #[cfg(test)]
-    pub(super) fn commit_selected(
-        &self,
-        isa: Isa,
-        stride: usize,
-        active: &[u32],
-        hot: &spliff_core::b4::OneHotPlan,
-        sel: &Selectors,
-    ) -> Vec<B4Ring> {
-        let mut out = Vec::new();
-        self.commit_selected_into(isa, stride, active, hot, sel, &mut Vec::new(), &mut out);
-        out
-    }
-
-    #[cfg(test)]
-    pub(super) fn commit_selected_into(
-        &self,
-        isa: Isa,
-        stride: usize,
-        active: &[u32],
-        hot: &spliff_core::b4::OneHotPlan,
-        sel: &Selectors,
-        rings: &mut Vec<u32>,
-        out: &mut Vec<B4Ring>,
-    ) {
-        rings.clear();
-        rings.extend(active.iter().copied().filter(|&r| {
-            hot.mask[8 * r as usize..][..8]
-                .iter()
-                .any(|&m| m != u32::MAX)
-        }));
-        self.commit_into(isa, &sel.dense, stride, rings, out, PrivacyMode::default());
-        let slots = self.ranks * N;
-        for (ring, ids) in &sel.indices {
-            for (col, &b) in out.chunks_exact_mut(self.ranks).zip(ids) {
-                for (q, p) in P.into_iter().enumerate() {
-                    // A single monomial is psi^b * (psi^(2b))^f.
-                    // Derive the two factors without secret table addresses.
-                    let mut base = 1u64;
-                    for j in 0..8 {
-                        let power = hot.powers[4 * (1 << j) + 2 * q] as u64;
-                        let mask = 0u64.wrapping_sub(u64::from((b >> j) & 1));
-                        base = base * ((power & mask) | (1 & !mask)) % u64::from(p);
-                    }
-                    let step = base * base % u64::from(p);
-                    let mut x = (base as u32) * u32::from(b < 256);
-                    for f in 0..N {
-                        for (rank, c) in col.iter_mut().enumerate() {
-                            let [a, recip] = self.key[(2 * ring + q) * slots + rank * N + rev(f)];
-                            let hi = ((x as u64 * recip as u64) >> 32) as u32;
-                            let z = x.wrapping_mul(a).wrapping_sub(hi.wrapping_mul(p));
-                            let dst = if q == 0 { &mut c.p1[f] } else { &mut c.p2[f] };
-                            let sum = *dst + z.min(z.wrapping_sub(p));
-                            *dst = sum.min(sum.wrapping_sub(p));
-                        }
-                        x = (u64::from(x) * step % u64::from(p)) as u32;
-                    }
-                }
-            }
-        }
     }
 }

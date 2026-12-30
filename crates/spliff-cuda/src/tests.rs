@@ -102,7 +102,12 @@ fn selector_checks_cover_whole_rows_in_both_modes() {
     let sparse = Plan::new(&spec, 2, 128, ZkStructuralZeroSkip).unwrap();
     assert_eq!(dense.active_rings, dense.words / 8);
     assert_eq!(dense.hot_count, 0);
-    assert!(sparse.hot_count > 2);
+    assert_eq!((dense.hot_wide, sparse.hot_wide, sparse.hot_count), (0, 2, 4));
+    let desc = (sparse.hot_offset + sparse.words) as usize;
+    for (i, pair) in sparse.data[desc..desc + 8].chunks_exact(2).enumerate() {
+        assert_eq!(pair[1] > 256, i < 2);
+        assert!(pair[0] % 256 + pair[1] <= 8192);
+    }
     for plan in [&dense, &sparse] {
         assert_eq!(plan.checks, 1);
         assert_eq!(&plan.data[plan.data.len() - 3..], &[255, 8192, 8192]);
@@ -557,8 +562,8 @@ fn standalone_b4_parity() {
     assert_eq!(actual.tables, expected.tables);
     assert_eq!(actual.sumcheck_rounds, expected.sumcheck_rounds);
     assert_eq!(actual.columns, expected.columns);
-    // A resident session returns both 64-bit Y and all the B4 images.
-    let bytes = 1024 * (spliff_prover::stage1::BIN1_R * 8 + spliff_core::b4::IMAGE * 4);
+    // A resident session returns both 32-bit Y and all the B4 images.
+    let bytes = 1024 * (spliff_prover::stage1::BIN1_R + spliff_core::b4::IMAGE) * 4;
     assert!(gpu.last_times().download_bytes >= bytes as u64);
     let (l, shape) = spliff_verify::b4_folded::layout(&vk.srel, 8193, &w.statement).unwrap();
     let fl = spliff_prover::stage1::FoldedLayout::for_schedule(&vk.srel, &l, Some(&shape))
@@ -793,20 +798,44 @@ fn resident_parity() {
     // The wide trace has whole zero columns and a final word that is
     // nonzero in only some warps. Compare before proof randomization.
     {
-        use spliff_prover::stage1::{S1_BLOCK, S1_RANK};
+        use spliff_prover::stage1::{TensorBin1, S1_BLOCK, S1_RANK};
         let key: Vec<_> = (0..S1_BLOCK * S1_RANK)
             .map(|c| std::array::from_fn(|i| (64 * c + i + 1) as u64))
             .collect();
-        let images = |mode| {
-            engine
+        let mut tr = spliff_core::Transcript::new(&[0; 32], &[1; 32]);
+        let j = TensorBin1::new(&mut tr, fl.log_j).unwrap();
+        let alpha = vec![std::array::from_fn(|i| if i % 2 == 0 { 127 } else { -127 }); fl.k];
+        let contractions = |mode| {
+            let mut state = engine
                 .resident_fold(&vk.srel, &fl, &streams, &statement, mode)
-                .unwrap()
-                .images(&key)
-                .unwrap()
+                .unwrap();
+            let images = state.images(&key).unwrap();
+            let yg = state.project(&j).unwrap();
+            let z = state.fold(&alpha).unwrap();
+            assert_eq!(&z[1][1][..2], &[16256, -16256]);
+            assert_eq!(&z[1][66][..2], &[31 * 127, -31 * 127]);
+
+            // Two full masks, a lone high bit, then a completely empty
+            // stripe reusing the same spectrum and prepared key.
+            let ones = vec![[1; 128]; 2048 * S1_RANK];
+            let mut digits = vec![[0; 64]; 2048];
+            for (i, ring) in digits[..64].iter_mut().enumerate() {
+                ring[i] = 1;
+            }
+            digits[2047][0] = -1;
+            let tree = state.tree_batch(Some(&ones), &digits).unwrap();
+            let expected = spliff_core::field::ntt16::forward_binary(u64::MAX - 1);
+            assert_eq!(tree[0], [expected; S1_RANK]);
+            digits.fill([0; 64]);
+            assert_eq!(
+                state.tree_batch(None, &digits).unwrap()[0],
+                [[0; 128]; S1_RANK]
+            );
+            (images, yg, z)
         };
-        let dense = images(PrivacyMode::ZkConstantTime);
-        assert!(dense[0].iter().any(|r| *r != [0; 64]));
-        assert!(images(PrivacyMode::ZkStructuralZeroSkip) == dense);
+        let dense = contractions(PrivacyMode::ZkConstantTime);
+        assert!(dense.0[0].iter().any(|r| *r != [0; 64]));
+        assert!(contractions(PrivacyMode::ZkStructuralZeroSkip) == dense);
     }
     let run = |vk: &VerifierKey, backend: Option<&dyn FusedTableEngine>| {
         let proof = prove_folded_standalone_with_engine(
@@ -832,9 +861,10 @@ fn resident_parity() {
     assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
     let times = engine.last_times();
     // The layout may group several narrow panels per C image.
-    // Trace validity and checked narrowing of the fold each return one flag.
+    // Only trace validity returns a flag. At K=128 the signed fold fits directly.
+    assert_eq!((fl.k, fl.z_digits), (128, 1));
     let expected =
-        8 + 128 * spliff_prover::stage1::BIN1_R as u64 * 8 + 128 * 129 * 4 + (32773 + 2 * 65) * 36;
+        4 + 128 * spliff_prover::stage1::BIN1_R as u64 * 4 + 128 * 129 * 4 + (32773 + 2 * 65) * 36;
     // Only large trees use 2048-ring stripes. Also count their first
     // level output, 128 frequency values per rank per live block.
     let blocks: usize = [fl.c_total, fl.z_total]

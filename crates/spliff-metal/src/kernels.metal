@@ -1,13 +1,15 @@
 #include <metal_stdlib>
 using namespace metal;
 static_assert(B4_RANK % 2 == 0, "workgroup halves split the B4 ranks");
+static_assert(B4_P1 < (1u<<31) && B4_P2 < (1u<<31), "lazy butterflies require 2p < 2^32");
+static_assert(REPLAY_ROWS % 4 == 0 && FOLD_TAU % 2 == 0, "incomplete projection or fold tile");
 constant constexpr uint B4_SLOTS = B4_RANK * 256;
 constant constexpr uint B4_IMAGE = 2 * B4_SLOTS;
 
 constant constexpr uint STANDALONE = 0xffffffffu;
 struct Shape {
     uint width, pubs, steps, rows, pack, stride, cols, nonlinear, vs, active;
-    uint splits, kind, chunks, capacity;
+    uint splits, kind, chunks, capacity, skip_zeros;
 };
 
 inline uint maj(uint a, uint b, uint c) { return (a & b) ^ ((a ^ b) & c); }
@@ -41,9 +43,10 @@ kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
         uint plane=transpose32(x,lane);
         if (32*i+lane<s.pubs) dst[2+32*i+lane]=plane;
     }
-    for (uint i=2+s.pubs+lane;i<s.width;i+=32) dst[i]=0;
+    // The program bounds the span containing any unassigned wires.
+    for (uint i=program[0]+lane;i<program[1];i+=32) dst[i]=0;
     simdgroup_barrier(mem_flags::mem_device);
-    device const uint* pc=program;
+    device const uint* pc=program+2;
     while (pc<program+s.steps) {
         uint loads=pc[0],levels=pc[1],stores=pc[2];
         pc+=3;
@@ -51,26 +54,41 @@ kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
         pc+=2*loads;
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint l=0;l<levels;++l) {
-            uint n=*pc++;
+            uint header=*pc++, n=header&65535u;
             for (uint i=lane;i<n;i+=32) {
-                device const uint* op=pc+10*i;
+                ushort2 op=as_type<ushort2>(pc[i]);
+                uint arg=pc[n+i];
+                ushort2 ab=as_type<ushort2>(arg);
                 uint value;
-                switch(op[0]) {
-                case 0: value=hints[op[2]*pitch+batch]&live; break;
-                case 1: value=w[op[2]] & w[op[3]]; break;
-                case 2: value=w[op[2]] ^ w[op[3]]; break;
-                case 3: value=live ^ w[op[2]]; break;
-                case 4: value=maj(w[op[2]],w[op[3]],w[op[4]]); break;
-                default: {
-                    uint a=w[op[3]], b=w[op[4]], c=w[op[5]], d=w[op[6]];
-                    uint e=w[op[7]], f=w[op[8]], g=w[op[9]];
+                switch(op.x) {
+                case 0: value=hints[arg*pitch+batch]&live; break;
+                case 1: value=w[ab.x] & w[ab.y]; break;
+                case 2: value=w[ab.x] ^ w[ab.y]; break;
+                case 3: value=live ^ w[ab.x]; break;
+                case 4: value=maj(w[ab.x],w[ab.y],w[ushort(pc[2*n+i])]); break;
+                case 7: {
+                    ushort2 bc=as_type<ushort2>(pc[2*n+i]);
+                    uint a=w[ab.y], b=w[bc.x], c=w[bc.y];
+                    value=a^b^c;
+                    w[ab.x]=maj(a,b,c);
+                    break;
+                }
+                case 5: {
+                    ushort2 bc=as_type<ushort2>(pc[2*n+i]);
+                    ushort2 de=as_type<ushort2>(pc[3*n+i]);
+                    ushort2 fg=as_type<ushort2>(pc[4*n+i]);
+                    uint a=w[ab.y], b=w[bc.x], c=w[bc.y], d=w[de.x];
+                    uint e=w[de.y], f=w[fg.x], g=w[fg.y];
                     uint x=maj(a,b,c), y=maj(d,e,f), z=maj(a^b^c,d^e^f,g);
                     value=x^y^z;
-                    w[op[2]]=maj(x,y,z);
-                }}
-                w[op[1]]=value;
+                    w[ab.x]=maj(x,y,z);
+                    break;
+                }
+                default: __builtin_unreachable();
+                }
+                w[op.y]=value;
             }
-            pc+=10*n;
+            pc+=(header>>16)*n;
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint i=lane;i<stores;i+=32) dst[pc[2*i+1]]=w[pc[2*i]];
@@ -130,14 +148,21 @@ inline uint frequency(uint slot) {
 }
 
 inline uint canon(uint x,uint p) { return min(x,x-p); }
+// k.y = floor(2^32*k.x/p). For x < 2p the residual fits in one
+// unsigned word and needs at most one subtraction.
 inline uint product(uint x,uint2 k,uint p) {
     return canon(x*k.x-mulhi(x,k.y)*p,p);
 }
 
 // Eight register values per lane. The first three levels are two
 // nibble shuffles. Five lane exchanges finish all 256 odd-root images.
-inline void binary_ntt(uint bits, constant uint* tw, uint p, uint lane,
+inline void binary_ntt(uint bits, constant uint* tw, uint p, uint lane, uint skip_zeros,
                        threadgroup uint* tile) {
+    if (skip_zeros && !simd_any(bits!=0)) {
+        #pragma unroll
+        for (uint j=0;j<8;++j) tile[32*j+lane]=0;
+        return;
+    }
     uint x[8];
     #pragma unroll
     for (uint j=0;j<8;++j) {
@@ -174,27 +199,28 @@ kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
         uint t [[thread_index_in_threadgroup]]) {
     threadgroup uint tile[16][256];
     uint lane=t&31, c=t>>5, first=16*pos.x, slot=t&255;
-    uint prime=pos.y, p=prime ? 2130706433u:2013265921u;
+    uint prime=pos.y, p=prime ? B4_P2:B4_P1;
     uint acc[B4_RANK/2][16]={};
     for(uint i=pos.z;i<s.active;i+=s.splits) {
-        uint r=active[i], bits=0;
-        if(first+c<s.cols) {
+        uint r=active[i], bits=0, col=first+c;
+        if(col<s.cols) {
+            uint base=col*s.stride+8*r, count=8;
+            if (s.kind==STANDALONE) {
+                // The aligned pitch is a multiple of eight words. A ring
+                // never crosses a panel, even on a short physical row.
+                uint off=(r*8)%s.width;
+                uint panel=(col/s.capacity)*s.pack+(r*8)/s.width;
+                base=(panel*s.capacity+col%s.capacity)*s.stride+off;
+                count=panel<s.rows ? min(8u,s.stride-off) : 0;
+            }
             #pragma unroll
             for(uint j=0;j<8;++j) {
-                uint word;
-                if (s.kind==STANDALONE) {
-                    // Gather without a stacked copy. width is the aligned
-                    // panel pitch, stride the actual u32 words per row.
-                    uint col=first+c, off=(r*8+j)%s.width;
-                    uint panel=(col/s.capacity)*s.pack+(r*8+j)/s.width;
-                    word=(panel<s.rows && off<s.stride)
-                        ? w[(panel*s.capacity+col%s.capacity)*s.stride+off] : 0;
-                } else word=w[(first+c)*s.stride+r*8+j];
+                uint word=j<count ? w[base+j] : 0;
                 if (s.chunks) word&=~mask[r*8+j];
                 bits|=((word>>lane)&1)<<j;
             }
         }
-        binary_ntt(bits,tw+prime*1536,p,lane,tile[c]);
+        binary_ntt(bits,tw+prime*1536,p,lane,s.skip_zeros,tile[c]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for(uint a=0;a<B4_RANK/2;++a) {
@@ -206,19 +232,20 @@ kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    uint dst=s.splits==1 ? frequency(slot):slot;
     #pragma unroll
     for(uint a=0;a<B4_RANK/2;++a) {
         uint rank=(B4_RANK/2)*(t>>8)+a;
         #pragma unroll
         for(uint j=0;j<16;++j) if(first+j<s.cols)
-            partial[(pos.z*s.cols+first+j)*B4_IMAGE+rank*512+prime*256+slot]=acc[a][j];
+            partial[(pos.z*s.cols+first+j)*B4_IMAGE+rank*512+prime*256+dst]=acc[a][j];
     }
 }
 
 kernel void b4_reduce(constant Shape& s [[buffer(0)]],device const uint* partial [[buffer(1)]],
         device uint* cm [[buffer(2)]],uint i [[thread_position_in_grid]]) {
     uint slot=i&255, base=(i>>8)*512+slot;
-    uint2 p=uint2(2013265921u,2130706433u), sum=0;
+    uint2 p=uint2(B4_P1,B4_P2), sum=0;
     for(uint j=0;j<s.splits;++j) {
         uint offset=j*s.cols*B4_IMAGE+base;
         sum+=uint2(partial[offset],partial[offset+256]);
@@ -238,14 +265,15 @@ kernel void b4_ntt_stripe(constant Shape& s [[buffer(0)]],
         constant uint* tw [[buffer(3)]],device uint* stripe [[buffer(4)]],
         constant uint& first [[buffer(5)]],uint3 pos [[threadgroup_position_in_grid]],
         uint t [[thread_index_in_threadgroup]]) {
-    if(first+pos.z>=s.active) return;
-    threadgroup uint tile[16][257];
+    // Two consecutive frequencies share a SIMD group on readback.
+    // A two-word skew interleaves their even and odd bank indices.
+    threadgroup uint tile[16][258];
     uint prime=pos.y, lane=t&31, col=16*pos.x+t/32, bits=0;
     uint r=active[first+pos.z];
     #pragma unroll
     for(uint j=0;j<8;++j)
         bits|=((w[col*s.stride+8*r+j]>>lane)&1)<<j;
-    binary_ntt(bits,tw+prime*1536,prime ? 2130706433u:2013265921u,lane,tile[t/32]);
+    binary_ntt(bits,tw+prime*1536,prime ? B4_P2:B4_P1,lane,s.skip_zeros,tile[t/32]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for(uint j=0;j<8;++j) {
@@ -262,9 +290,8 @@ kernel void b4_rank_stripe(constant Shape& s [[buffer(0)]],
         device const uint2* key [[buffer(3)]],device uint4* sums [[buffer(4)]],
         constant uint& first [[buffer(5)]],
         uint freq [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]]) {
-    if(first && first>=s.active) return;
     uint n=min(16u,s.active-first), prime=freq/256;
-    uint4 p=prime ? 2130706433u:2013265921u;
+    uint4 p=prime ? B4_P2:B4_P1;
     threadgroup uint2 factors[16][B4_RANK];
     if(t<n*B4_RANK) {
         uint r=active[first+t/B4_RANK];
@@ -370,23 +397,25 @@ kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint
 // pointer once per column. The final partial column has zero selectors
 // for absent rows. All memory addresses here depend only on the layout.
 kernel void hot_indices(constant Shape& s [[buffer(0)]],device const uint* w [[buffer(1)]],
-        device const uint2* chunks [[buffer(2)]],device uint* indices [[buffer(3)]],
+        device const uint2* chunks [[buffer(2)]],device ushort* indices [[buffer(3)]],
         uint2 pos [[thread_position_in_grid]]) {
     if (pos.x>=s.cols) return;
     uint2 info=chunks[pos.y];
-    uint shift=info.x&31, off=info.x>>5;
+    uint first=info.x>>5, end=info.x+info.y;
+    // Larger descriptors start at the first ring's origin for the
+    // three shuffles. Their last bit is at most 8191 from that origin.
+    uint origin=info.y<=32 ? info.x : info.x&~255u;
     device const uint* line=w+pos.x*s.stride;
     // The host validates the full selector, including any other segments.
     // A segment containing no bits contributes zero to the gather.
     uint idx=8192;
-    for(uint j=0;j<info.y;j+=32) {
-        uint a=off+j/32;
-        uint x=line[a]>>shift;
-        if (shift && a+1<s.stride) x|=line[a+1]<<(32-shift);
-        x&=0xffffffffu>>(32-min(info.y-j,32u));
-        idx=x ? j+ctz(x):idx;
+    for(uint j=first;j*32<end;++j) {
+        uint x=line[j];
+        if(j==first) x&=0xffffffffu<<(info.x&31);
+        x&=0xffffffffu>>(32-min(end-j*32,32u));
+        idx=x ? j*32+ctz(x)-origin:idx;
     }
-    indices[pos.y*s.cols+pos.x]=idx;
+    indices[pos.y*s.cols+pos.x]=ushort(idx);
 }
 
 // Each SIMD group computes 32 packed columns of one output coordinate.
@@ -395,14 +424,14 @@ kernel void hot_indices(constant Shape& s [[buffer(0)]],device const uint* w [[b
 // three factors instead of materializing up to 8192 expanded columns.
 // Shuffles, including selection of the key ring, keep indices off the bus.
 kernel void hot_gather(constant Shape& s [[buffer(0)]],device const uint2* chunks [[buffer(1)]],
-        device const uint* indices [[buffer(2)]],device const uint4* powers [[buffer(3)]],
+        device const ushort* indices [[buffer(2)]],device const uint4* powers [[buffer(3)]],
         device const uint2* key [[buffer(4)]],device uint* cm [[buffer(5)]],
         uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint col=pos.y*32+lane, slot=pos.x&255, rank=pos.x>>8;
     uint f=frequency(slot);
-    uint2 sum=0, p=uint2(2013265921u,2130706433u);
+    uint2 sum=0, p=uint2(B4_P1,B4_P2);
     uint4 low=powers[((2*f+1)*lane)&511];
-    uint4 high=powers[((2*f+1)*32*lane)&511];
+    uint4 high=powers[((2*f+1)*32*(lane&7))&511];
     for(uint i=0;i<s.chunks;++i) {
         uint2 info=chunks[i];
         uint idx=indices[i*s.cols+min(col,s.cols-1)];
@@ -414,23 +443,24 @@ kernel void hot_gather(constant Shape& s [[buffer(0)]],device const uint2* chunk
             uint2 choice=uint2(product(x.x,key[k],p.x), product(x.z,key[k+B4_SLOTS],p.y));
             value=simd_shuffle(choice,ushort(idx&31));
         } else {
-            uint bit=info.x+(idx&8191);
             uint base=info.x>>8, end=(info.x+info.y-1)>>8;
             uint k=min(base+lane,end)*B4_IMAGE+rank*256+slot;
-            ushort ring=ushort(((bit>>8)-base)&31);
+            ushort ring=ushort((idx>>8)&31);
             uint2 a=simd_shuffle(key[k],ring), b=simd_shuffle(key[k+B4_SLOTS],ring);
-            uint4 lo=simd_shuffle(low,ushort(bit&31));
-            uint4 hi=simd_shuffle(high,ushort((bit>>5)&7));
+            uint2 lo=simd_shuffle(low.xz,ushort(idx&31));
+            uint4 hi=simd_shuffle(high,ushort((idx>>5)&7));
             value=uint2(product(product(lo.x,hi.xy,p.x),a,p.x),
-                        product(product(lo.z,hi.zw,p.y),b,p.y));
+                        product(product(lo.y,hi.zw,p.y),b,p.y));
         }
         sum+=idx<8192 ? value:uint2(0);
         sum=min(sum,sum-p);
     }
     if (col<s.cols) {
         uint off=col*B4_IMAGE+rank*512+f;
-        sum+=uint2(cm[off],cm[off+256]);
-        sum=min(sum,sum-p);
+        if (s.active) {
+            sum+=uint2(cm[off],cm[off+256]);
+            sum=min(sum,sum-p);
+        }
         cm[off]=sum.x;
         cm[off+256]=sum.y;
     }
@@ -452,7 +482,7 @@ kernel void bin1_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
         for(uint j=0;j<8;++j) x[j/4][j%4]=w[min(col+j,s.cols-1)*s.stride+k];
         #pragma unroll
         for(uint i=0;i<4;++i) {
-            uint a=masks[(row+i)*s.stride+k], b=masks[(row+i+256)*s.stride+k];
+            uint a=masks[(row+i)*s.stride+k], b=masks[(row+i+REPLAY_ROWS)*s.stride+k];
             #pragma unroll
             for(uint j=0;j<2;++j)
                 acc[i][j]+=popcount((x[j]^b)&a);
@@ -464,13 +494,20 @@ kernel void bin1_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
         for(uint j=0;j<2;++j) {
             int4 value=int4(simd_sum(acc[i][j]))-int(bias[row+i]);
             if (!lane) for(uint l=0;l<4 && col+4*j+l<s.cols;++l)
-                y[first*256+(row+i)*n+(col-first)+4*j+l]=value[l];
+                y[first*REPLAY_ROWS+(row+i)*n+(col-first)+4*j+l]=value[l];
         }
     }
 }
 
-// Transpose 32 columns in registers. A signed dot product costs eight
-// popcounts after the transpose. The host supplies sign bit plane last.
+inline int signed_dot(uint x,constant uint* planes) {
+    int sum=0;
+    #pragma unroll
+    for(uint j=0;j<8;++j)
+        sum+=int(popcount(x&planes[j]))*(j==7 ? -128:int(1u<<j));
+    return sum;
+}
+
+// The entire group must participate in the transpose, including tail lanes.
 kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[buffer(1)]],
         constant uint* alpha [[buffer(2)]],device int* z [[buffer(3)]],
         uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -478,10 +515,9 @@ kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
     int sum=0;
     for(uint col=0;col<n;col+=32) {
         uint x=col+lane<n ? w[(first+col+lane)*s.stride+word]:0;
+        if (s.skip_zeros && !simd_any(x!=0)) continue;
         x=transpose32(x,lane);
-        #pragma unroll
-        for(uint j=0;j<8;++j)
-            sum+=int(popcount(x&alpha[pos.y*32+col/4+j]))*(j==7 ? -128:int(1u<<j));
+        if (!s.skip_zeros || x) sum+=signed_dot(x,alpha+pos.y*32+col/4);
     }
     z[(pos.y*s.stride+word)*32+lane]=sum;
 }
@@ -492,43 +528,50 @@ kernel void standalone_project(constant uint* dims [[buffer(0)]],
         device const uint* w [[buffer(1)]], device const int* s1 [[buffer(2)]],
         device const int* s2 [[buffer(3)]], device const uint2* masks [[buffer(4)]],
         device int* y [[buffer(5)]], uint2 pos [[threadgroup_position_in_grid]],
-        uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+        uint lane [[thread_index_in_simdgroup]]) {
     uint k=dims[0], pitch=dims[1], panels=dims[2], pad=dims[3];
-    uint n1=dims[4], n2=dims[5], n3=dims[6], r=pos.y;
+    uint l1=dims[4], l2=dims[5], l3=dims[6], r=pos.y;
+    uint m2=(1u<<l2)-1, m3=(1u<<l3)-1;
     int sum=0;
     for (uint i=lane;i<panels*pitch;i+=32) {
         uint p=i/pitch, j=i%pitch, idx=p*pad+j;
-        int sign=s1[r*n1+idx/(n2*n3)]*s2[r*n2+(idx/n3)%n2];
+        int sign=s1[(r<<l1)+(idx>>(l2+l3))]*s2[(r<<l2)+((idx>>l3)&m2)];
         if (sign) {
             uint v=w[(p*k+pos.x)*pitch+j];
-            uint2 m=masks[r*n3+idx%n3];
+            uint2 m=masks[(r<<l3)+(idx&m3)];
             sum+=sign*(int(popcount(v&m.x))-int(popcount(v&m.y)));
         }
     }
     int total=simd_sum(sum);
-    if(!lane) y[pos.x*groups.y+r]=total;
+    if(!lane) y[pos.x*BIN1_R+r]=total;
 }
 
 // Transpose once per 32 columns and reuse the word across all challenges.
 kernel void standalone_fold(constant uint* dims [[buffer(0)]],
         device const uint* w [[buffer(1)]],constant uint* alpha [[buffer(2)]],
-        device short* z [[buffer(3)]],device atomic_uint* bad [[buffer(4)]],
+        device short2* z [[buffer(3)]],device atomic_uint* bad [[buffer(4)]],
         uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint k=dims[0], stride=dims[1], width=dims[2], wire=pos.x*32+lane;
-    int sums[18]={};
+    int2 sums[FOLD_TAU/2]={};
     for(uint a=0;a<k;a+=32) {
         uint x=a+lane<k ? w[(pos.y*k+a+lane)*stride+pos.x]:0;
+        if (dims[3] && !simd_any(x!=0)) continue;
         x=transpose32(x,lane);
-        for(uint t=0;t<18;++t) {
-            #pragma unroll
-            for(uint b=0;b<8;++b)
-                sums[t]+=int(popcount(x&alpha[(a/32*18+t)*8+b]))*(b==7 ? -128:int(1u<<b));
+        if (dims[3] && !x) continue;
+        #pragma unroll
+        for(uint t=0;t<FOLD_TAU/2;++t) {
+            constant uint* planes=alpha+(a/32*FOLD_TAU+2*t)*8;
+            sums[t]+=int2(signed_dot(x,planes),signed_dot(x,planes+8));
         }
     }
     uint overflow=0;
-    if (wire<width) for(uint t=0;t<18;++t) {
-        overflow|=uint(uint(sums[t]+32768)>65535u);
-        z[(pos.y*width+wire)*18+t]=short(sums[t]);
+    if (wire<width) {
+        #pragma unroll
+        for(uint t=0;t<FOLD_TAU/2;++t) {
+            // For k <= 128, 127*k <= 16256 fits the single signed digit.
+            if (k>128) overflow|=uint(any(uint2(sums[t]+32768)>65535u));
+            z[(pos.y*width+wire)*(FOLD_TAU/2)+t]=short2(sums[t]);
+        }
     }
     if (simd_any(overflow!=0) && !lane) atomic_store_explicit(bad,1u,memory_order_relaxed);
 }

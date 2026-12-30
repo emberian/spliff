@@ -139,10 +139,13 @@ def MulTrace.out (w : MulTrace) := evalBase 65536 8 w.digits
 def MulTrace.check (w : MulTrace) (x y : Fp) :=
   allBelow 8 fun i => pin (defect 65536 4 (limbs x) (limbs y) w.digits w.carry i)
 
-theorem limb_value (x : Fp) : evalBase 65536 4 (limbs x) = value x := by
-  have e := recombine (value x)
-  simp only [evalBase,evalPoly,sumR,limbs]
+private theorem eval_limbs (x : Int) : evalBase 65536 4 (limb x) = x := by
+  have e := recombine x
+  simp only [evalBase,evalPoly,sumR]
   grind only
+
+theorem limb_value (x : Fp) : evalBase 65536 4 (limbs x) = value x :=
+  eval_limbs (value x)
 
 theorem mul_sound {x y : Fp} {w : MulTrace} (h : w.check x y = true) :
     w.out = value x * value y := by
@@ -156,11 +159,13 @@ def honestMul (x y : Fp) : MulTrace :=
   let d := convolution 4 (limbs x) (limbs y)
   ⟨digits 65536 d, carries 65536 d⟩
 
-theorem limb_box (x : Fp) : InBox 65536 4 (limbs x) := by
+private theorem limb_box_of_lt (x : Nat) (hx : x < 2^64) : InBox 65536 4 (limb x) := by
   intro i hi
-  have hx : x.val < 2305843009213693951 := x.isLt
   have e : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
-  rcases e with rfl|rfl|rfl|rfl <;> simp only [limbs,limb,value] <;> omega
+  rcases e with rfl|rfl|rfl|rfl <;> simp only [limb] <;> omega
+
+theorem limb_box (x : Fp) : InBox 65536 4 (limbs x) :=
+  limb_box_of_lt x.val (Nat.lt_trans x.isLt (by decide))
 
 theorem honestMul_ok (x y : Fp) : (honestMul x y).check x y = true := by
   have e := polyCarryMul_complete (by decide : (2 : Int) ≤ 65536) (by decide : 0 < 4)
@@ -511,28 +516,67 @@ theorem limbCone_iff {x y : Int} (hx : 0 ≤ x ∧ x < 65536) (hy : 0 ≤ y ∧ 
 def diagonal (P : Mat) (k : Nat) :=
   sumR 4 fun i => if i ≤ k ∧ k-i < 4 then P i (k-i) else 0
 
-def CarryCone (w : MulTrace) (x y : Fp) : Prop :=
-  ∃ P : Mat, (∀ i, i < 4 → ∀ j, j < 4 → LimbCone (limbs x i) (limbs y j) (P i j)) ∧
+/-- Four 16-bit limbs on each side. Keep the cone independent of the
+field so the top three bits of a full machine word are never discarded. -/
+def LimbProductRows (w : MulTrace) (a b : Vec) : Prop :=
+  ∃ P : Mat, (∀ i, i < 4 → ∀ j, j < 4 → LimbCone (a i) (b j) (P i j)) ∧
     ∀ k, k < 8 → pin (diagonal P k + incoming w.carry k - w.digits k -
       65536*outgoing 4 w.carry k) = true
 
-theorem carryCone_iff (w : MulTrace) (x y : Fp) : CarryCone w x y ↔ w.check x y = true := by
+private theorem limbProductRows_iff (w : MulTrace) {a b : Vec}
+    (ha : InBox 65536 4 a) (hb : InBox 65536 4 b) :
+    LimbProductRows w a b ↔ PolyCarry 65536 4 a b w.digits w.carry := by
   constructor
-  · rintro ⟨P,h,c⟩
-    apply allBelow_iff.mpr
-    intro k hk
-    have e : diagonal P k = convolution 4 (limbs x) (limbs y) k := by
+  · rintro ⟨P,h,c⟩ k hk
+    have e : diagonal P k = convolution 4 a b k := by
       apply sumR_congr_ext
       intro i hi
       split
-      · next h' => exact (limbCone_iff (limb_box x i hi) (limb_box y _ h'.2) _).mp (h _ hi _ h'.2)
+      · next h' => exact (limbCone_iff (ha i hi) (hb _ h'.2) _).mp (h _ hi _ h'.2)
       · rfl
-    have eq := c k hk
+    have eq := pin_iff.mp (c k hk)
     rw [e] at eq
     exact eq
   · intro h
-    refine ⟨fun i j => limbs x i * limbs y j,fun i hi j hj => ?_,allBelow_iff.mp h⟩
-    exact (limbCone_iff (limb_box x i hi) (limb_box y j hj) _).mpr rfl
+    refine ⟨fun i j => a i * b j,fun i hi j hj => ?_,fun k hk => pin_iff.mpr (h k hk)⟩
+    exact (limbCone_iff (ha i hi) (hb j hj) _).mpr rfl
+
+def CarryCone (w : MulTrace) (x y : Fp) : Prop := LimbProductRows w (limbs x) (limbs y)
+
+theorem carryCone_iff (w : MulTrace) (x y : Fp) : CarryCone w x y ↔ w.check x y = true := by
+  rw [CarryCone,limbProductRows_iff w (limb_box x) (limb_box y)]
+  simp only [MulTrace.check,allBelow_iff,pin_iff,PolyCarry]
+
+/-- A full unsigned product, with eight base-65536 digits and seven
+bounded carries. Both 64-bit output ports are constrained. -/
+def UInt64Product (x y lo hi : UInt64) : Prop :=
+  ∃ w : MulTrace, InBox 65536 8 w.digits ∧ InBox (4*65536) 7 w.carry ∧
+    LimbProductRows w (limb x.toNat) (limb y.toNat) ∧
+    w.out = (lo.toNat : Int) + 2^64 * hi.toNat
+
+theorem uint64Product_iff (x y lo hi : UInt64) :
+    UInt64Product x y lo hi ↔ lo = x*y ∧ hi.toNat = x.toNat*y.toNat / 2^64 := by
+  have hx := limb_box_of_lt _ x.toNat_lt
+  have hy := limb_box_of_lt _ y.toNat_lt
+  have eq (w : MulTrace) (h : LimbProductRows w (limb x.toNat) (limb y.toNat)) :
+      w.out = ↑(x.toNat*y.toNat : Nat) := by
+    have mul := polyCarryMul_sound_over_Z ((limbProductRows_iff w hx hy).mp h)
+    rw [eval_limbs,eval_limbs,← Int.natCast_mul] at mul
+    exact mul.symm
+  rw [← UInt64.toNat_inj, UInt64.toNat_mul]
+  constructor
+  · rintro ⟨w,_,_,rows,out⟩
+    rw [eq w rows] at out
+    have := lo.toNat_lt
+    omega
+  · intro halves
+    let d := convolution 4 (limb x.toNat) (limb y.toNat)
+    let w : MulTrace := ⟨digits 65536 d,carries 65536 d⟩
+    obtain ⟨hd,hc,_,hp,_⟩ := polyCarryMul_complete (by decide) (by decide) hx hy
+    have rows := (limbProductRows_iff w hx hy).mpr hp
+    refine ⟨w,hd,hc,rows,?_⟩
+    rw [eq w rows]
+    omega
 
 def RowCone (w : Row) (x y : Fp3) : Prop :=
   (∀ i, i < 3 → ∀ j, j < 3 → CarryCone (w.mul i j) (coord x i) (coord y j)) ∧

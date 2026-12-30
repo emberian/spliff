@@ -13,6 +13,8 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--privacy", choices=("structural", "constant-time"), default="structural",
+                    help="proving policy, structural allows witness-dependent memory accesses")
     args = ap.parse_args()
     positions = (args.root / "trace/0-tokens").stat().st_size // 4
     release = Path(os.environ["CARGO_TARGET_DIR"]) / "release"
@@ -34,7 +36,7 @@ def main():
         mask = ",".join(map(str, cpus[start:start+args.threads]))
         command = ["taskset", "-c", mask, "/usr/bin/time", "-v", "-o", dest / "rss", release / "spliff", "zkml",
                    *workload, "--input", args.root, "--engine", "cpu", "--profile", "compact",
-                   "--privacy", "constant", "--statement", dest / "statement.bin",
+                   "--privacy", args.privacy, "--statement", dest / "statement.bin",
                    "--srel", dest / "relation.srel", "--out", dest / "proof.bin"]
         with (dest / "prove.log").open("w") as log:
             subprocess.run(command, env=dict(os.environ, RAYON_NUM_THREADS=str(args.threads)),

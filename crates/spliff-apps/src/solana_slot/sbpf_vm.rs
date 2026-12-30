@@ -2,8 +2,8 @@
 //! routing, memory footprint and byte shifts. Public endpoints are dense row
 //! bits. The trace supplies operands, never a trusted result or branch oracle.
 //! The two 32-bit Twist lanes of a word share a pointer. An unsplit u64
-//! would alias in PM60. Each lane's increment includes the byte carry across
-//! its boundary, so its prefix is the exact unsigned value before the write.
+//! would alias in PM60. Each increment is the exact difference of two
+//! unsigned lane values, so its prefix equals the value before the write.
 use super::*;
 use spliff_core::{
     srel::{Port, WireLink},
@@ -432,13 +432,6 @@ struct Circuit {
     replay: bool,
 }
 
-fn carry_mask(a: u64, b: u64, sum: u64) -> u64 {
-    // A bit generates a carry when both inputs are set, or when one is
-    // set and the sum bit is clear. Gather the high bit of each byte.
-    let carries = (a & b) | ((a | b) & !sum);
-    ((carries >> 7) & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56
-}
-
 impl Circuit {
     fn new(name: &str) -> Self {
         Self {
@@ -467,56 +460,59 @@ impl Circuit {
     fn word(&mut self, v: u64) -> Word {
         self.bits(v, 64)
     }
-    fn equal(&mut self, a: u32, b: u32, n: u32) {
+    fn match_bits(&mut self, a: u32, n: u32, expected: impl Fn(u32) -> u32) {
         if self.replay {
             return;
         }
-        for j in 0..n {
-            linear(&mut self.t, [(a + j, 1), (b + j, -1)]);
+        for start in (0..n).step_by(32) {
+            let limb = start..n.min(start + 32);
+            self.t.constraints.push(SparseRow::weighted(limb.flat_map(|j| {
+                let shift = (j - start) as u8;
+                [(a + j, 1, shift), (expected(j), -1, shift)]
+            })));
         }
     }
+    fn equal(&mut self, a: u32, b: u32, n: u32) {
+        self.match_bits(a, n, |j| b + j);
+    }
     fn fixed(&mut self, a: u32, v: u64, n: u32) {
-        if self.replay {
-            return;
-        }
-        for j in 0..n {
-            linear(&mut self.t, [(a + j, 1), ((v >> j & 1) as u32, -1)]);
-        }
+        self.match_bits(a, n, |j| (v >> j & 1) as u32);
     }
     fn constant(&mut self, v: u64) -> Word {
         let a = self.word(v);
         self.fixed(a.w, v, 64);
         a
     }
-    fn and(&mut self, a: u32, b: u32) -> u32 {
-        let dst = self.t.num_wires;
+    // The Boolean output and carry are uniquely determined by a + b.
+    fn xor_into(&mut self, a: u32, b: u32, dst: u32) {
+        let p = self.t.num_wires;
         self.t.num_wires += 1;
-        self.t.forward_schedule.push(BitSliceOp::And { a, b, dst });
-        self.t
-            .constraints
-            .push(SparseRow::product(vec![(dst, 1)], a, b));
-        dst
+        self.t.forward_schedule.push(BitSliceOp::And { a, b, dst: p });
+        linear(&mut self.t, [(a, 1), (b, 1), (p, -2), (dst, -1)]);
     }
     fn xor_bit(&mut self, a: u32, b: u32) -> u32 {
-        let p = self.and(a, b);
         let dst = self.t.num_wires;
-        self.t.num_wires += 1;
-        self.t.forward_schedule.push(BitSliceOp::Xor { dst, a, b });
-        linear(&mut self.t, [(a, 1), (b, 1), (p, -2), (dst, -1)]);
+        self.t.num_wires += 2;
+        self.t.forward_schedule.push(BitSliceOp::SkipAdd {
+            dst_lo: dst,
+            dst_hi: dst + 1,
+            inputs: [a, a, b, b, 0, 0, 0],
+        });
+        linear(&mut self.t, [(a, 1), (b, 1), (dst + 1, -2), (dst, -1)]);
         dst
     }
     // a + b = c (mod 2^64). For subtraction use b + (a-b) = a,
     // in which case the terminal carry is exactly [a < b].
     fn add(&mut self, a: Word, b: Word, c: Word) -> u32 {
-        let base = self.bits(carry_mask(a.v, b.v, a.v.wrapping_add(b.v)), 8).w;
+        let base = self.bits(crate::add64_carries(a.v, b.v), 2).w;
         if !self.replay {
-            byte_add(&mut self.t, [a.w, b.w, c.w], base, 8, true);
+            crate::add64(&mut self.t, a.w, b.w, c.w, base);
         }
         base
     }
     fn lt(&mut self, a: Word, b: Word, narrow: bool) -> u32 {
         let diff = self.word(a.v.wrapping_sub(b.v));
-        self.add(b, diff, a) + if narrow { 3 } else { 7 }
+        self.add(b, diff, a) + u32::from(!narrow)
     }
     fn branch(&mut self, a: Word, b: Word, test: u8, narrow: bool, taken: u32) {
         if test == 0 {
@@ -547,20 +543,24 @@ impl Circuit {
     // Conditionally negate by complementing all bits and adding the sign.
     fn magnitude(&mut self, x: Word, sign: u32, negative: bool) -> Word {
         let flipped = self.word(if negative { !x.v } else { x.v });
+        let bit = u64::from(negative);
+        let out = self.word(flipped.v.wrapping_add(bit));
+        let carry = self.bits(crate::add64_carries(flipped.v, bit), 2).w;
         if !self.replay {
             for i in 0..64 {
-                let p = self.and(x.w + i, sign);
-                linear(
-                    &mut self.t,
-                    [(x.w + i, 1), (sign, 1), (p, -2), (flipped.w + i, -1)],
-                );
+                self.xor_into(x.w + i, sign, flipped.w + i);
+            }
+            for j in 0..2 {
+                let cin = if j == 0 { sign } else { carry };
+                let limb = (0..32).flat_map(|i| {
+                    let k = 32 * j + i;
+                    [(flipped.w + k, 1, i as u8), (out.w + k, -1, i as u8)]
+                });
+                self.t.constraints.push(SparseRow::weighted(
+                    [(cin, 1, 0), (carry + j, -1, 32)].into_iter().chain(limb),
+                ));
             }
         }
-        let bit = self.word(negative as u64);
-        self.equal(bit.w, sign, 1);
-        self.fixed(bit.w + 1, 0, 63);
-        let out = self.word(flipped.v.wrapping_add(bit.v));
-        self.add(flipped, bit, out);
         out
     }
     // Split 64-bit operands into 22+22+20-bit limbs constrained by
@@ -708,9 +708,7 @@ fn log(n: usize) -> u8 {
 
 const OLD: u32 = 2;
 const NEW: u32 = 66;
-const DELTA: u32 = 130;
-const CARRY: u32 = 194;
-const ADDRESS: u32 = 202;
+const ADDRESS: u32 = 130;
 fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
     let bits = if registers { 4 } else { 32 };
     let name = if registers {
@@ -718,7 +716,7 @@ fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
     } else {
         "sbpf_ram"
     };
-    let mut t = table(name, 200 + bits + if registers { 16 } else { 64 });
+    let mut t = table(name, ADDRESS - 2 + bits + if registers { 16 } else { 64 });
     let base = ADDRESS + bits;
     let ptr = if registers {
         let c = OneHotChunkSpec {
@@ -731,21 +729,8 @@ fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
         pointer(&mut t, base, 32)
     };
     decode_pointer(&mut t, &ptr, ADDRESS);
-    byte_add(&mut t, [OLD, DELTA, NEW], CARRY, 8, true);
     let id = w.packed(t, events.len(), move |out| {
-        out.words(6, |i, j| {
-            let Access { old, new, .. } = events[i];
-            let word = match j / 2 {
-                0 => old,
-                1 => new,
-                _ => new.wrapping_sub(old),
-            };
-            (word >> (32 * (j % 2))) as u32
-        });
-        out.bits(8, |i| {
-            let Access { old, new, .. } = events[i];
-            carry_mask(old, new.wrapping_sub(old), new)
-        });
+        out.generated(|i| [events[i].old, events[i].new]);
         out.bits(bits as usize, |i| events[i].addr);
         if registers {
             out.bits(16, |i| 1 << events[i].addr);
@@ -754,13 +739,12 @@ fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
         }
     });
     for limb in 0..2 {
-        let mut delta_wires: Vec<_> = (0..32)
-            .map(|i| (DELTA + 32 * limb + i, 1i64 << i))
+        let delta_wires = (0..32)
+            .flat_map(|i| {
+                let k = 32 * limb + i;
+                [(NEW + k, 1i64 << i), (OLD + k, -(1i64 << i))]
+            })
             .collect();
-        if limb != 0 {
-            delta_wires.push((CARRY + 3, 1));
-        }
-        delta_wires.push((CARRY + 3 + 4 * limb, -(1i64 << 32)));
         let index = w.srel.twist_memories.len() as u16;
         w.srel.twist_memories.push(TwistMemSpec {
             name: format!("{name}_{limb}"),
@@ -949,11 +933,12 @@ fn kernel(
         Hor => {
             c.equal(X, Z, 32);
             for j in 0..32 {
-                let p = c.and(X + 32 + j, Y + j);
-                linear(
-                    &mut c.t,
-                    [(X + 32 + j, 1), (Y + j, 1), (p, -1), (Z + 32 + j, -1)],
-                );
+                let (a, b) = (X + 32 + j, Y + j);
+                c.t.constraints.push(SparseRow::product(
+                    vec![(a, 1), (b, 1), (Z + 32 + j, -1)],
+                    a,
+                    b,
+                ));
             }
         }
         Left => {
@@ -993,8 +978,7 @@ fn kernel(
         }
         Xor => {
             for j in 0..64 {
-                let p = c.and(X + j, Y + j);
-                linear(&mut c.t, [(X + j, 1), (Y + j, 1), (p, -2), (Z + j, -1)]);
+                c.xor_into(X + j, Y + j, Z + j);
             }
         }
         Mul => c.product(x, y, None, z)?,
@@ -1209,10 +1193,7 @@ fn instructions(
                 _ => {}
             }
         }
-        w.table(c.t, rows, move |i, r| {
-            r.data.copy_from_slice(&inputs[i * stride..(i + 1) * stride]);
-            r.pos = bits;
-        });
+        w.prepacked_table(c.t, rows, None, inputs);
     }
     let mut out = Circuit::new("sbpf_return");
     out.t.public_ties = 64;
@@ -1482,7 +1463,7 @@ fn account_row(
     let sum = c.word(lamports[0].v.wrapping_add(lamports[2].v));
     let p = c.add(lamports[0], lamports[2], sum);
     let q = c.add(lamports[1], lamports[3], sum);
-    c.equal(p + 7, q + 7, 1);
+    c.equal(p + 1, q + 1, 1);
     let zero = c.constant(0);
     for x in lamports {
         let nz = c.lt(zero, x, false);
@@ -1495,7 +1476,7 @@ fn account_row(
     let [a, b, d, e] = words(if token { 72 } else { 0 });
     for (x, y) in [(b, a), (d, e)] {
         let carry = c.add(x, amt, y);
-        c.fixed(carry + 7, 0, 1);
+        c.fixed(carry + 1, 0, 1);
     }
     for i in [0, 2] {
         // Only the transferred u64 may change.

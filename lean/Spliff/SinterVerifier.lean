@@ -96,7 +96,7 @@ def finish (cv v : W) : Nat → W → W
 
 def start (cv : W) (counter len flags : Nat) : W :=
   #[get cv 0, get cv 1, get cv 2, get cv 3, get cv 4, get cv 5, get cv 6, get cv 7,
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, counter.toUInt32, 0,
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, counter.toUInt32, (counter >>> 32).toUInt32,
     len.toUInt32, flags.toUInt32]
 
 def compress (cv m : W) (counter len flags : Nat) : W :=
@@ -130,8 +130,7 @@ def pow2 : Nat → Nat
   | 0 => 1
   | n+1 => 2 * pow2 n
 
-/-- Split at the largest complete left subtree. The bound of 16 chunks
-covers the entire transcript through the terminal image, including domain. -/
+/-- Split at the largest complete left subtree. -/
 def tree (b : ByteArray) (counter : Nat) : Nat → Nat → Nat → Nat → W
   | 0, first, last, root =>
     let start := first*1024
@@ -158,8 +157,12 @@ def unitTag := domain (ByteArray.mk #[117, 110, 105, 116]) -- unit
 def implicitTag := domain (ByteArray.mk #[105, 109, 112, 108, 105, 99, 105, 116]) -- implicit
 def keyTag := domain (ByteArray.mk #[116, 101, 114, 109, 105, 110, 97, 108, 45, 107, 101, 121]) -- terminal-key
 
+/-- Unkeyed digest of all bytes, including relations and multi-chunk statements.
+The tree depth is the bit length of the final 1024-byte chunk index. -/
 def hash (b : ByteArray) : ByteArray :=
-  output (tree (pad 64 b) 0 4 0 b.size 8) 8 (ByteArray.emptyWithCapacity 32)
+  let last := (b.size - 1) / 1024
+  let depth := if last == 0 then 0 else last.log2 + 1
+  output (tree (pad 64 b) 0 depth 0 b.size 8) 8 (ByteArray.emptyWithCapacity 32)
 
 /-- Single-block XOF for the fixed terminal key and unit challenges. -/
 def xof (b : ByteArray) (counter : Nat) : W :=
@@ -865,6 +868,10 @@ abbrev Has (a : Words) (x : E) := Rep a 8 (coord x)
 private theorem slotCases (i : Nat) (h : i < 8) :
     i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
 
+theorem coord_component (x : E) (i : Nat) (hi : i < 8) :
+    componentSlot8 x i = ((coord x i).val : Int) := by
+  rcases slotCases i hi with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> rfl
+
 private theorem has_read {a : Words} (sz : a.size = 8) (c : Canonical a 8) : Has a (read a) := by
   refine ⟨sz,fun i hi => ?_⟩
   have h : (atW a i).toNat < P60 := UInt64.lt_iff_toNat_lt.mp (c i hi)
@@ -1253,6 +1260,10 @@ private theorem stages_ok {a : Words} {off : Nat} {f : Nat → F} (s : Segment a
 def slotIndex (s : Fin 8) : Fin 8 :=
   ⟨(s.val%2)*4 + ((s.val/2)%2)*2 + s.val/4, by omega⟩
 
+/-- The bit-reversed CRT factors used by Rust's `TWISTS`. -/
+theorem omegaSlot_spec : ∀ s : Fin 8,
+    (omegaSlot s.val).toNat = (root (slotIndex s)).val := by decide +kernel
+
 private theorem eval_lane (a : Nat → F) (s : Fin 8) :
     stages 1 a s.val = sumFq P60 8 (fun k => root (slotIndex s)^k * a (k%8)) := by
   have h : (s = 0 ∨ s = 1 ∨ s = 2 ∨ s = 3 ∨ s = 4 ∨ s = 5 ∨ s = 6 ∨ s = 7) := by
@@ -1583,10 +1594,11 @@ theorem sinterVerifyPm60_sound {pin proof : ByteArray} (h : sinterVerifyPm60 pin
 
 /-! ## `SPLF60\x02\x00` Direct 1-Column Byte-Receipt Verifier & Refinement Theorems
 
-Matches `crates/spliff-core/src/{wire.rs, transcript.rs, codec.rs, field.rs}` and
-`crates/spliff-verify/src/{lib.rs, sumcheck.rs, terminal.rs, terminal/operator.rs}` for
-direct 1-column (`columns = 1`, wire mode byte `2`, `0 ≤ rounds ≤ 30`) `SPLF60\x02\x00`
-receipts, with formal refinement theorems linking the executable `UInt64` checker to the
+The executable checker handles ordinary unlinked direct receipts with supplied
+terminal rows and targets. The caller binds the key and statement digests and
+derives the rows, targets and round count from the relation. The parser allows
+up to 30 rounds and the challenge sampler has fuel for 16 XOF blocks per draw.
+The refinement theorems link the executable `UInt64` checker to the
 tower field `Slot.E = F_{P60^8}`, CRT ring `R_60`, Lyubashevsky–Seiler challenge units,
 and unbounded integer Rice + carry-hint norm bounds.
 -/
@@ -1597,8 +1609,56 @@ open SingleRingZeroBridge Spliff.PaperProofs
 
 def splf60Magic : ByteArray := ByteArray.mk #[83, 80, 76, 70, 54, 48, 2, 0]
 
+/-- Replay uses zero. A direct or folded receipt stores the column count plus one. -/
+def decodeColumns (mode : Nat) : Option Nat :=
+  if mode == 0 then some 0
+  else if mode == 2 || mode == 4 || mode == 6 then some (mode - 1)
+  else none
+
+theorem decodeColumns_spec (mode columns : Nat) :
+    decodeColumns mode = some columns ↔
+      (mode = 0 ∧ columns = 0) ∨
+      (mode = columns + 1 ∧ (columns = 1 ∨ columns = 3 ∨ columns = 5)) := by
+  unfold decodeColumns
+  split
+  · simp_all <;> omega
+  · split <;> simp_all <;> omega
+
+/-- Header classification used by `VerifierKey::masks_transcript`. Full verification
+also checks the profile, statement, transcript domain and opening. -/
+def masksTranscript (proof : ByteArray) : Bool :=
+  proof.size ≥ 74 && ByteArray.beq (proof.extract 0 8) splf60Magic &&
+    (decodeColumns (proof.get! 73).toNat).getD 0 != 0
+
 def directSizeLimit (tables : Nat) : Nat :=
   if tables == 1 then 42000 else 52000
+
+/-- Profile names accepted by `spliff verify --profile`. -/
+def profileName : Nat → Option String
+  | 1 => some "compact"
+  | 2 => some "zero-abort"
+  | 3 => some "stat-lhl"
+  | 4 => some "stat-lhl-72"
+  | 5 => some "co-spliff"
+  | _ => none
+
+/-- Tag 5 requires an explicit profile and a single direct table.
+The mode byte for a B4 fold is 6, independent of the profile byte. -/
+def matchesProfile (required : Option String) (tag mode tables bytes : Nat) : Bool :=
+  match profileName tag with
+  | none => false
+  | some name =>
+    if tag == 5 then required == some name && mode == 2 && tables == 1 && bytes < 112000
+    else (required.isNone || required == some name) &&
+      (mode != 2 || bytes < directSizeLimit tables)
+
+#guard matchesProfile none 1 2 1 41999
+#guard !(matchesProfile none 1 2 1 42000)
+#guard matchesProfile (some "stat-lhl-72") 4 6 1 42000
+#guard !(matchesProfile none 5 2 1 41999)
+#guard matchesProfile (some "co-spliff") 5 2 1 111999
+#guard !(matchesProfile (some "co-spliff") 5 2 1 112000)
+#guard !(matchesProfile (some "co-spliff") 5 4 1 41999)
 
 def inv2 : UInt64 := 576460752303423289
 def inv8 : UInt64 := 1008806316530990755
@@ -1613,13 +1673,22 @@ def profileRank (tag : Nat) : Nat :=
   if tag == 1 then 22 else if tag == 2 then 24 else 26
 
 def profileSecretRings (tag : Nat) : Nat :=
-  if tag == 1 then 24 else if tag == 2 then 26 else 78
+  if tag == 1 then 24 else if tag == 2 then 26 else if tag == 5 then 109 else 78
+
+/-- The statistical profiles include the twelve tie masks in their salt.
+The other profiles reserve them separately. Zero rounds consume no Libra pads. -/
+def bankWidth (tag rounds : Nat) : Nat :=
+  profileSecretRings tag + (if tag == 3 || tag == 4 then 0 else 12) +
+    (if rounds == 0 then 0 else rounds + 1)
 
 def profileRiceK (tag : Nat) : Nat :=
-  if tag == 1 then 24 else if tag == 2 then 25 else 26
+  if tag == 1 then 24 else if tag == 2 then 25 else if tag == 5 then 30 else 26
+
+def receiptRiceK (tag columns : Nat) : Nat :=
+  if columns == 3 || columns == 5 then 26 else profileRiceK tag
 
 def profileMaxOp (tag : Nat) : Nat :=
-  if tag == 1 then 80 else 160
+  if tag == 1 then 80 else if tag == 5 then 24 else 160
 
 def read16 (b : ByteArray) (i : Nat) : Nat :=
   (b.get! i).toNat ||| ((b.get! (i + 1)).toNat <<< 8)
@@ -1668,6 +1737,7 @@ def xofKeyedEmpty (seed : ByteArray) (counter : Nat) : Blake3.W :=
 
 def beginDomain : ByteArray := "spliff/pm60/begin/v2............".toUTF8
 def nonceDomain : ByteArray := "spliff/pm60/nonce/v2............".toUTF8
+def cascadeDomain : ByteArray := "spliff/pm60/cascade/v2..........".toUTF8
 def transcriptHeader : ByteArray := "SPLIFF-PM60-V2".toUTF8
 
 structure TranscriptV2 where
@@ -1676,6 +1746,9 @@ structure TranscriptV2 where
 
 def TranscriptV2.new (domain vkDigest : ByteArray) : TranscriptV2 :=
   ⟨domain, ByteArray.append transcriptHeader vkDigest⟩
+
+def TranscriptV2.cascade : TranscriptV2 :=
+  TranscriptV2.new cascadeDomain (ByteArray.mk (Array.replicate 32 0))
 
 def TranscriptV2.frame (tr : TranscriptV2) (kind : UInt8) (label : ByteArray) (n : Nat) :
     TranscriptV2 :=
@@ -1696,6 +1769,10 @@ def TranscriptV2.absorbU64 (tr : TranscriptV2) (v : UInt64) : TranscriptV2 :=
 def TranscriptV2.absorbSlot8 (tr : TranscriptV2) (s : Words) : TranscriptV2 :=
   let tr := tr.frame 3 ByteArray.empty 64
   ⟨tr.key, writeWords s 8 0 tr.buf⟩
+
+def TranscriptV2.absorbE4 (tr : TranscriptV2) (e : Words) : TranscriptV2 :=
+  let tr := tr.frame 7 ByteArray.empty 32
+  ⟨tr.key, writeWords e 4 0 tr.buf⟩
 
 def TranscriptV2.absorbRings (tr : TranscriptV2) (label : ByteArray) (rings : Words) :
     TranscriptV2 :=
@@ -1789,8 +1866,8 @@ def parseSumcheckPairsV2 (b : ByteArray) : Nat → Nat → Array (Words × Words
     | some a, some c => parseSumcheckPairsV2 b n (off + 120) (acc.push (a, c))
     | _, _ => none
 
-/-- Exact `SPLF60\x02\x00` direct 1-column wire parser (`wire.rs::SpliffProof::from_bytes` +
-    `lib.rs::check_inner` direct 1-column framing, `0 ≤ rounds ≤ 30`, zero trailing bytes). -/
+/-- Ordinary direct wire framing with no link prefix and at most 30 matrix rounds.
+The three-party profile has its own opt-in Rust parser. -/
 def parseSplf60V2 (proof : ByteArray) : Option ParsedSplf60V2 := do
   guard (76 ≤ proof.size)
   guard (ByteArray.beq (proof.extract 0 8) splf60Magic)
@@ -1799,7 +1876,7 @@ def parseSplf60V2 (proof : ByteArray) : Option ParsedSplf60V2 := do
   let profileTag := (proof.get! 72).toNat
   guard (1 ≤ profileTag && profileTag ≤ 4)
   let mode := (proof.get! 73).toNat
-  guard (mode == 2) -- direct 1-column (`columns = mode - 1 = 1`)
+  guard (decodeColumns mode == some 1)
   let nTables := read16 proof 74
   guard (1 ≤ nTables && proof.size < directSizeLimit nTables && 76 + 48 * nTables ≤ proof.size)
   let tables ← parseTablesV2 proof nTables 0 76 (Array.emptyWithCapacity nTables)
@@ -1988,7 +2065,7 @@ def operatorBoundDirectV2 (c : Array Int) (maxOp : Nat) : Bool :=
 
 def splitHintV2 (bytes : ByteArray) (rank : Nat) : Option (ByteArray × ByteArray) :=
   let n := rank * 8
-  if n + 2 > bytes.size then none
+  if rank > 26 || n + 2 > bytes.size then none
   else
     let count := read16 bytes n
     if count > rank * 64 || n + 2 + count * 2 > bytes.size then none
@@ -2000,6 +2077,10 @@ def highBitsV2 (x : UInt64) (drop : Nat) : UInt64 :=
   let half : UInt64 := (1 : UInt64) <<< (drop - 1).toUInt64
   let mask : UInt64 := ((1 : UInt64) <<< (60 - drop).toUInt64) - 1
   ((x + half) >>> drop.toUInt64) &&& mask
+
+/-- Compress one canonical slot-domain ring to 64 coefficient-order 42-bit indices. -/
+def compressRootRing (slots : Words) : Words :=
+  (invTransform slots 0).map fun x => highBitsV2 x 18
 
 def centered60 (x : UInt64) : Int :=
   if x.toNat > P60 / 2 then (x.toNat : Int) - P60 else (x.toNat : Int)
@@ -2025,21 +2106,23 @@ def useHintLoop (base : Words) (hint : ByteArray) (rank drop excStart excEnd : N
           (signedD, excPos + 2, bit == 0 && signedD != 0 && signedD != adj)
         else ((bit : Int) * adj, excPos, true)
       else ((bit : Int) * adj, excPos, true)
-    if !ok then none
+    let bins : Int := (2 ^ (60 - drop) : Nat)
+    -- A signed five-bit delta must be the centered representative even for tiny bins.
+    if !ok || x ≥ p || (bins < 32 && (d + bins / 2) % bins - bins / 2 != d) then none
     else
-      let bins : Int := (2 ^ (60 - drop) : Nat)
       let wNat : Nat := (((h.toNat : Int) + d) % bins + bins).toNat % (2 ^ (60 - drop))
       let w : UInt64 := wNat.toUInt64
-      let z := centered60 (sub (w <<< drop.toUInt64) x)
+      let z := centered60 (sub (canon (w <<< drop.toUInt64)) x)
       let norm' := norm + z.natAbs * z.natAbs
-      useHintLoop base hint rank drop excStart excEnd n (i + 1) nextExc (out.push w) norm'
+      if norm' ≥ 2^128 then none
+      else useHintLoop base hint rank drop excStart excEnd n (i + 1) nextExc (out.push w) norm'
 
 def useHintV2 (base : Words) (hint : ByteArray) (rank drop : Nat) : Option (Words × Nat) :=
   let n := rank * 8
-  if base.size != rank * 64 || n + 2 > hint.size then none
+  if rank > 26 || drop == 0 || drop > 60 || base.size != rank * 64 || n + 2 > hint.size then none
   else
     let count := read16 hint n
-    if n + 2 + count * 2 != hint.size then none
+    if count > rank * 64 || n + 2 + count * 2 != hint.size then none
     else
       useHintLoop base hint rank drop (n + 2) hint.size (rank * 64) 0 (n + 2)
         (Array.emptyWithCapacity (rank * 64)) 0
@@ -2059,10 +2142,15 @@ def riceLoopV2 (b : ByteArray) (bits k maxAbs maxNorm : Nat) :
     if pos + k + 1 > bits then none
     else
       let lowMask : UInt64 := ((1 : UInt64) <<< k.toUInt64) - 1
-      let lo := (read64 b (pos / 8) >>> (pos % 8).toUInt64) &&& lowMask
+      -- An unaligned 63-bit remainder can straddle nine bytes.
+      let skip := pos % 8
+      let word := read64 b (pos / 8) >>> skip.toUInt64
+      let extra := if skip + k ≤ 64 then 0
+        else (b.get! (pos / 8 + 8)).toUInt64 <<< (64 - skip).toUInt64
+      let lo := (word ||| extra) &&& lowMask
       let qPos := pos + k
       let q := unary 25 (read64 b (qPos / 8) >>> (qPos % 8).toUInt64)
-      if q > 24 || pos + k + q + 1 > bits then none
+      if q > 24 || pos + k + q + 1 > bits || q * 2^k ≥ 2^64 then none
       else
         let zz : Nat := lo.toNat + q * (2 ^ k)
         let x : Int := if zz % 2 == 0 then (zz / 2 : Nat) else -(((zz / 2) + 1 : Nat) : Int)
@@ -2073,7 +2161,7 @@ def riceLoopV2 (b : ByteArray) (bits k maxAbs maxNorm : Nat) :
           else riceLoopV2 b bits k maxAbs maxNorm n (pos + k + q + 1) (acc.push x) norm'
 
 def riceUnpackV2 (bytes : ByteArray) (count k maxAbs maxNorm : Nat) : Option (Array Int × Nat) :=
-  if k ≥ 60 then none
+  if k ≥ 64 || maxAbs ≥ 2^63 || maxNorm ≥ 2^128 || count * (k + 1) > 8 * bytes.size then none
   else
     riceLoopV2 (Blake3.pad 12 bytes) (8 * bytes.size) k maxAbs maxNorm count 0
       (Array.emptyWithCapacity count) 0
@@ -2137,21 +2225,26 @@ def nonceV2 (anchor : ByteArray) (high tieNonce : Words) : ByteArray :=
   let tr := tr.absorbRings "schnorr-tie".toUTF8 tieNonce
   (tr.squeezeDigest "challenge".toUTF8).1
 
-/-- Executable `UInt64` verifier for `SPLF60\x02\x00` direct 1-column receipts (`0 ≤ rounds ≤ 30`),
-    aligned byte-for-byte with `wire.rs`, `transcript.rs`, `sumcheck.rs`, `codec.rs`, and `terminal.rs`. -/
+/-- Direct openings have a single unpacked panel and no stage-one commitment. -/
+def invalidDirectSummary (t : TableSummaryV2) : Bool :=
+  t.activeRows == 0 || t.numPanels != 1 || t.packRows != 1 ||
+    !ByteArray.beq t.stage1Digest (ByteArray.mk (Array.replicate 32 0))
+
+/-- Unlinked direct opening given the relation's three projected rows and targets.
+Each nonempty table contributes at least two equations before the two endpoint pads. -/
 def verifySplf60V2 (key : Words) (linear : Array Words) (rhs : Words) (proof : ByteArray) : Bool :=
   match parseSplf60V2 proof with
   | none => false
   | some p =>
     let rank := profileRank p.profileTag
-    let secretRings := profileSecretRings p.profileTag
+    let bank := bankWidth p.profileTag (p.sumcheckRounds.size - 1)
     let k := profileRiceK p.profileTag
     let maxOp := profileMaxOp p.profileTag
-    if linear.size != 3 then false
+    if linear.size != 3 || p.sumcheckRounds.size < 3 || p.tables.any invalidDirectSummary then false
     else
       let width := linear[0]!.size / 64
       if linear[0]!.size != width * 64 || linear[1]!.size != width * 64 ||
-         linear[2]!.size != width * 64 || width ≤ secretRings ||
+         linear[2]!.size != width * 64 || width ≤ bank || width > 208 + bank ||
          key.size % (26 * 64) != 0 then false
       else
         let stride := key.size / (26 * 64)
@@ -2755,7 +2848,7 @@ theorem riceUnpackV2_sound {bytes : ByteArray} {count k maxAbs maxNorm norm : Na
 def hintEnergy (base high : Words) (drop : Nat) : Nat → Nat
   | 0 => 0
   | n + 1 =>
-    let e := centered60 (sub (atW high n <<< drop.toUInt64) (atW base n))
+    let e := centered60 (sub (canon (atW high n <<< drop.toUInt64)) (atW base n))
     hintEnergy base high drop n + e.natAbs * e.natAbs
 
 private theorem hintEnergy_push (base out : Words) (drop : Nat) (w : UInt64) :
@@ -2788,6 +2881,7 @@ private theorem useHintLoop_sound (base : Words) (hint : ByteArray) (rank drop e
     unfold useHintLoop at h
     dsimp only at h
     obtain ⟨_, h⟩ := optIfReject h
+    obtain ⟨_, h⟩ := optIfReject h
     have hpow_lt : 2 ^ (60 - drop) ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) (by omega)
     have hw_lt : ∀ m : Nat, (m % 2 ^ (60 - drop)).toUInt64.toNat < 2 ^ (60 - drop) := by
       intro m
@@ -2802,8 +2896,8 @@ private theorem useHintLoop_sound (base : Words) (hint : ByteArray) (rank drop e
       · rename_i hlt; rw [← Leaf.at_eq out j hlt]; exact hbd j hlt
       · exact hw
     have hpush_en : ∀ w : UInt64,
-        norm + (centered60 (sub (w <<< drop.toUInt64) (atW base idx))).natAbs *
-          (centered60 (sub (w <<< drop.toUInt64) (atW base idx))).natAbs =
+        norm + (centered60 (sub (canon (w <<< drop.toUInt64)) (atW base idx))).natAbs *
+          (centered60 (sub (canon (w <<< drop.toUInt64)) (atW base idx))).natAbs =
         hintEnergy base (out.push w) drop (idx + 1) := by
       intro w
       simp only [hintEnergy, hintEnergy_push base out drop w idx (by omega), ← he]
@@ -2833,14 +2927,22 @@ def Splf60V2Acceptance (key : Words) (linear : Array Words) (rhs : Words)
     (proof : ByteArray) : Prop :=
   ∃ p : ParsedSplf60V2,
     parseSplf60V2 proof = some p ∧
-    -- 1. Wire header, magic `SPLF60\x02\x00`, direct 1-column mode, size cap, and `0 ≤ rounds ≤ 30`
+    -- 1. Wire header, magic `SPLF60\x02\x00`, direct 1-column mode, size cap, and `2 ≤ rounds ≤ 30`
     proof.extract 0 8 = splf60Magic ∧
     1 ≤ p.profileTag ∧ p.profileTag ≤ 4 ∧
     p.columns = 1 ∧
     1 ≤ p.tables.size ∧ proof.size < directSizeLimit p.tables.size ∧
     (∀ i, i < p.tables.size → p.tables[i]!.tableIdx = i ∧ p.tables[i]!.packRows ≠ 0) ∧
     p.cascadeCount = 0 ∧
-    1 ≤ p.sumcheckRounds.size ∧ p.sumcheckRounds.size ≤ 31 ∧
+    p.tables.any invalidDirectSummary ≠ true ∧
+    3 ≤ p.sumcheckRounds.size ∧ p.sumcheckRounds.size ≤ 31 ∧
+    -- Three projected rows, nonempty data after the mask bank, and a full key stride.
+    linear.size = 3 ∧
+    (let width := linear[0]!.size / 64
+     let bank := bankWidth p.profileTag (p.sumcheckRounds.size - 1)
+     linear[0]!.size = width * 64 ∧ linear[1]!.size = width * 64 ∧
+     linear[2]!.size = width * 64 ∧ key.size % (26 * 64) = 0 ∧
+     bank < width ∧ width ≤ 208 + bank ∧ width ≤ key.size / (26 * 64)) ∧
     -- 2. Canonical field & 42-bit root encodings
     p.rootCommitment.size = profileRank p.profileTag * 64 ∧
     (∀ i, i < p.rootCommitment.size → (atW p.rootCommitment i).toNat < 2 ^ 42) ∧
@@ -2850,7 +2952,7 @@ def Splf60V2Acceptance (key : Words) (linear : Array Words) (rhs : Words)
     (∀ j, j < 3 →
       sumFq P60 8 (fun s => Fin.ofNat P60 (atW p.linearTieRings (j * 64 + 8 * s)).toNat) =
         Fin.ofNat P60 8 * Fin.ofNat P60 (atW rhs j).toNat) ∧
-    -- 4. Evaluation-form quadratic sumcheck acceptance in `Slot.E = F_{P60^8}` (`0 ≤ rounds ≤ 30`)
+    -- 4. Evaluation-form quadratic sumcheck acceptance in `Slot.E = F_{P60^8}` (`2 ≤ rounds ≤ 30`)
     (let numRounds := p.sumcheckRounds.size - 1
      let tr0 := beginTranscriptV2 p
      let (gamma, tr1) := tr0.drawSlot8 "rows".toUTF8
@@ -2972,7 +3074,7 @@ private theorem propReject {P : Prop} [Decidable P] {b : Bool}
 
 /-- **Main Refinement & Soundness Theorem for `SPLF60\x02\x00`**:
     If the executable `UInt64` verifier `verifySplf60V2` accepts a byte receipt, then the receipt
-    carries the `SPLF60\x02\x00` magic, direct 1-column framing (`0 ≤ rounds ≤ 30`, zero trailing
+    carries the `SPLF60\x02\x00` magic, direct 1-column framing (`2 ≤ rounds ≤ 30`, zero trailing
     bytes), canonical `< P60` field and 42-bit root encodings, exact `F_{P60}` constant-term tie
     checks, exact tower-field `Slot.E = F_{P60^8}` evaluation-form quadratic sumcheck acceptance,
     signed mod-4 challenge lift (`|c_i| ≤ 31`, Lyubashevsky–Seiler unit in `R_60` when nonzero,
@@ -2988,11 +3090,14 @@ theorem verifySplf60V2_sound {key : Words} {linear : Array Words} {rhs : Words}
   | some p =>
     rw [hp] at ok
     dsimp only at ok
-    obtain ⟨hmag, hp1, hp4, hcol, htab1, hszlim, htabok, hcasc, hsc1, hsc31,
+    obtain ⟨hmag, hp1, hp4, hcol, htab1, hszlim, htabok, hcasc, _, hsc31,
       hrootsz, hrootb, htiesz, htiec, hscb⟩ := parseSplf60V2_sound hp
-    obtain ⟨_, ok⟩ := guardReject ok
-    obtain ⟨_, ok⟩ := guardReject ok
-    obtain ⟨_, ok⟩ := propReject ok
+    obtain ⟨shape, ok⟩ := guardReject ok
+    obtain ⟨widths, ok⟩ := guardReject ok
+    obtain ⟨stride, ok⟩ := propReject ok
+    simp only [Bool.or_eq_true, bne_iff_ne, decide_eq_true_eq, _root_.not_or, not_not] at shape widths
+    obtain ⟨⟨rows, rounds⟩, summaries⟩ := shape
+    obtain ⟨⟨⟨⟨⟨row₀, row₁⟩, row₂⟩, bank⟩, data⟩, full⟩ := widths
     obtain ⟨hconst, ok⟩ := guardReject ok
     have hconst_t : checkConstantsV2 p.linearTieRings rhs = true := by
       cases hc : checkConstantsV2 p.linearTieRings rhs
@@ -3072,10 +3177,14 @@ theorem verifySplf60V2_sound {key : Words} {linear : Array Words} {rhs : Words}
                   obtain ⟨hlift_sz, hlift_bd, hlift_unit⟩ := unpackLiftV2_sound hlift
                   obtain ⟨hz_sz, hz_bd, hnz_eq, _⟩ := riceUnpackV2_sound hrice
                   have hdrop_le : profileRiceK p.profileTag + 2 ≤ 60 := by
-                    unfold profileRiceK; split <;> (try split) <;> decide
+                    unfold profileRiceK
+                    repeat' split
+                    all_goals decide
                   obtain ⟨hhi_sz, _, hnh_eq⟩ := useHintV2_sound hdrop_le hhint
-                  refine ⟨p, hp, hmag, hp1, hp4, hcol, htab1, hszlim, htabok, hcasc, hsc1, hsc31,
-                    hrootsz, hrootb, htiesz, htiec, hrhs_sz, hrhs_c, hties_eq, ?_⟩
+                  refine ⟨p, hp, hmag, hp1, hp4, hcol, htab1, hszlim, htabok, hcasc, summaries,
+                    Nat.le_of_not_lt rounds, hsc31, rows, ⟨row₀, row₁, row₂, full, Nat.lt_of_not_ge bank,
+                    Nat.le_of_not_lt data, Nat.le_of_not_lt stride⟩, hrootsz, hrootb, htiesz, htiec,
+                    hrhs_sz, hrhs_c, hties_eq, ?_⟩
                   dsimp only
                   rw [hgam]
                   refine ⟨hg8, finalW, tr2, tr4, lift, rest1, hint, riceBytes, z, normZ, high, normHint,

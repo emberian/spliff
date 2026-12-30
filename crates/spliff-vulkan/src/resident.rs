@@ -10,14 +10,17 @@ use rayon::prelude::*;
 use spliff_core::{b4, PrivacyMode, Ring60, SrelBundle};
 use spliff_prover::{
     stage1::{
-        FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Contraction, W0Source, BIN1_R, S1_BLOCK,
-        S1_RANK,
+        FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Contraction, W0Source, BIN1_R, MAX_LOG_J,
+        S1_BLOCK, S1_RANK,
     },
     ProveError::{self, *},
     TableInputStream,
 };
 
 pub type Proof<T> = Result<T, ProveError>;
+
+// pm60.comp indexes 512 rings per key row and reduces two chunks.
+const _: () = assert!(S1_BLOCK == 512);
 
 pub fn failure(msg: String) -> ProveError {
     eprintln!("Vulkan execution failed: {msg}");
@@ -46,9 +49,7 @@ impl Drop for State<'_> {
         if let Some(trace) = self.trace.take() {
             storages.push(trace);
         }
-        for slot in 1..=5 {
-            self.gpu.bind(slot, None);
-        }
+        self.gpu.bind_aux(None);
         if let Err(msg) = self.gpu.release_all(storages) {
             eprintln!("Vulkan standalone fold could not clear device memory: {msg}");
         }
@@ -90,7 +91,7 @@ pub fn trace<'a>(
     {
         return Err(Layout);
     }
-    if fl.log_j > 37
+    if fl.log_j > MAX_LOG_J
         || !(6..=fl.log_j).contains(&fl.w_bits_max)
         || fl.p_bits > fl.log_j
         || fl.t_bits > fl.log_j
@@ -168,7 +169,7 @@ pub fn trace<'a>(
         cache: Default::default(),
     };
     let storage = state.trace.as_ref().unwrap();
-    state.gpu.bind(1, Some(storage));
+    state.gpu.bind_aux(Some(storage));
     state.gpu.begin(0..0, 0..gram_words as u32).map_err(failure)?;
     state.gpu.stamp(1);
     state.gpu.store(storage, 0, 0..gram_words as u32);
@@ -235,7 +236,7 @@ pub fn packed(
     let mut gpu = Lease::new(&engine.gpu, privacy).map_err(failure)?;
     let storage = gpu.alloc(words.len() * 2).map_err(|_| Unsupported)?;
     let result = (|| {
-        gpu.bind(1, Some(&storage));
+        gpu.bind_aux(Some(&storage));
         for (i, chunk) in words.chunks(1 << 21).enumerate() {
             let n = gpu.upload_u64(chunk);
             gpu.begin(0..n, 0..0).map_err(failure)?;
@@ -245,7 +246,7 @@ pub fn packed(
         }
         stacked(&mut gpu, fl, 0, 2 * wr)
     })();
-    gpu.bind(1, None);
+    gpu.bind_aux(None);
     gpu.release(storage).map_err(failure)?;
     result
 }
@@ -293,6 +294,7 @@ fn stacked(gpu: &mut Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<V
                 pack,
                 np,
                 group,
+                0,
             ],
             k,
             stripe,
@@ -369,7 +371,8 @@ impl ResidentFold for State<'_> {
                 count.div_ceil(128),
                 1,
             );
-            let range = selected..selected + count * 2;
+            let dst = selected.next_multiple_of(2);
+            let range = dst..dst + count * 2;
             gpu.finish(range.clone()).map_err(failure)?;
             out.extend(gpu.read(range).chunks_exact(2).map(decode));
         }
@@ -422,7 +425,11 @@ impl ResidentFold for State<'_> {
                 return Err(Layout);
             }
             for panel in 0..self.fl.p_cnt[t] {
-                let base = (self.fl.j_base(t, panel) >> 5) as u32;
+                // Split the 38-bit coordinate before narrowing to shader words.
+                let base = self.fl.j_base(t, panel);
+                let inner_bits = j.l2 + j.l3;
+                let outer = (base >> inner_bits) as u32;
+                let inner = ((base & ((1 << inner_bits) - 1)) >> 5) as u32;
                 gpu.dispatch(
                     device::TENSOR,
                     &[
@@ -431,11 +438,12 @@ impl ResidentFold for State<'_> {
                         j.l3 as u32,
                         s2,
                         b3,
-                        base,
+                        inner,
                         words,
                         rows,
                         support,
                         neg,
+                        outer,
                     ],
                     rows,
                     1,
@@ -495,8 +503,8 @@ impl ResidentFold for State<'_> {
         for pair in 0..9 {
             for chunk in alpha.chunks_exact(4) {
                 for j in 0..2 {
-                    init.push(u32::from_le_bytes(std::array::from_fn(|i| {
-                        chunk[i][pair * 2 + j] as u8
+                    init.push(panel::biased_alpha(std::array::from_fn(|i| {
+                        chunk[i][pair * 2 + j] as i8
                     })));
                 }
             }
@@ -519,7 +527,7 @@ impl ResidentFold for State<'_> {
                     let src = table.offset + (first as u32 + i) * k * table.pitch;
                     gpu.dispatch(
                         device::TRACE_BITSLICE,
-                        &[6, width, k, 1, 0, 0, 0, 0, planes, src],
+                        &[6, width, k, 1, 0, gpu.zero_skip(), 0, 0, planes, src],
                         width.div_ceil(256) * 2,
                         k / 32,
                     );
@@ -538,9 +546,10 @@ impl ResidentFold for State<'_> {
                             0,
                             0,
                             1,
+                            gpu.zero_skip(),
                         ],
                         width.div_ceil(128),
-                        9,
+                        3,
                     );
                     gpu.barrier();
                 }
@@ -587,7 +596,7 @@ impl ResidentFold for State<'_> {
         let key_words = key_freqs.len() as u32;
         let gpu = &mut self.gpu;
         // PM60 mode bit 0 selects the pass, bit 1 permits zero skips.
-        let mode = u32::from(gpu.privacy == PrivacyMode::ZkStructuralZeroSkip) << 1;
+        let mode = gpu.zero_skip() << 1;
         gpu.upload(0, &key_freqs);
         let mut uploaded_key = false;
         let mut result = Vec::with_capacity(self.tables.len());
@@ -600,7 +609,7 @@ impl ResidentFold for State<'_> {
             let sb_cnt = self.fl.sb_cnt[t];
             let mut out = vec![[0u64; 64]; sb_cnt * S1_RANK * rows as usize];
             for sb in 0..sb_cnt as u32 {
-                let cols = (wr * pack - 512 * sb).min(512);
+                let cols = (wr * pack - S1_BLOCK as u32 * sb).min(S1_BLOCK as u32);
                 let per_row = cols * 256 + S1_RANK as u32 * 128;
                 let tile_rows = ((ARENA_WORDS - key_words) / per_row).clamp(1, 8192);
                 for first in (0..rows).step_by(tile_rows as usize) {

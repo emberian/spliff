@@ -1,5 +1,8 @@
 import Spliff.Builder
 import Spliff.Binding
+import Spliff.ConfidenceTheorems
+import Spliff.FastHidingPcs
+import Spliff.SinterVerifier
 
 /-!
 # Integer circuits, finite sampling and composition of folds
@@ -1378,5 +1381,559 @@ theorem fiat_shamir_bounded_rom_knowledge_soundness {r : Nat} {D : Fin r → Nat
     induction addresses D with
     | nil => exact Nat.one_pos
     | cons a xs ih => exact Nat.mul_pos (positive a.1) ih
+
+/-! ## Terminal retries -/
+
+private theorem count_cover {Ω : Type} (xs : List Ω) {bad a b : Ω → Bool}
+    (cover : ∀ x ∈ xs, bad x = true → a x = true ∨ b x = true) :
+    xs.countP bad ≤ xs.countP a + xs.countP b := by
+  induction xs with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih =>
+    have tail := ih fun y h => cover y (.tail _ h)
+    have head := cover x (.head _)
+    simp only [List.countP_cons]
+    split <;> split <;> split <;> first | omega | grind
+
+private theorem count_union {Ω : Type} (coins : List Ω) (bad : Nat → Ω → Bool) (n den : Nat)
+    (single : ∀ i, i < n → coins.countP (bad i) * den ≤ coins.length) :
+    coins.countP (fun ω => (List.range n).any fun i => bad i ω) * den ≤ n * coins.length := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    have h := count_cover coins (bad := fun ω => (List.range (n+1)).any fun i => bad i ω)
+      (a := fun ω => (List.range n).any fun i => bad i ω) (b := bad n)
+      (fun _ _ hit => by simpa [List.range_succ] using hit)
+    apply Nat.le_trans (Nat.mul_le_mul_right _ h)
+    rw [Nat.add_mul, Nat.succ_mul]
+    exact Nat.add_le_add (ih (fun i hi => single i (Nat.lt_succ_of_lt hi))) (single n (Nat.lt_succ_self _))
+
+namespace Terminal
+
+open V03 ConfidenceTheorems
+
+/-- `terminal::respond` for ordinary receipts, `co_spliff::direct::opening`
+for the opt-in three-party receipt. Tag four shares tag three's parameters. -/
+def attempts (r : Receipt) : Nat :=
+  if r.tag = 5 then 256 else if r.tag = 1 then 128 else 8
+
+/-- Pin every route to the executable verifier's parameters, including the
+folded Rice override. Only the dedicated direct route uses the three-party cap. -/
+theorem profile_alignment (r : Receipt) (rounds : Nat) :
+    let p := receiptSpec r
+    ReceiptBudget r ∧
+    SinterVerifier.Splf60V2.profileRank r.tag = p.rank ∧
+    SinterVerifier.Splf60V2.profileSecretRings r.tag = p.lSec ∧
+    SinterVerifier.Splf60V2.receiptRiceK r.tag r.columns = p.riceK ∧
+    SinterVerifier.Splf60V2.profileMaxOp r.tag = p.cOp ∧
+    SinterVerifier.Splf60V2.bankWidth r.tag rounds = bankWidth r rounds ∧
+    attempts r = (match r with
+      | .direct .compact _ | .foldedPm60 .compact _ | .foldedB4 .compact => 128
+      | .coSpliff => 256
+      | _ => 8) := by
+  refine ⟨receipt_budget r, ?_⟩
+  cases r with
+  | coSpliff => exact ⟨rfl, rfl, rfl, rfl, by cases rounds <;> rfl, rfl⟩
+  | direct p _ | foldedPm60 p _ | foldedB4 p =>
+    cases p <;> exact ⟨rfl, rfl, rfl, rfl, by cases rounds <;> rfl, rfl⟩
+
+/-- `commit_reserved` leaves room for all data bits and the reserved link
+pads. This proves the secret-norm test in `Kernel::new` at the direct
+Rice width. It imposes no Whiteout admission test on the co-SPLIFF path. -/
+theorem direct_admission (p : Ordinary) (bank pads bits : Nat)
+    (small : bits ≤ 2^20) :
+    let k := (ordinarySpec p).riceK
+    let a := if p = .compact then 109 else 4
+    let b := if p = .compact then 25 else 1
+    let cap := b*b * 2^(2*k) / (a*a)
+    bank + pads ≤ cap - 2^20 →
+      (bank + pads + bits) * (a*a) ≤ 2^(2*k) * (b*b) := by
+  intro k a b cap reserved
+  have room : 2^20 ≤ cap := by
+    unfold cap k a b
+    cases p <;> decide
+  have fit : bank + pads + bits ≤ cap := by omega
+  apply Nat.le_trans (Nat.mul_le_mul_right _ fit)
+  rw [Nat.mul_comm (2^(2*k))]
+  exact Nat.div_mul_le_self _ _
+
+/-- Exact 64-step ideal Whiteout kernel abort fractions, using the fixed
+normalizers in `Kernel::with`. Other retries and sampler error are separate. -/
+theorem whiteout_kernel_abort :
+    let compact := (1099739136083 * 1099511639543)^64
+    let other := ((2^20 + 5) * (2^61 + 1))^64
+    (compact - (2^80)^64) * 64 < compact ∧
+    (other - (2^81)^64) * 3200 < other := by decide +kernel
+
+/-- A draw summarizes one attempted opening. The first flag includes
+the profile-specific transition, encoding and hint checks. The operator
+predicate takes the verifier's bound. Energy includes the recovered hint. -/
+structure Attempt where
+  ready : Bool
+  operatorOK : Nat → Bool
+  liftMax : Nat
+  responseMax : Nat
+  responseSq : Nat
+  hintSq : Nat
+
+def passes (r : Receipt) (width : Nat) (a : Attempt) : Bool :=
+  let p := receiptSpec r
+  a.ready && a.operatorOK p.cOp && a.liftMax ≤ p.cInf &&
+    a.responseMax ≤ 12 * 2^p.riceK &&
+    a.responseSq + a.hintSq ≤ 2 * (width + p.rank) * 64 * 2^(2*p.riceK)
+
+variable {Ω : Type}
+
+/-- Entire finite executions that still need a response after n trials.
+Multiplicities in the list represent probability mass. -/
+def pending (r : Receipt) (width : Nat) (draw : Ω → Nat → Attempt) (n : Nat) (ω : Ω) : Bool :=
+  (List.range n).all (fun i => !(passes r width (draw ω i)))
+
+/-- For each receipt route, rejection after the retry loop costs at most
+`(num/den)^attempts`, plus the measured probability of other errors.
+The rate is conditional on the preceding failures, so draws need not
+be independent. Fatal setup, entropy and serialization errors must be
+charged to `other`. No bound on the fixed-point sampler is assumed silently. -/
+theorem honest_failure_bound (r : Receipt) (width : Nat) (coins : List Ω)
+    (draw : Ω → Nat → Attempt) (other accepted : Ω → Bool)
+    (num den : Nat) (positive : 0 < den)
+    (rate : ∀ i, i < attempts r →
+      coins.countP (pending r width draw (i+1)) * den ≤
+      coins.countP (pending r width draw i) * num)
+    (complete : ∀ ω ∈ coins, other ω = false → ∀ i, i < attempts r →
+      passes r width (draw ω i) = true → accepted ω = true) :
+    0 < den^attempts r ∧
+    coins.countP (fun ω => !accepted ω) * den^attempts r ≤
+      coins.countP other * den^attempts r + coins.length * num^attempts r := by
+  refine ⟨Nat.pow_pos positive, ?_⟩
+  have retries (n : Nat) (hn : n ≤ attempts r) :
+      coins.countP (pending r width draw n) * den^n ≤ coins.length * num^n := by
+    induction n with
+    | zero => simpa using (List.countP_le_length (l := coins) (p := pending r width draw 0))
+    | succ n ih =>
+      rw [Nat.pow_succ' (m := den), ← Nat.mul_assoc]
+      apply Nat.le_trans (Nat.mul_le_mul_right _ (rate n hn))
+      rw [Nat.mul_right_comm, Nat.pow_succ, ← Nat.mul_assoc]
+      exact Nat.mul_le_mul_right _ (ih (Nat.le_of_succ_le hn))
+  have cover (ω : Ω) (hω : ω ∈ coins) (ha : accepted ω = false) :
+      other ω = true ∨ pending r width draw (attempts r) ω = true := by
+    cases e : other ω with
+    | true => exact .inl rfl
+    | false =>
+      right
+      apply List.all_eq_true.mpr
+      intro i hi
+      have h := complete ω hω e i (List.mem_range.mp hi)
+      simp [ha] at h
+      simp [h]
+  have union : coins.countP (fun ω => !accepted ω) ≤
+      coins.countP other + coins.countP (pending r width draw (attempts r)) := by
+    apply count_cover
+    intro ω hω reject
+    exact cover ω hω (by simpa using reject)
+  have scaled := Nat.mul_le_mul_right (den^attempts r) union
+  rw [Nat.add_mul] at scaled
+  exact Nat.le_trans scaled (Nat.add_le_add (Nat.le_refl _) (retries _ (Nat.le_refl _)))
+
+end Terminal
+
+/-! ## Honest B4 bridge -/
+
+open SingleRingZeroBridge (P60)
+
+/-- The two independent worst-case residuals of `b4_folded::residual_bounds`.
+These use the full digit box, including noncanonical reconstructed images. -/
+theorem b4_p60_residual_margin :
+    let m := 32 * 32768
+    let p := 2130706433
+    let lo := (m * 32767 + 1024*127*(1+2048+2048^2) + 1 +
+      32768*(1+4096+4096^2)) * 16384
+    let hi := (m * (p/32768) + (1+4096+4096^2) + p/32768 + p*(1+512)) * 16384
+    lo + 557947224386944824 = P60 / 2 ∧ hi + 557434801955503928 = P60 / 2 ∧
+    (2013265921 : Nat) % 32768 = 1 ∧ p % 32768 = 1 := by decide
+
+/-- For an honest image (at most 1024 canonical residues times signed
+challenges), the original B4 congruence suffices for the prover's
+divisibility test. All six emitted digits fit and the two checks hold
+over the integers. The high carry and quotient digits are unshifted. -/
+theorem b4_honest_aux_complete (lo hi image p : Int)
+    (hp : p = 2013265921 ∨ p = 2130706433)
+    (hl : lo.natAbs ≤ 32 * 32768 * 32767 * 16384)
+    (hh : hi.natAbs ≤ 32 * 32768 * 65024 * 16384)
+    (hc : image.natAbs ≤ 1024 * 127 * 2130706432)
+    (valid : (lo + 32768*hi) % p = image % p) :
+    let q₀ := (lo - image + 16384) % 32768 - 16384
+    let t := (lo - image - q₀) / 32768
+    let q := hi + t - (p / 32768) * q₀
+    let q₁ := q / p
+    let d := (q₁ + 256) % 512 - 256
+    let e := (q₁ - d) / 512
+    let a := (t + 2048) % 4096 - 2048
+    let u := (t - a) / 4096
+    let b := (u + 2048) % 4096 - 2048
+    let c := (u - b) / 4096
+    q % p = 0 ∧ (∀ z ∈ [q₀,d,e,a,b,c], Int.natAbs z ≤ 16384) ∧
+    lo - image - q₀ = 32768 * (a + 4096*(b + 4096*c)) ∧
+    hi + t - (p / 32768) * q₀ = p * (d + 512*e) := by
+  intro q₀ t q q₁ d e a u b c
+  obtain ⟨k, eq⟩ := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp valid)
+  have low : lo - image - q₀ = 32768 * t := by unfold t q₀; omega
+  have div : q % p = 0 := by
+    have shift : 32768 * q = p * (k - q₀) := by
+      unfold q
+      rcases hp with rfl | rfl <;> omega
+    have mult : q = p * (q - (p / 32768) * (k - q₀)) := by
+      rcases hp with rfl | rfl <;> omega
+    exact Int.emod_eq_zero_of_dvd ⟨_, mult⟩
+  have high := Int.mul_ediv_cancel' (Int.dvd_of_emod_eq_zero div)
+  have td : t = a + 4096*(b + 4096*c) := by unfold c b u a; omega
+  have qd : q₁ = d + 512*e := by unfold e d; omega
+  refine ⟨div, ?_, by rw [← td, low], by rw [← qd]; exact high.symm⟩
+  have tBound : t.natAbs ≤ 26000000000 := by unfold t q₀; omega
+  have qBound : q₁.natAbs ≤ 600000 := by
+    unfold q₁ q
+    rcases hp with rfl | rfl <;> unfold q₀ <;> omega
+  intro z hz
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+  rcases hz with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+
+namespace QuinaryFold
+
+/-- Sum one signed convolution coordinate against all quinary strings.
+Each position of the list counts one string, including repeated values. -/
+def draws : List Int → Int → List Int
+  | [], x => [x]
+  | w :: ws, x => draws ws (x - 2*w) ++ draws ws (x - w) ++ draws ws x ++
+      draws ws (x + w) ++ draws ws (x + 2*w)
+
+/-- `draw_quinary_unit` resamples the all-zero polynomial. It contributes
+one copy of the incoming sum. Erase just that copy, even for zero weights. -/
+def sums : List (List Int) → Int → List Int
+  | [], x => [x]
+  | ws :: bs, x => ((draws ws x).erase x).flatMap (sums bs)
+
+private theorem space (ws : List Int) (x : Int) :
+    x ∈ draws ws x ∧ (draws ws x).length = 5^ws.length := by
+  induction ws generalizing x with
+  | nil => exact ⟨.head _, rfl⟩
+  | cons w ws ih =>
+    simp only [draws, List.mem_append, List.length_append, List.length_cons, Nat.pow_succ]
+    exact ⟨.inl (.inl (.inr (ih x).1)), by simp only [fun y => (ih y).2]; omega⟩
+
+private theorem size (bs : List (List Int)) (x : Int) (hw : ∀ ws ∈ bs, ws.length = 64) :
+    (sums bs x).length = (5^64 - 1)^bs.length := by
+  induction bs generalizing x with
+  | nil => rfl
+  | cons ws bs ih =>
+    have len y := ih y (fun u hu => hw u (.tail _ hu))
+    rw [sums, List.length_flatMap, List.length_cons, Nat.pow_succ, Nat.mul_comm]
+    simp only [len, List.map_const', List.sum_replicate_nat,
+      List.length_erase_of_mem (space ws x).1, (space ws x).2, hw ws (.head _)]
+
+-- Integer exponential moments, clearing the denominator (257*256)^m.
+private def score (m : Nat) (x : Int) :=
+  257^((m : Int) + x).toNat * 256^((m : Int) - x).toNat
+
+private def both (m : Nat) (x : Int) := score m x + score m (-x)
+private def step := score 4 (-4) + score 4 (-2) + score 4 0 + score 4 2 + score 4 4
+
+private theorem shift {m : Nat} {x y : Int} (hx : x.natAbs ≤ m) (hy : y.natAbs ≤ 4) :
+    score (m + 4) (x + y) = score m x * score 4 y := by
+  unfold score
+  rw [show ((↑(m+4 : Nat) : Int) + (x+y)).toNat = ((m : Int)+x).toNat + (4+y).toNat by omega,
+      show ((↑(m+4 : Nat) : Int) - (x+y)).toNat = ((m : Int)-x).toNat + (4-y).toNat by omega,
+      Nat.pow_add, Nat.pow_add]
+  ac_rfl
+
+private theorem oneStep {m : Nat} {x w : Int} (hx : x.natAbs ≤ m) (hw : w.natAbs ≤ 2) :
+    both (m+4) (x-2*w) + both (m+4) (x-w) + both (m+4) x +
+      both (m+4) (x+w) + both (m+4) (x+2*w) ≤ both m x * step := by
+  have cap (v : Int) (hv : v.natAbs ≤ 2) :
+      score 4 (-(2*v)) + score 4 (-v) + score 4 0 + score 4 v + score 4 (2*v) ≤ step := by
+    have : v = -2 ∨ v = -1 ∨ v = 0 ∨ v = 1 ∨ v = 2 := by omega
+    rcases this with rfl | rfl | rfl | rfl | rfl <;> decide
+  have main (u v : Int) (hu : u.natAbs ≤ m) (hv : v.natAbs ≤ 2) :
+      score (m+4) (u-2*v) + score (m+4) (u-v) + score (m+4) u +
+      score (m+4) (u+v) + score (m+4) (u+2*v) ≤ score m u * step := by
+    rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg, shift hu (by omega), shift hu (by omega),
+      shift hu (by omega), shift hu (by omega),
+      show score (m+4) u = score m u * score 4 0 by simpa using shift hu (y := 0) (by decide),
+      ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add]
+    exact Nat.mul_le_mul_left _ (cap _ hv)
+  have neg := main (-x) (-w) (by omega) (by omega)
+  simp only [Int.mul_neg, Int.neg_neg, Int.sub_eq_add_neg] at neg
+  have pos := main x w hx hw
+  unfold both
+  rw [Nat.add_mul]
+  simp only [Int.sub_eq_add_neg, Int.neg_add, Int.neg_neg] at pos ⊢
+  omega
+
+private def mass (m : Nat) (xs : List Int) := (xs.map (both m)).sum
+
+private theorem drawMoment (ws : List Int) (x : Int) (m : Nat)
+    (hw : ∀ w ∈ ws, Int.natAbs w ≤ 2) (hx : x.natAbs ≤ m) :
+    (∀ y ∈ draws ws x, y.natAbs ≤ m + 4*ws.length) ∧
+    mass (m + 4*ws.length) (draws ws x) ≤ both m x * step^ws.length := by
+  induction ws generalizing m x with
+  | nil => simp [draws, mass, hx]
+  | cons w ws ih =>
+    have hw' := hw w (.head _)
+    have sub (y : Int) (hy : y.natAbs ≤ m+4) :=
+      ih y (m+4) (fun a ha => hw a (.tail _ ha)) hy
+    obtain ⟨a, a'⟩ := sub (x-2*w) (by omega)
+    obtain ⟨b, b'⟩ := sub (x-w) (by omega)
+    obtain ⟨c, c'⟩ := sub x (by omega)
+    obtain ⟨d, d'⟩ := sub (x+w) (by omega)
+    obtain ⟨e, e'⟩ := sub (x+2*w) (by omega)
+    rw [draws, List.length_cons, show m + 4*(ws.length+1) = m+4 + 4*ws.length by omega]
+    constructor
+    · simp only [List.mem_append]
+      rintro y ((((h|h)|h)|h)|h)
+      · exact a y h
+      · exact b y h
+      · exact c y h
+      · exact d y h
+      · exact e y h
+    · have bound := Nat.mul_le_mul_right (step^ws.length) (oneStep hx hw')
+      rw [Nat.mul_assoc, ← Nat.pow_succ'] at bound
+      simp only [Nat.add_mul] at bound
+      apply Nat.le_trans _ bound
+      simp only [mass, List.map_append, List.sum_append]
+      exact Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add a' b') c') d') e'
+
+private theorem massFlat {xs ys : List Int} {m n k : Nat} {f : Int → List Int}
+    (sub : xs.Sublist ys)
+    (h : ∀ x ∈ ys, mass n (f x) ≤ both m x * k) :
+    mass n (xs.flatMap f) ≤ mass m ys * k := by
+  induction sub with
+  | slnil => simp [mass]
+  | cons x _ ih =>
+    apply Nat.le_trans (ih (fun y hy => h y (.tail _ hy)))
+    exact Nat.mul_le_mul_right k (Nat.le_add_left ..)
+  | cons_cons x _ ih =>
+    have ht := ih (fun y hy => h y (.tail _ hy))
+    simp only [mass, List.flatMap_cons, List.map_append, List.sum_append,
+      List.map_cons, List.sum_cons, Nat.add_mul]
+    exact Nat.add_le_add (h x (.head _)) ht
+
+private theorem foldMoment (bs : List (List Int)) (x : Int) (m : Nat)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2) (hx : x.natAbs ≤ m) :
+    mass (m + 256*bs.length) (sums bs x) ≤ both m x * (step^64)^bs.length := by
+  induction bs generalizing x m with
+  | nil => simp [mass, sums]
+  | cons ws bs ih =>
+    obtain ⟨len, small⟩ := hw ws (.head _)
+    obtain ⟨rng, moment⟩ := drawMoment ws x m small hx
+    rw [len] at rng moment
+    rw [sums, List.length_cons, Nat.mul_succ, Nat.add_comm (256 * bs.length), ← Nat.add_assoc,
+      Nat.pow_succ', ← Nat.mul_assoc]
+    exact Nat.le_trans
+      (massFlat List.erase_sublist (fun y hy => ih y (m+256) (fun a ha => hw a (.tail _ ha)) (rng y hy)))
+      (Nat.mul_le_mul_right _ moment)
+
+private theorem large {m b : Nat} {x : Int} (h : (b : Int) ≤ x) :
+    (257*256)^m * 257^b ≤ score m x * 256^b := by
+  unfold score
+  rw [Nat.mul_pow, Nat.mul_right_comm, ← Nat.pow_add,
+      show ((m : Int)+x).toNat = m+b+(x.toNat-b) by omega, Nat.pow_add _ (m+b),
+      Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add]
+  apply Nat.mul_le_mul_left
+  calc
+    256^m ≤ 256^((x.toNat-b) + (((m : Int)-x).toNat+b)) := Nat.pow_le_pow_right (by decide) (by omega)
+    _ ≤ _ := by
+      rw [Nat.pow_add]
+      exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (by decide) _)
+
+private theorem markov (xs : List Int) (m b : Nat) :
+    xs.countP (fun x => decide (b ≤ x.natAbs)) * ((257*256)^m * 257^b) ≤
+      mass m xs * 256^b := by
+  induction xs with
+  | nil => simp [mass]
+  | cons x xs ih =>
+    simp only [List.countP_cons, mass, List.map_cons, List.sum_cons, Nat.add_mul]
+    rw [Nat.add_comm]
+    apply Nat.add_le_add _ ih
+    split
+    · next h =>
+      rw [Nat.one_mul, both, Nat.add_mul]
+      have := of_decide_eq_true h
+      rcases show (b : Int) ≤ x ∨ (b : Int) ≤ -x by omega with pos | neg
+      · exact Nat.le_trans (large pos) (Nat.le_add_right ..)
+      · exact Nat.le_trans (large neg) (Nat.le_add_left ..)
+    · simp
+
+-- The factor (5^64 - 1) accounts for conditioning each block on being nonzero.
+-- Check the ratio for one block, then raise the small rational bound to 8192.
+set_option exponentiation.threshold 20000 in
+private theorem momentRatio (n : Nat) (hn : n ≤ 8192) :
+    (step^64)^n * (2^45 * 256^16384) ≤
+      ((5^64-1) * (257*256)^256)^n * 257^16384 := by
+  have one : step^64 * 100000 ≤ ((5^64-1) * (257*256)^256) * 100392 := by decide +kernel
+  have cap : 100392^8192 * (2^45 * 256^16384) ≤ 100000^8192 * 257^16384 := by decide +kernel
+  have ratio : 100392^n * (2^45 * 256^16384) ≤ 100000^n * 257^16384 := by
+    apply Nat.le_of_mul_le_mul_left (c := 100000^(8192-n)) _ (Nat.pow_pos (by decide))
+    rw [← Nat.mul_assoc, ← Nat.mul_assoc _ (100000^n), ← Nat.pow_add, Nat.sub_add_cancel hn]
+    apply Nat.le_trans _ cap
+    apply Nat.mul_le_mul_right
+    conv => rhs; rw [← Nat.sub_add_cancel hn, Nat.pow_add]
+    exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (by decide) _)
+  have power := Nat.pow_le_pow_left one n
+  rw [Nat.mul_pow, Nat.mul_pow] at power
+  apply Nat.le_of_mul_le_mul_left (c := 100000^n) _ (Nat.pow_pos (by decide))
+  rw [← Nat.mul_assoc, Nat.mul_comm (100000^n), Nat.mul_left_comm (100000^n)]
+  exact Nat.le_trans (Nat.mul_le_mul_right _ power)
+    (by rw [Nat.mul_assoc]; exact Nat.mul_le_mul_left _ ratio)
+
+set_option exponentiation.threshold 20000 in
+private theorem tail (bs : List (List Int)) (hn : bs.length ≤ 8192)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2) :
+    (sums bs 0).countP (fun x => decide (16384 ≤ x.natAbs)) * 2^44 ≤ (sums bs 0).length := by
+  have moment := foldMoment bs 0 0 hw (Nat.le_refl 0)
+  rw [Nat.zero_add, show both 0 0 = 2 by decide] at moment
+  have cost := Nat.le_trans (markov _ _ 16384) (Nat.mul_le_mul_right _ moment)
+  have rate := momentRatio _ hn
+  rw [Nat.mul_pow (5^64-1), ← Nat.pow_mul (257*256)] at rate
+  rw [size bs 0 (fun ws h => (hw ws h).1)]
+  apply Nat.le_of_mul_le_mul_right (c := (257*256)^(256*bs.length) * 257^16384) _
+    (Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (by decide)))
+  rw [Nat.mul_right_comm]
+  apply Nat.le_trans (Nat.mul_le_mul_right _ cost)
+  rw [← Nat.mul_assoc ((5^64-1)^bs.length)]
+  apply Nat.le_trans _ rate
+  have rearrange (a b : Nat) : 2 * a * b * 2^44 = a * (2^45 * b) := by
+    rw [show 2^45 = 2 * 2^44 by decide]; ac_rfl
+  exact Nat.le_of_eq (rearrange _ _)
+
+private def twice (x : Int) := 2*x
+
+private theorem doubled (bs : List (List Int)) (x : Int) :
+    sums (bs.map (List.map twice)) (twice x) = (sums bs x).map twice := by
+  have scale (ws : List Int) (u : Int) :
+      draws (ws.map twice) (twice u) = (draws ws u).map twice := by
+    induction ws generalizing u with
+    | nil => rfl
+    | cons w ws ih =>
+      simp only [List.map_cons, draws, List.map_append, ← ih, twice, Int.mul_add, Int.mul_sub]
+  have erase (xs : List Int) (u : Int) :
+      (xs.map twice).erase (twice u) = (xs.erase u).map twice := by
+    induction xs with
+    | nil => rfl
+    | cons y ys ih =>
+      have eq : twice y = twice u ↔ y = u := Int.mul_eq_mul_left_iff (by decide)
+      simp only [List.map_cons, List.erase_cons, beq_iff_eq, eq]
+      split <;> simp only [List.map_cons, ih]
+  induction bs generalizing x with
+  | nil => rfl
+  | cons ws bs ih =>
+    simp only [List.map_cons, sums, scale, erase, List.flatMap_map, List.map_flatMap, ih]
+
+open FastHidingPcs
+
+/-- Nominal eight-sigma threshold for the full 8192-block layer. The signed
+recomposition capacity may be larger than the honest folding threshold. -/
+def threshold : DigitMode → Nat
+  | .oneBit => FOLD_BOUND_1BIT
+  | .twoBit => FOLD_BOUND_2BIT
+
+/-- Per-coordinate failure for fixed signed convolution weights, under
+independent uniform nonzero quinary polynomials as in `pcs/layers.rs`.
+The first bound uses the unconditioned variance. The second counts the
+actual conditioned space and includes both tails and the endpoints. -/
+theorem quinary_eight_sigma (mode : DigitMode) (bs : List (List Int))
+    (hn : bs.length ≤ MAX_BLOCKS_FAST)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ mode.dMax) :
+    64 * (128 * bs.length) * mode.dMax^2 ≤ (threshold mode)^2 ∧
+    threshold mode ≤ mode.foldBound ∧
+    (sums bs 0).countP (fun x => decide (threshold mode ≤ x.natAbs)) * 2^44 ≤
+      (sums bs 0).length := by
+  refine ⟨Nat.le_trans (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 64
+    (Nat.mul_le_mul_left 128 hn))) (by cases mode <;> decide), by cases mode <;> decide, ?_⟩
+  cases mode with
+  | twoBit => exact tail bs hn hw
+  | oneBit =>
+    have cap : ∀ ws ∈ bs.map (List.map twice), ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2 := by
+      intro ws hs
+      obtain ⟨us, hu, rfl⟩ := List.mem_map.mp hs
+      obtain ⟨len, small⟩ := hw us hu
+      refine ⟨by simpa using len, ?_⟩
+      intro v hv
+      obtain ⟨w, h, rfl⟩ := List.mem_map.mp hv
+      rw [twice, Int.natAbs_mul]
+      exact Nat.mul_le_mul_left 2 (show w.natAbs ≤ 1 from small w h)
+    have h := tail _ (by rw [List.length_map]; exact hn) cap
+    rw [show (0 : Int) = twice 0 by rfl, doubled, List.countP_map, List.length_map] at h
+    apply Nat.le_trans _ h
+    apply Nat.mul_le_mul_right
+    apply Nat.le_of_eq
+    apply List.countP_congr
+    intro x _
+    simp only [Function.comp_apply, decide_eq_true_eq, twice, Int.natAbs_mul]
+    change 8192 ≤ x.natAbs ↔ 16384 ≤ 2 * x.natAbs
+    omega
+
+/-- At most 2048 rings of 64 coefficients. Only the marginal law of each
+coordinate is needed, so all coordinates may use the same polynomials.
+A coordinate's weights can include the signs of negacyclic rotation. -/
+theorem layer_failure_bound {Ω : Type} (coins : List Ω) (mode : DigitMode) (n : Nat)
+    (hn : n ≤ R_BLK_FAST * 64) (weights : Nat → List (List Int)) (value : Nat → Ω → Int)
+    (blocks : ∀ i, i < n → (weights i).length ≤ MAX_BLOCKS_FAST)
+    (digits : ∀ i, i < n → ∀ ws ∈ weights i, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ mode.dMax)
+    (law : ∀ i, i < n → ∀ test : Int → Bool,
+      coins.countP (fun ω => test (value i ω)) * (sums (weights i) 0).length =
+        (sums (weights i) 0).countP test * coins.length) :
+    coins.countP (fun ω => (List.range n).any fun i =>
+      decide (threshold mode ≤ (value i ω).natAbs)) * 2^27 ≤ coins.length := by
+  let bad (i : Nat) (ω : Ω) := decide (threshold mode ≤ (value i ω).natAbs)
+  have single (i : Nat) (hi : i < n) : coins.countP (bad i) * 2^44 ≤ coins.length := by
+    have count := (quinary_eight_sigma mode _ (blocks i hi) (digits i hi)).2.2
+    have pos : 0 < (sums (weights i) 0).length := by
+      rw [size _ _ (fun ws h => (digits i hi ws h).1)]
+      exact Nat.pow_pos (by decide)
+    apply Nat.le_of_mul_le_mul_right _ pos
+    unfold bad
+    rw [Nat.mul_right_comm, law i hi (fun x => decide (threshold mode ≤ x.natAbs)),
+      Nat.mul_right_comm, Nat.mul_comm coins.length]
+    exact Nat.mul_le_mul_right _ count
+  have all := count_union coins bad n _ single
+  change n ≤ 131072 at hn
+  apply Nat.le_of_mul_le_mul_right (c := 131072) _ (by decide)
+  rw [Nat.mul_assoc, Nat.mul_comm coins.length]
+  exact Nat.le_trans all (Nat.mul_le_mul_right coins.length hn)
+
+/-- Combine d layers with the terminal retry loop. Each layer may use
+`layer_failure_bound` with its own digit mode and coordinate count.
+All probabilities refer to the same finite executions. The loss for the
+layers is d / 2^27, even with shared coins. -/
+theorem honest_layer_terminal_bound {Ω : Type} (r : V03.Receipt) (width : Nat) (coins : List Ω)
+    (draw : Ω → Nat → Terminal.Attempt) (setup accepted : Ω → Bool)
+    (d : Nat) (layer : Nat → Ω → Bool) (num den : Nat) (positive : 0 < den)
+    (fold : ∀ j, j < d → coins.countP (layer j) * 2^27 ≤ coins.length)
+    (rate : ∀ i, i < Terminal.attempts r →
+      coins.countP (Terminal.pending r width draw (i+1)) * den ≤
+      coins.countP (Terminal.pending r width draw i) * num)
+    (complete : ∀ ω ∈ coins, setup ω = false → (∀ j, j < d → layer j ω = false) →
+      ∀ i, i < Terminal.attempts r → Terminal.passes r width (draw ω i) = true → accepted ω = true) :
+    let t := Terminal.attempts r
+    coins.countP (fun ω => !accepted ω) * den^t * 2^27 ≤
+      (coins.countP setup * 2^27 + d * coins.length) * den^t + coins.length * num^t * 2^27 := by
+  intro t
+  let failed (ω : Ω) := (List.range d).any (fun j => layer j ω)
+  have h := (Terminal.honest_failure_bound r width coins draw (fun ω => setup ω || failed ω)
+    accepted num den positive rate (by
+      intro ω hω ok
+      simp only [Bool.or_eq_false_iff, failed, List.any_eq_false, List.mem_range] at ok
+      exact complete ω hω ok.1 (fun j hj => Bool.eq_false_iff.mpr (ok.2 j hj)))).2
+  have other : coins.countP (fun ω => setup ω || failed ω) * 2^27 ≤
+      coins.countP setup * 2^27 + d * coins.length := by
+    have hcount := count_cover coins (bad := fun ω => setup ω || failed ω)
+      (a := setup) (b := failed) (fun _ _ hit => Bool.or_eq_true_iff.mp hit)
+    apply Nat.le_trans (Nat.mul_le_mul_right _ hcount)
+    rw [Nat.add_mul]
+    exact Nat.add_le_add (Nat.le_refl _) (count_union coins layer d _ fold)
+  apply Nat.le_trans (Nat.mul_le_mul_right _ h)
+  rw [Nat.add_mul, Nat.mul_right_comm _ (den^t)]
+  exact Nat.add_le_add (Nat.mul_le_mul_right _ other) (Nat.le_refl _)
+
+end QuinaryFold
 
 end Spliff.CompletenessProofs

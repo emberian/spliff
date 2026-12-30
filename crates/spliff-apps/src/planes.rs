@@ -1,5 +1,5 @@
 //! Pack 32 consecutive rows at a time. Each field owns disjoint, complete
-//! planes, including the last partial word. No row buffer or shared scratch.
+//! planes, including the last partial word. Row writers use disjoint scratch.
 use super::*;
 use rayon::prelude::*;
 
@@ -46,6 +46,61 @@ pub(super) struct Planes<'a> {
 
 pub(super) use spliff_core::srel::transpose32 as transpose;
 
+/// Write one interval of lane groups from u64-padded rows. Each worker
+/// owns all the output planes of one source word, including a partial tail.
+fn transpose_rows(
+    batch: &[u64],
+    words: usize,
+    dst: &mut [u32],
+    stride: usize,
+    first: usize,
+    parallel: bool,
+) {
+    let pack = |(word, planes): (usize, &mut [u32])| {
+        for (group, rows) in batch.chunks(32 * words).enumerate() {
+            let mut lo = [0; 32];
+            let mut hi = [0; 32];
+            for (lane, row) in rows.chunks_exact(words).enumerate() {
+                lo[lane] = row[word] as u32;
+                hi[lane] = (row[word] >> 32) as u32;
+            }
+            for (out, tile) in planes.chunks_mut(32 * stride).zip([&mut lo, &mut hi]) {
+                transpose(tile);
+                for (plane, &mask) in out.chunks_exact_mut(stride).zip(tile.iter()) {
+                    plane[first + group] = mask;
+                }
+            }
+        }
+    };
+    if parallel {
+        dst.par_chunks_mut(64 * stride).enumerate().for_each(pack);
+    } else {
+        dst.chunks_mut(64 * stride).enumerate().for_each(pack);
+    }
+}
+
+impl Witness {
+    /// Stream materialized hints directly, without rebuilding each row in scratch.
+    pub(super) fn prepacked_table(
+        &mut self,
+        spec: TableSpec,
+        rows: usize,
+        public: impl Into<Option<Vec<u8>>>,
+        data: zeroize::Zeroizing<Vec<u64>>,
+    ) -> u16 {
+        let width = spec.num_hints as usize;
+        let words = width.div_ceil(64);
+        assert!(words > 0 && rows.checked_mul(words) == Some(data.len()));
+        let source = Packed::new(rows, &spec, move |out| {
+            let batch = &data[out.start * words..][..out.n * words];
+            let pitch = out.n.div_ceil(32);
+            let parallel = batch.len() >= 8192 && words > 1;
+            transpose_rows(batch, words, out.take(width), pitch, 0, parallel);
+        });
+        self.with_outputs(spec, source, public.into(), 1)
+    }
+}
+
 impl<'a> Planes<'a> {
     pub fn new(start: usize, n: usize, remaining: &'a mut [u32]) -> Self {
         Self {
@@ -62,10 +117,77 @@ impl<'a> Planes<'a> {
         field
     }
 
+    /// Initialize a writer once per tile of up to 32 contiguous rows.
+    /// A paged reader can keep its cache locked until the tile is complete.
+    pub fn row_tiles<S>(
+        &mut self,
+        width: usize,
+        init: impl Fn() -> S + Sync,
+        emit: impl Fn(&mut S, usize, &mut Row) + Sync,
+    ) {
+        let (start, count) = (self.start, self.n);
+        let stride = count.div_ceil(32);
+        let dst = self.take(width);
+        // Writers own consecutive rows. Transposers own whole planes, so
+        // even adjacent lane groups never need a shared mutable buffer.
+        let parallel = count >= 256 && rayon::current_num_threads() > 1;
+        let words = width.div_ceil(64).max(1);
+        let groups = if parallel {
+            // Amortize the two parallel passes over up to 2 MiB of rows,
+            // retaining at least two lane groups per worker for wide rows.
+            (8192 / words).max(2 * rayon::current_num_threads())
+        } else {
+            1
+        };
+        let len = count.min(32 * groups).checked_mul(words).expect("row scratch size");
+        let mut scratch = zeroize::Zeroizing::new(vec![0u64; len]);
+        for first in (0..stride).step_by(groups) {
+            let n = (count - first * 32).min(groups * 32);
+            let batch = &mut scratch[..n * words];
+            let write = |(group, rows): (usize, &mut [u64])| {
+                if first != 0 {
+                    rows.fill(0);
+                }
+                let mut state = init();
+                for (lane, data) in rows.chunks_exact_mut(words).enumerate() {
+                    let mut row = Row { data, pos: 0 };
+                    emit(&mut state, start + (first + group) * 32 + lane, &mut row);
+                    assert_eq!(row.pos, width, "row schema differs from input");
+                }
+            };
+            if parallel {
+                batch.par_chunks_mut(32 * words).enumerate().for_each(write);
+            } else {
+                write((0, batch));
+            }
+            transpose_rows(batch, words, dst, stride, first, parallel);
+        }
+    }
+
     /// Copy already bit-sliced fields stored in groups of 64 rows.
     pub fn copy_groups(&mut self, width: usize, groups: &[u64]) {
         let pitch = self.n.div_ceil(32);
         let field = self.take(width);
+        if self.start % 64 == 0 {
+            let src = &groups[self.start / 64 * width..][..self.n.div_ceil(64) * width];
+            let mask = u32::MAX >> ((32 - self.n % 32) % 32);
+            let copy = |(j, dst): (usize, &mut [u32])| {
+                for (pair, group) in dst.chunks_mut(2).zip(src.chunks_exact(width)) {
+                    let word = group[j];
+                    pair[0] = word as u32;
+                    if pair.len() == 2 {
+                        pair[1] = (word >> 32) as u32;
+                    }
+                }
+                dst[pitch - 1] &= mask;
+            };
+            if field.len() >= 16384 {
+                field.par_chunks_exact_mut(pitch).enumerate().with_min_len(8).for_each(copy);
+            } else {
+                field.chunks_exact_mut(pitch).enumerate().for_each(copy);
+            }
+            return;
+        }
         for k in 0..pitch {
             let row = self.start + 32 * k;
             let shift = row % 64;
@@ -241,6 +363,32 @@ impl<'a> Planes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materialized_hints_preserve_unaligned_rows_and_clear_tails() {
+        let mut t = table("materialized", 130);
+        Builder::new(&mut t).popcount(&[2, 3]);
+        let mut w = Witness::new("materialized", &[]);
+        let rows = 3000;
+        let data: Vec<_> = (0..rows as u64)
+            .flat_map(|i| [i, !i, i & 3])
+            .collect();
+        w.prepacked_table(t, rows, None, zeroize::Zeroizing::new(data));
+        for (start, n) in [(63, 33usize), (3, 2997), (2999, 1), (3000, 0)] {
+            let pitch = n.div_ceil(32);
+            let mut actual = vec![!0; 130 * pitch + 2];
+            w.streams[0].fill_batch(start, n, &mut [], &mut actual);
+            for j in 0..130 {
+                for i in 0..pitch * 32 {
+                    let row = start + i as u64;
+                    let value = [row, !row, row & 3][j / 64];
+                    let bit = i < n && value >> (j % 64) & 1 != 0;
+                    assert_eq!((actual[j * pitch + i / 32] >> (i % 32)) & 1, u32::from(bit));
+                }
+            }
+            assert_eq!(&actual[130 * pitch..], &[0, 0]);
+        }
+    }
 
     #[test]
     fn unaligned_groups_and_zero_padding() {

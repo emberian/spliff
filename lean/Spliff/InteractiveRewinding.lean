@@ -2228,16 +2228,12 @@ theorem theorem3_compiled_circuit_knowledge_soundness
   exact ⟨fun A W hw => ⟨sound A W hw, fun a ha =>
     (sound A W hw).compiled_column a ha (C a) (hc a ha)⟩, bound⟩
 
-/-! ## Wald repeat-until-complete linear uniqueness (square-root-free Theorem 3)
+/-! ## Conditional completion and linear uniqueness
 
-Conditioned on the post-commitment state with completion probability `π > 0`,
-running one attempt and—whenever it completes—repeating fresh independent
-attempts until a second complete attempt yields:
-  * Expected attempts `1 + π · (1/π) = 2`, hence `≤ 2(K + 1)` expected calls by
-    Wald's identity (identical to `runBuniq`).
-  * Disagreement probability `∑_x π_x (1 - π_x / π) = π - (∑_x π_x^2) / π ≥ π - max_x π_x`,
-    eliminating the square root completely (and, with the joint whole-witness mode,
-    eliminating the factor `K` as well).
+`completeCond` represents the conditional draw and assigns its expected
+cost by a formula. The finite-fuel programs below instead count explicit
+queries along each execution path. Both models use fresh independent
+draws after fixing the commitment state.
 -/
 
 private theorem val_mul_recip {x : Frac} (h : 0 < x.num) :
@@ -2301,9 +2297,8 @@ theorem wald_linear_disagreement_frac (ms : List Frac) :
     exact Rat.add_le_add_right.mpr hle_prod
   exact (Rat.add_le_add_left (c := val sumSq)).mp hlin
 
-/-- Conditional distribution of `attempts S g A` given completion (`complete g A`),
-modeling "repeat i.i.d. attempts until complete" with Wald expected call cost
-`(1 / π) * (attempts S g A).calls` whenever `π > 0`. -/
+/-- Conditional experiment on completion. For positive completion
+mass `π`, charge the cost of one attempt divided by `π`. -/
 def completeCond (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) : Experiment Coins :=
   let d := attempts S g A
   let pi := d.prob (complete g A)
@@ -2379,8 +2374,7 @@ private theorem completeCondLaw (hs : ChallengeAlphabet p S) (g : InteractiveRes
       cases complete g A u <;> simp [Rat.mul_zero]
   · exact lawPure _
 
-/-- Wald's identity for `runBuniqWald`: expected calls are `≤ 2 * (K + 1)`,
-matching the two-independent-attempt reduction `runBuniq`. -/
+/-- The conditional experiment's assigned cost is at most `2(K + 1)`. -/
 theorem runBuniqWald_calls_le (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
     (A : Mat) : (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac) := by
   let d := attempts S g A
@@ -2493,12 +2487,8 @@ private theorem wald_prob_eq_indep (hs : ChallengeAlphabet p S)
         exact leEq hz
     exact (Rat.le_antisymm (Rat.le_trans hle (leEq hpi0)) (valNN _)).symm
 
-/-- **Wald Repeat-Until-Complete Square-Root-Free Uniqueness Reduction**:
-Conditioned on the post-`C` state, repeating attempts until a second complete
-attempt costs at most `2(K + 1)` expected calls and achieves linear uniqueness:
-`π - (∑_x π_x^2) / π ≤ Pr[B'_uniq wins]` (cleared of denominators as
-`Frac.sub (π^2) (∑ π_x^2) ≤ π · Adv'_uniq`) and `Pr[offMode a] ≤ Adv'_uniq`
-with **no square root**. -/
+/-- For one column, bound the conditional experiment's cost,
+the denominator-cleared disagreement mass and the off-mode probability. -/
 theorem wald_repeat_until_complete_linear_uniqueness
     (s : Strict p) (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A : Mat) (ha : a < p.K) :
@@ -2543,7 +2533,7 @@ theorem wald_repeat_until_complete_linear_uniqueness
       grind only
     exact Rat.le_trans (Rat.le_trans hle (leEq hpi0)) (valNN advWald)
 
-/-! ### Whole-witness joint mode: square-root-free AND factor-1 Theorem 3 -/
+/-! ### Joint mode of the entire witness -/
 
 private abbrev JointCode := List Code
 
@@ -2951,11 +2941,9 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
       rw [← hK1]; ac_rfl
     exact Rat.le_trans htot (leEq hre)
 
-/-- **Square-Root-Free, Factor-1 Theorem 3 (`theorem3_wald_linear_knowledge_soundness`)**:
-Replacing the two-independent-attempt uniqueness reduction with `runBuniqWald`
-eliminates BOTH the square root (no Cauchy-Schwarz loss!) AND the factor `K`,
-with the exact same `≤ 2(K + 1)` expected calls by Wald's identity:
-`eps ≤ epsExt + (K + 1) / |S|^τ + ε_Gram + K / 2^{nProj} + advCons + advUniqWald`. -/
+/-- Using the joint witness mode, the key-averaged bound charges
+the conditional uniqueness probability once. The cost bounds refer to
+the `Experiment.calls` fields of these idealized experiments. -/
 theorem theorem3_wald_linear_knowledge_soundness
     (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
     (keys : List Mat) (hk : 0 < keys.length)
@@ -3006,32 +2994,20 @@ theorem theorem3_wald_linear_knowledge_soundness
   rw [havgAdd, havgAdd, havgAdd, havgConst] at h1
   simpa only [err, vAdd] using h1
 
-/-! ## Operational Black-Box `g.reply` Call Counter & Fuel-Bounded Fiber Resampling
+/-! ## Reply queries and finite-fuel resampling
 
-Every resampling and reduction program below takes ONLY `v : ProverView p` (the public
-statement plus `(commit, header)`), with **no access to `g.reply`**. The free-monad
-program type `ReplyProg α` has only one oracle constructor (`ReplyProg.queryReply`), and
-`evalOracleReply` is the sole interpreter allowed to invoke `g.reply`, charging `+1` to
-both the per-path `Nat` call counter and `Experiment.calls` on every single invocation.
+The runners use `ProverView` and explicit `ReplyProg.queryReply` nodes.
+`evalOracleReply` counts these nodes along each path. The counts cover
+the modeled reply interface only. They do not measure evaluation of
+arbitrary Lean functions, header computation or sampling work.
 
-This proves operationally (for every finite fuel `T, W : Nat`, with zero uncounted
-`calls := ...` record updates):
-1. Conditional on halting on any accepting fiber (`0 < k_acc`), `resampleRowProg T`
-   has exact output law `draw (accFiber S p.tau acc M a)` and exact operational expected
-   `g.reply` count `fiberPartialGeomCalls k_acc F T ≤ F / k_acc`, with non-halting tail
-   `((F - k_acc) / F)^T ≤ ((F - 1) / F)^T`.
-2. Conditional on halting on any accepting anchor, `resampleRowsProg T` has exact output
-   law `fibers S p.tau acc M p.K`, halting probability `≥ 1 - K * ((F - 1) / F)^T`, and
-   operational expected `g.reply` count `≤ K + 1` for `runExtractorOp T` and `runBconsOp T`.
-3. Under Wald repeat-until-complete fuel `W`, `runBuniqWaldOp T W` has operational
-   expected `g.reply` count `≤ 2 * (K + 1)`, exact conditional halting law, and satisfies
-   finite-fuel operational Theorem 3 with vanishing fuel-exhaustion slack
-   `K * ((F - 1) / F)^T + 1 / (W + 1)`.
+A row can time out after `T` trials. The uniqueness runner restricts
+its second phase to `W` attempts. The finite-fuel theorem bounds the combined
+error using both fuel caps and the expected costs averaged over anchors.
 -/
 
-/-- Public statement and pre-challenge prover messages `(commit, header)` ONLY.
-    Deliberately excludes `g.reply` so no operational program can read `g.reply`
-    except through `ReplyProg.queryReply`. -/
+/-- Statement, commitment and header functions supplied to the
+runners. The reply function is a separate input to the interpreter. -/
 structure ProverView (p : GramParams) where
   N      : Nat
   nPub   : Nat
@@ -3070,7 +3046,7 @@ def witnessCheckView (p : GramParams) (v : ProverView p) (A W : Mat) : Bool :=
     allRangeBool v.N (fun r => decide (wiresView p v W a r = 0 ∨ wiresView p v W a r = 1)) &&
     allRangeBool v.nPub (fun r => decide (ip p.M (v.O r) (W a) = v.U a r))
 
-/-- Black-box oracle program AST whose ONLY access to `g.reply` is `queryReply`. -/
+/-- Syntax of the finite programs, with one constructor for an explicit reply query. -/
 inductive ReplyProg (α : Type) : Type where
   | ret (x : α) : ReplyProg α
   | sampleVec (xs : List Vec) (k : Vec → ReplyProg α) : ReplyProg α
@@ -3105,10 +3081,8 @@ theorem Nonempty.bind {α β : Type} {prog : ReplyProg α} {f : α → ReplyProg
 
 end ReplyProg
 
-/-- Operational black-box evaluator for `ReplyProg α`.
-    The `.queryReply` branch is the **ONLY** place `g.reply` is invoked; it passes
-    `g.reply A J (matOfCols M)` to the continuation and increments BOTH the exact
-    per-path `Nat` call counter (`res.2 + 1`) AND `Experiment.calls` (`1 + d.calls`). -/
+/-- Interpret draws and reply requests. Each `queryReply` increments
+the per-path natural-number counter and adds one to `Experiment.calls`. -/
 def evalOracleReply {α : Type} (g : InteractiveResamplingGame p) (A : Mat) :
     ReplyProg α → Experiment (α × Nat)
   | .ret x => Experiment.pure (x, 0)
@@ -3822,11 +3796,9 @@ private theorem resampleRowsProg_support (g : InteractiveResamplingGame p) (S : 
                 · subst eq; simp [updateForkTuple, hZeq]
                 · simp [updateForkTuple, eq, hZs0Eq a (by omega)]
 
-/-- **Exact Operational Multi-Row Halting Law & Call Bound**:
-    On any accepting anchor `M ∈ (challenges p S).support`, for every `k ≤ p.K` and every `T`:
-    1. Expected value on halted outputs equals `rowsHaltProb * (fibers ... k).E f`;
-       hence for every `T ≥ 1`, conditioned on halting, the output law is identically `fibers`.
-    2. Operational expected `g.reply` count is at most `∑_{i < k} fiberGeomCondExpectedCalls k_i F`. -/
+/-- At an accepting anchor in the alphabet, the expectation on
+successful outputs is the fiber expectation scaled by `rowsHaltProb`.
+The expected query count is at most the sum of the row cost bounds. -/
 theorem resampleRowsProg_halting_law_and_calls (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A J M : Mat) (hm : InAlphabetMat S p.K p.tau M)
     (ok : gameAnchorAcceptBool p g A J M) (T k : Nat) (hk : k ≤ p.K) :
@@ -4244,8 +4216,9 @@ private theorem opAttempt_uniq_eq (g : InteractiveResamplingGame p) (A : Mat) {T
           (hr2 a ha ht2).2.1, (hr2 a ha ht2).2.2]
   · simp [hboth]
 
-/-- **Operational `attemptProg` Expected `g.reply` Calls ≤ `K + 1`** (for ALL `T : Nat`),
-    along with its exact timeout bound `≤ K * ((F - 1)/F)^T` and domination by `attempts`. -/
+/-- Expected reply calls are at most `K + 1`. Timeout has probability
+at most `K * ((F - 1)/F)^T`. Returned attempts are dominated by the ideal
+law and counting timeouts as accepted recovers the acceptance mass. -/
 theorem attemptProg_calls_and_law (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A : Mat) (T : Nat) :
     let F := S.length ^ p.tau
@@ -4505,13 +4478,10 @@ theorem attemptProg_calls_and_law (hs : ChallengeAlphabet p S)
       rw [ite_eq_right (by simp [hchk])]
       simp [evalOracleReply, Experiment.pure, Experiment.E, accepts, ok, hit]
 
-/-- **Exact Operational `repeatCompleteProg` Halting Law & Call Count**:
-    Let `π_T = Pr[attemptProg T returns a complete OpAttempt]` and `c_T = opExpectedCalls (attemptProg T)`.
-    For every finite fuel `W : Nat`:
-    1. Expected value of `f` on halted outputs equals
-       `(if 0 < π_T then (1 - (1 - π_T)^W) / π_T else 0) * E[f att · 1_{complete}]`
-       (i.e. exact conditional law given completeness, with halting probability `1 - (1 - π_T)^W`).
-    2. True operational expected `g.reply` call count equals `c_T * geoSum (1 - π_T) W`. -/
+/-- With one-attempt completion probability `π_T`, successful
+expectations and expected query cost both scale by `geoSum (1 - π_T) W`.
+For the expectation, the single-attempt contribution is restricted to
+completed attempts. This identity includes zero fuel and zero success mass. -/
 theorem repeatCompleteProg_halting_law_and_calls (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A : Mat) (T W : Nat) :
     let attP := attemptProg p (proverView g) S A T
@@ -4729,8 +4699,7 @@ theorem extractorOp_sound (g : InteractiveResamplingGame p) (S : List Int) (A : 
       rw [hExtEq] at hEq
       exact (extract_spec hEq.symm).2.2
 
-/-- Per-key finite-fuel operational linear soundness directly on `attemptProg T` and
-    `runBuniqWaldOp T W` (zero fake `calls`, zero unproved loop laws!). -/
+/-- Per-key finite-fuel bound for the operational runners. -/
 private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
     (g : InteractiveResamplingGame p) (A : Mat) (T W : Nat) :
     let F := S.length ^ p.tau
@@ -5210,16 +5179,10 @@ private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p
         rw [← hK1]
         grind only
 
-/-- **Operational Black-Box Finite-Fuel Theorem 3 (`theorem3_operational_wald_linear_knowledge_soundness`)**:
-    Closes `lean-c.md` Finding #1 completely:
-    Every extractor / reduction is a pure `ReplyProg` parameterized ONLY by `ProverView p`
-    (with no access to `g.reply`), evaluated via `evalOracleReply` where the ONLY combinator
-    allowed to invoke `g.reply` increments the operational `Nat` call counter by `+1`.
-    For ALL finite fuels `T, W : Nat`:
-    1. True operational expected `g.reply` counts satisfy `≤ K + 1`, `≤ K + 1`, and `≤ 2(K + 1)`.
-    2. Every extracted matrix in the operational support is a verified `Witness g A W`.
-    3. `eps ≤ epsExtOp + err + K * ((F - 1)/F)^T + advConsOp + advUniqWaldOp + 1/(W + 1)`
-       (where both fuel-exhaustion slacks vanish as `T, W → ∞`). -/
+/-- For each key, bound the expected reply queries of the three
+finite-fuel runners and certify every returned witness. In the average
+acceptance bound the timeout terms are `K * ((F - 1)/F)^T` and `1/(W + 1)`,
+with `F = |S|^τ`. Both reduction probabilities remain on the right. -/
 theorem theorem3_operational_wald_linear_knowledge_soundness
     (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
     (keys : List Mat) (hk : 0 < keys.length)
@@ -5273,6 +5236,107 @@ theorem theorem3_operational_wald_linear_knowledge_soundness
   simp only [err, F, vAdd] at h1 ⊢
   grind only
 
+/-! ## Finite fuel budgets -/
+
+/-- Each block of `F` trials cuts the remaining timeout bound by at least
+half. The proof works with symbolic exponents, including `F = 255^18`. -/
+theorem geometric_timeout_le_twoNeg {F T bits : Nat} (hF : 0 < F) (fuel : F * bits ≤ T) :
+    (Frac.ofDiv (F - 1) F) ^ T ≤ Frac.twoNeg bits := by
+  have step (n : Nat) : (F + n) * (F - 1) ^ n ≤ F * F ^ n := by
+    induction n with
+    | zero => simp
+    | succ n ih =>
+      have h : (F + (n + 1)) * (F - 1) ≤ (F + n) * F := by
+        rw [Nat.mul_sub, Nat.mul_one, ← Nat.add_assoc, Nat.add_mul, Nat.one_mul]
+        omega
+      rw [Nat.pow_succ, Nat.pow_succ]
+      calc
+        _ = ((F + (n + 1)) * (F - 1)) * (F - 1) ^ n := by ac_rfl
+        _ ≤ ((F + n) * F) * (F - 1) ^ n := Nat.mul_le_mul_right _ h
+        _ = ((F + n) * (F - 1) ^ n) * F := by ac_rfl
+        _ ≤ (F * F ^ n) * F := Nat.mul_le_mul_right _ ih
+        _ = _ := Nat.mul_assoc _ _ _
+  have half : (F - 1) ^ F * 2 ≤ F ^ F := by
+    apply Nat.le_of_mul_le_mul_left _ hF
+    rw [Nat.mul_comm _ 2, ← Nat.mul_assoc, Nat.mul_two]
+    exact step F
+  have blocks := Nat.pow_le_pow_left half bits
+  rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul] at blocks
+  simp only [Frac.ofDiv, hF, ↓reduceDIte, Frac.le_def]
+  change (F - 1) ^ T * 2 ^ bits ≤ 1 * F ^ T
+  rw [Nat.one_mul, ← Nat.add_sub_of_le fuel, Nat.pow_add, Nat.pow_add,
+    Nat.mul_right_comm]
+  exact Nat.mul_le_mul blocks (Nat.pow_le_pow_left (Nat.sub_le F 1) _)
+
+private theorem fraction_mono {a b c d : Nat} (h : a ≤ b) (hc : 0 < c) (hd : c ≤ d) :
+    Frac.ofDiv a d ≤ Frac.ofDiv b c := by
+  simp only [Frac.ofDiv, hc, Nat.lt_of_lt_of_le hc hd, ↓reduceDIte, Frac.le_def]
+  exact Nat.mul_le_mul h hd
+
+/-- Uniform budget for the independent Bin1 experiment. The row and
+repeat fuels are worst-case caps, separate from the expected call counts. -/
+theorem operational_error_lt_2neg133 {K R T W : Nat}
+    (hk : K ≤ 1024) (hr : 256 ≤ R)
+    (ht : 255 ^ 18 * 146 ≤ T) (hw : 2 ^ 136 ≤ W + 1) :
+    let F := 255 ^ 18
+    let err := Frac.ofDiv (K + 1) F + epsGramExact 255 18 + Frac.ofDiv K (2 ^ R)
+    let slack := Frac.ofDiv K 1 * (Frac.ofDiv (F - 1) F) ^ T + Frac.ofDiv 1 (W + 1)
+    err + slack < Frac.twoNeg 133 := by
+  have numerical :
+      (Frac.ofDiv 1025 (255 ^ 18) + epsGramExact 255 18 + Frac.ofDiv 1024 (2 ^ 256)) +
+        (Frac.ofDiv 1024 1 * Frac.twoNeg 146 + Frac.ofDiv 1 (2 ^ 136)) <
+        Frac.twoNeg 133 := by decide +kernel
+  refine Frac.lt_of_le_of_lt (Frac.add_le_add (Frac.add_le_add
+    (Frac.add_le_add ?_ (Frac.le_refl _)) ?_) (Frac.add_le_add
+      (Frac.mul_le_mul ?_ (geometric_timeout_le_twoNeg (by decide) ht)) ?_)) numerical
+  · exact fraction_mono (Nat.succ_le_succ hk) (by decide) (Nat.le_refl _)
+  · exact fraction_mono hk (by decide) (Nat.pow_le_pow_right (by decide) hr)
+  · exact fraction_mono hk (by decide) (Nat.le_refl _)
+  · exact fraction_mono (Nat.le_refl _) (by decide) hw
+
+/-- Compose finite-fuel Theorem 3 with the numerical budget. For the
+independent-row game this covers 256 or more projection rows. All three
+runners together use at most 4100 expected reply queries per key. The
+two reduction probabilities and the extraction probability remain explicit.
+This does not bound the running time or give a tensor projection law. -/
+theorem operational_wald_knowledge_soundness_133
+    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S)
+    (hS : S.length = 255) (hTau : p.tau = 18) (hK : p.K ≤ 1024) (hR : 256 ≤ p.nProj)
+    (T W : Nat) (hT : 255 ^ 18 * 146 ≤ T) (hW : 2 ^ 136 ≤ W + 1) :
+    let ext := runExtractorOp p (proverView g) S
+    let cons := runBconsOp p (proverView g) S
+    let uniq := runBuniqWaldOp p (proverView g) S
+    (∀ A, opExpectedCalls g A (ext A T) + opExpectedCalls g A (cons A T) +
+      opExpectedCalls g A (uniq A T W) ≤ (4100 : Frac)) ∧
+    (∀ A w n, (some w, n) ∈ (evalOracleReply g A (ext A T)).support → Witness g A w) ∧
+    keyAvg keys (acceptance S g) <
+      keyAvg keys (fun A => opProb g A (ext A T) Option.isSome) +
+      keyAvg keys (fun A => opProb g A (cons A T) (won p A (betaConsUncond p))) +
+      keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
+      Frac.twoNeg 133 := by
+  obtain ⟨calls, sound, bound⟩ := theorem3_operational_wald_linear_knowledge_soundness
+    p S g keys hk s hs (by omega) T W
+  refine ⟨fun A => ?_, sound, ?_⟩
+  · obtain ⟨e, c, u⟩ := calls A
+    apply Frac.le_trans (Frac.add_le_add (Frac.add_le_add e c) u)
+    simp only [Frac.le_def, Frac.add_num, Frac.add_den, Nat.mul_one]
+    change (p.K + 1 + (p.K + 1) + 2 * (p.K + 1)) * 1 ≤ 4100
+    omega
+  · have budget := operational_error_lt_2neg133 hK hR hT hW
+    have combine (a x e c u f b : Frac) (h : a ≤ x + e + c + u + f) (he : e + f < b) :
+        a < x + c + u + b := by
+      apply Frac.lt_of_le_of_lt h
+      have order (r t : Frac) : r < t ↔ ¬ t ≤ r := by
+        rw [Frac.lt_def, Frac.le_def]
+        omega
+      rw [order, valLE] at he ⊢
+      simp only [vAdd] at he ⊢
+      grind only
+    simp only [hS, hTau] at bound
+    exact combine _ _ _ _ _ _ _ bound budget
+
 end Spliff.InteractiveRewinding
 
 open PositiveConeGram.AxiomAudit in
@@ -5295,3 +5359,6 @@ open PositiveConeGram.AxiomAudit in
   Spliff.InteractiveRewinding.op_runners_calls_le
   Spliff.InteractiveRewinding.extractorOp_sound
   Spliff.InteractiveRewinding.theorem3_operational_wald_linear_knowledge_soundness
+  Spliff.InteractiveRewinding.geometric_timeout_le_twoNeg
+  Spliff.InteractiveRewinding.operational_error_lt_2neg133
+  Spliff.InteractiveRewinding.operational_wald_knowledge_soundness_133

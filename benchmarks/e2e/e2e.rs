@@ -2,7 +2,7 @@
 use serde_json::json;
 use spliff_apps::{hashes, pq_sigs, rv64im, zkml_and_contracts as apps, Result};
 use spliff_core::{
-    srel::SparseRow, BitSliceOp, PrivacyMode, SpliffProof, SrelBundle, TableSpec, TerminalProfile,
+    srel::SparseRow, BitSliceOp, SpliffProof, SrelBundle, TableSpec, TerminalProfile,
 };
 use spliff_ffi::fleet::Fleet;
 use spliff_prover::{
@@ -87,7 +87,16 @@ fn small(adder: bool) -> (SrelBundle, Vec<u8>, Rows) {
         }
     };
     let (name, n, stmt, rows) = if adder {
-        ("adder-19", 19, vec![0xaa; 95], 40)
+        let (name, tables, rows) = ("adder-19", 19usize, 40u64);
+        let mut stmt = vec![0xaa; tables * rows as usize / 8];
+        stmt.extend_from_slice(b"SPLIFF-APP\x01");
+        stmt.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        stmt.extend_from_slice(name.as_bytes());
+        stmt.extend_from_slice(&0u64.to_le_bytes());
+        for _ in 0..tables {
+            stmt.extend_from_slice(&rows.to_le_bytes());
+        }
+        (name, tables, stmt, rows)
     } else {
         ("terminal", 1, b"44 rows".to_vec(), 44)
     };
@@ -132,9 +141,9 @@ fn peak_mib() -> f64 {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (args, privacy) = spliff_ffi::benchmark_args(std::env::args().skip(1))?;
     if args.len() < 4 {
-        return Err("expected CASE N ROUNDS ENGINE...".into());
+        return Err("expected CASE N ROUNDS ENGINE... [--privacy MODE]".into());
     }
     let name = args[0].as_str();
     let n = args[1].parse::<usize>()?;
@@ -177,7 +186,10 @@ fn main() -> Result<()> {
         assert_eq!(s.tables[0].num_wires, 20562)
     }
     let bytes = s.encode();
-    let vk = VerifierKey::from_srel(SrelBundle::decode(&bytes).ok_or("invalid SREL")?);
+    let vk = VerifierKey::from_srel_with_digest(
+        SrelBundle::decode(&bytes).ok_or("invalid SREL")?,
+        blake3::hash(&bytes).into(),
+    );
     let rows: Vec<_> = streams.iter().map(|x| x.total_rows()).collect();
     let wires: Vec<_> = s.tables.iter().map(|x| x.num_wires).collect();
     eprintln!("case={name} n={n} rows={rows:?} widths={wires:?}");
@@ -194,7 +206,7 @@ fn main() -> Result<()> {
                 s,
                 stmt,
                 &streams,
-                PrivacyMode::ZkConstantTime,
+                privacy,
                 profile,
             )
             .map_err(|e| format!("{name} {engine} {e:?}"))?;
@@ -228,7 +240,7 @@ fn main() -> Result<()> {
                 }
                 assert_eq!(panels.values().sum::<usize>(), count);
             }
-            assert!(vk.verify(stmt, &proof), "standalone verification failed");
+            assert!(vk.verify_hiding(stmt, &proof, profile), "standalone verification failed");
             let mut other = stmt.clone();
             other[0] ^= 1;
             assert!(!vk.verify(&other, &proof));
@@ -251,6 +263,7 @@ fn main() -> Result<()> {
                 "{}",
                 json!({"workload":name,"n":n,"engine":engine,"trial":trial,"order":order+1,
                 "profile":format!("{profile:?}"),"rows":rows,"wires":wires,"columns":parsed.columns,
+                "privacy":format!("{privacy:?}"),"masks_transcript":vk.masks_transcript(&proof),
                 "needs_replay":parsed.needs_replay(),"stage1_ms":(stage>0).then_some(stage as f64/1e6),
                 "total_prove_ms":total,"proof_bytes":proof.len(),"peak_rss_mib":peak,
                 "standalone_verify_us":times[2],"panels":panels,"resident":resident,"fallback":fallback,"load1":load})

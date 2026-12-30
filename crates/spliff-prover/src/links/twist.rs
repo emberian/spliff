@@ -33,6 +33,7 @@ pub(crate) struct Sparse {
     merged: Vec<usize>,
     values: Vec<F>,
     weights: Vec<F>,
+    pending_max: usize,
     lanes: usize,
     n: usize,
 }
@@ -126,13 +127,21 @@ impl Sparse {
             let mut prefix = 0;
             let mut sum = F::ZERO;
             for &(_, i) in run {
+                // Keep original time IDs for the final prefix, but a
+                // zero event remains zero under every address bind.
+                if values[i] == F::ZERO {
+                    continue;
+                }
                 order.push(i);
                 if i % lanes == lanes - 1 {
                     // The unbound write deltas are still base-field scalars.
                     prefix = add60(prefix, values[i].0[0]);
-                } else {
+                } else if prefix != 0 {
                     sum = sum.add(values[i].scale(prefix));
                 }
+            }
+            if order.len() == start {
+                continue;
             }
             runs.push(Run {
                 addr: run[0].0,
@@ -148,6 +157,7 @@ impl Sparse {
         weights[1] = F::ONE;
         Self {
             weights,
+            pending_max: 1,
             runs,
             merged: vec![0; order.len()],
             order,
@@ -173,25 +183,34 @@ impl Sparse {
             let mut a = &self.order[left.events.clone()];
             let mut b = &self.order[right.events.clone()];
             let mut prefix = [F::ZERO; 2];
-            let mut mixed = F::ZERO;
-            for dst in &mut self.merged[left.events.start..right.events.end] {
-                let side = if b.is_empty() || (!a.is_empty() && a[0] < b[0]) {
-                    *dst = a[0];
-                    a = &a[1..];
-                    0
-                } else {
-                    *dst = b[0];
-                    b = &b[1..];
-                    1
-                };
-                let value = self.values[*dst];
-                if *dst % self.lanes == self.lanes - 1 {
-                    prefix[side] = prefix[side].add(value);
-                } else {
-                    mixed = mixed.add(value.mul(prefix[1 - side]));
-                }
-            }
-            left.cross = mixed.mul(left.scale).mul(right.scale);
+            let mixed = F::sum_products(
+                self.merged[left.events.start..right.events.end]
+                    .iter_mut()
+                    .filter_map(|dst| {
+                        let side = if b.is_empty() || (!a.is_empty() && a[0] < b[0]) {
+                            *dst = a[0];
+                            a = &a[1..];
+                            0
+                        } else {
+                            *dst = b[0];
+                            b = &b[1..];
+                            1
+                        };
+                        let value = self.values[*dst];
+                        if *dst % self.lanes == self.lanes - 1 {
+                            prefix[side] = prefix[side].add(value);
+                            None
+                        } else {
+                            let other = prefix[1 - side];
+                            (other != F::ZERO).then_some((value, other))
+                        }
+                    }),
+            );
+            left.cross = if mixed == F::ZERO {
+                mixed
+            } else {
+                mixed.mul(left.scale).mul(right.scale)
+            };
             cross = cross.add(left.cross);
         }
         // g(t) = (1-t)² diag[0] + t² diag[1] + t(1-t) cross.
@@ -203,11 +222,12 @@ impl Sparse {
         // The leading 1 encodes the empty suffix. Appending bit b maps
         // index i to 2*i+b. Descending order preserves the old products.
         let limit = self.weights.len() / 2;
-        for i in (1..limit).rev() {
+        for i in (1..=self.pending_max).rev() {
             let high = self.weights[i].mul(x);
             self.weights[2 * i] = self.weights[i].sub(high);
             self.weights[2 * i + 1] = high;
         }
+        self.pending_max = 1;
         let factor = [F::ONE.sub(x), x];
         let square = factor.map(|v| v.mul(v));
         let mixed = factor[0].mul(x);
@@ -222,10 +242,12 @@ impl Sparse {
                 run.sum = run.sum.mul(square[side]);
             }
             if let Some(next) = self.runs.get(src).filter(|b| b.addr >> 1 == run.addr) {
-                run.sum = run
-                    .sum
-                    .add(next.sum.mul(square[1]))
-                    .add(run.cross.mul(mixed));
+                if next.sum != F::ZERO {
+                    run.sum = run.sum.add(next.sum.mul(square[1]));
+                }
+                if run.cross != F::ZERO {
+                    run.sum = run.sum.add(run.cross.mul(mixed));
+                }
                 for (range, weight) in [
                     (run.events.clone(), run.scale.mul(factor[0])),
                     (next.events.clone(), next.scale.mul(x)),
@@ -243,6 +265,7 @@ impl Sparse {
                 if run.pending >= limit {
                     run.apply_pending(&self.weights);
                 }
+                self.pending_max = self.pending_max.max(run.pending);
             }
             self.runs[dst] = run;
             dst += 1;

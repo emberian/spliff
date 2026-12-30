@@ -5,6 +5,7 @@ use crate::runtime::Buffer;
 use spliff_core::{b4, B4Ring, BitSliceOp, TableSpec, B4_RANK};
 
 const SLOTS: usize = 8192;
+const _: () = assert!(SLOTS <= u16::MAX as usize);
 
 fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
     use BitSliceOp::*;
@@ -15,6 +16,13 @@ fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
         Not { dst, a } => ([3, dst, a, 0, 0, 0, 0, 0, 0, 0], 1, 1),
         Maj3 { dst, a, b, c } => ([4, dst, a, b, c, 0, 0, 0, 0, 0], 1, 3),
         PopCount { .. } => unreachable!("lowered before scheduling"),
+        // SREL opcode 6 lowers to doubled triples. Internal opcode 7
+        // reads each plane once and returns the parity and majority.
+        SkipAdd {
+            dst_lo,
+            dst_hi,
+            inputs: [a, x, b, y, c, z, 0],
+        } if (a, b, c) == (x, y, z) => ([7, dst_lo, dst_hi, a, b, c, 0, 0, 0, 0], 2, 3),
         SkipAdd {
             dst_lo,
             dst_hi,
@@ -26,15 +34,19 @@ fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
 pub fn windows(t: &TableSpec) -> Vec<u32> {
     use spliff_core::srel::{POPCOUNT_SCRATCH, POPCOUNT_WINDOW};
     let schedule = t.lower_popcounts().expect("validated trace");
+    let first = 2 + t.public_ties;
     if schedule.is_empty() {
-        return Vec::new();
+        return vec![first, t.num_wires];
     }
-    assert!(schedule.len() <= u32::MAX as usize / 10, "Metal program too large");
-    let mut data = Vec::with_capacity(10 * schedule.len());
+    let mut data = Vec::with_capacity(3 * schedule.len());
+    // Validation requires a definition before every read. Only gaps
+    // in the exported planes need clearing when a slot is reused.
+    data.extend([0, 0]);
+    let mut exported = vec![false; (t.num_wires - first) as usize];
     let mut slots = vec![usize::MAX; t.num_wires as usize + POPCOUNT_SCRATCH];
     let mut wires = Vec::new();
     let mut loads = Vec::new();
-    let mut levels = Vec::<usize>::new();
+    let mut levels = Vec::<(usize, usize)>::new();
     let mut instructions = Vec::new();
     let mut written = vec![0; SLOTS];
     let mut read = vec![0; SLOTS];
@@ -75,32 +87,39 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
             for &i in &code[1..=outputs] {
                 written[i as usize] = depth + 1;
             }
+            // Pair 13-bit window slots. Hint indices retain their full
+            // 32 bits in word 1, whose upper operand is always zero.
+            let words = end.div_ceil(2).max(2);
+            let packed: [u32; 5] = std::array::from_fn(|j| code[2 * j] | (code[2 * j + 1] << 16));
             if levels.len() == depth {
-                levels.push(0);
+                levels.push((0, 0));
             }
-            levels[depth] += 1;
-            instructions.push((depth, code));
+            let (count, width) = &mut levels[depth];
+            *count += 1;
+            *width = (*width).max(words);
+            instructions.push((depth, packed, words));
         }
         let header = data.len();
         data.extend([loads.len() as u32, levels.len() as u32, 0]);
         data.extend(loads.drain(..).flatten());
-        // Turn the counts into write cursors. Even a serial chain needs
-        // only one flat instruction allocation across all its levels.
-        let mut cursor = data.len();
-        data.resize(cursor + levels.len() + 10 * instructions.len(), 0);
-        for count in &mut levels {
-            data[cursor] = *count as u32;
-            let next = cursor + 1 + *count * 10;
-            *count = cursor + 1;
-            cursor = next;
+        // Each level has one contiguous array per operand pair. Distinct
+        // destinations bound the count by SLOTS, even on a long schedule.
+        for level in &mut levels {
+            let (count, width) = *level;
+            data.push(count as u32 | (width as u32) << 16);
+            *level = (data.len(), count);
+            data.resize(data.len() + count * width, 0);
         }
-        for (depth, code) in instructions.drain(..) {
-            let start = levels[depth];
-            data[start..start + 10].copy_from_slice(&code);
-            levels[depth] += 10;
+        for (depth, packed, words) in instructions.drain(..) {
+            let (cursor, pitch) = &mut levels[depth];
+            for j in 0..words {
+                data[*cursor + j * *pitch] = packed[j];
+            }
+            *cursor += 1;
         }
         for (i, w) in wires.drain(..).enumerate() {
             if written[i] != 0 && w < t.num_wires {
+                exported[(w - first) as usize] = true;
                 data.extend([i as u32, w]);
                 data[header + 2] += 1;
             }
@@ -108,6 +127,11 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
             read[i] = 0;
             slots[w as usize] = usize::MAX;
         }
+    }
+    if let Some(lo) = exported.iter().position(|&set| !set) {
+        let hi = exported.iter().rposition(|&set| !set).unwrap();
+        data[0] = first + lo as u32;
+        data[1] = first + hi as u32 + 1;
     }
     assert!(u32::try_from(data.len()).is_ok());
     data

@@ -95,11 +95,7 @@ def rotate (k : Nat) : Route w32 w32 :=
   wires (fun i => (asBits here).wire ((i.val+k)%32)) (fun x => x.rotateRight k) (by
     rintro x ⟨i,hi⟩
     change x.toNat.testBit ((i+k)%32) = (x.rotateRight k).toNat.testBit i
-    rw [BitVec.testBit_toNat, BitVec.testBit_toNat, BitVec.getLsbD_rotateRight]
-    split
-    · congr 1; omega
-    · rw [decide_eq_true hi, Bool.true_and]
-      congr 1; omega)
+    rw [BitVec.testBit_toNat, BitVec.testBit_toNat, Compact.rotated _ _ _ hi])
 
 def wordOp (f : Fragment n X wordP) (op : X.V → W)
     (h : ∀ y, f.model y = ⟨32, (op y).toNat⟩) : Fragment n X w32 where
@@ -327,8 +323,7 @@ def digest : Route regs wordP where
         Array.getElem?_eq_none (show z.val.2.size ≤ i/32 by omega)]
       simpa using z.property.1.zero
 
-def decode (pub : Nat → Bool) : Array W :=
-  Array.ofFn fun i : Fin 24 => BitVec.ofNat 32 (pack (fun j => pub (32*i.val+j)) 32).data
+def decode (pub : Nat → Bool) : Array W := Compact.decode pub
 
 end Blake3
 
@@ -719,11 +714,8 @@ theorem finish_model (v : Array W) : finish.model v =
     induction k with
     | zero => rw [Array.ofFn_zero]; rfl
     | succ k ih => rw [iterate_succ,ih,Array.ofFn_succ (n := k)]; rfl
-  have xor_eq (x : two.V) : (xorRot 0).model x = x.1 ^^^ x.2 := by
-    change (x.1 ^^^ x.2).rotateRight 0 = _
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    rw [rotated _ _ _ hi,Nat.add_zero,Nat.mod_eq_of_lt hi]
+  have xor_eq (x : two.V) : (xorRot 0).model x = x.1 ^^^ x.2 :=
+    rotateRight_zero (x.1 ^^^ x.2)
   dsimp only [finish,Block.map,Block.seq,Block.keep,Block.feed,Block.loop,Route.pure,
     Route.both,Route.fst,Route.snd,Route.push,Route.nil,here,id,Route.reg]
   simp only [xor_eq]

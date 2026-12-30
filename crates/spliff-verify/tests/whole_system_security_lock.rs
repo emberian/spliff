@@ -87,6 +87,12 @@ fn deployed_key_shapes() {
         (12, 12, 2048)
     );
     assert_eq!(pcs::PCS_GAMMA, pcs::PCS_DIGITS * pcs::PCS_RANK);
+    assert_eq!(pcs::layers::BLIND, 377);
+    assert_eq!(pcs::layers::LEAF_WIDTH, 244);
+    for (i, p) in PROFILES.into_iter().enumerate() {
+        assert_eq!(pcs::layers::blind_rings(p), [64, 64, 377, 377][i]);
+        assert_eq!(256 + sumcheck::bank_width(p, 0, false), [292, 294, 334, 334][i]);
+    }
     let vk = VerifierKey::from_srel(s);
     let key = vk.pcs_key();
     assert_eq!(key.inner.len(), pcs::PCS_RANK * pcs::PCS_BLOCK);
@@ -154,6 +160,11 @@ fn check(vk: &VerifierKey, bytes: &[u8], p: TerminalProfile, columns: u8) {
     let mut proof = SpliffProof::from_bytes(bytes).unwrap();
     eprintln!("{p:?} tag {columns} {} bytes", bytes.len());
     assert_eq!((proof.profile, proof.columns), (p, columns));
+    assert_eq!(
+        vk.masks_transcript(&bytes[..=MODE_BYTE]),
+        matches!(columns, 1 | 3 | 5)
+    );
+    assert!(!vk.masks_transcript(&bytes[..MODE_BYTE]));
     assert_eq!(proof.root_commitment.len(), p.rank());
     assert_eq!(proof.to_bytes(), bytes);
     assert!(
@@ -169,8 +180,13 @@ fn check(vk: &VerifierKey, bytes: &[u8], p: TerminalProfile, columns: u8) {
     let mut changed = bytes.to_vec();
     for retired in [1, 3, 5, 7, 255] {
         changed[MODE_BYTE] = retired;
+        assert!(!vk.masks_transcript(&changed));
         assert!(SpliffProof::from_bytes(&changed).is_none());
         assert!(!vk.verify(STATEMENT, &changed));
+    }
+    if columns == 1 {
+        let t = &proof.tables[0];
+        assert_eq!((t.num_panels, t.pack_rows, t.stage1_digest), (1, 1, [0; 32]));
     }
     if columns >= 3 {
         let opening = vk.verify_folded_opening(STATEMENT, bytes, p).unwrap();
@@ -219,10 +235,15 @@ fn replay_requires_an_independent_binding() {
     assert!(vk.verify_single_table(STATEMENT, &ordinary));
     assert!(!pinned.verify_single_table(STATEMENT, &ordinary));
     let standalone = prove_folded_standalone(&vk, STATEMENT, &[&Rows], CompactZk).unwrap();
-    let decoded = SpliffProof::from_bytes(&standalone).unwrap();
+    let mut decoded = SpliffProof::from_bytes(&standalone).unwrap();
     assert!(folded::verify(&vk, STATEMENT, &decoded).is_some());
     assert!(folded::verify(&vk, b"other", &decoded).is_none());
     assert!(folded::verify(&pinned, STATEMENT, &decoded).is_none());
+    decoded.root_commitment[0][0] |= 1 << 42;
+    assert!(folded::verify(&vk, STATEMENT, &decoded).is_none());
+    decoded.root_commitment[0][0] ^= 1 << 42;
+    decoded.cascade_commitments[0][0] |= 1 << 32;
+    assert!(folded::verify(&vk, STATEMENT, &decoded).is_none());
     for p in PROFILES {
         let bytes = prove_folded_with_profile(&vk, STATEMENT, &states, p).unwrap();
         assert!(!vk.verify(STATEMENT, &bytes));

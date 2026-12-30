@@ -13,36 +13,13 @@ use spliff_verify::links::{
     protocol::{self, eq_table, Channel, Query, Work},
 };
 mod fold;
+pub(crate) mod grid;
 pub(crate) mod partials;
 mod poly;
 mod trace;
 pub(crate) mod twist;
 use poly::Product;
 use twist::Twist;
-
-/// Dense index, time and two-factor row terms share the PCS quadratic
-/// kernel. A zero pair in either factor contributes zero on the whole grid.
-pub(crate) fn quadratic_grid(a: &[F], b: &[F], degree: usize) -> Vec<F> {
-    debug_assert_eq!(a.len(), b.len());
-    let pairs = a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0);
-    let grid = crate::pcs::pair_grid(pairs.filter_map(|(&[a, c], &[b, d])| {
-        if (a == F::ZERO && c == F::ZERO) || (b == F::ZERO && d == F::ZERO) {
-            None
-        } else {
-            Some([[a, b], [c, d]])
-        }
-    }));
-    let mut out = Vec::with_capacity(degree + 1);
-    out.extend(grid);
-    // In a mixed row round the other terms may need a longer grid.
-    let mut delta = grid[2].sub(grid[1]);
-    let second = delta.sub(grid[1].sub(grid[0]));
-    for i in 3..=degree {
-        delta = delta.add(second);
-        out.push(out[i - 1].add(delta));
-    }
-    out
-}
 
 #[inline]
 fn bit(col: &[u64], index: usize) -> u8 {
@@ -214,23 +191,26 @@ impl<'a> Matrix<'a> {
 
 struct Sender<'a> {
     matrix: &'a Matrix<'a>,
-    messages: Vec<F>,
+    // Hiding sessions own their wire. Record clear messages only for a clear proof.
+    messages: Option<Vec<F>>,
     sparse: Option<twist::Sparse>,
     polys: Vec<Product>,
+    rounds: grid::Rounds,
     partials: Vec<F>,
 }
 impl<'a> Sender<'a> {
-    fn new(matrix: &'a Matrix<'a>) -> Self {
+    fn new(matrix: &'a Matrix<'a>, clear: bool) -> Self {
         Self {
             matrix,
-            messages: vec![],
+            messages: clear.then(Vec::new),
             sparse: None,
             polys: vec![],
+            rounds: grid::Rounds::default(),
             partials: vec![],
         }
     }
     fn flush(&mut self, out: &mut Vec<u8>) {
-        for v in self.messages.drain(..) {
+        for v in self.messages.iter_mut().flat_map(|wire| wire.drain(..)) {
             for x in v.0 {
                 out.extend(x.to_le_bytes());
             }
@@ -279,7 +259,9 @@ impl Channel for Sender<'_> {
                 self.partials[a]
             }
         };
-        self.messages.push(v);
+        if let Some(wire) = &mut self.messages {
+            wire.push(v);
+        }
         Some(v)
     }
     fn start(&mut self, work: Work<'_>) -> Option<()> {
@@ -288,9 +270,11 @@ impl Channel for Sender<'_> {
         self.polys = match work {
             Work::Index(terms, pt) => m.histograms(terms, pt)?,
             Work::Address(i, reads) => {
-                self.messages.reserve(
-                    3 * spliff_verify::links::fold::width(&m.s.twist_memories[i].addr_chunks),
-                );
+                if let Some(wire) = &mut self.messages {
+                    wire.reserve(
+                        3 * spliff_verify::links::fold::width(&m.s.twist_memories[i].addr_chunks),
+                    );
+                }
                 self.sparse = Some(m.sparse(i, reads)?);
                 vec![]
             }
@@ -311,6 +295,16 @@ impl Channel for Sender<'_> {
                 vec![Product::pair(left, right)]
             }
         };
+        if let Some(wire) = &mut self.messages {
+            let max_rows = self
+                .polys
+                .iter()
+                .map(|p| p.cols[0].len())
+                .max()
+                .unwrap_or(1);
+            let degree = self.polys.iter().map(|p| p.cols.len()).max().unwrap_or(0);
+            wire.reserve((degree + 1) * max_rows.ilog2() as usize);
+        }
         Some(())
     }
     fn round(&mut self, d: usize) -> Option<Vec<F>> {
@@ -322,12 +316,12 @@ impl Channel for Sender<'_> {
             grid.extend(st.round());
             grid
         } else {
-            self.polys
-                .par_iter()
-                .map(|term| term.round(d))
-                .reduce_with(poly::plus)?
+            self.rounds.evaluate(&mut grid, d, &self.polys, &())?;
+            grid
         };
-        self.messages.extend_from_slice(&y);
+        if let Some(wire) = &mut self.messages {
+            wire.extend_from_slice(&y);
+        }
         Some(y)
     }
     fn bind(&mut self, x: F) {
@@ -416,7 +410,7 @@ fn execute(
         out.extend((n as u64).to_le_bytes());
     }
     let (j, y, gram, images) = m.commit(backend, privacy, &mut tr, &mut out)?;
-    let mut io = Sender::new(&m);
+    let mut io = Sender::new(&m, true);
     let op = if protocol::non_linear(s) {
         let op = protocol::links(s, &l, &mut tr, &mut io).ok_or(ProveError::Sumcheck)?;
         io.flush(&mut out);
@@ -518,7 +512,7 @@ pub(crate) fn direct(
     m.check_hotwire()?;
     let end = l.m + pads * spliff_verify::small_links::PAD_COORDS;
     let pads = pad_values(x.get(l.m..end)?);
-    let mut io = Sender::new(&m);
+    let mut io = Sender::new(&m, false);
     let mut sess = protocol::Session::prove(&mut io, &pads);
     spliff_verify::small_links::tie(sys, s, l, tr, &mut sess)?;
     if sess.pads() != pads.len() || sys.coords != end {

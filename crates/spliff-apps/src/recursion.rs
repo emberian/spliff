@@ -159,7 +159,7 @@ enum Eval {
     Rem(u32, usize, Form, i128),
     Product(u32, u32, u32),
     Mul(u32, u32, u32, u8, u8),
-    Quotient(u32, usize, Vec<(Bits, Bits)>),
+    Quotient(u32, usize, Vec<(u32, u32)>),
     Divide(u32, usize, Form, i128),
 }
 struct Kernel {
@@ -204,6 +204,12 @@ impl Kernel {
         w
     }
     fn and(&mut self, a: u32, b: u32) -> u32 {
+        match (a, b) {
+            (0, _) | (_, 0) => return 0,
+            (1, w) | (w, 1) => return w,
+            _ if a == b => return a,
+            _ => {}
+        }
         let dst = self.spec.num_wires;
         self.spec.num_wires += 1;
         self.eval.push(Eval::Product(dst, a, b));
@@ -334,12 +340,13 @@ impl Kernel {
     // WireLink::Product limbs and one radix-2^23 carry chain (0 AND gates).
     fn dot60(&mut self, a: &[Bits], b: &[Bits], y: &[u32]) {
         assert!(matches!(a.len(), 1 | 4 | 8) && a.len() == b.len() && y.len() == 60);
-        assert!(a.iter().chain(b).all(|v| v.len() == 60));
+        assert!(a.iter().chain(b).all(|v| v.len() == 60 && is_contiguous(v)));
         let n = 61 + a.len().ilog2() as usize;
         let q = self.hint(n);
-        let terms: Vec<_> = a.iter().cloned().zip(b.iter().cloned()).collect();
+        let terms = a.iter().zip(b).map(|(x, z)| (x[0], z[0])).collect();
         self.eval.push(Eval::Quotient(q[0], n, terms));
-        let mut e = vec![];
+        // Nine diagonal and three cross terms per pair, plus q and y.
+        let mut e = Vec::with_capacity((9 * 40 + 3 * 42) * a.len() + 2 * n + 60);
         for (x, z) in a.iter().zip(b) {
             self.mul60_karatsuba(&mut e, x, z, 1);
         }
@@ -350,8 +357,12 @@ impl Kernel {
     }
     fn equal(&mut self, a: &[u32], b: &[u32]) {
         assert_eq!(a.len(), b.len());
-        for (&x, &y) in a.iter().zip(b) {
-            linear(&mut self.spec, [(x, 1), (y, -1)]);
+        for (x, y) in a.chunks(32).zip(b.chunks(32)) {
+            self.spec.constraints.push(SparseRow::weighted(
+                x.iter().zip(y).enumerate().flat_map(|(i, (&u, &v))| {
+                    [(u, 1, i as u8), (v, -1, i as u8)]
+                }),
+            ));
         }
     }
     fn residue(&mut self, mut e: Form) {
@@ -377,7 +388,7 @@ impl Kernel {
     // Byte digits keep every coefficient within the weighted-row format.
     fn zero(&mut self, e: Form) {
         const B: usize = 23;
-        let mut digits: Vec<Form> = vec![vec![]; 9];
+        let mut digits: [Form; 128usize.div_ceil(B)] = from_fn(|_| Vec::new());
         for (w, k) in e {
             let sign = k.signum();
             let mut x = k.unsigned_abs();
@@ -388,12 +399,12 @@ impl Kernel {
                 x -= v << j;
             }
         }
-        while digits.last().is_some_and(Vec::is_empty) {
-            digits.pop();
-        }
+        let count = digits
+            .iter()
+            .rposition(|d| !d.is_empty())
+            .map_or(0, |i| i + 1);
         let mut last = vec![];
-        let count = digits.len();
-        for (i, mut f) in digits.into_iter().enumerate() {
+        for (i, mut f) in digits.into_iter().take(count).enumerate() {
             if !last.is_empty() {
                 signed(&mut f, &last, 1);
             }
@@ -401,14 +412,11 @@ impl Kernel {
                 let mut parts = vec![];
                 for part in f.chunks(48000) {
                     let sum = self.divide(part.to_vec(), 1, 40);
-                    let mut check = part.to_vec();
+                    let mut check = Vec::with_capacity(sum.len());
                     signed(&mut check, &sum, -1);
-                    self.spec
-                        .constraints
-                        .push(SparseRow::weighted(check.into_iter().map(|(w, k)| {
-                            let j = k.trailing_zeros().min(34);
-                            (w, (k >> j).try_into().unwrap(), j as u8)
-                        })));
+                    self.spec.constraints.push(Self::weighted_form(
+                        part.iter().copied().chain(check),
+                    ));
                     signed(&mut parts, &sum, 1);
                 }
                 f = parts;
@@ -419,14 +427,15 @@ impl Kernel {
                 last = self.divide(f.clone(), 1 << B, n);
                 signed(&mut f, &last, -(1 << B));
             }
-            let mut terms = Vec::with_capacity(f.len());
-            for (w, k) in f {
-                let shift = k.trailing_zeros().min(34);
-                terms.push((w, i8::try_from(k >> shift).unwrap(), shift as u8));
-            }
-            assert!(terms.len() <= u16::MAX as usize);
-            self.spec.constraints.push(SparseRow::weighted(terms));
+            assert!(f.len() <= u16::MAX as usize);
+            self.spec.constraints.push(Self::weighted_form(f));
         }
+    }
+    fn weighted_form(terms: impl IntoIterator<Item = (u32, i128)>) -> SparseRow {
+        SparseRow::weighted(terms.into_iter().map(|(w, k)| {
+            let shift = k.trailing_zeros().min(34);
+            (w, i8::try_from(k >> shift).unwrap(), shift as u8)
+        }))
     }
     fn canonical(&mut self, w: &[u32]) {
         // 2^60 - 399 = (2^51 - 1)*512 + 113.
@@ -521,9 +530,21 @@ impl TableInputStream for Hints {
     }
 }
 
+// Pack eight consecutive 0/1 bytes into the high byte of a product.
+// Each input contributes to a distinct bit, so no column carries.
+fn read_bits(bits: &[u8], start: u32, n: u8) -> u64 {
+    let (chunks, tail) = bits[start as usize..][..usize::from(n)].as_chunks::<8>();
+    let mut value = tail.iter().rev().fold(0u64, |x, &b| 2 * x + u64::from(b));
+    for &chunk in chunks.iter().rev() {
+        let byte = u64::from_le_bytes(chunk).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        value = (value << 8) | byte;
+    }
+    value
+}
+
 fn write_bits(dst: &mut [u8], start: u32, n: usize, x: i128) {
-    for i in 0..n {
-        dst[start as usize + i] = ((x >> i) & 1) as u8;
+    for (i, bit) in dst[start as usize..][..n].iter_mut().enumerate() {
+        *bit = ((x >> i) & 1) as u8;
     }
 }
 
@@ -631,24 +652,15 @@ impl Stage {
                         write_bits(&mut bits, *w, *n, sum.rem_euclid(*m));
                     }
                     Eval::Quotient(w, n, operands) => {
-                        let word = |b: &Bits| {
-                            b.iter()
-                                .rev()
-                                .fold(0i128, |v, &i| 2 * v + i128::from(bits[i as usize]))
-                        };
-                        let total: i128 = operands.iter().map(|(a, b)| word(a) * word(b)).sum();
+                        let word = |start| i128::from(read_bits(&bits, start, 60));
+                        let total: i128 = operands.iter().map(|&(a, b)| word(a) * word(b)).sum();
                         write_bits(&mut bits, *w, *n, total / i128::from(P60));
                     }
                     Eval::Product(w, a, b) => {
                         bits[*w as usize] = bits[*a as usize] & bits[*b as usize]
                     }
                     Eval::Mul(out, a, b, a_bits, b_bits) => {
-                        let read = |start: u32, n: u8| {
-                            (0..usize::from(n)).fold(0u64, |v, i| {
-                                v | (u64::from(bits[start as usize + i]) << i)
-                            })
-                        };
-                        let prod = read(*a, *a_bits) * read(*b, *b_bits);
+                        let prod = read_bits(&bits, *a, *a_bits) * read_bits(&bits, *b, *b_bits);
                         write_bits(
                             &mut bits,
                             *out,
@@ -1631,6 +1643,7 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
     let mut sum = 0u128;
     let mut prev = vec![0; 72];
     for (v, bound) in [(z, 12), (err, 56)] {
+        assert!(v.len().is_multiple_of(BLOCK));
         for block in v.chunks_exact(BLOCK) {
             let mut args = prev;
             args.extend(constant(bound, 6));
@@ -1986,7 +1999,7 @@ fn tie_image(
     let combined_slots: Vec<Vec<Bits>> = (0..PADS)
         .map(|p| call_ring_transform(g, tr_u60, &combined[p * 64..(p + 1) * 64], false, 0))
         .collect();
-    // Negated-index linear transforms for data_rev and pad_rev (0 ANDs!).
+    // Negated-index linear transforms for data_rev and pad_rev.
     let mask_stage = g.stage("tie-mask-tr", 1, |k| {
         let a: [[Bits; 8]; 4] = from_fn(|_| from_fn(|_| k.input(32)));
         let b = k.ext();
@@ -2692,6 +2705,18 @@ mod tests {
             } if t == table => read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits),
             _ => true,
         })
+    }
+
+    #[test]
+    fn packed_limb_reads_are_little_endian() {
+        for width in 1..=60 {
+            for value in [0, -1, 0x0123_4567_89ab_cdef, -0x5555_5555_5555_5555] {
+                let mut bits = [1; 67];
+                write_bits(&mut bits, 3, width, value);
+                let expected = (value as u64) & ((1 << width) - 1);
+                assert_eq!(read_bits(&bits, 3, width as u8), expected);
+            }
+        }
     }
 
     #[test]

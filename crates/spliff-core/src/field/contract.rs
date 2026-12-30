@@ -1,11 +1,11 @@
 //! Scalar extension of a row of base-field rings. All four coordinates
 //! use the same row, with one constant E4 weight per 64 consecutive words.
-use super::{add60, red128_p60, Ring60, E4, PM60_D};
+use super::{red128_p60, Ring60, E4, PM60_D};
 
 type Output = [Ring60; 4];
 
-// 256 canonical products are strictly below 2^128 in total.
-const TILE: usize = 256;
+// 256*(P-1)² + (P-1) fits in u128, including the previous tile.
+const TILE: usize = super::ntt16::MAX_COLUMNS;
 
 /// Return the four component planes of `sum_j row[j] * weights[j]`.
 /// Both slices must have equal length and contain canonical residues.
@@ -47,7 +47,7 @@ fn scalar(row: &[Ring60], weights: &[E4]) -> Output {
             }
             for j in 0..4 {
                 for k in 0..2 {
-                    out[j][i + k] = add60(out[j][i + k], red128_p60(acc[j][k]));
+                    out[j][i + k] = red128_p60(acc[j][k] + u128::from(out[j][i + k]));
                 }
             }
         }
@@ -81,7 +81,7 @@ fn simd128(row: &[Ring60], weights: &[E4]) -> Output {
             for j in 0..4 {
                 for k in 0..2 {
                     let dst = &mut out[j][2 * i + k];
-                    *dst = add60(*dst, red128_p60(lane_sum(group[j], k)));
+                    *dst = red128_p60(lane_sum(group[j], k) + u128::from(*dst));
                 }
             }
         }
@@ -124,7 +124,7 @@ mod x86 {
                         digits.map(|v| unsafe { core::mem::transmute::<_, [u64; 8]>(v) });
                     for k in 0..8 {
                         let t = lo[k] as u128 + ((mid[k] as u128) << 52) + ((hi[k] as u128) << 104);
-                        plane[i + k] = add60(plane[i + k], red128_p60(t));
+                        plane[i + k] = red128_p60(t + u128::from(plane[i + k]));
                     }
                 }
             }
@@ -199,7 +199,7 @@ mod x86 {
                             + ((b[k] as u128) << 30)
                             + ((c[k] as u128) << 60)
                             + ((d[k] as u128) << 90);
-                        plane[i + k] = add60(plane[i + k], red128_p60(x));
+                        plane[i + k] = red128_p60(x + u128::from(plane[i + k]));
                     }
                 }
             }

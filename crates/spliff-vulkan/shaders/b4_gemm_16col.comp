@@ -17,14 +17,16 @@ void main() {
     uvec2 acc0[16],acc1[16];
 #define ZERO(c) acc0[c]=uvec2(0); acc1[c]=uvec2(0);
     EACH(ZERO)
+    uint at=p.key/4+(p.first*B4_RANK+h)*256+slot;
+    uint src=plane(0,first,slot);
     for(uint i=0;i<p.rings;i++) {
-        uint at=p.key/4+((p.first+i)*B4_RANK+h)*256+slot;
         uvec4 k0=key[at], k1=key[at+256];
-        uint src=plane(i,first,slot);
         // The NTT launch includes the final partial tile's zero columns.
 #define ADD(c) { uvec2 x=v[src+32*c]; \
     acc0[c]=red(acc0[c]+mul(x,k0)); acc1[c]=red(acc1[c]+mul(x,k1)); }
         EACH(ADD)
+        at+=B4_RANK*256;
+        src+=p.columns*256;
     }
     uint dst=p.images/2+(first*B4_RANK+h)*256+frequency(slot);
 #define STORE(c) if(first+c<p.cols) { uint off=dst+c*(B4_IMAGE/2u); \

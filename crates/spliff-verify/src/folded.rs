@@ -17,7 +17,7 @@ use crate::{
         negacyclic_kernel, pack_aligned, run_e4_sumcheck, AlignedSeg, E4Cursor, PcsKey,
         PrefixBatch, TreeCheckParams, DIGIT_OFFSET, PCS_DIGITS, PCS_RANK, PCS_ULO_RINGS,
     },
-    sumcheck::{bank_width, Rows, Targets, DIGITS, LIMBS},
+    sumcheck::{bank_width, set_tie_mask, Rows, Targets},
     tensor_bin1::{eq_e4, TensorBin1, R as BIN1_R},
     terminal,
 };
@@ -321,7 +321,7 @@ impl FoldedLayout {
             checked_pack(&z_lens)?
         };
 
-        // Pack `W_0`: all tree levels of `X_C`, `X_YGZ`, `X_Z` + 3 `u_lo` segments (`24` rings each).
+        // Each separately committed tree contributes 24 low-digit rings.
         let blinded = |n| {
             let mut levels = aligned_tree_levels(n);
             levels.last_mut().unwrap().0 += layers::BLIND;
@@ -577,6 +577,66 @@ fn ring_dot(v: &[E4], eq_r: &[E4], eq_c: &[E4; PM60_D]) -> E4 {
         }
     }
     total
+}
+
+// Row a starts at triangular index a(a+1)/2. Off the diagonal the
+// symmetric weight is l[a] m[b] + m[a] l[b]. Contract the b axis first.
+// Each full ring uses one of K-63 sliding windows, independent of a.
+fn gram_dot(l: &[E4], m: &[E4], diag: E4, rings: &[E4], coeff: &[E4; PM60_D]) -> E4 {
+    let windows: Vec<_> = if l.len() >= 4 * PM60_D {
+        l.windows(PM60_D)
+            .zip(m.windows(PM60_D))
+            .map(|(x, y)| (e4_dot(x, coeff), e4_dot(y, coeff)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut total = E4::ZERO;
+    for a in 0..l.len() {
+        let start = a * (a + 1) / 2;
+        let mut b = 0;
+        let (mut left, mut right) = (E4::ZERO, E4::ZERO);
+        while b < a {
+            let offset = (start + b) % PM60_D;
+            let n = (PM60_D - offset).min(a - b);
+            let weight = rings[(start + b) / PM60_D];
+            let (x, y) = if n == PM60_D && !windows.is_empty() {
+                windows[b]
+            } else {
+                let w = &coeff[offset..offset + n];
+                (e4_dot(&l[b..b + n], w), e4_dot(&m[b..b + n], w))
+            };
+            left = left.add(weight.mul(x));
+            right = right.add(weight.mul(y));
+            b += n;
+        }
+        let i = start + a;
+        let d = rings[i / PM60_D].mul(coeff[i % PM60_D]);
+        right = right.add(d.mul(m[a].sub(diag)));
+        total = total.add(l[a].mul(right)).add(m[a].mul(left));
+    }
+    total
+}
+
+#[test]
+fn gram_projection_matches_packed_triangle() {
+    let mut tr = Transcript::cascade();
+    let diag = tr.draw_e4(b"diag");
+    let coeff = core::array::from_fn(|_| tr.draw_e4(b"coeff"));
+    for k in [1, 16, 64, 128, 256, 1024] {
+        let l = draw_e4_vec(&mut tr, b"l", k);
+        let m = draw_e4_vec(&mut tr, b"m", k);
+        let rings = draw_e4_vec(&mut tr, b"ring", (k * (k + 1) / 2).div_ceil(PM60_D));
+        let mut dense = Vec::new();
+        for a in 0..k {
+            for b in 0..a {
+                dense.push(l[a].mul(m[b]).add(m[a].mul(l[b])));
+            }
+            dense.push(l[a].mul(m[a]).sub(diag.mul(l[a])));
+        }
+        assert_eq!(e4_sum(&dense), e4_sum(&l).mul(e4_sum(&m).sub(diag)));
+        assert_eq!(gram_dot(&l, &m, diag, &rings, &coeff), ring_dot(&dense, &rings, &coeff));
+    }
 }
 
 #[test]
@@ -839,19 +899,7 @@ pub fn gram_finish(
 ) -> Option<(Aff, Aff)> {
     let a = sess.alloc();
     let b = sess.alloc();
-    let x = sess.extra(tr, &mut st, 3, |pads| {
-        let p = pads[a as usize];
-        let q = pads[b as usize];
-        Some(
-            (0..4)
-                .map(|t| {
-                    let x = E4::from_scalar(t);
-                    let u = E4::ONE.sub(x);
-                    u.mul(u.mul(f).add(x.mul(p))).mul(u.mul(g).add(x.mul(q)))
-                })
-                .collect(),
-        )
-    })?;
+    let x = sess.extra_product(tr, &mut st, [f, g], [a, b])?;
     let (_, claim) = sess.finish(st)?;
     let (y, f) = sess.blind(tr, x, a, f)?;
     let (z, g) = sess.blind(tr, x, b, g)?;
@@ -938,23 +986,14 @@ pub fn build_leaf_terminal_factored(
 
     let rhs_b = eval_root_dot(&leaf.root, &eta_leaf, &u_leaf_vec);
 
-    let adj_v: [[Ring60; PCS_RANK]; TIES] = core::array::from_fn(|tie| {
-        let m1 = mixes[tie][1];
-        core::array::from_fn(|k| {
-            let ek = eta_leaf[k];
-            let mut v = [0u64; PM60_D];
-            for i in 0..PM60_D {
-                v[i] = m1.dot(ek.mul(u_leaf_vec[i]));
-            }
-            let mut r = [0u64; PM60_D];
-            r[0] = v[0];
-            for j in 1..PM60_D {
-                r[PM60_D - j] = sub60(0, v[j]);
-            }
-            transform_ring60(&mut r, false);
-            r
-        })
-    });
+    // All three projections use the same eta[k] * u[i].
+    let mut adj_v = [[[0; PM60_D]; PCS_RANK]; TIES];
+    for (k, &eta) in eta_leaf.iter().enumerate() {
+        let weights = u_leaf_vec.map(|u| eta.mul(u));
+        for (rows, mix) in adj_v.iter_mut().zip(&mixes) {
+            rows[k] = terminal::adjoint_ring(&weights.map(|w| mix[1].dot(w)));
+        }
+    }
 
     let mut rows = Rows::default();
     let mut targets = Targets::default();
@@ -963,6 +1002,10 @@ pub fn build_leaf_terminal_factored(
         targets[tie] = add60(m[0].dot(leaf.value), m[1].dot(rhs_b));
         let mut row = vec![[0; PM60_D]; col_rings + bank_len];
         for (dst, w) in row.iter_mut().zip(&leaf.weights) {
+            // The public linear form vanishes on the entire blinding bank.
+            if w.iter().all(|&v| v == E4::ZERO) {
+                continue;
+            }
             dst[0] = m[0].dot(w[0]);
             for j in 1..PM60_D {
                 dst[PM60_D - j] = sub60(0, m[0].dot(w[j]));
@@ -973,11 +1016,7 @@ pub fn build_leaf_terminal_factored(
         for k in 0..PCS_RANK {
             row[s_leaf + k] = adj_v[tie][k].map(|v| sub60(0, v));
         }
-        for (j, d) in DIGITS.into_iter().enumerate() {
-            let slot = &mut row[col_rings + tie * LIMBS + j];
-            slot[0] = d;
-            transform_ring60(slot, false);
-        }
+        set_tie_mask(&mut row[col_rings..], tie);
         rows[tie] = row;
     }
     Some((rows, targets, adj_v, col_rings))
@@ -1007,7 +1046,21 @@ pub fn build_leaf_terminal_rows(
 
 /// Verify a decoded standalone folded receipt (`columns = 3`).
 pub fn verify(vk: &crate::VerifierKey, statement: &[u8], p: &SpliffProof) -> Option<()> {
+    // This entry point can receive a manually constructed proof. Enforce
+    // the same word widths and ordinary profiles as the byte parser.
     if vk.binding.is_some()
+        || p.columns != 3
+        || p.profile == crate::TerminalProfile::CoSpliffZk
+        || p.root_commitment.len() != p.profile.rank()
+        || p.tables.len() > u16::MAX as usize
+        || p.sumcheck_rounds.len() > u16::MAX as usize
+        || p.cascade_commitments.len() > u16::MAX as usize
+        || p.root_commitment.iter().flatten().any(|&x| x >> 42 != 0)
+        || p.cascade_commitments.iter().flatten().any(|&x| x >> 32 != 0)
+        || p.linear_tie_rings.iter().flatten().any(|&x| x >= P60)
+        || p.sumcheck_rounds.iter().any(|(a, b)| {
+            a.0.iter().chain(&b.0).any(|&x| x >= P60)
+        })
         || p.vk_digest != vk.vk_digest
         || &p.statement_digest != blake3::hash(statement).as_bytes()
     {
@@ -1188,8 +1241,9 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let joint_z = b4.is_none();
     let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
     let z_bits = (fl.z_digits * TAU).next_power_of_two().ilog2() as usize;
-    let expected_rings = fl.terminal_rings();
-    if expected_rings == 0 {
+    let shape = layers::Shape::new(fl.w0_total, true)?;
+    let (opening_roots, opening_words) = shape.opening_counts()?;
+    if roots.len() != PCS_RANK * (1 + usize::from(!joint_z)) + opening_roots {
         return None;
     }
     for (i, table) in p.tables.iter().enumerate() {
@@ -1198,7 +1252,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         }
     }
 
-    // 2. Draw 3-way Tensor `Bin1` `J` and run link sumchecks (if non-linear).
+    // Draw the three-axis tensor before any nonlinear link sumchecks.
     let j_mat = TensorBin1::new(&mut tr, fl.log_j)?;
     let mut link_ledger = Ledger::default();
     let link_op = if WITH_LINKS && fl.non_linear {
@@ -1215,13 +1269,13 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         None
     };
 
-    // 3. Read `U_YGZ` (before `Alpha`!).
+    // Bind the joint image before deriving the folding challenges.
     let (uy_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
     let u_ygz: [Ring60; PCS_RANK] = uy_slice.try_into().ok()?;
     tr.absorb_rings(b"folded/u-ygz", &u_ygz);
 
-    // 4. Only schedules with a separate Z commitment send its root here.
+    // Only schedules with a separate Z commitment send its root here.
     let alpha = crate::links::fold::alpha(&mut tr, fl.k);
     let mut u_z = [[0; PM60_D]; PCS_RANK];
     if !joint_z {
@@ -1231,13 +1285,11 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         tr.absorb_rings(b"folded/u-z", &u_z);
     }
 
-    // 5. Read `u_0` (commitment to combined `W_0`) BEFORE drawing Stage-2 challenges!
-    // A tree root, or the column images of a W0 short enough to be a leaf.
-    let shape = layers::Shape::new(fl.w0_total, true)?;
+    // Bind W0 before the Gram challenges. A short W0 sends leaf images directly.
     let (u_0, rest) = roots.split_at_checked(shape.roots())?;
     roots = rest;
     tr.absorb_rings(b"folded/u-0", u_0);
-    // 6. Stage-2 `(V6)+(V7)` Gram sumcheck in `E4`!
+    // Gram sumcheck in E4.
     let lambda: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-lam"));
     let mu: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-mu"));
     let gamma_diag = tr.draw_e4(b"folded/gram-diag");
@@ -1251,6 +1303,10 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
     let r_gram = state.r.clone();
     let (val_f, val_g) = gram_finish(&mut gram, &mut tr, state, E4::ZERO, E4::ZERO)?;
+    let gram_ledger = gram.ledger;
+    if !cursor.fits_tail(opening_words) {
+        return None;
+    }
     let r_gv = &r_gram[..fl.v_bits];
     let r_gp = &r_gram[fl.v_bits..fl.v_bits + fl.p_bits];
     let r_gt = &r_gram[fl.v_bits + fl.p_bits..];
@@ -1263,7 +1319,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
     let val_g = val_g.add_public(gamma_diag.mul(ind_valid));
 
-    // 7. Draw Stage-2 linear-check challenges for `(V8)`, `(V4)`, `(V5)`, `links`, and tree checks on `W_0`.
+    // Draw the linear, link and tree challenges on W0.
     let r_lin_p: Vec<Vec<E4>> = fl
         .p_pad
         .iter()
@@ -1329,7 +1385,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
     let gram_coin = tr.draw_e4(b"folded/gram-ledger");
     let link_coin = tr.draw_e4(b"folded/link-ledger");
-    let gram_pads = gram_terms(&gram.ledger, &val_f, &val_g, gamma_0, gram_coin);
+    let gram_pads = gram_terms(&gram_ledger, &val_f, &val_g, gamma_0, gram_coin);
     let mut link_pads = Vec::new();
 
     let alpha_lin = alpha_mix(&alpha, &beta_lin);
@@ -1356,7 +1412,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         pub_off += l.n[t] * spec.public_ties as usize;
     }
 
-    let mut target_0 = gram.ledger.rhs.mul(gram_coin);
+    let mut target_0 = gram_ledger.rhs.mul(gram_coin);
     let mut g_pow = E4::ONE;
 
     target_0 = target_0.add(g_pow.mul(val_f.c));
@@ -1366,23 +1422,8 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
 
     let alpha_lam = alpha_mix(&alpha, &lambda);
     let alpha_mu = alpha_mix(&alpha, &mu);
-    let mut g_weights = Vec::with_capacity(fl.k * (fl.k + 1) / 2);
-    let mut g_w_sum = E4::ZERO;
-    for a in 0..fl.k {
-        for b in 0..=a {
-            let w_ab = if a == b {
-                alpha_lam[a]
-                    .mul(alpha_mu[a])
-                    .sub(gamma_diag.mul(alpha_lam[a]))
-            } else {
-                alpha_lam[a]
-                    .mul(alpha_mu[b])
-                    .add(alpha_lam[b].mul(alpha_mu[a]))
-            };
-            g_weights.push(w_ab);
-            g_w_sum = g_w_sum.add(w_ab);
-        }
-    }
+    // The symmetric lower triangle sums to the full outer product.
+    let g_w_sum = e4_sum(&alpha_lam).mul(e4_sum(&alpha_mu).sub(gamma_diag));
     target_0 = target_0.add(g_pow.mul(v_gram_start.sub(g_w_sum.scale(G_OFFSET))));
     g_pow = g_pow.mul(gamma_0);
     if fl.uniform_chain >= 2 {
@@ -1438,8 +1479,8 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         }
     }
 
-    // 8. Run degree-2 `E4` sumcheck `<L_0, W_0> == target_0` over `log_2(64 * w0_total)` vars!
-    let w0_vars = 6 + fl.w0_total.next_power_of_two().ilog2() as usize;
+    // Quadratic sumcheck for the linear functional on W0.
+    let w0_vars = layers::vars(fl.w0_total);
     let (r_0, w0_claim) =
         run_e4_sumcheck(&mut tr, &mut cursor, b"folded/w0-sc", w0_vars, target_0)?;
 
@@ -1507,7 +1548,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                 let eq_gr = eq_e4(&rg[..lg]);
                 let plane_bits = G_DIGITS.next_power_of_two().ilog2() as usize;
                 let digit_w = eval_g_planes(&rg[lg..lg + plane_bits]);
-                let g_dot = ring_dot(&g_weights, &eq_gr, &eq0_c);
+                let g_dot = gram_dot(&alpha_lam, &alpha_mu, gamma_diag, &eq_gr, &eq0_c);
                 l0_eval = l0_eval.add(g_pow.mul(pg).mul(digit_w).mul(g_dot));
                 if fl.uniform_chain >= 2 {
                     let g_off = g_pow.mul(gamma_0);
@@ -1830,12 +1871,12 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         w0_claim,
     )?;
     let s_leaf = leaf.weights.len();
-    if s_leaf != expected_rings || !roots.is_empty() {
+    if s_leaf != layers::LEAF_WIDTH || !roots.is_empty() {
         return None;
     }
     cursor.finish()?;
 
-    // 11. Bind Stage-1/PCS transcript anchor into the terminal opening and verify Whiteout/SHUTTLE/StatLhlZk!
+    // Bind the folded transcript into the terminal opening.
     let folded_anchor = tr.squeeze_digest(b"folded/terminal-bind");
     let mut term_tr = terminal::begin(p);
     term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
@@ -1846,11 +1887,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         .iter()
         .map(spliff_core::codec::expand_root)
         .collect();
-    let extra = terminal::LeafAExtra {
-        pcs_key,
-        adj_v,
-        s_leaf,
-    };
+    let extra = terminal::LeafAExtra { vk, adj_v, s_leaf };
     terminal::verify_and_summarize(
         vk.terminal_key_for_width(linear[0].len()),
         p,

@@ -43,7 +43,7 @@ impl Isa {
     }
     #[cfg(target_arch = "x86_64")]
     pub fn avx2() -> bool {
-        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")
+        is_x86_feature_detected!("avx2")
     }
     #[cfg(target_arch = "x86_64")]
     pub fn alder() -> bool {

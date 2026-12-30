@@ -1,6 +1,8 @@
 //! Eight-column XDNA 2 GEMM. The child owns HRX for the engine lifetime.
 //! The host consumes and refills one slot while the device uses the other.
-//! Only control bytes cross the pipes.
+//! Only control bytes cross the pipes. This worker serves replay. A GEMM
+//! tile returns bounded i32 dot products. Global u64 Gram accumulation
+//! and digit decomposition belong to the folded prover.
 use crate::{
     composite::{Batch, Lane, PanelWorker},
     panel::{Products, Session, PROJECTIONS},
@@ -18,8 +20,10 @@ use std::{
 
 const N: usize = 256;
 const K: usize = 16384;
+const _: () = assert!(PROJECTIONS == N && spliff_verify::tensor_bin1::R == 3 * N);
+const _: () = assert!(crate::panel::K <= N && K * 128 * 128 <= i32::MAX as usize);
 const MATRIX: usize = N * K;
-const PITCH: usize = 2 * MATRIX + 4 * N * N;
+const PITCH: usize = 2 * MATRIX + size_of::<i32>() * N * N;
 const TILES: usize = 2 * PITCH;
 
 struct Mapping(*mut i8);
@@ -187,13 +191,19 @@ impl Runner {
         assert!(right.len().is_multiple_of(stride));
         let m = left.len() / stride / planes;
         let n = right.len() / stride;
-        assert!((1..=N).contains(&m) && (1..=N).contains(&n));
+        assert!((1..=N).contains(&n));
+        assert!((1..=N).contains(&m) || (signed && m == spliff_verify::tensor_bin1::R));
         let mut out = vec![0; m * n];
         let (pos, neg) = left.split_at(m * stride);
+        // A full tensor axis spans three row tiles. Split the sign planes
+        // before tiling so negative rows keep the original matrix pitch.
+        let depths = stride.div_ceil(K / 32);
         self.tiles(
-            stride.div_ceil(K / 32),
+            m.div_ceil(N) * depths,
             |tile, a, b| {
-                let first = tile * (K / 32);
+                let row = tile / depths * N;
+                let range = row * stride..m.min(row + N) * stride;
+                let first = tile % depths * (K / 32);
                 let len = (stride - first).min(K / 32);
                 let pack = |src: &[u32], dst: &mut [i8], minus: &[u32]| {
                     let rows = src.len() / stride;
@@ -209,15 +219,17 @@ impl Runner {
                         row[len * 32..].fill(0);
                     }
                 };
-                pack(pos, a, neg);
+                let minus = if signed { &neg[range.clone()] } else { &[] };
+                pack(&pos[range], a, minus);
                 if !signed && std::ptr::eq(left, right) {
                     b.copy_from_slice(a);
                 } else {
                     pack(right, b, &[]);
                 }
             },
-            |_, c| {
-                for (dst, row) in out.chunks_exact_mut(n).zip(c.chunks_exact(N)) {
+            |tile, c| {
+                let start = tile / depths * N * n;
+                for (dst, row) in out[start..].chunks_exact_mut(n).zip(c.chunks_exact(N)) {
                     for (v, x) in dst.iter_mut().zip(row) {
                         *v += x;
                     }
@@ -256,6 +268,19 @@ unsafe fn expand_avx512(words: &[u32], minus: Option<&[u32]>, dst: &mut [i8]) {
 
 #[derive(Clone)]
 pub struct Xdna2(std::sync::Arc<Mutex<Option<Runner>>>);
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an XDNA 2 device and HRX"]
+fn tensor_signs_across_row_tiles() {
+    let device = Xdna2::try_new().unwrap();
+    crate::tests::check_tensor_projection(|stride, j, w| {
+        device
+            .with_runner(|r| r.counts(j, w, stride, true))
+            .unwrap()
+    });
+}
+
 impl Xdna2 {
     pub fn try_new() -> Result<Self, String> {
         if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512f") {
@@ -359,6 +384,7 @@ impl PanelWorker for Xdna2 {
             let mut p = s.panel(range.start);
             let start = Instant::now();
             let (w, v) = trace::render_into(isa, s, &p, input, true, &mut scratch);
+            crate::b4::check_selectors(s.spec, w, s.stride, s.pack, Some(p.rows));
             let trace_ms = start.elapsed().as_secs_f64() * 1e3;
             let (cm, bin1, gram) = std::thread::scope(|scope| -> Result<_, String> {
                 let image = scope.spawn(|| {

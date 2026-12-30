@@ -5,10 +5,10 @@ import Spliff.DesignLaws
 # `Spliff.Recursion`: integer facts behind the in-circuit verifier of `recursion.rs`
 
 The circuit in `crates/spliff-apps/src/recursion.rs` and `recursion/lattice.rs` verifies a
-one-column SPLF60 product receipt with bit wires, linear rows and AND gates. Each theorem of
-sections 2 to 8 states one gadget of that circuit over the integers, with the constants of the
-Rust (`P60 = 2^60 - 399`, row `l1` bound `2^42`, coins of magnitude `127`, at most `1024`
-columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about that circuit.
+one-column SPLF60 product receipt with bit wires, weighted rows and product links.
+Sections 2 to 8 study the integer gadgets with the Rust parameters (`P60 = 2^60 - 399`, row `l1` bound `2^42`, coins of magnitude `127`, at most `1024`
+columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 study abstract folds.
+Section 11 models the public split verifier with abstract hash and proof checks.
 
 1. Sums and bit words: `bitsVal`, `signedVal`, `FitsSigned`, `fitsSigned_iff_signed_bits`.
 2. `folded_row_nowrap`, `recursion_stage_row_nowrap`: a linear row on folded wires that
@@ -30,8 +30,9 @@ columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about 
    `WireLink::Product` limb squaring), range rows and running sum of `norm`.
 7. `dot60_sound`, `karatsuba3_20_mul_sound_complete`,
    `dot60_wireLink_karatsuba_sound_complete`, `dot60_wireLink_schoolbook_sound_complete`,
-   `dot60_wireLink_l1_headroom`: exact `Kernel::dot60` over `ℤ`, both via the legacy
-   23-modulus CRT and via zero-AND `3 × 20`-bit `WireLink::Product` limbs with `Kernel::zero`.
+   `dot60_bit_rows`, `dot60_carry_iff`: the six Karatsuba links and the radix-23 rows
+   determine the quotient and canonical remainder. The legacy CRT identity and
+   schoolbook decomposition are separate arithmetic checks.
 8. `ntt16_slot8_mul_sound`: the 16-point product of `Kernel::spectrum` and
    `Kernel::interpolate` equals the product in `F_P60[X]/(X^8 - zeta)`.
 9. The norm-reset fold. `norm_reset_honest_fold_invariant`: an honest prover keeps a short
@@ -44,6 +45,10 @@ columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about 
     per-node extraction step. No object in the Rust satisfies that assumption, and
     `treeBudget_union_bound` and `chainBudget_union_bound` bound accepting extraction
     failures given unconditional bounds for the individual nodes of a finite run.
+    `tree_level_linear_loss` charges extraction and completeness jointly by level.
+    `chain_completeness_linear_loss` propagates honest bounded openings to the tip.
+11. `Split.verify_iff_opened`, `Split.linear_loss`: the two checks per extension compose
+    along the actual public history with one failure charge per pair of proofs.
 
 Not modelled: the copy links that route wires between stages, the slot transform stage
 (`ring_transform_stage`), `Kernel::canonical`, the `nonce` and `operator` stages, the hash
@@ -158,18 +163,6 @@ private theorem finSum_mul_natAbs_le {n : Nat} (c z : Fin n → Int) (B : Nat)
           (fun i => z ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩) (fun i => hz _))
         hlast)
 
-private theorem sumR_mul_left_rec (n : Nat) (c : Int) (f : Nat → Int) :
-    sumR n (fun i => c * f i) = c * sumR n f := by
-  induction n with
-  | zero => simp [sumR]
-  | succ n ih => rw [sumR, sumR, ih, Int.mul_add]
-
-private theorem sumR_mul_right_rec (n : Nat) (f : Nat → Int) (c : Int) :
-    sumR n (fun i => f i * c) = sumR n f * c := by
-  induction n with
-  | zero => simp [sumR]
-  | succ n ih => rw [sumR, sumR, ih, Int.add_mul]
-
 private theorem sumR_finSum_swap_rec {n : Nat} (m : Nat) (g : Nat → Fin n → Int) :
     sumR m (fun i => finSum fun w => g i w) = finSum fun w => sumR m fun i => g i w := by
   induction m with
@@ -179,13 +172,6 @@ private theorem sumR_finSum_swap_rec {n : Nat} (m : Nat) (g : Nat → Fin n → 
   | succ m ih =>
     rw [sumR, ih, ← finSum_add_rec]
     apply congrArg; funext w; rfl
-
-private theorem sumR_add_index_rec (a b : Nat) (f : Nat → Int) :
-    sumR (a + b) f = sumR a f + sumR b (fun j => f (a + j)) := by
-  induction b with
-  | zero => simp [sumR]
-  | succ b ih =>
-    rw [← Nat.add_assoc, sumR, ih, sumR, Int.add_assoc]
 
 private theorem natCast_two_pow (k : Nat) : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by
   rw [Int.natCast_pow]; rfl
@@ -608,7 +594,7 @@ theorem radixDigit_spec (k : Int) (m : Nat) (hk : k.natAbs < 2 ^ (23 * m)) :
         fun i => k.sign *
           ((2 : Int) ^ (23 * i) * (((k.natAbs / 2 ^ (23 * i)) % 2 ^ 23 : Nat) : Int)) := by
       funext i; unfold radixDigit; ac_rfl
-    rw [hfun, sumR_mul_left_rec, nat_radix_sum, Nat.mod_eq_of_lt hk]
+    rw [hfun, PositiveConeGram.Extraction.sumR_mul_left_ext, nat_radix_sum, Nat.mod_eq_of_lt hk]
     exact Int.sign_mul_natAbs k
   · intro i
     unfold radixDigit
@@ -758,7 +744,7 @@ private theorem radix_recombine {n : Nat} (m : Nat) (k b : Fin n → Int)
     apply congrArg; funext w; rw [Int.mul_assoc]
   rw [h1, sumR_finSum_swap_rec]
   apply congrArg; funext w
-  rw [sumR_mul_right_rec, (radixDigit_spec (k w) m (hk w)).1]
+  rw [PositiveConeGram.Extraction.sumR_mul_right_ext, (radixDigit_spec (k w) m (hk w)).1]
 
 /-- **`Kernel::zero`, soundness and completeness.** `k` are the coefficients of the form,
 `b` the wire values, `m` a number of digit rows that covers every coefficient, `D i` the value
@@ -1009,7 +995,8 @@ theorem lattice_slot_product_check {cols : Nat} (τ : Int) (i : Fin 8)
 /-! ## 6. The norm check (`Kernel::square` and `norm` in `recursion.rs`)
 
 `norm` reads the response and the error as two's complement words of 32 wires, checks each
-against a bound that is a multiple of `2^k`, squares each with AND gates, and carries the
+against a bound that is a multiple of `2^k`, squares each with three 16 × 16 product links
+and a signed correction, and carries the
 running sum of squares in 72-wire unsigned words, sixteen coordinates per row. The
 `norm-bound` row compares the last sum with `cap = 2 * (number of coordinates) * 2^(2k)`. -/
 
@@ -1127,19 +1114,11 @@ theorem wireLinkProduct_exact (a_bits b_bits : Nat) (hw : a_bits + b_bits ≤ 59
     (hp : 0 ≤ p ∧ p < 2 ^ (a_bits + b_bits)) :
     (0 ≤ a * b ∧ a * b < 2 ^ (a_bits + b_bits) ∧ (2 : Int) ^ (a_bits + b_bits) < (P60 : Int)) ∧
     ((a * b - p) % (P60 : Int) = 0 ↔ a * b = p) := by
-  have hpa : (1 : Int) ≤ 2 ^ a_bits := Int.pow_pos (by decide)
-  have hpb : (1 : Int) ≤ 2 ^ b_bits := Int.pow_pos (by decide)
   have hmul_nn : 0 ≤ a * b := Int.mul_nonneg ha.1 hb.1
   have hmul_lt : a * b < 2 ^ (a_bits + b_bits) := by
-    have h1 : a * b ≤ (2 ^ a_bits - 1) * b := Int.mul_le_mul_of_nonneg_right (by omega) hb.1
-    have h2 : (2 ^ a_bits - 1) * b ≤ (2 ^ a_bits - 1) * (2 ^ b_bits - 1) :=
-      Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
-    have h3 : ((2 : Int) ^ a_bits - 1) * ((2 : Int) ^ b_bits - 1) =
-        (2 : Int) ^ a_bits * (2 : Int) ^ b_bits - (2 : Int) ^ a_bits - (2 : Int) ^ b_bits + 1 := by
-      rw [Int.sub_mul, Int.mul_sub, Int.mul_sub, Int.one_mul, Int.mul_one]
-      omega
     rw [Int.pow_add]
-    omega
+    exact Int.lt_of_le_of_lt (Int.mul_le_mul_of_nonneg_right (Int.le_of_lt ha.2) hb.1)
+      (Int.mul_lt_mul_of_pos_left hb.2 (Int.pow_pos (by decide)))
   have hpow_lt : (2 : Int) ^ (a_bits + b_bits) < (P60 : Int) := by
     have hnat : 2 ^ (a_bits + b_bits) ≤ 2 ^ 59 := Nat.pow_le_pow_right (by decide) hw
     have h59 : 2 ^ 59 < P60 := by decide
@@ -1542,7 +1521,7 @@ theorem norm_chain_sound_complete (blocks : Nat) (x : Nat → Int) (cap : Nat)
       sumR (16 * t) (fun i => x i * x i) +
         sumR 16 (fun j => x (16 * t + j) * x (16 * t + j)) := by
     intro t
-    rw [Nat.mul_succ, sumR_add_index_rec]
+    rw [Nat.mul_succ, Split.sum_more]
   have hcapI : (cap : Int) < 2 ^ 72 := by
     rw [← natCast_two_pow]; omega
   constructor
@@ -1563,7 +1542,7 @@ theorem norm_chain_sound_complete (blocks : Nat) (x : Nat → Int) (cap : Nat)
         sumR (16 * t) (fun i => x i * x i) ≤ sumR (16 * blocks) (fun i => x i * x i) := by
       intro t ht
       have hsplit : 16 * blocks = 16 * t + 16 * (blocks - t) := by omega
-      rw [hsplit, sumR_add_index_rec]
+      rw [hsplit, Split.sum_more]
       have := sumR_sq_nonneg_rec (16 * (blocks - t)) (fun j => x (16 * t + j))
       omega
     refine ⟨fun t => sumR (16 * t) (fun i => x i * x i), rfl, fun t ht => ?_, fun t _ => ?_,
@@ -1593,14 +1572,54 @@ theorem norm_cap_fits (N k : Nat) (hk : k ≤ 26) (hN : N < 2 ^ 19) :
     rw [h52, h72]; rw [h19] at hN; omega
   exact Nat.lt_of_le_of_lt h2 h3
 
+/-- Three 16-bit product links in the signed 32-bit branch of `Kernel::square`. -/
+def Square32 (x v : Int) : Prop :=
+  ∃ l h u ll lu uu : Int,
+    (0 ≤ l ∧ l < 2^16) ∧ FitsSigned 16 h ∧ (0 ≤ u ∧ u < 2^16) ∧
+    l + 2^16*h = x ∧ u - h - 2^15 = 0 ∧
+    (0 ≤ ll ∧ ll < 2^32) ∧ (0 ≤ lu ∧ lu < 2^32) ∧ (0 ≤ uu ∧ uu < 2^32) ∧
+    (l*l - ll) % (P60 : Int) = 0 ∧ (l*u - lu) % (P60 : Int) = 0 ∧
+    (u*u - uu) % (P60 : Int) = 0 ∧
+    ll + 2^17*lu + 2^32*uu - 2^32*x - 2^62 = v
+
+/-- Substituting the product links into every block of the 72-bit norm
+accumulator preserves acceptance in both directions, including the final slack. -/
+theorem wireLink_norm_iff (blocks k : Nat) (x : Nat → Int) (hk : k ≤ 26)
+    (hn : 16 * blocks < 2^19) (hx : ∀ i, i < 16*blocks → FitsSigned 32 (x i)) :
+    let cap := 2 * (16 * blocks) * 2^(2*k)
+    (∃ v acc : Nat → Int, (∀ i, i < 16*blocks → Square32 (x i) (v i)) ∧
+      acc 0 = 0 ∧ (∀ t, t ≤ blocks → 0 ≤ acc t ∧ acc t < 2^72) ∧
+      (∀ t, t < blocks → acc t + sumR 16 (fun j => v (16*t+j)) - acc (t+1) = 0) ∧
+      ∃ slack : Int, 0 ≤ slack ∧ slack < 2^72 ∧ (cap : Int) - acc blocks - slack = 0) ↔
+      sumR (16*blocks) (fun i => x i * x i) ≤ (cap : Int) := by
+  intro cap
+  rw [← norm_chain_sound_complete blocks x cap (norm_cap_fits _ _ hk hn)]
+  constructor
+  · rintro ⟨v, acc, links, start, fits, rows, slack⟩
+    refine ⟨acc, start, fits, ?_, slack⟩
+    intro t ht
+    have eq : sumR 16 (fun j => v (16*t+j)) =
+        sumR 16 (fun j => x (16*t+j) * x (16*t+j)) := by
+      apply PositiveConeGram.Extraction.sumR_congr_ext
+      intro j hj
+      obtain ⟨l, h, u, ll, lu, uu, hl, _, hu, split, shift, hll, hlu, huu, a, b, c, out⟩ :=
+        links (16*t+j) (by omega)
+      rw [← out, ← split]
+      exact wireLink_square_i32_sound_complete.1 l h u ll lu uu hl hu shift hll hlu huu a b c
+    rw [← eq]
+    exact rows t ht
+  · rintro ⟨acc, rest⟩
+    exact ⟨fun i => x i * x i, acc, fun i hi => wireLink_square_i32_sound_complete.2 _ (hx i hi), rest⟩
+
 /-! ## 7. The exact 60-bit dot product (`Kernel::dot60`)
 
-`Kernel::dot60(a, b, y)` proves `∑ a_i b_i = P60 * q + y` over the integers for at most eight
-pairs of 60-wire words, a quotient of at most 64 wires and a 60-wire `y`. It checks the
-equation modulo each of 23 pairwise coprime moduli (`MODULI`), reducing both operands first
-(`small_value`, `small_zero`), and uses that both sides lie in `[0, 2^124)`. -/
+`Kernel::dot60(a, b, y)` proves `∑ a_i b_i = P60 * q + y` over the integers. For 1, 4 or 8
+pairs of unsigned 60-bit words the quotient occupies 61, 63 or 64 bits respectively.
+Each pair uses three 20 × 20 diagonal and three 21 × 21 cross products. One radix-2^23
+carry chain checks the sum with `399*q - 2^60*q - y`. The CRT and schoolbook results
+below give alternative identities for comparison. -/
 
-/-- `MODULI` in `crates/spliff-apps/src/recursion.rs`. -/
+/-- Pairwise coprime moduli for the CRT identity. -/
 def dot60Moduli : List Nat :=
   [512, 27, 25, 49, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83]
 
@@ -1638,13 +1657,7 @@ theorem dot60_crt_exact (x : Int) (hx : x.natAbs < 2 ^ 124)
   exact Int.natAbs_eq_zero.mp
     (Nat.eq_zero_of_dvd_of_lt hdvd (Nat.lt_trans hx dot60_moduli_facts.2))
 
-private theorem finSum_nonneg_rec {n : Nat} (f : Fin n → Int) (h : ∀ i, 0 ≤ f i) :
-    0 ≤ finSum f := by
-  induction n with
-  | zero => exact Int.le_refl 0
-  | succ n ih => rw [finSum]; exact Int.add_nonneg (ih _ (fun i => h _)) (h _)
-
-/-- **`Kernel::dot60` is exact.** For at most eight pairs of 60-wire words, a quotient word of
+/-- **Exactness of the CRT identity.** For at most eight pairs of 60-wire words, a quotient word of
 at most 64 wires and a 60-wire `y`, the 23 congruences imply the integer equation. -/
 theorem dot60_sound {n : Nat} (hn : n ≤ 8) (a b : Fin n → Int)
     (ha : ∀ i, 0 ≤ a i ∧ a i < 2 ^ 60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2 ^ 60)
@@ -1658,7 +1671,7 @@ theorem dot60_sound {n : Nat} (hn : n ≤ 8) (a b : Fin n → Int)
   rw [h60] at hy
   rw [h64] at hq
   have hnn : 0 ≤ finSum fun i => a i * b i :=
-    finSum_nonneg_rec _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
+    finSum_nonneg _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
   have hl1 : (finSumNat fun i => (a i).natAbs) ≤ n * 1152921504606846976 :=
     finSumNat_le_const _ _ (fun i => by have := ha i; rw [h60] at this; omega)
   have hS := finSum_mul_natAbs_le a b 1152921504606846976
@@ -1795,6 +1808,40 @@ theorem karatsuba3_20_mul_sound_complete (a b : Int)
     (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
     (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
 
+/-- The six addition hints and six product outputs of one `mul60_karatsuba`. -/
+structure KaratsubaWires where
+  s01 : Int
+  s02 : Int
+  s12 : Int
+  t01 : Int
+  t02 : Int
+  t12 : Int
+  d0 : Int
+  d1 : Int
+  d2 : Int
+  m01 : Int
+  m02 : Int
+  m12 : Int
+
+def KaratsubaWires.value (w : KaratsubaWires) : Int :=
+  w.d0 + 2^20 * (w.m01 - w.d0 - w.d1) + 2^40 * (w.m02 - w.d0 - w.d2 + w.d1)
+    + 2^60 * (w.m12 - w.d1 - w.d2) + 2^80 * w.d2
+
+def KaratsubaWires.Valid (w : KaratsubaWires) (a b : Int) : Prop :=
+  (0 ≤ w.s01 ∧ w.s01 < 2^21) ∧ (0 ≤ w.s02 ∧ w.s02 < 2^21) ∧ (0 ≤ w.s12 ∧ w.s12 < 2^21) ∧
+  (0 ≤ w.t01 ∧ w.t01 < 2^21) ∧ (0 ≤ w.t02 ∧ w.t02 < 2^21) ∧ (0 ≤ w.t12 ∧ w.t12 < 2^21) ∧
+  w.s01 = digit20 a 0 + digit20 a 1 ∧ w.s02 = digit20 a 0 + digit20 a 2 ∧
+  w.s12 = digit20 a 1 + digit20 a 2 ∧ w.t01 = digit20 b 0 + digit20 b 1 ∧
+  w.t02 = digit20 b 0 + digit20 b 2 ∧ w.t12 = digit20 b 1 + digit20 b 2 ∧
+  (0 ≤ w.d0 ∧ w.d0 < 2^40) ∧ (0 ≤ w.d1 ∧ w.d1 < 2^40) ∧ (0 ≤ w.d2 ∧ w.d2 < 2^40) ∧
+  (0 ≤ w.m01 ∧ w.m01 < 2^42) ∧ (0 ≤ w.m02 ∧ w.m02 < 2^42) ∧ (0 ≤ w.m12 ∧ w.m12 < 2^42) ∧
+  (digit20 a 0 * digit20 b 0 - w.d0) % (P60 : Int) = 0 ∧
+  (digit20 a 1 * digit20 b 1 - w.d1) % (P60 : Int) = 0 ∧
+  (digit20 a 2 * digit20 b 2 - w.d2) % (P60 : Int) = 0 ∧
+  (w.s01 * w.t01 - w.m01) % (P60 : Int) = 0 ∧
+  (w.s02 * w.t02 - w.m02) % (P60 : Int) = 0 ∧
+  (w.s12 * w.t12 - w.m12) % (P60 : Int) = 0
+
 /-- **`Kernel::dot60` via `3 × 20`-bit Karatsuba `WireLink::Product` limbs and `Kernel::zero`
 (zero `AND` gates, zero CRT moduli).**
 For any `n` with `1 ≤ n ≤ 8` (in particular `n ∈ {1, 4, 8}`) and 60-bit unsigned words
@@ -1880,7 +1927,7 @@ theorem dot60_wireLink_karatsuba_sound_complete {n : Nat} (hn1 : 1 ≤ n) (hn8 :
   · intro total q y
     have hPpos : (0 : Int) < (P60 : Int) := by decide
     have htot_nn : 0 ≤ total :=
-      finSum_nonneg_rec _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
+      finSum_nonneg _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
     have h60 : (2 : Int) ^ 60 = 1152921504606846976 := by decide
     have htot_le : total ≤ (n : Int) * (1152921504606846975 * 1152921504606846975) := by
       have hterm : ∀ i : Fin n, (a i * b i).natAbs ≤ 1152921504606846975 * 1152921504606846975 := by
@@ -1893,125 +1940,221 @@ theorem dot60_wireLink_karatsuba_sound_complete {n : Nat} (hn1 : 1 ≤ n) (hn8 :
       omega
     have hq_nn : 0 ≤ q := Int.ediv_nonneg htot_nn (Int.le_of_lt hPpos)
     have hq_lt : q < 2 ^ (61 + Nat.log2 n) := by
-      have hdm := Int.emod_add_mul_ediv total (P60 : Int)
-      have hy_nn : 0 ≤ y := Int.emod_nonneg total (Int.ne_of_gt hPpos)
-      have hpow_split : (2 : Int) ^ (61 + Nat.log2 n) = 2 ^ 61 * 2 ^ Nat.log2 n := Int.pow_add 2 61 _
-      have hstep : (n : Int) * (1152921504606846975 * 1152921504606846975) <
-          (P60 : Int) * (2 ^ 61 * (2 : Int) ^ Nat.log2 n) := by
-        have : n = 1 ∨ n = 2 ∨ n = 3 ∨ n = 4 ∨ n = 5 ∨ n = 6 ∨ n = 7 ∨ n = 8 := by omega
-        rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-      rw [hpow_split]
-      apply Classical.byContradiction
-      intro hcon
-      have hge : 2 ^ 61 * (2 : Int) ^ Nat.log2 n ≤ q := by omega
-      have hmul := Int.mul_le_mul_of_nonneg_left hge (Int.le_of_lt hPpos)
-      dsimp only [q, y] at hmul hy_nn
-      omega
+      apply (Int.ediv_lt_iff_lt_mul hPpos).mpr
+      apply Int.lt_of_le_of_lt htot_le
+      have : n = 1 ∨ n = 2 ∨ n = 3 ∨ n = 4 ∨ n = 5 ∨ n = 6 ∨ n = 7 ∨ n = 8 := by omega
+      rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
     have hy_range : 0 ≤ y ∧ y < (P60 : Int) :=
       ⟨Int.emod_nonneg total (Int.ne_of_gt hPpos), Int.emod_lt_of_pos total hPpos⟩
     refine ⟨⟨hq_nn, hq_lt⟩, hy_range, ?_⟩
-    let a0 : Fin n → Int := fun i => digit20 (a i) 0
-    let a1 : Fin n → Int := fun i => digit20 (a i) 1
-    let a2 : Fin n → Int := fun i => digit20 (a i) 2
-    let b0 : Fin n → Int := fun i => digit20 (b i) 0
-    let b1 : Fin n → Int := fun i => digit20 (b i) 1
-    let b2 : Fin n → Int := fun i => digit20 (b i) 2
-    let s01 : Fin n → Int := fun i => a0 i + a1 i
-    let s02 : Fin n → Int := fun i => a0 i + a2 i
-    let s12 : Fin n → Int := fun i => a1 i + a2 i
-    let t01 : Fin n → Int := fun i => b0 i + b1 i
-    let t02 : Fin n → Int := fun i => b0 i + b2 i
-    let t12 : Fin n → Int := fun i => b1 i + b2 i
-    let d0 : Fin n → Int := fun i => a0 i * b0 i
-    let d1 : Fin n → Int := fun i => a1 i * b1 i
-    let d2 : Fin n → Int := fun i => a2 i * b2 i
-    let m01 : Fin n → Int := fun i => s01 i * t01 i
-    let m02 : Fin n → Int := fun i => s02 i * t02 i
-    let m12 : Fin n → Int := fun i => s12 i * t12 i
-    have hp21 : (2 : Int) ^ 21 = 2 * 2 ^ 20 := by decide
-    have hgood : ∀ i : Fin n,
-        (0 ≤ s01 i ∧ s01 i < 2 ^ 21) ∧ (0 ≤ s02 i ∧ s02 i < 2 ^ 21) ∧ (0 ≤ s12 i ∧ s12 i < 2 ^ 21) ∧
-        (0 ≤ t01 i ∧ t01 i < 2 ^ 21) ∧ (0 ≤ t02 i ∧ t02 i < 2 ^ 21) ∧ (0 ≤ t12 i ∧ t12 i < 2 ^ 21) ∧
-        s01 i = a0 i + a1 i ∧ s02 i = a0 i + a2 i ∧ s12 i = a1 i + a2 i ∧
-        t01 i = b0 i + b1 i ∧ t02 i = b0 i + b2 i ∧ t12 i = b1 i + b2 i ∧
-        (0 ≤ d0 i ∧ d0 i < 2 ^ 40) ∧ (0 ≤ d1 i ∧ d1 i < 2 ^ 40) ∧ (0 ≤ d2 i ∧ d2 i < 2 ^ 40) ∧
-        (0 ≤ m01 i ∧ m01 i < 2 ^ 42) ∧ (0 ≤ m02 i ∧ m02 i < 2 ^ 42) ∧ (0 ≤ m12 i ∧ m12 i < 2 ^ 42) ∧
-        (a0 i * b0 i - d0 i) % (P60 : Int) = 0 ∧
-        (a1 i * b1 i - d1 i) % (P60 : Int) = 0 ∧
-        (a2 i * b2 i - d2 i) % (P60 : Int) = 0 ∧
-        (s01 i * t01 i - m01 i) % (P60 : Int) = 0 ∧
-        (s02 i * t02 i - m02 i) % (P60 : Int) = 0 ∧
-        (s12 i * t12 i - m12 i) % (P60 : Int) = 0 := by
-      intro i
-      have haS := digit20_spec (a i) (ha i).1 (ha i).2
-      have hbS := digit20_spec (b i) (hb i).1 (hb i).2
-      have ha0 := haS.1 0; have ha1 := haS.1 1; have ha2 := haS.1 2
-      have hb0 := hbS.1 0; have hb1 := hbS.1 1; have hb2 := hbS.1 2
-      have hs01 : 0 ≤ s01 i ∧ s01 i < 2 ^ 21 := by dsimp only [s01, a0, a1]; rw [hp21]; omega
-      have hs02 : 0 ≤ s02 i ∧ s02 i < 2 ^ 21 := by dsimp only [s02, a0, a2]; rw [hp21]; omega
-      have hs12 : 0 ≤ s12 i ∧ s12 i < 2 ^ 21 := by dsimp only [s12, a1, a2]; rw [hp21]; omega
-      have ht01 : 0 ≤ t01 i ∧ t01 i < 2 ^ 21 := by dsimp only [t01, b0, b1]; rw [hp21]; omega
-      have ht02 : 0 ≤ t02 i ∧ t02 i < 2 ^ 21 := by dsimp only [t02, b0, b2]; rw [hp21]; omega
-      have ht12 : 0 ≤ t12 i ∧ t12 i < 2 ^ 21 := by dsimp only [t12, b1, b2]; rw [hp21]; omega
-      have hd0 : 0 ≤ d0 i ∧ d0 i < 2 ^ 40 :=
-        let h := (wireLinkProduct_exact 20 20 (by decide) (a0 i) (b0 i) 0 ha0 hb0
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      have hd1 : 0 ≤ d1 i ∧ d1 i < 2 ^ 40 :=
-        let h := (wireLinkProduct_exact 20 20 (by decide) (a1 i) (b1 i) 0 ha1 hb1
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      have hd2 : 0 ≤ d2 i ∧ d2 i < 2 ^ 40 :=
-        let h := (wireLinkProduct_exact 20 20 (by decide) (a2 i) (b2 i) 0 ha2 hb2
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      have hm01 : 0 ≤ m01 i ∧ m01 i < 2 ^ 42 :=
-        let h := (wireLinkProduct_exact 21 21 (by decide) (s01 i) (t01 i) 0 hs01 ht01
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      have hm02 : 0 ≤ m02 i ∧ m02 i < 2 ^ 42 :=
-        let h := (wireLinkProduct_exact 21 21 (by decide) (s02 i) (t02 i) 0 hs02 ht02
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      have hm12 : 0 ≤ m12 i ∧ m12 i < 2 ^ 42 :=
-        let h := (wireLinkProduct_exact 21 21 (by decide) (s12 i) (t12 i) 0 hs12 ht12
-          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
-        ⟨h.1, h.2.1⟩
-      refine ⟨hs01, hs02, hs12, ht01, ht02, ht12, rfl, rfl, rfl, rfl, rfl, rfl,
-        hd0, hd1, hd2, hm01, hm02, hm12,
-        by dsimp only [d0]; rw [Int.sub_self]; rfl,
-        by dsimp only [d1]; rw [Int.sub_self]; rfl,
-        by dsimp only [d2]; rw [Int.sub_self]; rfl,
-        by dsimp only [m01]; rw [Int.sub_self]; rfl,
-        by dsimp only [m02]; rw [Int.sub_self]; rfl,
-        by dsimp only [m12]; rw [Int.sub_self]; rfl⟩
-    refine ⟨s01, s02, s12, t01, t02, t12, d0, d1, d2, m01, m02, m12, hgood, ?_⟩
-    have hsum :
-        (finSum fun i =>
-          d0 i + 2 ^ 20 * (m01 i - d0 i - d1 i) + 2 ^ 40 * (m02 i - d0 i - d2 i + d1 i)
-            + 2 ^ 60 * (m12 i - d1 i - d2 i) + 2 ^ 80 * d2 i) = total := by
-      dsimp only [total]; apply congrArg; funext i
-      have hi := hgood i
-      exact (karatsuba3_20_mul_sound_complete (a i) (b i) (ha i) (hb i)).1
-        (s01 i) (s02 i) (s12 i) (t01 i) (t02 i) (t12 i)
-        (d0 i) (d1 i) (d2 i) (m01 i) (m02 i) (m12 i)
-        hi.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have single (i : Fin n) : ∃ w : KaratsubaWires,
+        w.Valid (a i) (b i) ∧ w.value = a i * b i := by
+      obtain ⟨s, t, u, v, x, z, d, e, f, m, k, l, hs, ht, hu, hv, hx, hz,
+        es, et, eu, ev, ex, ez, hd, he, hf, hm, hk, hl, ed, ee, ef, em, ek, el, eq⟩ :=
+        (karatsuba3_20_mul_sound_complete _ _ (ha i) (hb i)).2
+      exact ⟨⟨s, t, u, v, x, z, d, e, f, m, k, l⟩,
+        ⟨hs, ht, hu, hv, hx, hz, es, et, eu, ev, ex, ez, hd, he, hf, hm, hk, hl,
+          ed, ee, ef, em, ek, el⟩, eq⟩
+    let w i := (single i).choose
+    refine ⟨fun i => (w i).s01, fun i => (w i).s02, fun i => (w i).s12,
+      fun i => (w i).t01, fun i => (w i).t02, fun i => (w i).t12,
+      fun i => (w i).d0, fun i => (w i).d1, fun i => (w i).d2,
+      fun i => (w i).m01, fun i => (w i).m02, fun i => (w i).m12,
+      fun i => (single i).choose_spec.1, ?_⟩
+    change (finSum fun i => (w i).value) + 399 * q - 2^60 * q - y = 0
+    have hsum : (finSum fun i => (w i).value) = total :=
+      congrArg finSum (funext fun i => (single i).choose_spec.2)
     rw [hsum]
     have hdm := Int.emod_add_mul_ediv total (P60 : Int)
     have hP60_mul : 399 * q - 2 ^ 60 * q = -((P60 : Int) * q) := by
       rw [← hP60_eq]; grind
     dsimp only [q, y] at hP60_mul ⊢
     omega
+
+/-- A bit expansion of a linear form. The expansion can include repeated
+wires, as in the shifted diagonal terms of `mul60_karatsuba`. -/
+structure BitRow (value : Int) where
+  width : Nat
+  rows : Nat
+  k : Fin width → Int
+  b : Fin width → Int
+  bounded : ∀ i, (k i).natAbs < 2^(23*rows)
+  bits : ∀ i, b i = 0 ∨ b i = 1
+  eval : (finSum fun i => k i * b i) = value
+
+def BitRow.Checked {value : Int} (r : BitRow value) : Prop :=
+  let D i := finSum fun j => radixDigit (r.k j) i * r.b j
+  let L i := finSumNat fun j => (radixDigit (r.k j) i).natAbs
+  ∃ carry : Nat → Int, carry 0 = 0 ∧ carry r.rows = 0 ∧
+    (∀ i, i < r.rows → D i + carry i - 2^23 * carry (i+1) = 0) ∧
+    ∀ i, i < r.rows → FitsSigned (carryWidth L i) (carry (i+1))
+
+private theorem BitRow.checked_iff {value : Int} (r : BitRow value) : r.Checked ↔ value = 0 := by
+  have h := zero_radix23_sound_complete r.rows r.k r.b r.bounded
+  exact ⟨fun ⟨c, h0, hm, rows, _⟩ => r.eval.symm.trans (h.1 c h0 hm rows),
+    fun eq => h.2 r.bits (r.eval.trans eq)⟩
+
+/-- An expansion into exactly n bit terms and the six radix-23 buckets
+allocated by `Kernel::zero` for i128 coefficients. -/
+private def Expanded (n : Nat) (v : Int) :=
+  ∃ k b : Fin n → Int, (∀ i, (k i).natAbs < 2^(23*6)) ∧
+    (∀ i, b i = 0 ∨ b i = 1) ∧ (finSum fun i => k i * b i) = v
+
+private theorem expanded_word {n : Nat} {x : Int} (c : Int) (fit : 0 ≤ x ∧ x < 2^n)
+    (hc : c.natAbs * 2^n < 2^(23*6)) : Expanded n (c*x) := by
+  have bound : x.toNat < 2^n := by
+    rw [← Int.ofNat_lt, Int.toNat_of_nonneg fit.1, natCast_two_pow]
+    exact fit.2
+  obtain ⟨b, bits, value⟩ := bitsVal_complete _ _ bound
+  rw [Int.toNat_of_nonneg fit.1] at value
+  refine ⟨fun i => c * 2^i.val, b, fun i => ?_, bits, ?_⟩
+  · rw [Int.natAbs_mul, Int.natAbs_pow]
+    exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _
+      (Nat.pow_le_pow_right (by decide : 0 < 2) (Nat.le_of_lt i.isLt))) hc
+  · simp only [Int.mul_assoc, finSum_mul_left_rec]
+    exact congrArg (c * ·) value
+
+private theorem finSum_partition {m n : Nat} (f : Fin (m+n) → Int) :
+    finSum f = finSum (fun i => f (i.castAdd n)) + finSum (fun j => f (j.natAdd m)) := by
+  induction n with
+  | zero => simp [finSum]
+  | succ n ih =>
+    rw [finSum, ih, Int.add_assoc]
+    rfl
+
+private theorem Expanded.add {m n : Nat} {x y : Int} (a : Expanded m x) (b : Expanded n y) :
+    Expanded (m+n) (x+y) := by
+  obtain ⟨k, s, hk, hs, rfl⟩ := a
+  obtain ⟨l, t, hl, ht, rfl⟩ := b
+  refine ⟨Fin.addCases k l, Fin.addCases s t, ?_, ?_, ?_⟩
+  · intro i
+    cases i using Fin.addCases with
+    | left j => simpa only [Fin.addCases_left] using hk j
+    | right j => simpa only [Fin.addCases_right] using hl j
+  · intro i
+    cases i using Fin.addCases with
+    | left j => simpa only [Fin.addCases_left] using hs j
+    | right j => simpa only [Fin.addCases_right] using ht j
+  · rw [finSum_partition]
+    simp only [Fin.addCases_left, Fin.addCases_right]
+
+private theorem expanded_sum {m n : Nat} (f : Fin n → Int) (h : ∀ i, Expanded m (f i)) :
+    Expanded (m*n) (finSum f) := by
+  induction n with
+  | zero => exact ⟨fun _ => 0, fun _ => 0, Fin.elim0, Fin.elim0, rfl⟩
+  | succ n ih =>
+    rw [Nat.mul_succ, finSum]
+    exact (ih _ (fun i => h ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)).add (h _)
+
+private theorem expanded_karatsuba {a b : Int} {w : KaratsubaWires} (h : w.Valid a b) :
+    Expanded (9*40 + 3*42) w.value := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hd, he, hf, hm, hk, hl, _⟩ := h
+  have d := ((expanded_word 1 hd (by decide)).add
+    (expanded_word (-(2^20)) hd (by decide))).add (expanded_word (-(2^40)) hd (by decide))
+  have e := ((expanded_word (-(2^20)) he (by decide)).add
+    (expanded_word (2^40) he (by decide))).add (expanded_word (-(2^60)) he (by decide))
+  have f := ((expanded_word (-(2^40)) hf (by decide)).add
+    (expanded_word (-(2^60)) hf (by decide))).add (expanded_word (2^80) hf (by decide))
+  have cross := ((expanded_word (2^20) hm (by decide)).add
+    (expanded_word (2^40) hk (by decide))).add (expanded_word (2^60) hl (by decide))
+  have out := ((d.add e).add f).add cross
+  refine Eq.mp (congrArg (Expanded (9*40 + 3*42)) ?_) out
+  unfold KaratsubaWires.value
+  omega
+
+/-- Every emitted digit row has room for both signed carries and for
+folding 1024 columns. This bound counts all bit terms, even those whose
+coefficient has a zero digit in the row under consideration. -/
+def BitRow.Headroom {value : Int} (r : BitRow value) : Prop :=
+  let L i := finSumNat fun j => (radixDigit (r.k j) i).natAbs
+  ∀ i, carryWidth L i ≤ 13 ∧
+    let prev := if i = 0 then 0 else 2^carryWidth L (i-1) - 1
+    let total := L i + prev + 2^23 * (2^carryWidth L i - 1)
+    total ≤ 2^42 ∧ total * (127*1024) < P60 / 2
+
+theorem dot60_row_headroom {value : Int} (r : BitRow value) (hw : r.width ≤ 4076) :
+    r.Headroom := by
+  let L i := finSumNat fun j => (radixDigit (r.k j) i).natAbs
+  have digits (i : Nat) : L i ≤ 4076 * (2^23 - 1) := by
+    apply Nat.le_trans _ (Nat.mul_le_mul_right _ hw)
+    apply finSumNat_le_const
+    intro j
+    exact Nat.le_sub_one_of_lt ((radixDigit_spec _ _ (r.bounded j)).2 i)
+  have fit (x : Nat) (hx : x < 2^12) : bitLen x + 1 ≤ 13 := by
+    unfold bitLen
+    split
+    · decide
+    · next h => exact Nat.succ_le_succ ((Nat.log2_lt h).mpr hx)
+  have width (i : Nat) : carryWidth L i ≤ 13 := by
+    induction i with
+    | zero =>
+      rw [carryWidth]
+      exact fit _ (Nat.lt_of_le_of_lt (Nat.div_le_div_right (digits 0)) (by decide))
+    | succ i ih =>
+      rw [carryWidth]
+      have h := Nat.pow_le_pow_right (by decide : 0 < 2) ih
+      exact fit _ (Nat.lt_of_le_of_lt
+        (Nat.div_le_div_right (Nat.add_le_add (digits _) (Nat.sub_le_sub_right h 1))) (by decide))
+  intro i
+  refine ⟨width i, ?_⟩
+  have limit (j : Nat) := Nat.sub_le_sub_right (Nat.pow_le_pow_right (by decide : 0 < 2) (width j)) 1
+  have prev : (if i = 0 then 0 else 2^carryWidth L (i-1) - 1) ≤ 2^13 - 1 := by
+    split
+    · exact Nat.zero_le _
+    · exact limit _
+  have total := Nat.add_le_add (Nat.add_le_add (digits i) prev) (Nat.mul_le_mul_left (2^23) (limit i))
+  exact ⟨Nat.le_trans total (by decide), Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ total) (by decide)⟩
+
+/-- The nine diagonal and three cross terms per pair, the two occurrences
+of q and the single output word fit the six radix-23 buckets. -/
+theorem dot60_bit_rows {n : Nat} (arity : n = 1 ∨ n = 4 ∨ n = 8)
+    (a b : Fin n → Int) (w : Fin n → KaratsubaWires) (valid : ∀ i, (w i).Valid (a i) (b i))
+    (q y : Int) (hq : 0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) (hy : 0 ≤ y ∧ y < 2^60) :
+    ∃ r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y),
+      r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom := by
+  have pairs := expanded_sum _ (fun i => expanded_karatsuba (valid i))
+  have lo := expanded_word 399 hq (by rcases arity with rfl | rfl | rfl <;> decide)
+  have hi := expanded_word (-(2^60)) hq (by rcases arity with rfl | rfl | rfl <;> decide)
+  have last := expanded_word (-1) hy (by decide)
+  obtain ⟨k, bits, bound, binary, eq⟩ := ((pairs.add lo).add hi).add last
+  let r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y) :=
+    ⟨_, 6, k, bits, bound, binary, by rw [eq]; omega⟩
+  have width : r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 := by dsimp [r]; omega
+  refine ⟨r, width, rfl, dot60_row_headroom r ?_⟩
+  rw [width]
+  rcases arity with rfl | rfl | rfl <;> decide
+
+/-- Exact quotient and canonical remainder for all three Rust arities.
+Any faithful bit expansion of the weighted form gives the same result.
+The hypothesis on y matters since a 60-bit word alone need not be canonical. -/
+theorem dot60_carry_iff {n : Nat} (arity : n = 1 ∨ n = 4 ∨ n = 8)
+    (a b : Fin n → Int) (ha : ∀ i, 0 ≤ a i ∧ a i < 2^60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2^60)
+    (q y : Int) (hy : 0 ≤ y ∧ y < (P60 : Int)) :
+    (∃ w : Fin n → KaratsubaWires, (∀ i, (w i).Valid (a i) (b i)) ∧
+      (0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) ∧
+      ∃ r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y),
+        r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom ∧ r.Checked) ↔
+    (finSum fun i => a i * b i) / (P60 : Int) = q ∧
+    (finSum fun i => a i * b i) % (P60 : Int) = y := by
+  obtain ⟨sound, complete⟩ := dot60_wireLink_karatsuba_sound_complete
+    (by omega) (by omega) a b ha hb
+  constructor
+  · rintro ⟨w, hw, _, r, _, _, _, checked⟩
+    have eq := sound (fun i => (w i).s01) (fun i => (w i).s02) (fun i => (w i).s12)
+      (fun i => (w i).t01) (fun i => (w i).t02) (fun i => (w i).t12)
+      (fun i => (w i).d0) (fun i => (w i).d1) (fun i => (w i).d2)
+      (fun i => (w i).m01) (fun i => (w i).m02) (fun i => (w i).m12) q y
+      (fun i => (hw i).2.2.2.2.2.2) (r.checked_iff.mp checked)
+    exact (Int.ediv_emod_unique (by decide : (0 : Int) < P60)).mpr
+      ⟨(Int.add_comm ..).trans eq.symm, hy⟩
+  · rintro ⟨rfl, rfl⟩
+    obtain ⟨hq, _, s01, s02, s12, t01, t02, t12, d0, d1, d2, m01, m02, m12, valid, eq⟩ := complete
+    let w (i : Fin n) : KaratsubaWires := ⟨s01 i, s02 i, s12 i, t01 i, t02 i, t12 i,
+      d0 i, d1 i, d2 i, m01 i, m02 i, m12 i⟩
+    have hy60 : (P60 : Int) < 2^60 := by decide
+    obtain ⟨r, size, rows, room⟩ := dot60_bit_rows arity a b w valid _ _ hq
+      ⟨hy.1, Int.lt_trans hy.2 hy60⟩
+    exact ⟨w, valid, hq, r, size, rows, room, r.checked_iff.mpr eq⟩
 
 private theorem schoolbook3_poly_eq (B a0 a1 a2 b0 b1 b2 : Int) :
     a0 * b0
@@ -2069,8 +2212,8 @@ theorem dot60_wireLink_schoolbook_sound_complete {n : Nat} (a b : Fin n → Int)
     rw [← hP60_eq]; grind
   omega
 
-/-- Concrete `Kernel::zero` radix-`2^23` L1 headroom for `dot60` (`n ≤ 8`): even with all
-`102` shifted word occurrences overlapping one 23-bit window plus an 8-bit carry out, the row
+/-- Arithmetic headroom for a `Kernel::zero` radix-`2^23` row. With up to
+`102` full 23-bit contributions plus an 8-bit carry out, the row
 L1 norm stays below `2^32 < 2^42`, and `2^42 * 1024 * 127 < P60 / 2`. -/
 theorem dot60_wireLink_l1_headroom :
     102 * (2 ^ 23 - 1) + (2 ^ 8 - 1) * 2 ^ 23 < 2 ^ 32 ∧
@@ -3799,15 +3942,6 @@ one per leaf of a depth-`d` tree. -/
 def treeBudget (K d : Nat) (ε_outer ε_leaf : Frac) : Frac :=
   ((geomNodes K d : Nat) : Frac) * ε_outer + ((K ^ d : Nat) : Frac) * ε_leaf
 
-private theorem frac_mul_le_mul_local {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) :
-    a * c ≤ b * d := by
-  rw [Frac.le_def] at hab hcd ⊢
-  change (a.num * c.num) * (b.den * d.den) ≤ (b.num * d.num) * (a.den * c.den)
-  calc (a.num * c.num) * (b.den * d.den)
-      = (a.num * b.den) * (c.num * d.den) := by ac_rfl
-    _ ≤ (b.num * a.den) * (d.num * c.den) := Nat.mul_le_mul hab hcd
-    _ = (b.num * d.num) * (a.den * c.den) := by ac_rfl
-
 /-- **Conditional extraction on a `K`-ary tree.** No object in the Rust satisfies the
 hypotheses `hLeafExt`, `hStepExt`, and no error probability is bounded here. ASSUME that an
 accepting leaf proof gives a witness or `BreakLeaf`, and that an accepting proof at level
@@ -3959,8 +4093,8 @@ theorem treeBudget_arithmetic (K : Nat) :
       intro ho hl
       have h1 : treeBudget K d ε_outer ε_leaf ≤
           ((geomNodes K d : Nat) : Frac) * ε_step + ((K ^ d : Nat) : Frac) * ε_step :=
-        Frac.add_le_add (frac_mul_le_mul_local (Frac.le_refl _) ho)
-          (frac_mul_le_mul_local (Frac.le_refl _) hl)
+        Frac.add_le_add (Frac.mul_le_mul (Frac.le_refl _) ho)
+          (Frac.mul_le_mul (Frac.le_refl _) hl)
       have hsumEq : geomNodes K d + K ^ d = geomNodes K (d + 1) := by
         have h1' := geomNodes_eq_sum_pow K d
         have h2' := geomNodes_eq_sum_pow K (d + 1)
@@ -4166,11 +4300,11 @@ theorem chainBudget_arithmetic :
       repeat rw [Nat.mul_assoc]
     · intro ε_slot hle
       unfold chainBudget
-      exact frac_mul_le_mul_local (Frac.le_refl _) hle
+      exact Frac.mul_le_mul (Frac.le_refl _) hle
   · intro ε_step ε_acc hle
     have h1 : chainBudget 1000000000 ε_step ε_acc ≤
         ((1000000001 : Nat) : Frac) * Frac.twoNeg 160 :=
-      frac_mul_le_mul_local (Frac.le_refl _) hle
+      Frac.mul_le_mul (Frac.le_refl _) hle
     have h2 : ((1000000001 : Nat) : Frac) * Frac.twoNeg 160 < Frac.twoNeg 130 := by
       unfold Frac.twoNeg
       rw [Frac.lt_def]
@@ -4224,6 +4358,22 @@ noncomputable def failureProbability (bad : Ω → Prop) : Frac :=
 
 include live
 
+private theorem failureMono {a b : Ω → Prop} (h : ∀ ω, a ω → b ω) :
+    failureProbability coins a ≤ failureProbability coins b := by
+  classical
+  apply Frac.ofDiv_le_ofDiv_same_den live
+  have sub : coins.filter (fun ω => decide (a ω)) =
+      (coins.filter (fun ω => decide (b ω))).filter (fun ω => decide (a ω)) := by
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro ω _
+    by_cases ha : a ω
+    · simp [ha, h ω ha]
+    · simp [ha]
+  rw [sub]
+  exact List.filter_sublist.length_le
+
+
 private theorem splitFailure {bad left right : Ω → Prop}
     (cover : ∀ ω, bad ω → left ω ∨ right ω) :
     failureProbability coins bad ≤
@@ -4238,14 +4388,7 @@ private theorem splitFailure {bad left right : Ω → Prop}
     | cons x xs ih =>
       have hx := cover x
       by_cases hb : bad x <;> by_cases hl : left x <;> by_cases hr : right x
-      · simp [hb, hl, hr]; omega
-      · simp [hb, hl, hr]; omega
-      · simp [hb, hl, hr]; omega
-      · exact absurd (hx hb) (by intro h; rcases h with h | h <;> contradiction)
-      · simp [hb, hl, hr]; omega
-      · simp [hb, hl, hr]; omega
-      · simp [hb, hl, hr]; omega
-      · simp [hb, hl, hr]; omega
+      all_goals simp [hb, hl, hr] at hx ⊢ <;> omega
   unfold failureProbability
   exact Frac.le_trans (Frac.ofDiv_le_ofDiv_same_den live (count coins))
     ((Frac.eqv_iff_le_and_ge _ _).mp (Frac.ofDiv_add_same_den _ _ _ live)).2
@@ -4290,10 +4433,12 @@ theorem treeBudget_union_bound {K : Nat} (scheme : Ω → TreeScheme K)
     (leafExt : ∀ ω a p, (scheme ω).Verify (vk ω 0) a p = true →
       (∃ w, (scheme ω).Rel a w) ∨ ∃ i, i < K^d ∧ leaf i ω)
     (stepExt : ∀ ω j a p, (scheme ω).Verify (vk ω (j+1)) a p = true →
-      (∃ (cs : Fin K → (scheme ω).Stmt) (cp : Fin K → (scheme ω).Proof), (scheme ω).AggStmt a cs ∧ ∀ k : Fin K, (scheme ω).Verify (vk ω j) (cs k) (cp k) = true) ∨
+      (∃ (cs : Fin K → (scheme ω).Stmt) (cp : Fin K → (scheme ω).Proof),
+          (scheme ω).AggStmt a cs ∧ ∀ k : Fin K, (scheme ω).Verify (vk ω j) (cs k) (cp k) = true) ∨
         ∃ i, i < geomNodes K d ∧ outer i ω) :
     failureProbability coins (fun ω => (scheme ω).Verify (vk ω d) (s ω) (π ω) = true ∧
-      ¬ ∃ (ls : Fin (K^d) → (scheme ω).Stmt) (ws : Fin (K^d) → (scheme ω).Wit), TreeBound (scheme ω) d (s ω) ls ∧ ∀ i : Fin (K^d), (scheme ω).Rel (ls i) (ws i)) ≤
+      ¬ ∃ (ls : Fin (K^d) → (scheme ω).Stmt) (ws : Fin (K^d) → (scheme ω).Wit),
+        TreeBound (scheme ω) d (s ω) ls ∧ ∀ i : Fin (K^d), (scheme ω).Rel (ls i) (ws i)) ≤
       treeBudget K d εo εl := by
   apply Frac.le_trans _ (Frac.add_le_add (nodeUnion coins live _ _ _ ho)
     (nodeUnion coins live _ _ _ hl))
@@ -4341,30 +4486,302 @@ theorem chainBudget_union_bound {rank width : Nat} (scheme : Ω → ChainScheme 
     · exact ⟨i, Nat.lt_succ_of_le hi, .inr h⟩
   apply Frac.le_trans _ (nodeUnion coins live (T+1) (fun i ω => step i ω ∨ acc i ω)
     (εs + εa) localBound)
-  unfold failureProbability
-  apply Frac.ofDiv_le_ofDiv_same_den live
-  have hmono : ∀ (xs : List Ω) (p q : Ω → Bool),
-      (∀ ω, p ω = true → q ω = true) → (xs.filter p).length ≤ (xs.filter q).length := by
-    intro xs p q himp
-    induction xs with
-    | nil => exact Nat.le_refl 0
-    | cons x xs ih =>
-      cases hp : p x <;> cases hq : q x
-      · simp [hp, hq]; exact ih
-      · simp [hp, hq]; omega
-      · exact absurd (himp x hp) (by rw [hq]; decide)
-      · simp [hp, hq]; omega
-  apply hmono
-  intro ω h
-  have h' := @of_decide_eq_true _ (Classical.propDecidable _) h
-  exact @decide_eq_true _ (Classical.propDecidable _) (cover ω h'.1 h'.2)
+  exact failureMono coins live (fun ω h => cover ω h.1 h.2)
+
+/-- The relation of a root to the witnesses at all its leaves. -/
+def TreeWitness {K : Nat} (P : TreeScheme K) (d : Nat) (s : P.Stmt) :=
+  ∃ (ls : Fin (K^d) → P.Stmt) (ws : Fin (K^d) → P.Wit),
+    TreeBound P d s ls ∧ ∀ i, P.Rel (ls i) (ws i)
+
+omit live in
+/-- Local honest provers compose upwards for any arity, including the
+empty family. The flattened leaf indices are exactly those of `TreeBound`. -/
+theorem tree_conditional_completeness {K : Nat} (P : TreeScheme K) (vk : Nat → P.VK)
+    (leaf : ∀ s w, P.Rel s w → ∃ π, P.Verify (vk 0) s π = true)
+    (d : Nat) (step : ∀ j, j < d → ∀ s cs, P.AggStmt s cs →
+      (∀ k, ∃ π, P.Verify (vk j) (cs k) π = true) → ∃ π, P.Verify (vk (j+1)) s π = true)
+    (s : P.Stmt) (h : TreeWitness P d s) : ∃ π, P.Verify (vk d) s π = true := by
+  induction d generalizing s with
+  | zero =>
+    obtain ⟨ls, ws, eq, rel⟩ := h
+    rw [TreeBound] at eq
+    rw [eq]
+    exact leaf _ _ (rel _)
+  | succ d ih =>
+    obtain ⟨ls, ws, bound, rel⟩ := h
+    rw [TreeBound] at bound
+    obtain ⟨cs, agg, children⟩ := bound
+    apply step d (Nat.lt_succ_self _) s cs agg
+    intro k
+    apply ih (fun j hj => step j (Nat.lt_succ_of_lt hj))
+    refine ⟨_, fun i => ws ⟨k.val * K^d + i.val, ?_⟩, children k, fun i => rel _⟩
+    rw [Nat.pow_succ, Nat.mul_comm (K^d)]
+    have hk := Nat.mul_le_mul_right (K^d) k.isLt
+    rw [Nat.succ_mul] at hk
+    exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left i.isLt _) hk
+
+/-- Linear depth loss when one event covers an entire level. If only
+per-node estimates are known, use `treeBudget_union_bound` instead.
+Both directions use the same draw and pay for each level only once. -/
+theorem tree_level_linear_loss {K : Nat} (scheme : Ω → TreeScheme K)
+    (vk : ∀ ω, Nat → (scheme ω).VK) (d : Nat) (bad : Nat → Ω → Prop) (ε : Frac)
+    (bound : ∀ j, j ≤ d → failureProbability coins (bad j) ≤ ε)
+    (leaf : ∀ ω, ¬ bad 0 ω → ∀ s,
+      (∃ π, (scheme ω).Verify (vk ω 0) s π = true) ↔ ∃ w, (scheme ω).Rel s w)
+    (step : ∀ ω j, j < d → ¬ bad (j+1) ω → ∀ s,
+      (∃ π, (scheme ω).Verify (vk ω (j+1)) s π = true) ↔
+        ∃ cs, (scheme ω).AggStmt s cs ∧ ∀ k, ∃ π, (scheme ω).Verify (vk ω j) (cs k) π = true) :
+    failureProbability coins (fun ω => ∃ s, ¬ ((∃ π, (scheme ω).Verify (vk ω d) s π = true) ↔
+      TreeWitness (scheme ω) d s)) ≤ ((d+1 : Nat) : Frac) * ε := by
+  apply Frac.le_trans _ (nodeUnion coins live (d+1) bad ε (fun j hj => bound j (Nat.le_of_lt_succ hj)))
+  apply failureMono coins live
+  rintro ω ⟨s, fail⟩
+  apply Classical.byContradiction
+  intro none
+  have good (j : Nat) (hj : j ≤ d) : ¬ bad j ω := fun h => none ⟨j, Nat.lt_succ_of_le hj, h⟩
+  have base := leaf ω (good 0 (Nat.zero_le _))
+  apply fail
+  constructor
+  · rintro ⟨π, ok⟩
+    have extract := tree_conditional_extraction (scheme ω) (vk ω) (fun _ _ => False)
+      (fun j _ _ => d ≤ j) (fun a p h => .inl ((base a).mp ⟨p, h⟩))
+    have ext (j : Nat) (a : (scheme ω).Stmt) (p : (scheme ω).Proof)
+        (h : (scheme ω).Verify (vk ω (j+1)) a p = true) :
+        (∃ (cs : Fin K → (scheme ω).Stmt) (cp : Fin K → (scheme ω).Proof),
+          (scheme ω).AggStmt a cs ∧ ∀ k, (scheme ω).Verify (vk ω j) (cs k) (cp k) = true) ∨
+          d ≤ j := by
+      by_cases hj : j < d
+      · obtain ⟨cs, agg, child⟩ := (step ω j hj (good (j+1) hj) a).mp ⟨p, h⟩
+        exact .inl ⟨cs, fun k => (child k).choose, agg, fun k => (child k).choose_spec⟩
+      · exact .inr (Nat.le_of_not_lt hj)
+    rcases extract ext d s π ok with done | ⟨_, _, h⟩ | ⟨j, hj, _, _, h⟩
+    · exact done
+    · exact False.elim h
+    · exact False.elim (Nat.not_le_of_gt hj h)
+  · intro witness
+    exact tree_conditional_completeness (scheme ω) (vk ω)
+      (fun a w h => (base a).mpr ⟨w, h⟩)
+      d (fun j hj a cs agg child => (step ω j hj (good (j+1) hj) a).mpr ⟨cs, agg, child⟩)
+      s witness
+
+/-- An intermediate honest step keeps a bounded opening, without producing
+an accumulator proof until the tip. -/
+def ChainReady {rank width : Nat} (I : ChainScheme rank width) (t : Nat) (s : I.State) :=
+  ∃ u p W, I.StepVerify t s u p = true ∧ AccDecides I.A I.B_acc_sq u W
+
+/-- The forward counterpart of `chainBudget_union_bound`. The failure at
+height zero includes initialization, and the last height also includes the
+final accumulator proof. An execution may reuse coins across all heights. -/
+theorem chain_completeness_linear_loss {rank width : Nat} (scheme : Ω → ChainScheme rank width)
+    (T : Nat) (bad : Nat → Ω → Prop) (ε : Frac)
+    (bound : ∀ i, i ≤ T → failureProbability coins (bad i) ≤ ε)
+    (base : ∀ ω, ¬ bad 0 ω → ChainReady (scheme ω) 0 (scheme ω).s0)
+    (step : ∀ ω t, t < T → ¬ bad (t+1) ω → ∀ s s' w, (scheme ω).StepRel s s' w →
+      ChainReady (scheme ω) t s → ChainReady (scheme ω) (t+1) s')
+    (close : ∀ ω, ¬ bad T ω → ∀ u W, AccDecides (scheme ω).A (scheme ω).B_acc_sq u W →
+      ∃ α, (scheme ω).AccVerify u α = true) :
+    failureProbability coins (fun ω => ∃ s states wits,
+      ValidChain (scheme ω) T s states wits ∧ ¬ ∃ r, TipVerify (scheme ω) T s r = true) ≤
+      ((T+1 : Nat) : Frac) * ε := by
+  apply Frac.le_trans _ (nodeUnion coins live (T+1) bad ε (fun i hi => bound i (Nat.le_of_lt_succ hi)))
+  apply failureMono coins live
+  rintro ω ⟨s, states, wits, ⟨start, finish, valid⟩, missing⟩
+  apply Classical.byContradiction
+  intro none
+  have good (i : Nat) (hi : i ≤ T) : ¬ bad i ω := fun h => none ⟨i, Nat.lt_succ_of_le hi, h⟩
+  have reach (t : Nat) (ht : t ≤ T) :
+      ChainReady (scheme ω) t (states ⟨t, Nat.lt_succ_of_le ht⟩) := by
+    induction t with
+    | zero =>
+      rw [start]
+      exact base ω (good 0 (Nat.zero_le _))
+    | succ t ih =>
+      exact step ω t ht (good _ ht) _ _ _ (valid ⟨t, ht⟩) (ih (Nat.le_of_succ_le ht))
+  have last := reach T (Nat.le_refl _)
+  rw [finish] at last
+  obtain ⟨u, p, W, ok, dec⟩ := last
+  obtain ⟨α, acc⟩ := close ω (good _ (Nat.le_refl _)) u W dec
+  exact missing ⟨⟨u, p, α⟩, Bool.and_eq_true_iff.mpr ⟨ok, acc⟩⟩
 
 end
+
+/-! ## 11. Split receipts and incremental verification
+
+The two verifier functions include their respective keys and the selected profile.
+The hash functions stand for BLAKE3 on a single byte and on two concatenated digests.
+The step relation checks the private state transition. The verifier sees only its result. -/
+namespace Split
+
+abbrev Digest := Vector UInt8 32
+
+def openingDomain := "spliff/pm60/split-opening/v2...."
+def linkDomain := "spliff/pm60/private-split/v2...."
+
+example : openingDomain.utf8ByteSize = 32 ∧ linkDomain.utf8ByteSize = 32 := by decide
+
+/-- The transcript absorbs each labelled byte string with kind 1. The last argument
+names the digest squeeze. The signed coordinates are serialized in little-endian order. -/
+abbrev Transcript := String → Digest → List (String × List UInt8) → String → Digest
+
+def jointLink (tr : Transcript) (key : Digest) (profile : UInt8)
+    (z err boundary : List UInt8) : Digest :=
+  let opening := tr openingDomain key [("profile", [profile]), ("z", z), ("error", err)] "opening"
+  tr linkDomain key [("profile", [profile]), ("boundary", boundary ++ opening.toList)] "link"
+
+structure Head where
+  step : Digest
+  matrix : Digest
+  state : Digest
+
+def genesis : Head :=
+  let zero : Digest := Vector.replicate 32 0
+  ⟨zero, zero, zero⟩
+
+structure Hashes where
+  tag : UInt8 → Digest
+  combine : Digest → Digest → Digest
+
+def advance (h : Hashes) (prev : Head) (tag : UInt8) (link state : Digest) : Head :=
+  ⟨h.combine (h.combine prev.step (h.tag tag)) link, h.combine prev.matrix link, state⟩
+
+def transition (h : Hashes) (prev : Head) (tag : UInt8) (link input : Digest) : Head :=
+  advance h prev tag link (h.combine prev.state input)
+
+/-- Lists are concatenated in order, giving public rows of 160 and 96 bytes. -/
+def extensionRows (key : Digest) (prev next : Head) : List Digest × List Digest :=
+  ([key, prev.step, next.step, prev.state, next.state], [key, prev.matrix, next.matrix])
+
+/-- A fixed nonempty batch publishes two 64-byte rows and carries no application state. -/
+def batchRows (h : Hashes) (key : Digest) (items : List (UInt8 × Digest)) :
+    List Digest × List Digest :=
+  let out := items.foldl (fun prev item => advance h prev item.1 item.2 prev.state) genesis
+  ([key, out.step], [key, out.matrix])
+
+structure Extension where
+  link : Digest
+  state : Digest
+  stepProof : ByteArray
+  matrixProof : ByteArray
+
+abbrev Check := List Digest → ByteArray → Bool
+
+def verifyHistory (h : Hashes) (key : Digest) (step matrix : Check) :
+    Head → List UInt8 → List Extension → Option Head
+  | prev, [], [] => some prev
+  | prev, tag :: tags, e :: es =>
+    let next := advance h prev tag e.link e.state
+    let rows := extensionRows key prev next
+    if step rows.1 e.stepProof && matrix rows.2 e.matrixProof then
+      verifyHistory h key step matrix next tags es
+    else none
+  | _, _, _ => none
+
+/-- Checking a history from genesis consumes exactly one extension per tag. -/
+theorem verified_length (h : Hashes) (key : Digest) (step matrix : Check)
+    (prev out : Head) (tags : List UInt8) (es : List Extension)
+    (ok : verifyHistory h key step matrix prev tags es = some out) :
+    tags.length = es.length := by
+  induction tags generalizing prev es with
+  | nil => cases es <;> simp_all [verifyHistory]
+  | cons tag tags ih =>
+    cases es with
+    | nil => simp [verifyHistory] at ok
+    | cons e es =>
+      simp only [verifyHistory] at ok
+      split at ok
+      · exact congrArg Nat.succ (ih _ _ ok)
+      · contradiction
+
+/-- The two checks use the same public link but open their private crossings
+separately. The boundary includes the commitment to the signed opening. -/
+structure Scheme where
+  Boundary : Type
+  hashes : Hashes
+  key : Digest
+  step : Check
+  matrix : Check
+  stepOpens : List Digest → ByteArray → Digest → Boundary → Digest → Prop
+  matrixOpens : List Digest → ByteArray → Digest → Boundary → Prop
+
+variable (P : Scheme)
+
+def Opened : Head → List UInt8 → List Extension → Head → Prop
+  | h, [], [], tip => h = tip
+  | h, tag :: tags, e :: es, tip =>
+    let next := advance P.hashes h tag e.link e.state
+    let rows := extensionRows P.key h next
+    (∃ u input, next = transition P.hashes h tag e.link input ∧
+      P.stepOpens rows.1 e.stepProof e.link u input ∧ P.matrixOpens rows.2 e.matrixProof e.link u) ∧
+    Opened next tags es tip
+  | _, _, _, _ => False
+
+/-- At each reached pair, require local extraction and honest completeness
+for each proof and binding of their common link. No earlier proof is
+implicitly checked by an extension. -/
+def Local (h : Head) (tag : UInt8) (e : Extension) : Prop :=
+  let next := advance P.hashes h tag e.link e.state
+  let s := (extensionRows P.key h next).1
+  let m := (extensionRows P.key h next).2
+  (P.step s e.stepProof = true ↔ ∃ u input, next = transition P.hashes h tag e.link input ∧
+    P.stepOpens s e.stepProof e.link u input) ∧
+  (P.matrix m e.matrixProof = true ↔ ∃ v, P.matrixOpens m e.matrixProof e.link v) ∧
+  ∀ u v input, P.stepOpens s e.stepProof e.link u input → P.matrixOpens m e.matrixProof e.link v → u = v
+
+/-- The local assumptions only concern the input pair and its actual prefix. -/
+def Checks : Head → List UInt8 → List Extension → Nat → Prop
+  | h, t :: _, e :: _, 0 => Local P h t e
+  | h, t :: ts, e :: es, i+1 => Checks (advance P.hashes h t e.link e.state) ts es i
+  | _, _, _, _ => True
+
+theorem verify_iff_opened (h : Head) (tags : List UInt8) (es : List Extension) (tip : Head)
+    (good : ∀ i, i < tags.length → Checks P h tags es i) :
+    verifyHistory P.hashes P.key P.step P.matrix h tags es = some tip ↔ Opened P h tags es tip := by
+  induction tags generalizing h es with
+  | nil => cases es <;> simp [verifyHistory, Opened]
+  | cons tag tags ih =>
+    cases es with
+    | nil => simp [verifyHistory, Opened]
+    | cons e es =>
+      obtain ⟨step, matrix, bind⟩ := good 0 (Nat.zero_lt_succ _)
+      have tail := ih (advance P.hashes h tag e.link e.state) es (fun i hi => good (i+1) (Nat.succ_lt_succ hi))
+      rw [verifyHistory, Opened]
+      dsimp only
+      split
+      · next ok =>
+        obtain ⟨hs, hm⟩ := Bool.and_eq_true_iff.mp ok
+        obtain ⟨u, input, state, hu⟩ := step.mp hs
+        obtain ⟨v, hv⟩ := matrix.mp hm
+        obtain rfl := bind u v input hu hv
+        exact ⟨fun a => ⟨⟨u, input, state, hu, hv⟩, tail.mp a⟩, fun a => tail.mpr a.2⟩
+      · next bad =>
+        refine ⟨by simp, ?_⟩
+        rintro ⟨⟨u, input, state, hu, hv⟩, _⟩
+        exact False.elim (bad (Bool.and_eq_true_iff.mpr
+          ⟨step.mpr ⟨u, input, state, hu⟩, matrix.mpr ⟨u, hv⟩⟩))
+
+/-- Joint extraction and completeness loss for the actual two-proof history.
+The bound is per extension, including link disagreement. No independence
+between heights, between proofs, or between openings is needed. -/
+theorem linear_loss {Ω : Type} (coins : List Ω) (live : 0 < coins.length)
+    (tags : List UInt8) (ext : Ω → List Extension) (ε : Frac)
+    (localBound : ∀ i, i < tags.length →
+      failureProbability coins (fun ω => ¬ Checks P genesis tags (ext ω) i) ≤ ε) :
+    failureProbability coins (fun ω => ∃ tip,
+      ¬ (verifyHistory P.hashes P.key P.step P.matrix genesis tags (ext ω) = some tip ↔
+        Opened P genesis tags (ext ω) tip)) ≤ (tags.length : Frac) * ε := by
+  apply Frac.le_trans _ (nodeUnion coins live _ _ _ localBound)
+  apply failureMono coins live
+  rintro ω ⟨tip, bad⟩
+  exact Classical.byContradiction fun none => bad (verify_iff_opened P _ _ _ _
+    (fun i hi => Classical.byContradiction fun h => none ⟨i, hi, h⟩))
+
+end Split
 
 end Spliff.Recursion
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.Recursion.Split.verified_length
   Spliff.Recursion.bitsVal_range
   Spliff.Recursion.bitsVal_complete
   Spliff.Recursion.fitsSigned_iff_signed_bits
@@ -4393,6 +4810,7 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.wireLink_square_i32_sound_complete
   Spliff.Recursion.norm_range_check
   Spliff.Recursion.norm_chain_sound_complete
+  Spliff.Recursion.wireLink_norm_iff
   Spliff.Recursion.norm_cap_fits
   Spliff.Recursion.dot60_moduli_facts
   Spliff.Recursion.dot60_crt_exact
@@ -4401,6 +4819,9 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.dot60_wireLink_karatsuba_sound_complete
   Spliff.Recursion.dot60_wireLink_schoolbook_sound_complete
   Spliff.Recursion.dot60_wireLink_l1_headroom
+  Spliff.Recursion.dot60_row_headroom
+  Spliff.Recursion.dot60_bit_rows
+  Spliff.Recursion.dot60_carry_iff
   Spliff.Recursion.ntt16_slot8_mul_sound
   Spliff.Recursion.balDigit_contraction
   Spliff.Recursion.norm_reset_equations_hold_for_any_opening
@@ -4426,3 +4847,8 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.chainBudget_arithmetic
   Spliff.Recursion.treeBudget_union_bound
   Spliff.Recursion.chainBudget_union_bound
+  Spliff.Recursion.tree_conditional_completeness
+  Spliff.Recursion.tree_level_linear_loss
+  Spliff.Recursion.chain_completeness_linear_loss
+  Spliff.Recursion.Split.verify_iff_opened
+  Spliff.Recursion.Split.linear_loss

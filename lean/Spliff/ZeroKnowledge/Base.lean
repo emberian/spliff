@@ -2600,34 +2600,64 @@ private theorem high_inj (S : Support) (hn : ∃ i, S i) (a b : Salt P)
     (fun j hj => congrFun (slot j hj) r)
   exact center_inj (congrFun e i)
 
-open Classical in
-private theorem fibre_count (salts : List (Salt P)) (nd : salts.Nodup)
-    (x : Salt P) (S : Support) (hn : ∃ i, S i) :
-    let inClass := fun z => decide (∀ i, S i → projectSalt P x i = projectSalt P z i)
-    (salts.filter inClass).length ≤ 2^(18 * (64 - 8*slots S) * P.rings) := by
-  intro inClass
-  let group := salts.filter inClass
-  let values := tables (tables (List.finRange (2^18)) (64-8*slots S)) P.rings
-  have distinct : (group.map (highDigits P S)).Nodup := by
+/-- A fibre is bounded by the number of possible high digit tables if
+the projected slots and the table together determine the entire sample.
+The table dimensions refer to source digits, even when several digits
+are packed into one ring coefficient before projection. -/
+theorem fibre_entropy {α β : Type} {m n d : Nat} (salts : Sample α)
+    (nd : salts.data.Nodup) (project : α → Fin 8 → β) (x : α) (S : Support)
+    (code : α → Fin m → Fin n → Fin (2^d))
+    (inj : ∀ a b, (∀ j, S j → project a j = project b j) → code a = code b → a = b)
+    (bits : Nat) (large : 2^(bits + d*n*m) ≤ salts.data.length) :
+    size bits * salts.E (fibre project x S) ≤ 1 := by
+  classical
+  let inClass := fun z => decide (∀ i, S i → project x i = project z i)
+  let group := salts.data.filter inClass
+  let values := tables (tables (List.finRange (2^d)) n) m
+  have distinct : (group.map code).Nodup := by
     apply List.pairwise_map.mpr
-    have aux (l : List (Salt P)) (nd' : l.Nodup) (ok : ∀ a ∈ l, ∀ j, S j → projectSalt P x j = projectSalt P a j) :
-        l.Pairwise (fun a b => highDigits P S a ≠ highDigits P S b) := by
+    have aux (l : List α) (nd' : l.Nodup) (ok : ∀ a ∈ l, ∀ j, S j → project x j = project a j) :
+        l.Pairwise (fun a b => code a ≠ code b) := by
       induction l with
       | nil => exact List.Pairwise.nil
       | cons a l ih =>
         have h := List.nodup_cons.mp nd'
         apply List.pairwise_cons.mpr
         refine ⟨fun b hb eq => ?_,ih h.2 (fun b hb => ok b (.tail _ hb))⟩
-        exact h.1 ((high_inj P S hn a b (fun j hj =>
+        exact h.1 ((inj a b (fun j hj =>
           (ok a List.mem_cons_self j hj).symm.trans (ok b (.tail _ hb) j hj)) eq).symm ▸ hb)
     exact aux group (nd.sublist List.filter_sublist) fun a ha =>
       of_decide_eq_true (List.mem_filter.mp ha).2
   have bound := distinct.length_le_of_subset (l₂ := values)
-    (fun a _ => tables_mem _ (tables_mem _ List.mem_finRange _) P.rings a)
+    (fun a _ => tables_mem _ (tables_mem _ List.mem_finRange _) m a)
   unfold values at bound
   rw [List.length_map,tables_length,tables_length,List.length_finRange,
     ← Nat.pow_mul, ← Nat.pow_mul] at bound
-  simpa only [Nat.mul_assoc] using bound
+  have count (l : List α) :
+      (l.map (fibre project x S)).sum = ((l.filter inClass).length : Rat) := by
+    induction l with
+    | nil => rfl
+    | cons z l ih =>
+      rw [List.map_cons,List.sum_cons,ih]
+      by_cases e : ∀ i, S i → project x i = project z i
+      · have h : inClass z = true := decide_eq_true e
+        rw [List.filter_cons_of_pos h,List.length_cons,Rat.natCast_add,Rat.natCast_ofNat,
+          fibre,ite_eq_left e,Rat.add_comm]
+      · have h : ¬ inClass z = true := fun he => e (of_decide_eq_true he)
+        rw [List.filter_cons_of_neg h,fibre,ite_eq_right e,Rat.zero_add]
+  have card : 2^bits * (salts.data.filter inClass).length ≤ salts.data.length := by
+    apply Nat.le_trans (Nat.mul_le_mul_left _ bound)
+    rw [← Nat.pow_add, ← Nat.mul_assoc]
+    exact large
+  have rate := Rat.natCast_le_natCast.mpr card
+  rw [Rat.natCast_mul] at rate
+  change size bits * ((salts.data.length : Rat)⁻¹ *
+    (salts.data.map (fibre project x S)).sum) ≤ 1
+  rw [count, size]
+  have pos := Rat.natCast_pos.mpr salts.pos
+  have h := Rat.mul_le_mul_of_nonneg_right rate (Rat.le_of_lt (Rat.inv_pos.mpr pos))
+  rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt pos)] at h
+  grind only
 
 /-- The projection min-entropy bound follows by counting high digits.
 The full 88-ring box gives 12672s bits. Each fixed mask digit
@@ -2636,39 +2666,15 @@ theorem projection_entropy (salts : Sample (Salt P)) (nd : salts.data.Nodup)
     (fixed : Nat) (hf : fixed ≤ 12) (large : 2^((P.rings*64-fixed)*18) ≤ salts.data.length)
     (x : Salt P) (S : Support) (hn : ∃ i, S i) :
     size (slots S * 8 * P.rings * 18 - fixed*18) * salts.E (fibre (projectSalt P) x S) ≤ 1 := by
-  classical
-  let bits := slots S * 8 * P.rings * 18 - fixed*18
-  let inClass := fun z => decide (∀ i, S i → projectSalt P x i = projectSalt P z i)
-  have count (l : List (Salt P)) :
-      (l.map (fibre (projectSalt P) x S)).sum = ((l.filter inClass).length : Rat) := by
-    induction l with
-    | nil => rfl
-    | cons z l ih =>
-      rw [List.map_cons,List.sum_cons,ih]
-      by_cases e : ∀ i, S i → projectSalt P x i = projectSalt P z i
-      · have h : inClass z = true := decide_eq_true e
-        rw [List.filter_cons_of_pos h,List.length_cons,Rat.natCast_add,Rat.natCast_ofNat,
-          fibre,ite_eq_left e,Rat.add_comm]
-      · have h : ¬ inClass z = true := fun he => e (of_decide_eq_true he)
-        rw [List.filter_cons_of_neg h,fibre,ite_eq_right e,Rat.zero_add]
-  have e : bits + 18 * (64 - 8*slots S) * P.rings = (P.rings*64-fixed)*18 := by
+  refine fibre_entropy salts nd (projectSalt P) x S (highDigits P S) (high_inj P S hn) _ ?_
+  have e : slots S * 8 * P.rings * 18 - fixed*18 + 18 * (64 - 8*slots S) * P.rings =
+      (P.rings*64-fixed)*18 := by
     have bounds := stat_lhl_v4_all_255_slot_characters_bound S hn
     dsimp only at bounds
-    unfold bits slots
+    unfold slots
     cases P <;> simp only [Profile.rings] <;> omega
-  have card : 2^bits * (salts.data.filter inClass).length ≤ salts.data.length := by
-    apply Nat.le_trans (Nat.mul_le_mul_left _ (fibre_count P salts.data nd x S hn))
-    rw [← Nat.pow_add,e]
-    exact large
-  have rate := Rat.natCast_le_natCast.mpr card
-  rw [Rat.natCast_mul] at rate
-  change size bits * ((salts.data.length : Rat)⁻¹ *
-    (salts.data.map (fibre (projectSalt P) x S)).sum) ≤ 1
-  rw [count, size]
-  have pos := Rat.natCast_pos.mpr salts.pos
-  have h := Rat.mul_le_mul_of_nonneg_right rate (Rat.le_of_lt (Rat.inv_pos.mpr pos))
-  rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt pos)] at h
-  grind only
+  rw [e]
+  exact large
 
 /-! ### Salt entropy given the ties
 

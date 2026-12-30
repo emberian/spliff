@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
@@ -13,6 +14,8 @@ uint swap_bits(uint x,uint shift,uint mask) {
         (x&mask)|((y&mask)<<shift) : (x&~mask)|((y>>shift)&mask);
 }
 uint transpose32(uint x) {
+    // A whole wave owns this tile and still writes all 32 outputs.
+    if(p.skip!=0 && subgroupAll(x==0)) return 0;
     x=swap_bits(x,1,0x55555555u);
     x=swap_bits(x,2,0x33333333u);
     x=swap_bits(x,4,0x0f0f0f0fu);
@@ -25,7 +28,7 @@ void main() {
         uint i=gl_GlobalInvocationID.x;
         if(i>=p.numChunks*p.columns) return;
         uint off=p.chunks+2*(i/p.columns), start=a[off], end=start+a[off+1];
-        uint base=p.packedW+(i%p.columns)*((p.wires+255)/256)*8;
+        uint base=p.packedW+(i%p.columns)*columnWords();
         uint pos=0, count=0;
         for(uint j=start/32;j<((end+31)/32);j++) {
             uint bits=a[base+j] & (0xffffffffu<<uint(max(int(start)-int(32*j),0)));
@@ -61,11 +64,13 @@ void main() {
         // The compiled writers emit packed columns. The same self-inverse
         // shuffle network recovers planes for projection and folding.
         uint col=gl_WorkGroupID.y*32+gl_SubgroupInvocationID;
-        uint addr=p.packedW+col*((p.wires+255)/256)*8+tile;
+        uint addr=p.packedW+col*columnWords()+tile;
         uint x=p.mode==6 ? w32[addr] : a[addr];
         uint wire=tile*32+gl_SubgroupInvocationID;
         x=transpose32(x);
-        if(wire<p.wires) a[p.planes+wire*stride+gl_WorkGroupID.y]=x;
+        // The resident fold streams consecutive wires at a fixed word.
+        uint off=p.mode==6 ? gl_WorkGroupID.y*p.wires+wire : wire*stride+gl_WorkGroupID.y;
+        if(wire<p.wires) a[p.planes+off]=x;
         return;
     }
     uint row=tile*32+gl_SubgroupInvocationID;

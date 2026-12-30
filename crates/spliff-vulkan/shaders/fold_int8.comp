@@ -3,40 +3,59 @@
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(push_constant) uniform Params {
-    uint w, columns, alpha, beta, z, wires, images, folded, weights, liveCols, resident;
+    uint w, columns, alpha, beta, z, wires, images, folded, weights, liveCols, resident, skip;
 } p;
+// The host biases each signed byte by 128. Subtract that bias once
+// per selected bit, sharing the popcount across six unsigned dots.
+uint expand4(uint bits) { return ((bits&15u)*0x00204081u)&0x01010101u; }
+uvec2 dotPair(uint bits,uint off) {
+    return uvec2(dotPacked4x8EXT(bits,a[off]),dotPacked4x8EXT(bits,a[off+1]));
+}
+void storePair(uint dst,uvec2 accum,uint bias) {
+    ivec2 sum=ivec2(accum-uvec2(bias));
+    if(any(lessThan(sum,ivec2(-32768))) || any(greaterThan(sum,ivec2(32767))))
+        atomicOr(a[p.beta],1u);
+    a[dst]=(uint(sum.x)&65535u)|(uint(sum.y)<<16);
+}
 void main() {
     uint row=gl_GlobalInvocationID.x;
+    uint words=p.columns/32;
     if(p.resident!=0) {
         if(row>=p.wires) return;
-        uint pair=gl_WorkGroupID.y;
-        ivec2 sum=ivec2(0);
-        for(uint c=0;c<p.columns/32;c++) {
-            uint bits=a[p.w+row*(p.columns/32)+c];
+        uint pair=3*gl_WorkGroupID.y, stride=p.columns/2;
+        uvec2 x=uvec2(0),y=uvec2(0),z=uvec2(0);
+        uint bias=0;
+        for(uint c=0;c<words;c++) {
+            uint bits=a[p.w+c*p.wires+row];
+            if(p.skip!=0 && bits==0) continue;
+            bias+=uint(bitCount(bits))*128u;
             for(uint b=0;b<8;b++) {
-                uint packed=((bits&15)*0x00204081u)&0x01010101u;
-                uint off=p.alpha+pair*(p.columns/2)+c*16+2*b;
-                sum.x+=dotPacked4x8EXT(int(packed),int(a[off]));
-                sum.y+=dotPacked4x8EXT(int(packed),int(a[off+1]));
+                uint packed=expand4(bits);
+                uint off=p.alpha+pair*stride+c*16+2*b;
+                x+=dotPair(packed,off);
+                y+=dotPair(packed,off+stride);
+                z+=dotPair(packed,off+2*stride);
                 bits>>=4;
             }
         }
-        if(any(lessThan(sum,ivec2(-32768))) || any(greaterThan(sum,ivec2(32767))))
-            atomicOr(a[p.beta],1u);
-        a[p.z+row*9+pair]=(uint(sum.x)&65535u)|(uint(sum.y)<<16);
+        uint dst=p.z+row*9+pair;
+        storePair(dst,x,bias);
+        storePair(dst+1,y,bias);
+        storePair(dst+2,z,bias);
         return;
     }
     if(row<p.wires) {
-        int sum=0;
-        for(uint c=0;c<p.columns/32;c++) {
-            uint bits=a[p.w+row*(p.columns/32)+c];
+        uint sum=0;
+        for(uint c=0;c<words;c++) {
+            uint bits=a[p.w+row*words+c];
+            if(p.skip!=0 && bits==0) continue;
+            sum-=uint(bitCount(bits))*128u;
             for(uint b=0;b<8;b++) {
-                uint packed=((bits&15)*0x00204081u)&0x01010101u;
-                sum+=dotPacked4x8EXT(int(packed),int(a[p.alpha+c*8+b]));
+                sum+=dotPacked4x8EXT(expand4(bits),a[p.alpha+c*8+b]);
                 bits>>=4;
             }
         }
-        a[p.z+row]+=p.beta*uint(sum);
+        a[p.z+row]+=p.beta*sum;
     }
     if(row<B4_IMAGE) {
         uint prime=(row&1)==0?2013265921u:2130706433u;

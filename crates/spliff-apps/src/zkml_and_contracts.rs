@@ -241,7 +241,7 @@ impl Window {
                 .sum::<usize>();
             self.rms = (squares / m.width).min(255) as u8;
             self.max = *self.x.iter().max().ok_or("zero projection width")?;
-            self.prefixes.clear();
+            self.prefixes.zeroize();
             self.rank = Some((j, k));
         }
         Ok(())
@@ -270,7 +270,7 @@ impl Window {
                     return Err("expert page changed during replay".into());
                 }
             }
-            self.prefixes.clear();
+            self.prefixes.zeroize();
             self.page = Some((j, page));
         }
         // Compute all WIDTH-element dot products in this page together.
@@ -393,13 +393,17 @@ fn contractions(
         if end > limit {
             spec.name.push_str(&format!("_{}", regions.len()));
         }
-        let id = w.table(spec, stop - start, move |i, r| {
-            window
-                .lock()
-                .unwrap()
-                .emit(&matrices, start + i, r)
-                .expect("Qwen private files changed during streaming");
-            r.pointer((start + i) as u64, bits);
+        let width = spec.num_hints as usize;
+        let id = w.packed(spec, stop - start, move |out| {
+            out.row_tiles(
+                width,
+                || window.lock().unwrap(),
+                |buf, i, r| {
+                    buf.emit(&matrices, start + i, r)
+                        .expect("Qwen private files changed during streaming");
+                    r.pointer((start + i) as u64, bits);
+                },
+            );
         });
         regions.push((id, cycle.clone(), (END..END + 32).collect(), last.clone()));
         start = stop;
@@ -414,28 +418,31 @@ fn contractions(
 fn lookups(w: &mut Witness, matrices: Arc<Vec<Matrix>>, window: Arc<Mutex<Window>>, ranks: usize) {
     // Quantized input byte x+128, inverse RMS in Q10 indexed by a
     // saturated integer mean-square bin, exp indexed by x-max(x)+255.
-    w.table(
-        router::activation_spec(),
-        LAYERS * ranks * (2048 + 512),
-        move |i, r| {
-            let layer = i / (ranks * 2560);
-            let x = i % (ranks * 2560);
-            let j = 2 * layer + usize::from(x >= ranks * 2048);
-            let m = &matrices[j];
-            let offset = if j.is_multiple_of(2) {
-                x
-            } else {
-                x - ranks * 2048
-            };
-            let k = offset / m.width;
-            let mut buf = window.lock().unwrap();
-            buf.rank(m, j, k)
-                .expect("Qwen private files changed during streaming");
-            let b = buf.x[offset % m.width];
-            let (rms, max) = (buf.rms, buf.max);
-            router::put_activations(r, [b, rms, 255 - (max - b)]);
-        },
-    );
+    let spec = router::activation_spec();
+    let width = spec.num_hints as usize;
+    w.packed(spec, LAYERS * ranks * 2560, move |out| {
+        out.row_tiles(
+            width,
+            || window.lock().unwrap(),
+            |buf, i, r| {
+                let layer = i / (ranks * 2560);
+                let x = i % (ranks * 2560);
+                let j = 2 * layer + usize::from(x >= ranks * 2048);
+                let m = &matrices[j];
+                let offset = if j.is_multiple_of(2) {
+                    x
+                } else {
+                    x - ranks * 2048
+                };
+                let k = offset / m.width;
+                buf.rank(m, j, k)
+                    .expect("Qwen private files changed during streaming");
+                let b = buf.x[offset % m.width];
+                let (rms, max) = (buf.rms, buf.max);
+                router::put_activations(r, [b, rms, 255 - (max - b)]);
+            },
+        );
+    });
 }
 
 /// All 40 layers of the routed W4A8 projections. The prefix length selects
@@ -708,6 +715,14 @@ mod tests {
         contractions(&mut w, matrices, Arc::new(Mutex::new(buf)), 512);
         let t = &w.srel.tables[0];
         let mut h = vec![0; t.num_hints as usize];
+        let mut batch = vec![!0; 2 * h.len()];
+        w.streams()[0].fill_batch(239, 33, &mut [], &mut batch);
+        for i in 0..33 {
+            w.streams()[0].fill_batch(239 + i, 1, &mut [], &mut h);
+            for (pair, &bit) in batch.chunks_exact(2).zip(&h) {
+                assert_eq!((pair[i as usize / 32] >> (i % 32)) & 1, bit);
+            }
+        }
         for i in [255, 256, 511, 0, 255] {
             w.streams()[0].fill_batch(i, 1, &mut [], &mut h);
             assert!(t.check_forward_satisfies_matrix(
@@ -725,8 +740,7 @@ mod tests {
         use spliff_prover::folded::prove_folded_standalone;
         use spliff_verify::VerifierKey;
 
-        // 1. Legacy router::witness MUST carry explicit unbound-replay name/tag and NEVER emit
-        // MODEL, REQUEST, or prover-claimed `authenticated = 1` bytes in its statement.
+        // Unbound replay carries its own tag and omits checkpoint metadata.
         let ids: Vec<_> = (0..LAYERS)
             .map(|_| Arc::new([0, 1, 2, 3, 4, 5, 6, 7].repeat(16)))
             .collect();
@@ -745,9 +759,7 @@ mod tests {
             .windows(REQUEST.len())
             .any(|win| win == REQUEST));
 
-        // 2. Cryptographically bound weight-dot relation (mirroring `qwen4_35b` WireLink::Pin/Copy
-        // binding non-zero expert weights to `int4_int8_dot512`): an all-zero-weight forgery
-        // (`w = 0, before = after = 0`, locally valid on every dot row!) MUST be rejected.
+        // Zero weights satisfy the local dot equation but disagree with the pinned block.
         let honest_weights = [0x11u8; WIDTH / 2]; // +1 in every signed 4-bit nibble
         let x = [129u8; WIDTH]; // offset-binary +1
         let honest_after = dot(&honest_weights, &x);

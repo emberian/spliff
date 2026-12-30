@@ -142,6 +142,12 @@ pub fn check_app_statement(
     if active_rows.len() != s.tables.len() {
         return None;
     }
+    let expected = s.tables.iter().zip(active_rows).try_fold(0usize, |sum, (t, &n)| {
+        sum.checked_add(n.checked_mul(t.public_ties as usize)?)
+    })?;
+    if public_bits != expected {
+        return None;
+    }
     let pub_bytes = public_bits.div_ceil(8);
     let tail = stmt.get(pub_bytes..)?;
     if tail.is_empty() {
@@ -203,7 +209,7 @@ pub fn compile_mode(
     statement: &[u8],
     packed: bool,
 ) -> Option<System> {
-    Some(compile_inner::<true>(s, tables, statement, packed)?.0)
+    Some(compile_inner(s, tables, statement, packed)?.0)
 }
 
 /// Retain the checked layout for the link transcript on the same committed rows.
@@ -212,10 +218,10 @@ pub fn compile_packed(
     tables: &[TableFoldSummary],
     statement: &[u8],
 ) -> Option<(System, Option<Layout>)> {
-    compile_inner::<true>(s, tables, statement, true)
+    compile_inner(s, tables, statement, true)
 }
 
-pub(crate) fn compile_inner<const WITH_LINKS: bool>(
+fn compile_inner(
     s: &SrelBundle,
     tables: &[TableFoldSummary],
     statement: &[u8],
@@ -225,7 +231,7 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
         return None;
     }
     let links = if crate::links::required(s) {
-        if !WITH_LINKS || !packed {
+        if !packed {
             return None;
         }
         Some(crate::small_links::layout(s, tables, statement)?)
@@ -273,10 +279,8 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
                 sys.equal(Form::var(base + 2 + w), Form::constant(bit as u64));
                 public += 1;
             }
-            if WITH_LINKS {
-                if let Some(l) = &links {
-                    crate::small_links::ports(&mut sys, l, idx, base);
-                }
+            if let Some(l) = &links {
+                crate::small_links::ports(&mut sys, l, idx, base);
             }
             for r in &spec.constraints {
                 compile_gate(&mut sys.equations, r, width, base)?;
@@ -334,7 +338,6 @@ fn compile_gate(
 pub struct RelationKey {
     bundle: SrelBundle,
     pub(crate) columns: crate::LazyKey<Vec<Option<crate::folded::columns::Columns>>>,
-    #[cfg(not(target_family = "wasm"))]
     prepared: crate::LazyKey<Option<PreparedRelation>>,
 }
 
@@ -343,7 +346,6 @@ impl From<SrelBundle> for RelationKey {
         Self {
             bundle,
             columns: crate::LazyKey::new(),
-            #[cfg(not(target_family = "wasm"))]
             prepared: crate::LazyKey::new(),
         }
     }
@@ -358,7 +360,6 @@ impl core::ops::Deref for RelationKey {
 
 impl core::ops::DerefMut for RelationKey {
     fn deref_mut(&mut self) -> &mut SrelBundle {
-        #[cfg(not(target_family = "wasm"))]
         self.prepared.take();
         self.columns.take();
         &mut self.bundle
@@ -367,10 +368,8 @@ impl core::ops::DerefMut for RelationKey {
 
 /// One copy of each unlinked table's gates, with row-local wire indices.
 /// Neither statement bits nor proof-supplied row counts enter this cache.
-#[cfg(not(target_family = "wasm"))]
 struct PreparedRelation(Vec<Template>);
 
-#[cfg(not(target_family = "wasm"))]
 struct Template {
     width: usize,
     public: usize,
@@ -379,13 +378,10 @@ struct Template {
 
 pub(crate) enum Row<'a> {
     Gate(usize, &'a Equation),
-    #[cfg(not(target_family = "wasm"))]
     Bit(usize),
-    #[cfg(not(target_family = "wasm"))]
     Equal(usize, bool),
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl PreparedRelation {
     fn new(s: &SrelBundle) -> Option<Self> {
         let mut templates = Vec::with_capacity(s.tables.len());
@@ -409,13 +405,11 @@ impl PreparedRelation {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl RelationKey {
     pub(crate) fn bind<'a>(
         &'a self,
         tables: &[TableFoldSummary],
         statement: &'a [u8],
-        packed: bool,
     ) -> Option<(usize, usize, impl Iterator<Item = Row<'a>> + 'a)> {
         if tables.is_empty()
             || self.tables.len() != tables.len()
@@ -427,11 +421,7 @@ impl RelationKey {
             .prepared
             .get_or_init(|| PreparedRelation::new(&self.bundle))
             .as_ref()?;
-        let limit = if packed {
-            crate::hop::coordinate_limit(tables.len())
-        } else {
-            MAX_DATA
-        };
+        let limit = crate::hop::coordinate_limit(tables.len());
         let mut active = Vec::with_capacity(tables.len());
         let (mut coords, mut public, mut count) = (0usize, 0usize, 0usize);
         for (i, (plan, t)) in plan.0.iter().zip(tables).enumerate() {
@@ -445,7 +435,8 @@ impl RelationKey {
             if coords > limit {
                 return None;
             }
-            count = count.checked_add((width + pt + plan.gates.len()).checked_mul(n)?)?;
+            let per_row = width.checked_add(pt)?.checked_add(plan.gates.len())?;
+            count = count.checked_add(per_row.checked_mul(n)?)?;
             public += pt * n;
             active.push(n);
         }
@@ -503,7 +494,7 @@ mod tests {
 
     #[test]
     fn check_app_statement_rejects_prefix_truncation_and_bad_tails() {
-        let s = dummy_bundle("shielded-transfer", false);
+        let mut s = dummy_bundle("shielded-transfer", false);
         let name = s.name.as_bytes();
         // 2-row statement: row0 (128 B) || row1 (128 B) || SPLIFF-APP\x01 || name || data || 2u64
         let mut stmt2 = alloc::vec![0x11u8; 128];
@@ -536,10 +527,17 @@ mod tests {
         stmt2_plain.extend(2u64.to_le_bytes());
         assert!(check_app_statement(&s, &[1], 1024, &stmt2_plain).is_none());
 
+        assert!(check_app_statement(&s, &[1], 1, &[1]).is_none());
+        assert!(check_app_statement(&s, &[usize::MAX], 0, &[]).is_none());
+
+        s.tables[0].public_ties = 10;
         // Multi-byte raw public bits: exact length passes, trailing garbage or high bits fail.
         assert!(check_app_statement(&s, &[1], 10, &[0xff, 0x03]).is_some());
         assert!(check_app_statement(&s, &[1], 10, &[0xff, 0x07]).is_none());
+        s.tables[0].public_ties = 8;
         assert!(check_app_statement(&s, &[1], 8, &[0xff, 0x00]).is_none());
+        s.tables[0].public_ties = 1;
+        assert!(check_app_statement(&s, &[1], 1, &[0xff]).is_some());
         // Single-byte trailered statement still rejects non-zero unused high bits.
         let mut bad_hi_app = alloc::vec![0x03u8];
         bad_hi_app.extend(b"SPLIFF-APP\x01");
@@ -552,7 +550,9 @@ mod tests {
         assert!(check_app_statement(&s, &[1], 1, &bad_hi_app).is_some());
 
         // Valid SPLIFF-PREFIX\x01 (64B) on 512-bit linked split circuit passes; wrong length/unlinked fails.
-        let linked = dummy_bundle("split", true);
+        let mut linked = dummy_bundle("split", true);
+        linked.tables[0].public_ties = 512;
+        s.tables[0].public_ties = 512;
         let mut split_stmt = alloc::vec![0xaa; 64];
         split_stmt.extend(b"SPLIFF-PREFIX\x01");
         split_stmt.extend([0x55u8; 64]);

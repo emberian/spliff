@@ -37,6 +37,19 @@ mod tests {
     use spliff_core::{srel::POPCOUNT_SCRATCH, SrelBundle};
 
     #[test]
+    fn repeated_inputs_keep_their_multiplicity() {
+        let mut t = crate::table("repeated", 1);
+        let bits = Builder::new(&mut t).popcount(&[2; 16]);
+        for value in [false, true] {
+            let row = t.checked_row(&[], &[value]).unwrap();
+            assert_eq!(
+                &row[bits.start as usize..bits.end as usize],
+                &[false, false, false, false, value]
+            );
+        }
+    }
+
+    #[test]
     fn popcount_forward_matrix_and_device_lowering() {
         for arity in 1..=31 {
             let mut t = crate::table("count", arity);

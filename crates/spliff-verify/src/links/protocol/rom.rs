@@ -10,10 +10,11 @@ pub(super) fn evaluate(cols: &[Vec<i64>], mix: &[F], point: &[F]) -> F {
     let low = eq_table(&point[..split]);
     let high = eq_table(&point[split..]);
     let column = |(&a, col): (&F, &Vec<i64>)| {
-        let mut total = F::ZERO;
-        for (block, &weight) in col.chunks_exact(low.len()).zip(&high) {
-            total = total.add(weight.mul(rom_col_dot(block, &low)));
-        }
+        let total = F::sum_products(
+            col.chunks_exact(low.len())
+                .zip(&high)
+                .map(|(block, &weight)| (weight, rom_col_dot(block, &low))),
+        );
         a.mul(total)
     };
     #[cfg(all(feature = "std", not(target_family = "wasm")))]

@@ -47,7 +47,7 @@ pub fn decomp_u60(v: u64) -> [i32; PCS_DIGITS] {
     ]
 }
 
-/// Decompose a signed `i64` in `[-536_887_296, 536_854_527]` into 2 balanced base-`2^15` digits (zero offset!).
+/// Decompose a signed `i64` in `[-536_887_296, 536_854_527]` into 2 balanced base-`2^15` digits with no residual offset.
 #[inline]
 pub fn decomp_i64_two(x: i64) -> Option<[i32; 2]> {
     let shifted = x.checked_add((1i64 << 29) + (1i64 << 14))?;
@@ -60,7 +60,7 @@ pub fn decomp_i64_two(x: i64) -> Option<[i32; 2]> {
     ])
 }
 
-/// Decompose a signed `i64` in `[-1.759e13, +1.759e13)` into 3 balanced base-`2^15` digits (zero offset!).
+/// Decompose a signed `i64` in `[-B, 2^45 - B)`, where `B = 2^44 + 2^29 + 2^14`, into 3 balanced base-`2^15` digits with no residual offset.
 #[inline]
 pub fn decomp_i64_three(x: i64) -> Option<[i32; 3]> {
     let shifted = x.checked_add((1i64 << 44) + (1i64 << 29) + (1i64 << 14))?;
@@ -170,29 +170,21 @@ fn commit_level_plane_major(
     len: usize,
     get: &RingReader<'_>,
     r_blk: usize,
-    cached: &[(std::ops::Range<usize>, &[[i32; PM60_D]])],
     privacy: PrivacyMode,
 ) -> Vec<[i32; PM60_D]> {
     let m = len.div_ceil(r_blk);
     let m_pad = m.next_power_of_two();
     let block_imgs: Vec<_> = (0..m)
         .into_par_iter()
-        .filter(|&j| !cached.iter().any(|(range, _)| range.contains(&j)))
         .map_init(BlockScratch::default, |scratch, j| {
             let start = j * r_blk;
             let end = (start + r_blk).min(len);
-            (j, scratch.commit(key, (start..end).map(get), privacy))
+            scratch.commit(key, (start..end).map(get), privacy)
         })
         .collect();
     let mut out = vec![[0i32; PM60_D]; PCS_GAMMA * m_pad];
-    for (range, data) in cached {
-        let stride = data.len() / PCS_GAMMA;
-        for (dst, src) in out.chunks_mut(m_pad).zip(data.chunks(stride)) {
-            dst[range.clone()].copy_from_slice(&src[..range.len()]);
-        }
-    }
-    for (j, img) in block_imgs {
-        put_image(&mut out, m_pad, j, &img);
+    for (j, img) in block_imgs.iter().enumerate() {
+        put_image(&mut out, m_pad, j, img);
     }
     out
 }
@@ -220,92 +212,86 @@ pub(crate) fn narrow_ring(
     Ok(())
 }
 
+type Levels = Vec<Vec<[i32; PM60_D]>>;
+
 impl PcsTree {
+    /// Feed a full-width level to a resident engine. For a retained
+    /// projection alone the returned spectra need no host conversion.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn device_level(
+        key: &PcsKey,
+        len: usize,
+        get: &RingReader<'_>,
+        device: &mut dyn crate::stage1::ResidentFold,
+        mut next: Option<&mut [[i32; PM60_D]]>,
+    ) -> Result<bool, crate::ProveError> {
+        // Keep one 16 MiB stripe in host memory. The last partial
+        // block uses exactly the same zero extension as the CPU.
+        const STRIPE: usize = 64;
+        let m = len.div_ceil(PCS_BLOCK);
+        let stride = m.next_power_of_two();
+        let mut digits = zeroize::Zeroizing::new(vec![[0i16; PM60_D]; STRIPE.min(m) * PCS_BLOCK]);
+        for first in (0..m).step_by(STRIPE) {
+            let blocks = STRIPE.min(m - first);
+            let batch = &mut digits[..blocks * PCS_BLOCK];
+            batch.par_iter_mut().enumerate().try_for_each(|(j, dst)| {
+                let i = first * PCS_BLOCK + j;
+                if i < len {
+                    narrow_ring(dst, get(i))
+                } else {
+                    dst.fill(0);
+                    Ok(())
+                }
+            })?;
+            let key_data = (first == 0).then(|| key.prepared_freqs());
+            let spectra = match device.tree_batch(key_data, batch) {
+                Err(crate::ProveError::Unsupported) if first == 0 => return Ok(false),
+                result => result?,
+            };
+            if spectra.len() != blocks {
+                return Err(crate::ProveError::Layout);
+            }
+            if let Some(out) = next.as_deref_mut() {
+                for (j, row) in spectra.into_iter().enumerate() {
+                    let image = row.map(PcsKey::finish_frequency_dot);
+                    put_image(out, stride, first + j, &image);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Leave the externally supplied bottom level implicit. All higher
     /// levels have the same indices and contents as in a materialized tree.
-    pub(crate) fn commit_source(
+    pub(crate) fn source_levels(
         key: &PcsKey,
         len: usize,
         get: &RingReader<'_>,
         engine: Option<&mut (dyn crate::stage1::ResidentFold + '_)>,
         privacy: PrivacyMode,
-    ) -> Result<Self, crate::ProveError> {
+    ) -> Result<Levels, crate::ProveError> {
+        if len <= PCS_LEAF_MAX {
+            return Ok(vec![(0..len).map(get).collect()]);
+        }
+        let width = block_width_for_tree(len);
+        let higher = |next| {
+            let mut levels = Self::build_levels(key, next, privacy);
+            levels.insert(0, Vec::new());
+            levels
+        };
         #[cfg(not(target_family = "wasm"))]
-        if let Some(device) = engine.filter(|_| block_width_for_tree(len) == PCS_BLOCK) {
-            // Keep one 16 MiB stripe in host memory. The last partial
-            // block uses exactly the same zero extension as the CPU.
-            const STRIPE: usize = 64;
-            let m = len.div_ceil(PCS_BLOCK);
-            let stride = m.next_power_of_two();
+        if let Some(device) = engine.filter(|_| width == PCS_BLOCK) {
+            let stride = len.div_ceil(PCS_BLOCK).next_power_of_two();
             let mut next = vec![[0; PM60_D]; PCS_GAMMA * stride];
-            let mut digits =
-                zeroize::Zeroizing::new(vec![[0i16; PM60_D]; STRIPE.min(m) * PCS_BLOCK]);
-            for first in (0..m).step_by(STRIPE) {
-                let blocks = STRIPE.min(m - first);
-                let batch = &mut digits[..blocks * PCS_BLOCK];
-                batch.par_iter_mut().enumerate().try_for_each(|(j, dst)| {
-                    let i = first * PCS_BLOCK + j;
-                    if i < len {
-                        narrow_ring(dst, get(i))
-                    } else {
-                        dst.fill(0);
-                        Ok(())
-                    }
-                })?;
-                let key_data = (first == 0).then(|| key.prepared_freqs());
-                let spectra = match device.tree_batch(key_data, batch) {
-                    Err(crate::ProveError::Unsupported) if first == 0 => {
-                        return Ok(Self::commit_reusing(key, len, get, &[], privacy))
-                    }
-                    result => result?,
-                };
-                if spectra.len() != blocks {
-                    return Err(crate::ProveError::Layout);
-                }
-                for (j, row) in spectra.into_iter().enumerate() {
-                    let image = row.map(PcsKey::finish_frequency_dot);
-                    put_image(&mut next, stride, first + j, &image);
-                }
+            if Self::device_level(key, len, get, device, Some(&mut next))? {
+                return Ok(higher(next));
             }
-            let mut tree = Self::commit_with(key, next, privacy);
-            tree.levels.insert(0, Vec::new());
-            return Ok(tree);
         }
         #[cfg(target_family = "wasm")]
         let _ = engine;
-        Ok(Self::commit_reusing(key, len, get, &[], privacy))
-    }
-
-    /// The combined level contains the original inputs verbatim. Reuse
-    /// complete aligned blocks already committed under the same key.
-    /// Never reuse the partial block at a source boundary: its neighbor
-    /// may contribute nonzero rings in the combined tree.
-    pub(crate) fn commit_reusing(
-        key: &PcsKey,
-        len: usize,
-        get: &RingReader<'_>,
-        segments: &[(AlignedSeg, &Self)],
-        privacy: PrivacyMode,
-    ) -> Self {
-        if len <= PCS_LEAF_MAX {
-            return Self::commit_with(key, (0..len).map(get).collect(), privacy);
-        }
-        let width = block_width_for_tree(len);
-        let mut cached = Vec::new();
-        for &(seg, tree) in segments {
-            if seg.offset % width == 0
-                && block_width_for_tree(seg.len) == width
-                && seg.len >= width
-                && tree.levels.len() > 1
-            {
-                let start = seg.offset / width;
-                cached.push((start..start + seg.len / width, tree.levels[1].as_slice()));
-            }
-        }
-        let next = commit_level_plane_major(key, len, get, width, &cached, privacy);
-        let mut tree = Self::commit_with(key, next, privacy);
-        tree.levels.insert(0, Vec::new());
-        tree
+        Ok(higher(commit_level_plane_major(
+            key, len, get, width, privacy,
+        )))
     }
 
     /// `commit_with` using the default zero-skipping policy.
@@ -316,6 +302,15 @@ impl PcsTree {
     /// Root and levels are the same in both modes. Under `ZkConstantTime`
     /// no ring of `data` or of a level is compared with zero.
     pub fn commit_with(key: &PcsKey, data: Vec<[i32; PM60_D]>, privacy: PrivacyMode) -> Self {
+        Self::finish(key, Self::build_levels(key, data, privacy), privacy)
+    }
+
+    // Hidden commitments append the bank and blind before evaluating the root.
+    pub(crate) fn build_levels(
+        key: &PcsKey,
+        data: Vec<[i32; PM60_D]>,
+        privacy: PrivacyMode,
+    ) -> Levels {
         let mut levels = vec![data];
         loop {
             let len = levels.last().unwrap().len();
@@ -324,9 +319,13 @@ impl PcsTree {
             }
             let r_blk = block_width_for_tree(len);
             let cur = levels.last().unwrap();
-            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, &[], privacy);
+            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, privacy);
             levels.push(next);
         }
+        levels
+    }
+
+    fn finish(key: &PcsKey, levels: Levels, privacy: PrivacyMode) -> Self {
         let top = levels.last().unwrap();
         let root_full = BlockScratch::default().commit(key, top.iter().copied(), privacy);
         let mut root = [[0u64; PM60_D]; PCS_RANK];
@@ -360,6 +359,10 @@ impl From<Vec<E4>> for E4Sink {
 }
 
 impl E4Sink {
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
     pub(crate) fn extend(&mut self, wire: Vec<E4>) {
         self.buf.extend(wire);
     }
@@ -465,20 +468,28 @@ impl LayerOp {
 
     // Coefficient folds commute with summing the rings that share a
     // basis. Contract these witnesses once, before the first challenge.
-    fn witnesses(&self, w: &[[i32; PM60_D]]) -> Vec<[E4; PM60_D]> {
+    fn witnesses(&self, w: &[[i32; PM60_D]], privacy: PrivacyMode) -> Vec<[E4; PM60_D]> {
         (0..self.base.len())
             .into_par_iter()
             .map(|rho| {
                 let sum = |blocks: &[(usize, E4)]| {
-                    let mut out = [E4::ZERO; PM60_D];
+                    // Each block contributes at most 256 products of an
+                    // i32 and a 60-bit limb. Reduce only after summing.
+                    let mut out = [[0i128; 4]; PM60_D];
                     for &(start, weight) in blocks {
-                        if let Some(poly) = w.get(start + rho) {
-                            for (dst, &v) in out.iter_mut().zip(poly) {
-                                *dst = dst.add(weight.scale(signed60(i128::from(v))));
+                        let Some(poly) = w.get(start + rho) else {
+                            continue;
+                        };
+                        if skips_zero_rings(privacy) && *poly == [0; PM60_D] {
+                            continue;
+                        }
+                        for (dst, &v) in out.iter_mut().zip(poly) {
+                            for (a, b) in dst.iter_mut().zip(weight.0) {
+                                *a += i128::from(v) * i128::from(b);
                             }
                         }
                     }
-                    out
+                    out.map(|s| E4(s.map(signed60)))
                 };
                 if self.blocks.len() <= 256 {
                     sum(&self.blocks)
@@ -700,6 +711,9 @@ impl RingBlocks {
     }
 
     pub(crate) fn push(&mut self, start: usize, width: usize, base: usize, weight: E4) {
+        if weight == E4::ZERO {
+            return;
+        }
         let end = start.saturating_add(width).min(self.len);
         let mut i = start;
         while i < end {
@@ -724,16 +738,6 @@ impl RingBlocks {
 }
 
 /// Bind the six coefficient variables, then run the ordinary ring sumcheck.
-fn prove_layer_ops_sumcheck(
-    ops: Vec<LayerOp>,
-    w_rings: &[[i32; PM60_D]],
-    tr: &mut Transcript,
-    sink: &mut E4Sink,
-    expected: E4,
-) -> Option<(Vec<E4>, E4)> {
-    layer_sumcheck(ops, w_rings, tr, sink, expected, None)
-}
-
 fn layer_sumcheck(
     mut ops: Vec<LayerOp>,
     w_rings: &[[i32; PM60_D]],
@@ -741,11 +745,17 @@ fn layer_sumcheck(
     sink: &mut E4Sink,
     expected: E4,
     mut mask: Option<layers::LinearMask<'_>>,
+    privacy: PrivacyMode,
 ) -> Option<(Vec<E4>, E4)> {
     let s_pad = w_rings.len().next_power_of_two();
-    let mut witnesses: Vec<_> = ops.par_iter().map(|op| op.witnesses(w_rings)).collect();
+    let mut witnesses: Vec<_> = ops
+        .par_iter()
+        .map(|op| op.witnesses(w_rings, privacy))
+        .collect();
     let mut claim = expected;
-    let mut r = Vec::with_capacity(6 + s_pad.ilog2() as usize);
+    let rounds = 6 + s_pad.ilog2() as usize;
+    sink.reserve(2 * rounds + 1);
+    let mut r = Vec::with_capacity(rounds);
     for round in 0..6 {
         // Bind the previous challenge and evaluate the next pairs in
         // one pass over each basis and its contracted witness.
@@ -788,6 +798,9 @@ fn layer_sumcheck(
     let eq = eq_e4(&r);
     let mut w_ring = vec![E4::ZERO; s_pad];
     w_ring.par_iter_mut().zip(w_rings).for_each(|(dst, poly)| {
+        if skips_zero_rings(privacy) && *poly == [0; PM60_D] {
+            return;
+        }
         // 64 products of a signed i32 and a 60-bit limb fit in i128.
         let mut acc = [0i128; 4];
         for (&v, e) in poly.iter().zip(&eq) {
@@ -965,6 +978,7 @@ fn inner_sumcheck(
     }
     let n_vars = l.len().ilog2() as usize;
     let mut claim = expected;
+    sink.reserve(2 * n_vars + 1);
     let mut r = Vec::with_capacity(n_vars);
     for _ in 0..n_vars {
         let half = l.len() / 2;
@@ -1090,6 +1104,9 @@ fn open_short_columns(
             if x.iter().any(|v| v.unsigned_abs() > 1 << 14) {
                 return None;
             }
+            if skips_zero_rings(privacy) && *x == [0; PM60_D] {
+                continue;
+            }
             let term = negacyclic_mul_i32_i32(&c, x);
             for (d, t) in dst.iter_mut().zip(term) {
                 *d += t as i32;
@@ -1111,7 +1128,7 @@ pub type LayerOpening = (
 
 /// Fold a committed `PcsTree` from `s_0` rings down to a leaf `W_leaf` (`<= PCS_LEAF_MAX` rings),
 /// emitting intermediate 32-bit `Power2Round` roots into `roots_out` and `E4` messages into `sink`.
-/// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`!
+/// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`.
 /// Uses the default zero-skipping policy.
 pub fn prove_layers(
     key: &PcsKey,
@@ -1521,7 +1538,7 @@ pub(crate) fn prove_layers_from(
         tree = match next {
             NextLayer::Tree(next) => next,
             NextLayer::Columns { data, low } => {
-                let (point, value) = prove_layer_ops_sumcheck(ops, &data, tr, sink, target)?;
+                let (point, value) = layer_sumcheck(ops, &data, tr, sink, target, None, privacy)?;
                 return open_short_columns(
                     tr,
                     &roots_out[start..],
@@ -1534,7 +1551,8 @@ pub(crate) fn prove_layers_from(
                 );
             }
         };
-        let (r_next, val_next) = prove_layer_ops_sumcheck(ops, &tree.levels[0], tr, sink, target)?;
+        let (r_next, val_next) =
+            layer_sumcheck(ops, &tree.levels[0], tr, sink, target, None, privacy)?;
         r_cur = r_next;
         val_cur = val_next;
     }
@@ -1703,7 +1721,16 @@ mod tests {
         let (mut dense_sink, mut sink) = (E4Sink::default(), E4Sink::default());
         let expected =
             prove_e4_inner_sumcheck(l, w, &mut dense_tr, &mut dense_sink, claim).unwrap();
-        let got = prove_layer_ops_sumcheck(ops, &data, &mut tr, &mut sink, claim).unwrap();
+        let got = layer_sumcheck(
+            ops,
+            &data,
+            &mut tr,
+            &mut sink,
+            claim,
+            None,
+            PrivacyMode::default(),
+        )
+        .unwrap();
         assert_eq!(got, expected);
         assert_eq!(sink.finish(), dense_sink.finish());
         assert_eq!(tr.squeeze_digest(b"end"), dense_tr.squeeze_digest(b"end"));

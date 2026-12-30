@@ -61,6 +61,8 @@ pub struct VerifierKey {
     wide_terminal_key: LazyKey<terminal::TerminalKey>,
     #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
+    #[cfg(not(feature = "std"))]
+    leaf_freqs: LazyKey<alloc::vec::Vec<spliff_core::field::ntt16::Spectrum>>,
     #[cfg(feature = "std")]
     pub(crate) b4_coefficients: std::sync::RwLock<std::sync::Arc<alloc::vec::Vec<spliff_core::B4Ring>>>,
     #[cfg(not(feature = "std"))]
@@ -85,6 +87,8 @@ impl VerifierKey {
             wide_terminal_key: LazyKey::new(),
             #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
+            #[cfg(not(feature = "std"))]
+            leaf_freqs: LazyKey::new(),
             #[cfg(feature = "std")]
             b4_coefficients: Default::default(),
             #[cfg(not(feature = "std"))]
@@ -93,7 +97,7 @@ impl VerifierKey {
         }
     }
 
-    /// Full-width terminal key expanded lazily on first wide/folded opening.
+    /// Full-width terminal key expanded lazily for wide linked openings.
     /// Its leading `DIRECT_TERMINAL_COLS` columns match `terminal_key_slots`.
     pub fn folded_terminal_key(&self) -> &terminal::TerminalKey {
         self.wide_terminal_key.get_or_init(|| {
@@ -125,11 +129,16 @@ impl VerifierKey {
             .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
     }
 
-    /// Pre-warm folded PCS key and wide terminal key during `prepare()`.
+    /// Prepare the PCS key. Every standalone leaf fits the eager terminal key.
     pub fn warm_folded(&self) {
-        let _ = self.pcs_key();
-        let _ = self.folded_terminal_key();
+        const _: () = assert!(
+            pcs::layers::LEAF_WIDTH + pcs::layers::LEAF_LOW_RINGS
+                + sumcheck::bank_width(TerminalProfile::StatisticalLhlZk, 0, false)
+                <= DIRECT_TERMINAL_COLS
+        );
+        let _ = self.leaf_spectra();
     }
+
     /// Attach a reference made by an independent replay of the intended
     /// inputs. In this mode only a matching folded opening is accepted.
     pub fn with_fold_binding(mut self, binding: cascade::FoldBinding) -> Self {
@@ -252,7 +261,7 @@ impl VerifierKey {
 
     /// Fully verify a standalone folded receipt and expose its checked
     /// terminal opening. No summary is returned for a failed PCS, link,
-    /// transcript, hop, norm or terminal check.
+    /// transcript, norm or terminal check.
     pub fn verify_folded_opening(
         &self,
         statement: &[u8],
@@ -273,6 +282,19 @@ impl VerifierKey {
         bytes: &[u8],
         summary: Option<&mut terminal::OpeningSummary>,
     ) -> Option<()> {
+        // Reject unsupported modes and oversized direct responses before
+        // the wire parser allocates and copies the response.
+        let header = bytes.strip_prefix(spliff_core::PROOF_MAGIC)?;
+        let tables = usize::from(u16::from_le_bytes(header.get(66..68)?.try_into().ok()?));
+        if tables != self.srel.tables.len() {
+            return None;
+        }
+        match header[65] {
+            2 if bytes.len() < spliff_core::wire::direct_size_limit(tables)
+                && (PAIR || summary.is_none()) => {}
+            4 | 6 if !PAIR => {}
+            _ => return None,
+        }
         let mut p = SpliffProof::from_bytes(bytes)?;
         if PAIR {
             let [table] = p.tables.as_slice() else {
@@ -281,9 +303,6 @@ impl VerifierKey {
             if p.columns != 1
                 || table.active_rows != 2
                 || self.srel.tables.first()?.num_wires as usize % PM60_D != 0
-                || table.num_panels != 1
-                || table.pack_rows != 1
-                || table.stage1_digest != [0; 32]
             {
                 return None;
             }
@@ -297,19 +316,7 @@ impl VerifierKey {
             return b4_folded::verify(self, statement, &p, summary);
         }
         if p.columns == 3 {
-            return if WITH_LINKS {
-                folded::verify_inner::<true>(self, statement, &p, summary)
-            } else {
-                folded::verify_inner::<false>(self, statement, &p, summary)
-            };
-        }
-        if self.srel.has_uniform_columns() {
-            return None;
-        }
-        if (!PAIR && summary.is_some())
-            || bytes.len() >= spliff_core::wire::direct_size_limit(self.srel.tables.len())
-        {
-            return None;
+            return folded::verify_inner::<WITH_LINKS>(self, statement, &p, summary);
         }
         if p.columns != 1 || !p.cascade_commitments.is_empty() {
             return None;
@@ -332,24 +339,22 @@ impl VerifierKey {
         statement: &[u8],
         tr: &mut spliff_core::Transcript,
     ) -> Option<(sumcheck::Rows, sumcheck::Targets)> {
-        #[cfg(not(target_family = "wasm"))]
+        // Direct openings have no stage-one commitment or panel packing.
+        if p.tables.iter().any(|t| {
+            t.num_panels != 1 || t.pack_rows != 1 || t.stage1_digest != [0; 32]
+        }) {
+            return None;
+        }
         if !links::required(&self.srel) {
-            let rows = self.srel.bind(&p.tables, statement, p.columns != 0)?;
+            let rows = self.srel.bind(&p.tables, statement)?;
             return sumcheck::linear_rows(rows, tr, p);
         }
-        // Link equations depend on fresh transcript challenges.
-        let (mut sys, layout) = relation::compile_inner::<WITH_LINKS>(
-            &self.srel,
-            &p.tables,
-            statement,
-            p.columns != 0,
-        )?;
-        if let Some(l) = layout {
-            if !WITH_LINKS || p.columns != 1 {
-                return None;
-            }
-            small_links::verify(&mut sys, &self.srel, &l, tr, &mut p.sumcheck_rounds)?;
+        if !WITH_LINKS {
+            return None;
         }
+        // Link equations depend on fresh transcript challenges.
+        let (mut sys, layout) = relation::compile_packed(&self.srel, &p.tables, statement)?;
+        small_links::verify(&mut sys, &self.srel, &layout?, tr, &mut p.sumcheck_rounds)?;
         sumcheck::linear(&sys, tr, p)
     }
 }

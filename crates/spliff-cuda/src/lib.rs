@@ -196,7 +196,6 @@ impl CudaAmpereEngine {
                 None,
             )?;
         }
-        s.gpu.drain()?;
         #[cfg(test)]
         if matches!(source, Source::Compact(..)) && rows > 0 {
             s.gpu.capture_first_output()?;
@@ -208,11 +207,8 @@ impl CudaAmpereEngine {
                 *blake3::Hasher::new_keyed(seed).finalize().as_bytes(),
             )
         } else {
-            (
-                s.gpu.folded(&plan)?,
-                s.gpu.commitments()?,
-                s.gpu.digest()?,
-            )
+            let batch = s.gpu.finish_panels(&plan, 1, 0.0)?;
+            (batch.z, batch.cm, batch.fragments[0])
         };
         let t = s.finish()?;
         let total_witness_bits = rows * width as u64;
@@ -419,13 +415,7 @@ impl spliff_cpu::composite::PanelWorker for CudaAmpereEngine {
                 )?;
                 s.record_batch(rows as usize);
             }
-            guard.gpu.drain()?;
-            Ok(spliff_cpu::composite::Batch {
-                fragments: guard.gpu.fragments(r.len())?,
-                z: guard.gpu.folded(&plan)?,
-                cm: guard.gpu.commitments()?,
-                trace_ms: guard.gpu.times.trace_ms - trace,
-            })
+            guard.gpu.finish_panels(&plan, r.len(), trace)
         })?;
         guard.finish()?;
         Ok(())

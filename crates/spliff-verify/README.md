@@ -17,7 +17,8 @@ Keep the key across calls. The folded polynomial commitment (PCS) key is
 initialized on first use. Call `vk.warm_folded()` to move that setup out of
 the first verification. Prefer `verify_with_profile` when the caller
 requires a particular [terminal profile](TERMINAL.md). The shorter
-`verify(statement, receipt)` accepts every supported profile.
+`verify(statement, receipt)` accepts ordinary profiles 1 through 4. Three-party
+receipts require `verify_co_spliff` or an explicit `CoSpliffZk` profile.
 
 The PM60 fold uses `folded/hiding/v4` or its `/k1024` domain for
 wide linked panels. Each table must carry the same computed stage-one
@@ -28,7 +29,9 @@ row count is capped at 2^30 before deriving folded layouts.
 ## Reading a receipt
 
 `SpliffProof::columns` is a format tag. Each format uses one PM60 terminal
-column. The decoder rejects the retired two-column tags 2, 4 and 6.
+column. For standalone receipts, the mode byte at offset 73 is one more
+than the column tag. The decoder accepts modes 2, 4 and 6 for standalone
+receipts and mode 0 for replay.
 
 | `columns` | What the verifier checks |
 | --- | --- |
@@ -50,7 +53,8 @@ transcript has been established.
 
 The terminal profile selects the final opening and the folded root
 blinding distribution. `VerifierKey::masks_transcript` classifies headers
-for the current transcript domains.
+by magic and mode byte. It does not authenticate a receipt or check
+which transcript domain produced it.
 
 * Direct receipts are masked, with or without a link protocol. The root is
   blinded, each sumcheck round carries a committed pad, the two final
@@ -72,14 +76,19 @@ verification in the new transcript domains.
 The first statement bits are public wires in table, row, wire order, low bit
 first, without row padding. The optional `SPLIFF-APP\x01` trailer starts at
 the next byte. Its relation name and ordered active row counts must match.
+Multiple tables carrying public wires require a trailer. A linked split
+statement with exactly 512 public bits may instead use `SPLIFF-PREFIX\x01`
+and a 64-byte payload. Unused public bits must be zero, except that a single
+raw bit in a one-row, one-table statement may share its byte with context.
 The whole statement enters the transcript. Applications supply the meaning
 of the payload and check their intended counts when the trailer is absent.
 
-The direct witness has exactly `sum(active_rows * num_wires)` coordinates.
+Each direct table summary has one panel, a packing factor of one and a
+zero stage-one digest. The direct witness has exactly `sum(active_rows * num_wires)` coordinates.
 Each row includes the constant wires and public ties. The verifier checks
 bitness, one-hot constraints and the sparse equations. SREL tag 0 encodes a
-linear equation, tag 1 a product, tag 2 an affine bit and tag 3 a weighted
-linear equation. Use `SparseRow::coefficients()` for the signed coefficients
+linear equation, tag 1 a product, tag 2 an affine bit, tag 3 a weighted
+linear equation and tag 4 a product of two linear forms. Use `SparseRow::coefficients()` for the signed coefficients
 and logical wire numbers. The forward schedule generates assignments.
 
 Direct compilation accepts up to 13,312 coordinates. The ordinary prover

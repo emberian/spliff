@@ -2,8 +2,12 @@ mod apps;
 mod ratchet;
 
 fn main() {
-    let command = std::env::args_os().nth(1).unwrap_or_else(|| "info".into());
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().unwrap_or_else(|| "info".into());
     let result = match command.to_str() {
+        Some("help" | "-h" | "--help" | "info") if args.len() != 0 => {
+            Err("help and info take no additional arguments".into())
+        }
         Some("help" | "-h" | "--help" | "info") => {
             println!(
                 "SPLIFF {}  ·  experimental proof system\n",
@@ -17,9 +21,9 @@ fn main() {
             );
             Ok(())
         }
-        Some("ratchet") => ratchet::run(),
-        Some(_) => std::env::args_os()
-            .skip(1)
+        Some("ratchet") => ratchet::run(args),
+        Some(_) => std::iter::once(command)
+            .chain(args)
             .map(|arg| arg.into_string().map_err(|_| "invalid argument encoding".into()))
             .collect::<spliff_apps::Result<Vec<_>>>()
             .and_then(|args| apps::run(args.into_iter())),

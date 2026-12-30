@@ -10,17 +10,12 @@ pub(crate) struct Columns {
 }
 
 impl Columns {
-    pub(super) fn prepare(t: &TableSpec) -> Option<Self> {
-        let width = t.num_wires as usize;
-        let gates = || t.constraints.iter().filter(|g| g.is_linear());
-        let terms = gates().map(|g| g.coefficients().len()).sum::<usize>();
-        if terms < 65_536 || terms / 8 < width {
-            return None;
-        }
-        let mut columns = vec![Vec::new(); width];
-        let mut rows = 0u32;
-        let mut wide = Vec::new();
-        for g in gates() {
+    fn visit(
+        t: &TableSpec,
+        mut emit: impl FnMut(usize, u32, i64) -> Option<()>,
+    ) -> Option<u32> {
+        let mut row = 0u32;
+        for g in t.constraints.iter().filter(|g| g.is_linear()) {
             let mut terms = g.coefficients().peekable();
             while let Some((i, mut k)) = terms.next() {
                 // Consecutive seven-bit pieces often describe one coefficient.
@@ -28,34 +23,59 @@ impl Columns {
                     k = k.checked_add(extra)?;
                 }
                 if k != 0 {
-                    let col = columns.get_mut(i as usize)?;
-                    if let Ok(small) = i32::try_from(k) {
-                        col.push((rows, small));
-                    } else {
-                        // Signed radix carries can exceed 32 bits even where
-                        // every digit coefficient is at most 23 bits.
-                        wide.push((i, rows, k));
-                    }
+                    emit(i as usize, row, k)?;
                 }
             }
-            rows = rows.checked_add(1u32)?;
+            row = row.checked_add(1)?;
         }
-        let mut ends = Vec::with_capacity(width);
-        let mut entries = Vec::with_capacity(columns.iter().map(Vec::len).sum());
-        for col in columns {
-            // Each half of a canonical field element is below 2^30.
-            // This bound keeps every signed partial dot strictly below 2^63.
-            if col
-                .iter()
-                .map(|&(_, k)| u64::from(k.unsigned_abs()))
-                .sum::<u64>()
-                >= 1 << 33
-            {
-                return None;
+        Some(row)
+    }
+
+    pub(super) fn prepare(t: &TableSpec) -> Option<Self> {
+        let width = t.num_wires as usize;
+        let terms = t
+            .constraints
+            .iter()
+            .filter(|g| g.is_linear())
+            .try_fold(0usize, |n, g| n.checked_add(g.coefficients().len()))?;
+        if terms < 65_536 || terms / 8 < width {
+            return None;
+        }
+        // Count, then fill one flat allocation. This avoids holding both
+        // per-wire vectors and a second copy of all their entries on Wasm.
+        let mut ends = vec![0usize; width];
+        let mut sums = vec![0u64; width];
+        let mut wide = Vec::new();
+        let rows = Self::visit(t, |i, row, k| {
+            let count = ends.get_mut(i)?;
+            if let Ok(small) = i32::try_from(k) {
+                // Each half of a field element is below 2^30. Bounding the
+                // column l1 norm keeps all signed partial dots below 2^63.
+                sums[i] += u64::from(small.unsigned_abs());
+                if sums[i] >= 1 << 33 {
+                    return None;
+                }
+                *count += 1;
+            } else {
+                wide.push((i as u32, row, k));
             }
-            entries.extend(col);
-            ends.push(entries.len());
+            Some(())
+        })?;
+        drop(sums);
+        let mut len = 0;
+        for end in &mut ends {
+            let count = *end;
+            *end = len;
+            len += count;
         }
+        let mut entries = vec![(0, 0); len];
+        Self::visit(t, |i, row, k| {
+            if let Ok(small) = i32::try_from(k) {
+                entries[ends[i]] = (row, small);
+                ends[i] += 1;
+            }
+            Some(())
+        })?;
         Some(Self {
             rows: rows as usize,
             ends,
@@ -67,7 +87,8 @@ impl Columns {
     pub(super) fn add(&self, dst: &mut [E4], mut power: E4, gamma: E4) {
         let mut powers = Vec::with_capacity(self.rows);
         for _ in 0..self.rows {
-            powers.push(power.0);
+            // Split each row once, retaining the same 32-byte footprint.
+            powers.push(power.0.map(|x| [(x & ((1 << 30) - 1)) as i32, (x >> 30) as i32]));
             power = power.mul(gamma);
         }
         let mut start = 0;
@@ -78,10 +99,10 @@ impl Columns {
             let mut low = [0i64; 4];
             let mut high = [0i64; 4];
             for &(row, k) in &self.entries[start..end] {
-                let v = powers[row as usize];
+                let v = &powers[row as usize];
                 for j in 0..4 {
-                    low[j] += (v[j] as i64 & ((1 << 30) - 1)) * i64::from(k);
-                    high[j] += (v[j] as i64 >> 30) * i64::from(k);
+                    low[j] += i64::from(v[j][0]) * i64::from(k);
+                    high[j] += i64::from(v[j][1]) * i64::from(k);
                 }
             }
             *w = w.add(E4(core::array::from_fn(|j| {
@@ -92,7 +113,8 @@ impl Columns {
             start = end;
         }
         for &(wire, row, k) in &self.wide {
-            add_scaled_i64(&mut dst[wire as usize], E4(powers[row as usize]), k);
+            let v = powers[row as usize].map(|[lo, hi]| lo as u64 | ((hi as u64) << 30));
+            add_scaled_i64(&mut dst[wire as usize], E4(v), k);
         }
     }
 }

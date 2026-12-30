@@ -14,6 +14,15 @@ set_option autoImplicit false
 
 abbrev Wire := Nat
 
+/-- Rust SparseRow packs a 24-bit wire index and an 8-bit exponent. -/
+abbrev Weighted.MAX_SHIFT : Nat := 45
+
+def Weighted.packTerm (i : Wire) (k : Int8) (j : Nat) : Wire × Int8 :=
+  (i + 2^24*j, k)
+
+/-- A doubled population moves the low two sum bits to SkipAdd's two ports. -/
+def fullInputs {α : Type} (a b c zero : α) : Vector α 7 := #v[a,a,b,b,c,c,zero]
+
 inductive BitSliceOp where
   | hint (dst index : Nat)
   | and (dst a b : Wire)
@@ -99,6 +108,8 @@ inductive WireLink where
   | product (table : Nat) (a b dst : Wire) (aBits bBits : UInt8)
   | uniformColumns
   | virtualRead (index : Nat) (dst : Port) (bits : Nat)
+  | copyStride (a b : Port) (bits count srcStep dstStep : Nat)
+  | pinStride (a : Port) (bits : UInt8) (value : UInt64) (count step : Nat)
   deriving DecidableEq
 
 structure HotwireLinkSpec where
@@ -117,10 +128,10 @@ structure SrelBundle where
 
 def magic : ByteArray := ⟨#[83, 82, 69, 76, 1, 0, 0, 0]⟩
 
-/-! ## Wire well-formedness predicates (exact bit-width, table/port, and `MAX_SHIFT ≤ 45` bounds) -/
+/-! ## Wire well-formedness predicates (exact bit-width, table/port, and `MAX_SHIFT = 45` bounds) -/
 
 def TermWF (weighted : Bool) (t : Wire × Int8) : Prop :=
-  t.1 < 2^32 - 1 ∧ (weighted = true → (t.1 >>> 24) ≤ 45)
+  t.1 < 2^32 - 1 ∧ (weighted = true → (t.1 >>> 24) ≤ Weighted.MAX_SHIFT)
 
 def TermsWF (weighted : Bool) (xs : Array (Wire × Int8)) : Prop :=
   xs.size < 2^16 ∧ ∀ t ∈ xs.toList, TermWF weighted t
@@ -133,7 +144,7 @@ def ChunksWF (cs : Array OneHotChunkSpec) : Prop :=
 
 def RowKind.WellFormed : RowKind → Prop
   | .linear => True
-  | .product a b => a < 2^32 ∧ b < 2^32
+  | .product a b => a < 2^32 - 1 ∧ b < 2^32 - 1
   | .affineBit => True
   | .weighted => True
   | .bilinearProduct a b => TermsWF false a ∧ TermsWF false b
@@ -193,6 +204,9 @@ def WireLink.WellFormed : WireLink → Prop
   | .product t a b dst _ _ => t < 2^16 ∧ a < 2^32 ∧ b < 2^32 ∧ dst < 2^32
   | .uniformColumns => True
   | .virtualRead i dst n => i < 2^32 ∧ dst.WellFormed ∧ n < 2^16
+  | .copyStride a b n count da db =>
+    a.WellFormed ∧ b.WellFormed ∧ n < 2^16 ∧ count < 2^16 ∧ da < 2^32 ∧ db < 2^32
+  | .pinStride a _ _ count da => a.WellFormed ∧ count < 2^16 ∧ da < 2^32
 
 def HotwireLinkSpec.WellFormed (hw : HotwireLinkSpec) : Prop :=
   (hw.regions.size < 2^32 ∧ ∀ r ∈ hw.regions.toList, r.WellFormed) ∧
@@ -245,7 +259,7 @@ def chunk (c : OneHotChunkSpec) : Put := do
 def chunks := vec chunk
 
 def term (weighted : Bool) (t : Wire × Int8) : Put := do
-  guard (t.1 < 2^32 - 1 && (!weighted || (t.1 >>> 24) ≤ 45))
+  guard (t.1 < 2^32 - 1 && (!weighted || (t.1 >>> 24) ≤ Weighted.MAX_SHIFT))
   u32 t.1
   byte t.2.toUInt8
 
@@ -253,11 +267,16 @@ def terms (xs : Array (Wire × Int8)) (weighted := false) : Put := do
   u16 xs.size
   putList (term weighted) xs.toList
 
+/-- The all-ones wire word is reserved in ordinary terms and product factors. -/
+def factor (x : Nat) : Put := do
+  guard (x < 2^32 - 1)
+  u32 x
+
 def row (r : SparseRow) : Put := do
   terms r.terms (r.kind == .weighted)
   match r.kind with
   | .linear => byte 0
-  | .product a b => do byte 1; u32 a; u32 b
+  | .product a b => do byte 1; factor a; factor b
   | .affineBit => byte 2
   | .weighted => byte 3
   | .bilinearProduct a b => do byte 4; terms a; terms b
@@ -322,6 +341,10 @@ def binding : WireLink → Put
   | .product t a b dst m n => do byte 4; u16 t; u32 a; u32 b; u32 dst; byte m; byte n
   | .uniformColumns => byte 5
   | .virtualRead i dst n => do byte 6; u32 i; port dst; u16 n
+  | .copyStride a b n count da db => do
+    byte 7; port a; port b; u16 n; u16 count; u32 da; u32 db
+  | .pinStride a n v count da => do
+    byte 8; port a; byte n; le 8 v.toNat; u16 count; u32 da
 
 def region (r : Region) : Put := do
   u16 r.table
@@ -416,14 +439,19 @@ def readTerms : Get (Array (Wire × Int8)) := do
   guard (terms.all fun t => t.1 < 2^32 - 1)
   return terms
 
+def factor : Get Nat := do
+  let x ← u32
+  guard (x < 2^32 - 1)
+  return x
+
 def row : Get SparseRow := do
   let terms ← readTerms
   match ← byte with
   | 0 => return ⟨terms, .linear⟩
-  | 1 => return ⟨terms, .product (← u32) (← u32)⟩
+  | 1 => return ⟨terms, .product (← factor) (← factor)⟩
   | 2 => return ⟨terms, .affineBit⟩
   | 3 =>
-    guard (terms.all fun t => (t.1 >>> 24) ≤ 45)
+    guard (terms.all fun t => (t.1 >>> 24) ≤ Weighted.MAX_SHIFT)
     return ⟨terms, .weighted⟩
   | 4 => return ⟨terms, .bilinearProduct (← readTerms) (← readTerms)⟩
   | _ => failure
@@ -459,6 +487,14 @@ def mem : Get TwistMemSpec := do
 
 def port : Get Port := do return ⟨← u16, ← u32, ← u32⟩
 
+private def both {α β : Type} (a : Get α) (b : Get β) : Get (α × β) := do
+  let x ← a
+  let y ← b
+  return (x, y)
+
+private def copyRun := both port (both port (both u16 (both u16 (both u32 u32))))
+private def pinRun := both port (both byte (both (do return (← le 8).toUInt64) (both u16 u32)))
+
 def binding : Get WireLink := do
   match ← byte with
   | 0 => return .copy (← port) (← port) (← u16)
@@ -468,6 +504,12 @@ def binding : Get WireLink := do
   | 4 => return .product (← u16) (← u32) (← u32) (← u32) (← byte) (← byte)
   | 5 => return .uniformColumns
   | 6 => return .virtualRead (← u32) (← port) (← u16)
+  | 7 =>
+    let (a, b, n, count, da, db) ← copyRun
+    return .copyStride a b n count da db
+  | 8 =>
+    let (a, n, v, count, da) ← pinRun
+    return .pinStride a n v count da
   | _ => failure
 
 def region : Get Region := do return ⟨← u16, ← chunks, ← vec u32, ← vec u32⟩
@@ -1301,7 +1343,7 @@ private theorem rawTerm_law :
 private theorem term_write_eq_raw (weighted : Bool) (t : Wire × Int8) (h : TermWF weighted t)
     (buf : ByteArray) :
     (Write.term weighted t).run buf = (do Write.u32 t.1; Write.byte t.2.toUInt8).run buf := by
-  have hg : (t.1 < 2^32 - 1 && (!weighted || (t.1 >>> 24) ≤ 45)) = true := by
+  have hg : (t.1 < 2^32 - 1 && (!weighted || (t.1 >>> 24) ≤ Weighted.MAX_SHIFT)) = true := by
     cases weighted with
     | false => simp [h.1]
     | true => simp [h.1, h.2 rfl]
@@ -1469,12 +1511,46 @@ private theorem tagged_write_read (tag : UInt8) {α : Type}
   obtain ⟨h2, hj, hwf, hpp⟩ := LP.write_read bs k x j hp
   exact ⟨by omega, hj, hwf, step_put_combine (by omega) (by omega) hj hpt hpp⟩
 
+private theorem factor_law :
+    CodecLaw Write.factor Read.factor (fun x => x < 2^32 - 1) 4 where
+  write_of_wf x hx := by
+    obtain ⟨c, hs, hc⟩ := u32_law.write_of_wf x (by omega)
+    refine ⟨c, hs, fun buf => ?_⟩
+    simp only [Write.factor, run_bind_put, run_put_guard, hx, ↓reduceIte, Option.bind_some, hc]
+  wf_of_write x buf out h := by
+    simp only [Write.factor, run_bind_put, run_put_guard] at h
+    split at h
+    · assumption
+    · cases h
+  read_write x buf out tail h := by
+    simp only [Write.factor, run_bind_put, run_put_guard] at h
+    split at h
+    · rename_i hx
+      simp only [Read.factor, run_bind_get, u32_law.read_write x buf out tail h,
+        Option.bind_some, run_get_guard, hx, ↓reduceIte, run_get_pure]
+    · cases h
+  write_read bs i x j h := by
+    simp only [Read.factor, run_bind_get] at h
+    cases hr : (Read.u32.run bs).run i with
+    | none => rw [hr] at h; cases h
+    | some pair =>
+      rcases pair with ⟨v, k⟩
+      simp only [hr, Option.bind_some, run_get_guard] at h
+      split at h
+      · rename_i hv
+        change some (v, k) = some (x, j) at h
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+        obtain ⟨lo, hi, _, hw⟩ := u32_law.write_read bs i _ _ hr
+        refine ⟨lo, hi, hv, fun buf => ?_⟩
+        simp only [Write.factor, run_bind_put, run_put_guard, hv, ↓reduceIte, Option.bind_some, hw]
+      · cases h
+
 private theorem row_law : CodecLaw Write.row Read.row SparseRow.WellFormed 3 := by
-  have Lprod := u32_law.seq u32_law
+  have Lprod := factor_law.seq factor_law
   have Lbilin := terms_law.seq terms_law
   have hprod_get : ∀ bs k (ts : Array (Wire × Int8)),
-      ((do return SparseRow.mk ts (.product (← Read.u32) (← Read.u32))).run bs).run k =
-      ((do let p ← (do let a ← Read.u32; let b ← Read.u32; return (a, b))
+      ((do return SparseRow.mk ts (.product (← Read.factor) (← Read.factor))).run bs).run k =
+      ((do let p ← (do let a ← Read.factor; let b ← Read.factor; return (a, b))
            return SparseRow.mk ts (.product p.1 p.2)).run bs).run k := by
     intro bs k ts
     simp only [run_bind_get, run_get_pure, Option.bind_assoc, Option.bind_some]
@@ -1510,7 +1586,7 @@ private theorem row_law : CodecLaw Write.row Read.row SparseRow.WellFormed 3 := 
         have hT' := hTw buf; rw [hk] at hT'
         rw [hT', Option.bind_some, run_put_byte, ByteArray.append_assoc]
       | product a b =>
-        have hrk : a < 2^32 ∧ b < 2^32 := by
+        have hrk : a < 2^32 - 1 ∧ b < 2^32 - 1 := by
           unfold SparseRow.WellFormed RowKind.WellFormed at hr; rw [hk] at hr; exact hr.2
         obtain ⟨cp, hszp, hp⟩ := tagged_write_of_wf 1 Lprod (x := (a, b)) hrk
         refine ⟨cT ++ cp, by rw [ByteArray.size_append]; omega, fun buf => ?_⟩
@@ -1573,7 +1649,7 @@ private theorem row_law : CodecLaw Write.row Read.row SparseRow.WellFormed 3 := 
         | weighted =>
           rw [hk] at h hwfT
           obtain ⟨c3, _, hm3, _⟩ := put_run_det byte_law h
-          have hall : (r.terms.all fun t => (t.1 >>> 24) ≤ 45) = true := by
+          have hall : (r.terms.all fun t => (t.1 >>> 24) ≤ Weighted.MAX_SHIFT) = true := by
             rw [Array.all_eq_true]; intro idx hidx
             simp [(hwfT.2 r.terms[idx] (Array.getElem_mem_toList hidx)).2 rfl]
           simp only [Read.row]
@@ -1620,7 +1696,7 @@ private theorem row_law : CodecLaw Write.row Read.row SparseRow.WellFormed 3 := 
             exact ⟨by omega, hk2hi, ⟨hwfT, trivial⟩,
               step_put_combine (by omega) (by omega) hk2hi hputT hputTag⟩
           · rw [hprod_get bs k2 ts, run_bind_get] at h
-            cases hp : ((do let a ← Read.u32; let b ← Read.u32; return (a, b)).run bs).run k2 with
+            cases hp : ((do let a ← Read.factor; let b ← Read.factor; return (a, b)).run bs).run k2 with
             | none => rw [hp] at h; cases h
             | some rp =>
               rcases rp with ⟨⟨a, b⟩, k4⟩; rw [hp, Option.bind_some] at h
@@ -2060,6 +2136,8 @@ private theorem binding_law : CodecLaw Write.binding Read.binding WireLink.WellF
   have L3 := u16_law.seq (u32_law.seq byte_law)
   have L4 := u16_law.seq (u32_law.seq (u32_law.seq (u32_law.seq (byte_law.seq byte_law))))
   have L6 := u32_law.seq (port_law.seq u16_law)
+  have L7 := port_law.seq (port_law.seq (u16_law.seq (u16_law.seq (u32_law.seq u32_law))))
+  have L8 := port_law.seq (byte_law.seq (u64_law.seq (u16_law.seq u32_law)))
   refine {
     write_of_wf := fun b hb => by
       cases b with
@@ -2077,6 +2155,13 @@ private theorem binding_law : CodecLaw Write.binding Read.binding WireLink.WellF
       | uniformColumns => exact byte_law.write_of_wf 5 trivial
       | virtualRead i dst n =>
         obtain ⟨ch, hs, hc⟩ := tagged_write_of_wf 6 L6 (x := (i, dst, n)) hb; exact ⟨ch, by omega, hc⟩
+      | copyStride a c n count da db =>
+        obtain ⟨ch, hs, hc⟩ := tagged_write_of_wf 7 L7 (x := (a, c, n, count, da, db)) hb
+        exact ⟨ch, by omega, hc⟩
+      | pinStride a n v count da =>
+        obtain ⟨ch, hs, hc⟩ := tagged_write_of_wf 8 L8 (x := (a, n, v, count, da))
+          ⟨hb.1, trivial, trivial, hb.2⟩
+        exact ⟨ch, by omega, hc⟩
     wf_of_write := fun b buf out h => by
       cases b with
       | copy a c n => simp only [Write.binding] at h; exact tagged_wf_of_write 0 L0 (x := (a, c, n)) h
@@ -2094,6 +2179,11 @@ private theorem binding_law : CodecLaw Write.binding Read.binding WireLink.WellF
       | uniformColumns => trivial
       | virtualRead i dst n =>
         simp only [Write.binding] at h; exact tagged_wf_of_write 6 L6 (x := (i, dst, n)) h
+      | copyStride a c n count da db =>
+        exact tagged_wf_of_write 7 L7 (x := (a, c, n, count, da, db)) h
+      | pinStride a n v count da =>
+        have hw := tagged_wf_of_write 8 L8 (x := (a, n, v, count, da)) h
+        exact ⟨hw.1, hw.2.2.2⟩
     read_write := fun b buf out tail h => by
       cases b with
       | copy a c n =>
@@ -2123,6 +2213,14 @@ private theorem binding_law : CodecLaw Write.binding Read.binding WireLink.WellF
         simp only [Write.binding] at h
         exact tagged_read_write 6 L6 (x := (i, dst, n)) h _ (fun p => WireLink.virtualRead p.1 p.2.1 p.2.2)
           (fun bs k => by simp only [run_bind_get, run_get_pure, Option.bind_assoc, Option.bind_some])
+      | copyStride a c n count da db =>
+        exact tagged_read_write 7 L7 (x := (a, c, n, count, da, db)) h _
+          (fun p => WireLink.copyStride p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2.1 p.2.2.2.2.2)
+          (fun _ _ => rfl)
+      | pinStride a n v count da =>
+        exact tagged_read_write 8 L8 (x := (a, n, v, count, da)) h _
+          (fun p => WireLink.pinStride p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2)
+          (fun _ _ => rfl)
     write_read := fun bs i b j h => by
       simp only [Read.binding, run_bind_get] at h
       cases htag : (Read.byte.run bs).run i with
@@ -2212,6 +2310,26 @@ private theorem binding_law : CodecLaw Write.binding Read.binding WireLink.WellF
             simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, rfl⟩
             obtain ⟨h1, h2, h3, h4⟩ := tagged_write_read 6 L6 htag hp
             exact ⟨by omega, h2, h3, h4⟩
+        · rw [run_bind_get] at h
+          cases hp : (Read.copyRun.run bs).run k0 with
+          | none => rw [hp] at h; cases h
+          | some rp =>
+            rcases rp with ⟨⟨a, c, n, count, da, db⟩, k1⟩
+            rw [hp, Option.bind_some] at h
+            change some (WireLink.copyStride a c n count da db, k1) = some (b, j) at h
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+            obtain ⟨lo, hi, wf, hw⟩ := tagged_write_read 7 L7 htag hp
+            exact ⟨by omega, hi, wf, hw⟩
+        · rw [run_bind_get] at h
+          cases hp : (Read.pinRun.run bs).run k0 with
+          | none => rw [hp] at h; cases h
+          | some rp =>
+            rcases rp with ⟨⟨a, n, v, count, da⟩, k1⟩
+            rw [hp, Option.bind_some] at h
+            change some (WireLink.pinStride a n v count da, k1) = some (b, j) at h
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+            obtain ⟨lo, hi, wf, hw⟩ := tagged_write_read 8 L8 htag hp
+            exact ⟨by omega, hi, ⟨wf.1, wf.2.2.2⟩, hw⟩
         · cases h
   }
 
@@ -2583,6 +2701,12 @@ theorem skip_correct (a b c d e f g : Bool) :
       (n / 2 % 2 == 1, n / 4 == 1) := by
   decide +revert +kernel
 
+/-- The shared SHA, BLAKE3 and VM full adder, with the constant-zero plane. -/
+theorem skip_full (a b c : Bool) :
+    let (s, co) := skip majority (fun p q r => p ^^ q ^^ r) (fullInputs a b c false)
+    s.toNat + 2 * co.toNat = a.toNat + b.toNat + c.toNat := by
+  decide +revert +kernel
+
 def popcountWidth (n : Nat) := if n ≤ 15 then 4 else 5
 
 def countBits : Nat → Nat → List Bool
@@ -2685,7 +2809,17 @@ private def collectScratchAux (t : TableSpec) (limit k : Nat) (scratch : Array B
   else some scratch
 termination_by limit - k
 
-/-- A reused plane must have a final XOR-zero and a matching linear
+/-- Runtime schedule validation on tables within the B4 layout. Rust permits
+    reusing any private plane and leaves untouched planes at zero. -/
+def checkRuntimeSchedule (t : TableSpec) : Bool :=
+  if t.numWires < 2 + t.publicTies || t.numWires > 524288 then false
+  else
+    let ready := initReadyAux (2 + t.publicTies) (Array.replicate t.numWires false)
+    (checkOpList t.numWires t.publicTies t.numHints (Array.replicate t.numWires true)
+      t.forwardSchedule.toList ready).isSome
+
+/-- The emitter additionally requires every plane to be initialized.
+    A reused plane must have a final XOR-zero and a matching linear
     zero pin. All other wires are single-assignment. The two outputs
     of SkipAdd are simultaneous, even when they reuse input planes. -/
 def checkSchedule (t : TableSpec) : Bool :=
@@ -2724,22 +2858,39 @@ private def setPubAux (pub : Array Bool) : Nat → Array Bool → Array Bool
   | 0, w => w
   | n + 1, w => setPubAux pub n (w.set! (2 + n) pub[n]!)
 
-def runForward (t : TableSpec) (pub hints : Array Bool) : Option (Array Bool) := do
-  guard (pub.size == t.publicTies && hints.size == t.numHints && checkSchedule t)
+private def runForwardWith (validate : TableSpec → Bool) (t : TableSpec)
+    (pub hints : Array Bool) : Option (Array Bool) := do
+  guard (pub.size == t.publicTies && hints.size == t.numHints && validate t)
   let w0 := (Array.replicate t.numWires false).set! 1 true
   let w1 := setPubAux pub pub.size w0
   return execOps hints t.forwardSchedule.toList w1
+
+/-- Forward execution with the emitter's initialization and scratch checks. -/
+def runForward := runForwardWith checkSchedule
+
+/-- Forward execution with the private-plane reuse allowed by the Rust evaluator. -/
+def runRuntimeForward := runForwardWith checkRuntimeSchedule
 
 private def countRange (w : Array Bool) (base : Nat) : Nat → Nat
   | 0 => 0
   | n + 1 => countRange w base n + w[base + n]!.toNat
 
+private def countRangeAux (w : Array Bool) (base : Nat) : Nat → Nat → Nat
+  | 0, acc => acc
+  | n + 1, acc => countRangeAux w base n (w[base + n]!.toNat + acc)
+
+private theorem countRangeAux_spec (w : Array Bool) (base n acc : Nat) :
+    countRangeAux w base n acc = countRange w base n + acc := by
+  induction n generalizing acc with
+  | zero => simp [countRangeAux, countRange]
+  | succ n ih => rw [countRangeAux, ih, countRange, Nat.add_assoc]
+
 def checkChunk (w : Array Bool) (c : OneHotChunkSpec) : Bool :=
-  if c.logWidth > 16 then false
+  if c.logWidth > 29 then false
   else
     let len := 2 ^ c.logWidth.toNat
     if c.baseWire + len > w.size then false
-    else countRange w c.baseWire len == 1
+    else countRangeAux w c.baseWire len 0 == 1
 
 private def evalTermsAux (w : Array Bool) (weighted : Bool) :
     List (Wire × Int8) → Int → Option Int
@@ -2747,7 +2898,7 @@ private def evalTermsAux (w : Array Bool) (weighted : Bool) :
   | (id, k) :: rest, acc =>
     let i := if weighted then id % 2^24 else id
     let shift := if weighted then id >>> 24 else 0
-    if shift ≤ 45 then
+    if shift ≤ Weighted.MAX_SHIFT then
       match w[i]? with
       | none => none
       | some b =>
@@ -2779,6 +2930,13 @@ def checkForwardSatisfiesMatrix (t : TableSpec) (pub hints : Array Bool) : Bool 
   | none => false
   | some w => t.onehotChunks.all (checkChunk w) && t.constraints.all (checkRow w)
 
+/-- `TableSpec::checked_row` for tables in the B4 layout. -/
+def checkedRow (t : TableSpec) (pub hints : Array Bool) : Option (Array Bool) :=
+  match runRuntimeForward t pub hints with
+  | none => none
+  | some w =>
+    if t.onehotChunks.all (checkChunk w) && t.constraints.all (checkRow w) then some w else none
+
 /-! ## Semantic Integer Characterization of Rows, One-Hot Chunks, and Forward Execution -/
 
 /-- Wire reference & shift bounds for a list of `(wire_or_packed, coeff)` terms. -/
@@ -2786,7 +2944,7 @@ def TermsInBounds (w : Array Bool) (xs : List (Wire × Int8)) (weighted : Bool) 
   ∀ t ∈ xs,
     let i := if weighted then t.1 % 2^24 else t.1
     let shift := if weighted then t.1 >>> 24 else 0
-    shift ≤ 45 ∧ i < w.size
+    shift ≤ Weighted.MAX_SHIFT ∧ i < w.size
 
 /-- Exact integer linear form `∑_{(id, k) ∈ xs} k * 2^shift * w[i]`. -/
 def evalTermsInt (w : Array Bool) (xs : List (Wire × Int8)) (weighted : Bool) : Int :=
@@ -2806,7 +2964,7 @@ private theorem evalTermsAux_iff (w : Array Bool) (weighted : Bool) :
       implies_true, true_and, Int.add_zero, Option.some.injEq, eq_comm]
   | (id, k) :: rest, acc, z => by
     simp only [evalTermsAux, evalTermsInt]
-    by_cases hsh : (if weighted then id >>> 24 else 0) ≤ 45
+    by_cases hsh : (if weighted then id >>> 24 else 0) ≤ Weighted.MAX_SHIFT
     · simp only [hsh, ↓reduceIte]
       by_cases hi : (if weighted then id % 2^24 else id) < w.size
       · have hget : w[if weighted then id % 2^24 else id]? =
@@ -2841,7 +2999,7 @@ theorem evalTerms_eq_some_iff (w : Array Bool) (xs : Array (Wire × Int8)) (weig
 
 /-- Exact one-hot predicate for a `OneHotChunkSpec` inside a Boolean wire vector `w`. -/
 def OneHotAt (w : Array Bool) (c : OneHotChunkSpec) : Prop :=
-  c.logWidth ≤ 16 ∧
+  c.logWidth ≤ 29 ∧
   c.baseWire + 2 ^ c.logWidth.toNat ≤ w.size ∧
   ∃ v, v < 2 ^ c.logWidth.toNat ∧ w[c.baseWire + v]! = true ∧
     ∀ j, j < 2 ^ c.logWidth.toNat → j ≠ v → w[c.baseWire + j]! = false
@@ -2904,16 +3062,16 @@ private theorem countRange_eq_one_iff (w : Array Bool) (base : Nat) :
 theorem checkChunk_iff_oneHot (w : Array Bool) (c : OneHotChunkSpec) :
     checkChunk w c = true ↔ OneHotAt w c := by
   unfold checkChunk OneHotAt
-  by_cases hlw : c.logWidth > 16
-  · have hnotle : ¬ c.logWidth ≤ 16 := by
+  by_cases hlw : c.logWidth > 29
+  · have hnotle : ¬ c.logWidth ≤ 29 := by
       rw [UInt8.le_iff_toNat_le]
-      have : (16 : UInt8).toNat < c.logWidth.toNat := UInt8.lt_iff_toNat_lt.mp hlw
+      have : (29 : UInt8).toNat < c.logWidth.toNat := UInt8.lt_iff_toNat_lt.mp hlw
       omega
     simp only [hlw, ↓reduceIte, Bool.false_eq_true, false_iff, not_and]
     intro hle; exact absurd hle hnotle
-  · have hle : c.logWidth ≤ 16 := by
+  · have hle : c.logWidth ≤ 29 := by
       rw [UInt8.le_iff_toNat_le]
-      have : ¬ (16 : UInt8).toNat < c.logWidth.toNat := fun h => hlw (UInt8.lt_iff_toNat_lt.mpr h)
+      have : ¬ (29 : UInt8).toNat < c.logWidth.toNat := fun h => hlw (UInt8.lt_iff_toNat_lt.mpr h)
       omega
     simp only [hlw, ↓reduceIte]
     by_cases hsz : c.baseWire + 2 ^ c.logWidth.toNat > w.size
@@ -2921,6 +3079,7 @@ theorem checkChunk_iff_oneHot (w : Array Bool) (c : OneHotChunkSpec) :
       intro _ hle2; exact absurd hle2 (Nat.not_le.mpr hsz)
     · have hszle : c.baseWire + 2 ^ c.logWidth.toNat ≤ w.size := Nat.le_of_not_lt hsz
       simp only [hsz, ↓reduceIte, beq_iff_eq, hle, hszle, true_and]
+      rw [countRangeAux_spec, Nat.add_zero]
       exact countRange_eq_one_iff w c.baseWire (2 ^ c.logWidth.toNat)
 
 /-- Semantic integer matrix satisfaction for ALL FIVE `.srel` row kinds over `ℤ`. -/
@@ -3165,7 +3324,7 @@ theorem runForward_invariants {t : TableSpec} {pub hints w : Array Bool}
     pub.size = t.publicTies ∧ hints.size = t.numHints ∧ checkSchedule t = true ∧
     w.size = t.numWires ∧ w[0]! = false ∧ w[1]! = true ∧
     ∀ i, i < pub.size → w[2 + i]! = pub[i]! := by
-  unfold runForward at h
+  unfold runForward runForwardWith at h
   by_cases hg : (pub.size == t.publicTies && hints.size == t.numHints && checkSchedule t) = true
   · simp [guard, hg, bind, pure] at h
     subst h
@@ -3231,6 +3390,32 @@ theorem checkForwardSatisfiesMatrix_iff (t : TableSpec) (pub hints : Array Bool)
         (∀ i (h : i < t.onehotChunks.size), checkChunk w t.onehotChunks[i] = true) ∧
         (∀ i (h : i < t.constraints.size), checkRow w t.constraints[i] = true) := by
   cases h : runForward t pub hints <;> simp [checkForwardSatisfiesMatrix, h, Array.all_eq_true]
+
+/-- The runtime evaluator returns exactly the generated row that passes
+the one-hot and integer checks, including rows with reused private wires. -/
+theorem checkedRow_iff (t : TableSpec) (pub hints w : Array Bool) :
+    checkedRow t pub hints = some w ↔
+      runRuntimeForward t pub hints = some w ∧
+      (∀ i (h : i < t.onehotChunks.size), OneHotAt w t.onehotChunks[i]) ∧
+      (∀ i (h : i < t.constraints.size), RowSatisfied w t.constraints[i]) := by
+  cases h : runRuntimeForward t pub hints with
+  | none => simp [checkedRow, h]
+  | some v =>
+    simp only [checkedRow, h, Option.some.injEq]
+    split
+    · rename_i ok
+      simp only [Bool.and_eq_true, Array.all_eq_true, checkChunk_iff_oneHot,
+        checkRow_iff_rowSatisfied] at ok
+      exact ⟨fun e => ⟨Option.some.inj e, Option.some.inj e ▸ ok⟩,
+        fun ⟨e, _⟩ => congrArg some e⟩
+    · rename_i bad
+      simp only [Bool.and_eq_true, Array.all_eq_true, checkChunk_iff_oneHot,
+        checkRow_iff_rowSatisfied] at bad
+      constructor
+      · intro e
+        cases e
+      · rintro ⟨rfl, ok⟩
+        exact False.elim (bad ok)
 
 namespace Build
 

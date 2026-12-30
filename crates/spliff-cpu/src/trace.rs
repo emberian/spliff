@@ -118,7 +118,10 @@ pub(super) unsafe fn avx2(ops: &[BitSliceOp], w: &mut [__m256i], h: &[__m256i]) 
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
 pub(super) unsafe fn transpose_zen(w: &[__m512i], out: &mut [u32], stride: usize, n: usize) {
     assert!(
-        n <= 512 && w.len().is_multiple_of(64) && stride * 32 >= w.len() && out.len() >= n * stride
+        n <= 512
+            && w.len().is_multiple_of(64)
+            && stride * 32 >= w.len()
+            && (n == 0 || out.len() >= (n - 1) * stride + w.len() / 32)
     );
     let offsets = _mm512_set_epi32(
         240, 224, 208, 192, 176, 160, 144, 128, 112, 96, 80, 64, 48, 32, 16, 0,
@@ -172,7 +175,10 @@ unsafe fn transpose_avx2(w: &[__m256i], out: &mut [u32], stride: usize, n: usize
 #[inline(always)]
 unsafe fn transpose_256<const GFNI: bool>(w: &[__m256i], out: &mut [u32], stride: usize, n: usize) {
     assert!(
-        n <= 256 && w.len().is_multiple_of(32) && stride * 32 >= w.len() && out.len() >= n * stride
+        n <= 256
+            && w.len().is_multiple_of(32)
+            && stride * 32 >= w.len()
+            && (n == 0 || out.len() >= (n - 1) * stride + w.len() / 32)
     );
     let offsets = _mm256_setr_epi32(0, 8, 16, 24, 32, 40, 48, 56);
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -469,9 +475,8 @@ pub(super) fn render_into<'a>(
     let width = m.next_multiple_of(64);
     let stride = width / 32;
     let public = spec.public_ties as usize;
-    // Wide circuits pack at most two logical rows per column. Narrow
-    // the trace vector when a full 512-lane plane set would exceed 2 MiB.
-    // The other kernels still use the originally selected ISA.
+    // Use narrower vectors when a wide panel cannot fill 512 lanes.
+    // Projection, commitment and fold keep the original ISA.
     #[cfg(target_arch = "x86_64")]
     let isa = if isa == Isa::Zen && width > 32768 {
         if Isa::alder() {
@@ -485,23 +490,30 @@ pub(super) fn render_into<'a>(
         isa
     };
 
-    // On exceptionally wide schedules use 32 instances per word. This
-    // caps the plane store at 2 MiB, even for 524288 wires.
-    let isa = if width > 65536 { Isa::Scalar } else { isa };
+    // Beyond 128 Ki wires a complete panel fits in one native bit plane
+    // (64 or 32 rows). Wider lanes would hold only padding.
+    let isa = if width > 131072 { Isa::Scalar } else { isa };
     macro_rules! tile {
-        ($field:ident,$ty:ty,$words:literal,$eval:ident,$and:expr,$transpose:expr) => {{
+        ($field:ident,$ty:ty,$words:literal,$eval:ident,$and:expr,$xor:expr,$transpose:expr) => {{
             // All vector types here are plain integer lanes. Their native
             // alignment comes from Vec<T>, never from casting a u32 allocation.
             let zero: $ty = unsafe { std::mem::zeroed() };
             let (w, hints, vp) = &mut buffers.$field;
             let batch = ($words * 32).min(p.rows);
             let vw = rows.len().next_multiple_of(64);
+            // Every read in a validated schedule follows a write in this
+            // tile. Unassigned planes stay zero across the entire panel.
+            w.clear();
             w.resize(width, zero);
             hints.resize(spec.num_hints as usize, zero);
-            vp.resize(vw, zero);
-            vp[rows.len()..].fill(zero);
-            let direct = width == m && m * s.pack == s.stride * 32;
-            let scratch = if direct { vw / 32 } else { stride.max(vw / 32) };
+            // W is the physical prefix of V. Transpose it once, then
+            // replace only the block straddling the boundary and the suffix.
+            let prefix = if vw == 0 { 0 } else { m / 64 * 64 };
+            vp.resize(vw - prefix, zero);
+            vp[rows.len() - prefix..].fill(zero);
+            let direct = vw == 0 && width == m && m * s.pack == s.stride * 32;
+            let pitch = stride.max(vw / 32);
+            let scratch = if direct { 0 } else { pitch };
             let tmp = &mut buffers.tmp;
             tmp.resize(batch * scratch, 0);
             for first in (0..p.rows).step_by(batch) {
@@ -509,8 +521,6 @@ pub(super) fn render_into<'a>(
                 let start = p.start + first as u64;
                 let data = &mut buffers.data;
                 s.read_batch_into(stream, start, n, &mut buffers.public_words, data);
-                // The spec permits wires left unwritten (structural zero).
-                w.fill(zero);
                 let used = n.div_ceil(32);
                 let live: [u32; $words] = std::array::from_fn(|j| {
                     u32::MAX
@@ -537,11 +547,30 @@ pub(super) fn render_into<'a>(
                     $eval(&spec.forward_schedule, w, hints);
                 }
                 let transpose = $transpose;
+                let dst = if direct {
+                    &mut packed[first * stride..][..n * stride]
+                } else {
+                    &mut tmp[..n * pitch]
+                };
+                if s.plane_runs.is_empty() {
+                    transpose(w, dst, pitch, n);
+                } else {
+                    // Other tiles, including V's boundary block, may have
+                    // left nonzero words in the gaps.
+                    dst.fill(0);
+                    for run in &s.plane_runs {
+                        transpose(&w[run.clone()], &mut dst[run.start / 32..], pitch, n);
+                    }
+                }
+                if !direct {
+                    for (i, src) in tmp.chunks_exact(pitch).take(n).enumerate() {
+                        put(packed, s.stride, src, m, s.pack, first + i);
+                    }
+                }
                 if vw != 0 {
                     use crate::cone::{AFFINE, XOR};
-                    // The physical prefix of the cone is the identity.
-                    vp[..m].copy_from_slice(&w[..m]);
-                    for (dst, &[a, b]) in vp[m..].iter_mut().zip(&rows[m..]) {
+                    vp[..m - prefix].copy_from_slice(&w[prefix..m]);
+                    for (dst, &[a, b]) in vp[m - prefix..].iter_mut().zip(&rows[m..]) {
                         if a & AFFINE != 0 {
                             let start = (a & !AFFINE) as usize;
                             let terms = &s.cone.terms[start..start + b as usize];
@@ -550,16 +579,10 @@ pub(super) fn render_into<'a>(
                             });
                             *dst = unsafe { std::mem::transmute::<[u32; $words], $ty>(values) };
                         } else if a & XOR != 0 {
-                            let x = unsafe {
-                                std::mem::transmute::<$ty, [u32; $words]>(w[(a ^ XOR) as usize])
-                            };
-                            let y =
-                                unsafe { std::mem::transmute::<$ty, [u32; $words]>(w[b as usize]) };
-                            *dst = unsafe {
-                                std::mem::transmute::<[u32; $words], $ty>(std::array::from_fn(
-                                    |i| x[i] ^ y[i],
-                                ))
-                            };
+                            #[allow(unused_unsafe)]
+                            unsafe {
+                                *dst = ($xor)(w[(a ^ XOR) as usize], w[b as usize]);
+                            }
                         } else {
                             #[allow(unused_unsafe)]
                             unsafe {
@@ -567,42 +590,36 @@ pub(super) fn render_into<'a>(
                             }
                         }
                     }
-                    transpose(vp, tmp, vw / 32, n);
+                    transpose(vp, &mut tmp[prefix / 32..], pitch, n);
                     for (i, src) in tmp.chunks_exact(vw / 32).take(n).enumerate() {
                         put(v, s.vstride, src, rows.len(), s.pack, first + i);
-                    }
-                }
-                if direct {
-                    transpose(w, &mut packed[first * stride..], stride, n);
-                } else {
-                    transpose(w, tmp, stride, n);
-                    for (i, src) in tmp.chunks_exact(stride).take(n).enumerate() {
-                        put(packed, s.stride, src, m, s.pack, first + i);
                     }
                 }
             }
         }};
     }
     match isa {
-        Isa::Scalar if width <= 65536 => tile!(
-            scalar,
-            u64,
-            2,
-            scalar,
-            |a, b| a & b,
-            |w: &[u64], out: &mut [u32], stride, n| {
-                // Same native word order as the live mask above.
-                let words = unsafe { std::slice::from_raw_parts(w.as_ptr().cast(), w.len() * 2) };
-                transpose_words(words, 2, out, stride, n)
-            }
-        ),
-        Isa::Scalar => tile!(
+        Isa::Scalar if width > 262144 => tile!(
             narrow,
             u32,
             1,
             scalar,
             |a, b| a & b,
+            |a, b| a ^ b,
             |w: &[u32], out: &mut [u32], stride, n| transpose_words(w, 1, out, stride, n)
+        ),
+        Isa::Scalar => tile!(
+            scalar,
+            u64,
+            2,
+            scalar,
+            |a, b| a & b,
+            |a, b| a ^ b,
+            |w: &[u64], out: &mut [u32], stride, n| {
+                // Same native word order as the live mask above.
+                let words = unsafe { std::slice::from_raw_parts(w.as_ptr().cast(), w.len() * 2) };
+                transpose_words(words, 2, out, stride, n)
+            }
         ),
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => tile!(
@@ -611,6 +628,7 @@ pub(super) fn render_into<'a>(
             4,
             neon,
             vandq_u32,
+            veorq_u32,
             |w: &[uint32x4_t], out: &mut [u32], stride, n| unsafe {
                 transpose_neon(w, out, stride, n)
             }
@@ -622,6 +640,7 @@ pub(super) fn render_into<'a>(
             16,
             zen,
             _mm512_and_si512,
+            _mm512_xor_si512,
             |w: &[__m512i], out: &mut [u32], stride, n| unsafe { transpose_zen(w, out, stride, n) }
         ),
         #[cfg(target_arch = "x86_64")]
@@ -631,6 +650,7 @@ pub(super) fn render_into<'a>(
             8,
             avx2,
             _mm256_and_si256,
+            _mm256_xor_si256,
             |w: &[__m256i], out: &mut [u32], stride, n| unsafe {
                 transpose_avx2(w, out, stride, n)
             }
@@ -642,13 +662,11 @@ pub(super) fn render_into<'a>(
             8,
             avx2,
             _mm256_and_si256,
+            _mm256_xor_si256,
             |w: &[__m256i], out: &mut [u32], stride, n| unsafe {
                 transpose_alder(w, out, stride, n)
             }
         ),
-    }
-    if include_cone {
-        crate::b4::check_selectors(spec, packed, s.stride, s.pack, Some(p.rows));
     }
     if physical_only {
         if s.stride == s.vstride {

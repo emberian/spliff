@@ -63,7 +63,23 @@ impl Shape {
         vars(self.size) + usize::from(self.leaf())
     }
     pub fn masks(self) -> usize {
-        5 * self.rounds() + if self.leaf() { 0 } else { 5 }
+        // Internal rounds also send one padded endpoint.
+        let leaf = self.leaf();
+        range::degree(0, leaf) + (self.rounds() - 1) * range::degree(1, leaf) + usize::from(!leaf)
+    }
+
+    /// Root rings and E4 words from the first linear sumcheck through the leaf.
+    pub(crate) fn opening_counts(mut self) -> Option<(usize, usize)> {
+        let (mut roots, mut words) = (0, 0);
+        loop {
+            roots += self.roots();
+            words += 2 * vars(self.data) + self.masks();
+            if self.leaf() {
+                return Some((roots, words + self.size.div_ceil(COLUMN) * PM60_D));
+            }
+            roots += PCS_RANK;
+            self = Layer::new(self)?.next;
+        }
     }
     pub fn roots(self) -> usize {
         if self.leaf() {
@@ -404,16 +420,38 @@ pub struct Leaf {
 
 /// The leaf images drop eight bits. Both parts of each 52-bit index
 /// travel as canonical words in the existing 32-bit root container.
-fn leaf_image(words: &[Ring60]) -> Option<[Ring60; PCS_RANK]> {
-    if words.len() != IMAGE || words[PCS_RANK..].iter().flatten().any(|x| x >> 20 != 0) {
-        return None;
-    }
-    Some(core::array::from_fn(|i| {
-        core::array::from_fn(|j| {
-            let index = words[i][j] | (words[i + PCS_RANK][j] << 32);
-            add60(mul60(canon60(index), 1 << DROP), 1 << (DROP - 1))
-        })
-    }))
+fn valid_leaf_image(words: &[Ring60]) -> bool {
+    let (lo, hi) = words.split_at(PCS_RANK);
+    const LAST: u64 = (P60 - 1) >> DROP;
+    lo.as_flattened().iter().zip(hi.as_flattened()).all(|(&a, &b)| {
+        a <= u32::MAX as u64 && b <= LAST >> 32 && (a | (b << 32)) <= LAST
+    })
+}
+
+fn leaf_row(words: &[Ring60], k: usize) -> Ring60 {
+    core::array::from_fn(|i| {
+        let index = words[k][i] | (words[k + PCS_RANK][i] << 32);
+        canon60((index << DROP) + (1 << (DROP - 1)))
+    })
+}
+
+#[test]
+fn leaf_words_are_canonical_truncations() {
+    let mut image = [[0; PM60_D]; IMAGE];
+    let last = (P60 - 1) >> DROP;
+    image[0][0] = last & 0xffff_ffff;
+    image[PCS_RANK][0] = last >> 32;
+    assert!(valid_leaf_image(&image));
+    assert_eq!(leaf_row(&image, 0)[0], 15);
+    assert_eq!(leaf_row(&image, 0)[1], 128);
+    image[0][0] += 1;
+    assert!(!valid_leaf_image(&image));
+    image[0][0] = 0;
+    image[PCS_RANK][0] = 1 << 20;
+    assert!(!valid_leaf_image(&image));
+    image[PCS_RANK][0] = 0;
+    image[0][0] = 1 << 32;
+    assert!(!valid_leaf_image(&image));
 }
 
 /// Last masking variable x: (1-x) F(W+xQ). Each column has a fresh
@@ -432,7 +470,12 @@ pub fn finish_leaf(
 ) -> Option<(Leaf, Vec<[i8; PM60_D]>)> {
     let (&x, r) = point.split_last()?;
     let n = partials.len();
-    if n != linear.shape.size.div_ceil(COLUMN) || images.len() != (n + 1) * IMAGE {
+    if !linear.shape.leaf()
+        || point.len() != linear.shape.rounds()
+        || n != linear.shape.size.div_ceil(COLUMN)
+        || images.len() != (n + 1) * IMAGE
+        || !images.chunks_exact(IMAGE).all(valid_leaf_image)
+    {
         return None;
     }
     let cols = eq_e4(&r[12..]);
@@ -447,13 +490,12 @@ pub fn finish_leaf(
     }
     let coins = fold_challenges(tr, b"radix/leaf-fold", n);
     let mut fold = LeafProduct::new(&coins);
-    let images = images
-        .chunks_exact(IMAGE)
-        .map(leaf_image)
-        .collect::<Option<Vec<_>>>()?;
+    // Decode directly into the transform scratch, one key row at a time.
+    let (data, mask) = images.split_at(n * IMAGE);
     let root = core::array::from_fn(|k| {
-        let f = fold.product(images[..n].iter().map(|a| a[k]));
-        core::array::from_fn(|i| add60(f[i], images[n][k][i]))
+        let f = fold.product(data.chunks_exact(IMAGE).map(|words| leaf_row(words, k)));
+        let m = leaf_row(mask, k);
+        core::array::from_fn(|i| add60(f[i], m[i]))
     });
     let u = eq_e4(&draw_e4_vec(tr, b"radix/leaf-coeff", 6));
     let mix = tr.draw_e4(b"radix/leaf-batch");

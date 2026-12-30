@@ -129,10 +129,15 @@ pub fn prove_masked(
             let (a, b) = (table[2 * i], table[2 * i + 1]);
             table[i] = a.fold(b, r, first && i != last);
         }
-        // Old prefix elements beyond the new data length must not
-        // participate in the next pairing.
+        // Only two locations in the gap can be read next round:
+        // the odd prefix's sibling and the final dummy's sibling.
         active = active.div_ceil(2);
-        table[active.min(last)..last].fill(Triple::default());
+        if active < last {
+            if active % 2 == 1 {
+                table[active] = Triple::default();
+            }
+            table[last - 1] = Triple::default();
+        }
         table.truncate(last + 1);
     }
     if table[0].evaluate() != claim {

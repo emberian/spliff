@@ -105,7 +105,9 @@ impl<'a> Projection<'a> {
         fl: &FoldedLayout,
         tables: &[Vec<Row>],
         weights: &[E4; TAU],
+        privacy: PrivacyMode,
     ) -> Vec<CoeffRow> {
+        let sparse = privacy == PrivacyMode::ZkStructuralZeroSkip;
         let j = self.j;
         if j.l3 < 6 {
             // These small domains have at most 2048 rings. Include
@@ -120,7 +122,9 @@ impl<'a> Projection<'a> {
                     let mut row = self.ring(x).map(|e| [e, E4::ZERO]);
                     if p < fl.p_cnt[t] && w < nw {
                         for (pair, z) in row.iter_mut().zip(&table[p * nw + w..(p + 1) * nw]) {
-                            pair[1] = z_dot(z, weights);
+                            if !sparse || *z != [0; TAU] {
+                                pair[1] = z_dot(z, weights);
+                            }
                         }
                     }
                     row
@@ -137,38 +141,49 @@ impl<'a> Projection<'a> {
             let nw = table.len() / fl.p_cnt[t];
             for (p, panel) in table.chunks_exact(nw).enumerate() {
                 for (w, z) in panel.chunks(PM60_D).enumerate() {
+                    // Filter once, before every projection row visits the ring.
+                    if sparse && z.iter().all(|row| *row == [0; TAU]) {
+                        continue;
+                    }
                     let (hi, mid, lo) = self.indices(fl.j_base(t, p) + (w * PM60_D) as u64);
                     rings[lo].push(Ring { hi, mid, z });
                 }
             }
         }
         let mut out = vec![[[E4::ZERO; 2]; PM60_D]; groups * BIN1_R];
-        out.par_chunks_mut(ROWS).enumerate().for_each(|(i, rows)| {
-            let lo = i * ROWS / BIN1_R;
-            let first = i * ROWS % BIN1_R;
-            for (k, row) in (first..).zip(&mut *rows) {
-                let start = (k << j.l3) + lo * PM60_D;
-                let e = self.eta[k];
-                let neg = E4::ZERO.sub(e);
-                for (pair, &b) in row.iter_mut().zip(&j.b3[start..]) {
-                    pair[0] = match b {
-                        1 => e,
-                        -1 => neg,
-                        _ => E4::ZERO,
-                    };
-                }
-            }
-            let mut sums = vec![[0i32; WIDTH]; rows.len()];
-            for tile in rings[lo].chunks(MAX_RINGS) {
-                sums.fill([0; WIDTH]);
-                contract(j, tile, first, &mut sums);
-                for (row, sum) in rows.iter_mut().zip(&sums) {
-                    for (pair, z) in row.iter_mut().zip(sum.as_chunks::<TAU>().0) {
-                        pair[1] = pair[1].add(z_dot(z, weights));
+        out.par_chunks_mut(ROWS)
+            .enumerate()
+            .for_each_init(Vec::new, |sums, (i, rows)| {
+                let lo = i * ROWS / BIN1_R;
+                let first = i * ROWS % BIN1_R;
+                for (k, row) in (first..).zip(&mut *rows) {
+                    let start = (k << j.l3) + lo * PM60_D;
+                    let e = self.eta[k];
+                    let neg = E4::ZERO.sub(e);
+                    for (pair, &b) in row.iter_mut().zip(&j.b3[start..]) {
+                        pair[0] = match b {
+                            1 => e,
+                            -1 => neg,
+                            _ => E4::ZERO,
+                        };
                     }
                 }
-            }
-        });
+                if rings[lo].is_empty() {
+                    return;
+                }
+                sums.resize(rows.len(), [0i32; WIDTH]);
+                for tile in rings[lo].chunks(MAX_RINGS) {
+                    sums.fill([0; WIDTH]);
+                    contract(j, tile, first, sums);
+                    for (row, sum) in rows.iter_mut().zip(sums.iter()) {
+                        for (pair, z) in row.iter_mut().zip(sum.as_chunks::<TAU>().0) {
+                            if !sparse || *z != [0; TAU] {
+                                pair[1] = pair[1].add(z_dot(z, weights));
+                            }
+                        }
+                    }
+                }
+            });
         out
     }
 
@@ -299,7 +314,8 @@ mod tests {
                 }
                 tables.push(z);
             }
-            let mut compressed = projection.coefficients(&fl, &tables, &weights);
+            let mut compressed =
+                projection.coefficients(&fl, &tables, &weights, PrivacyMode::default());
             if j.l3 >= 6 {
                 assert_eq!(compressed.len(), BIN1_R << (j.l3 - 6));
             }
@@ -346,7 +362,11 @@ mod tests {
         let e = E4([P60 - 1, P60 - 2, 1, 1 << 30]);
         for v in [i16::MIN, i16::MAX] {
             let n = (1 << 16) + 1;
-            let sum = weighted_rings((0..n).map(|i| (i, e)), &|_| [i32::from(v); PM60_D]);
+            let sum = weighted_rings(
+                (0..n).map(|i| (i, e)),
+                &|_| [i32::from(v); PM60_D],
+                PrivacyMode::default(),
+            );
             assert_eq!(sum, [e.scale(signed60(n as i128 * i128::from(v))); PM60_D]);
         }
     }

@@ -213,13 +213,17 @@ fn mul_lazy_avx2(w: Twiddle60, x: __m256i) -> __m256i {
         _mm256_add_epi64(hi(m), hi(t)),
     );
 
-    // Only the low halves matter in the wrapping subtraction x*w - q*P.
-    let low_product = |v, k: u64| {
-        let k = _mm256_set1_epi64x(k as i64);
-        let cross = _mm256_add_epi64(_mm256_mul_epu32(hi(v), k), _mm256_mul_epu32(v, hi(k)));
-        _mm256_add_epi64(_mm256_mul_epu32(v, k), _mm256_slli_epi64::<32>(cross))
-    };
-    _mm256_sub_epi64(low_product(x, w.0), low_product(q, P60))
+    // x*w - q*P = x*w + 399*q - (q << 60) modulo 2^64.
+    // Combine all three cross terms before the single shift.
+    let k = _mm256_set1_epi64x(w.0 as i64);
+    let small = _mm256_set1_epi64x(399);
+    let cross = _mm256_add_epi64(_mm256_mul_epu32(hi(x), k), _mm256_mul_epu32(x, hi(k)));
+    let cross = _mm256_add_epi64(cross, _mm256_mul_epu32(hi(q), small));
+    let low = _mm256_add_epi64(_mm256_mul_epu32(x, k), _mm256_mul_epu32(q, small));
+    _mm256_add_epi64(
+        _mm256_sub_epi64(low, _mm256_slli_epi64::<60>(q)),
+        _mm256_slli_epi64::<32>(cross),
+    )
 }
 
 #[target_feature(enable = "avx2")]

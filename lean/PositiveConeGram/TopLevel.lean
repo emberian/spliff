@@ -7,8 +7,7 @@ import PositiveConeGram.Composition
 # `PositiveConeGram.TopLevel` — Whole-DAG Compiler, Binary Projection Tail, & Byte-Verifier Soundness
 
 Mechanizes the five top-level closure results of **Positive-Cone Integer Arithmetization +
-High-Arity Gram Folding** (`Init`/`Std` only, zero Mathlib, zero `sorry`, zero custom axioms, zero
-`native_decide`):
+High-Arity Gram Folding** using Lean’s standard library:
 
 1. **Section 1 — Whole-DAG Compiler Equivalence (`compileDag_complete`, `compileDag_sound_over_Z`,
    `compileDag_sat_iff`, & `tooth_unconstrained_and_inputs_unsound`)**:
@@ -417,6 +416,34 @@ def sum7Bool (b1 b2 b3 b4 b5 b6 b7 : Bool) : Nat :=
   (if b1 then 1 else 0) + (if b2 then 1 else 0) + (if b3 then 1 else 0) +
   (if b4 then 1 else 0) + (if b5 then 1 else 0) + (if b6 then 1 else 0) + (if b7 then 1 else 0)
 
+private theorem bit_cast (b : Bool) :
+    ((if b then 1 else 0 : Nat) : Int) = boolToInt b := by
+  cases b <;> rfl
+
+private theorem boolToInt_eq_of_le (n : Nat) (h : n ≤ 1) :
+    boolToInt (n == 1) = (n : Int) := by
+  rcases (show n = 0 ∨ n = 1 by omega) with rfl | rfl <;> rfl
+
+private theorem sum5_cast (a b c d e : Bool) :
+    (sum5Bool a b c d e : Int) =
+      boolToInt a + boolToInt b + boolToInt c + boolToInt d + boolToInt e := by
+  simp only [sum5Bool, Int.natCast_add, bit_cast]
+
+private theorem sum7_cast (a b c d e f g : Bool) :
+    (sum7Bool a b c d e f g : Int) =
+      boolToInt a + boolToInt b + boolToInt c + boolToInt d + boolToInt e +
+        boolToInt f + boolToInt g := by
+  simp only [sum7Bool, Int.natCast_add, bit_cast]
+
+private theorem sum5_le (a b c d e : Bool) : sum5Bool a b c d e ≤ 5 := by
+  have bound (x : Bool) : (if x then 1 else 0 : Nat) ≤ 1 := by split <;> decide
+  exact Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add
+    (bound a) (bound b)) (bound c)) (bound d)) (bound e)
+
+private theorem sum7_le (a b c d e f g : Bool) : sum7Bool a b c d e f g ≤ 7 := by
+  have bound (x : Bool) : (if x then 1 else 0 : Nat) ≤ 1 := by split <;> decide
+  exact Nat.add_le_add (Nat.add_le_add (sum5_le a b c d e) (bound f)) (bound g)
+
 /-- Low carry wire `l = w_M` (`bit 1` of 7-input sum) from `skipAdder7`. -/
 def skipAdder7LowCarryWire {numIn M : Nat} (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
     BoolWire (M + 2) numIn :=
@@ -722,8 +749,7 @@ theorem wireSoundFor_skipAdder5LowCarryWire {numIn M : Nat} (prev : ConeDag numI
       (((sum5Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) / 2) % 2 : Nat) : Int) := by
     simp [witnessOfDag]
   rw [hm]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> decide
+  exact (boolToInt_eq_of_le _ (by omega)).symm
 
 theorem wireSoundFor_skipAdder5HighCarryWire {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 : BoolWire M numIn) :
@@ -737,8 +763,8 @@ theorem wireSoundFor_skipAdder5HighCarryWire {numIn M : Nat} (prev : ConeDag num
     have h1 : ¬ (M + 1 < M) := by omega
     simp [witnessOfDag, h1]
   rw [hm]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> decide
+  have := sum5_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env)
+  exact (boolToInt_eq_of_le _ (by omega)).symm
 
 theorem wireSoundFor_skipAdder5VirtualUnitWire {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 : BoolWire M numIn)
@@ -764,8 +790,8 @@ theorem wireSoundFor_skipAdder5VirtualUnitWire {numIn M : Nat} (prev : ConeDag n
     have hlt : ¬ (M + 1 < M) := by omega
     simp [witnessOfDag, hlt]
   rw [hm0, hm1]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> decide
+  rw [boolToInt_eq_of_le _ (by omega), ← sum5_cast]
+  omega
 
 theorem wireSoundFor_skipAdder7LowCarryWire {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
@@ -778,8 +804,7 @@ theorem wireSoundFor_skipAdder7LowCarryWire {numIn M : Nat} (prev : ConeDag numI
       (((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 2) % 2 : Nat) : Int) := by
     simp [witnessOfDag]
   rw [hm]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+  exact (boolToInt_eq_of_le _ (by omega)).symm
 
 theorem wireSoundFor_skipAdder7HighCarryWire {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
@@ -793,8 +818,8 @@ theorem wireSoundFor_skipAdder7HighCarryWire {numIn M : Nat} (prev : ConeDag num
     have h1 : ¬ (M + 1 < M) := by omega
     simp [witnessOfDag, h1]
   rw [hm]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+  have := sum7_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env)
+  exact (boolToInt_eq_of_le _ (by omega)).symm
 
 theorem wireSoundFor_skipAdder7VirtualUnitWire {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn)
@@ -821,8 +846,8 @@ theorem wireSoundFor_skipAdder7VirtualUnitWire {numIn M : Nat} (prev : ConeDag n
     have hlt : ¬ (M + 1 < M) := by omega
     simp [witnessOfDag, hlt]
   rw [hm0, hm1]
-  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+  rw [boolToInt_eq_of_le _ (by omega), ← sum7_cast]
+  omega
 
 /-! ### Row-List Helper Lemmas for `compileDagRows` -/
 
@@ -943,15 +968,14 @@ theorem witnessOfDag_bits {numIn : Nat} :
     · by_cases heq0 : i = M
       · subst heq0
         simp only [Nat.lt_irrefl, ↓reduceIte]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> decide
+        omega
       · have heq1 : i = M + 1 := by omega
         subst heq1
         have h1 : ¬ (M + 1 < M) := by omega
         have h2 : ¬ (M + 1 = M) := by omega
         simp only [h1, h2, ↓reduceIte]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> decide
+        have := sum5_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env)
+        omega
   | _, @ConeDag.skipAdder7 _ M prev e1 e2 e3 e4 e5 e6 e7, env, i, hi => by
     unfold witnessOfDag
     by_cases hlt : i < M
@@ -959,15 +983,14 @@ theorem witnessOfDag_bits {numIn : Nat} :
     · by_cases heq0 : i = M
       · subst heq0
         simp only [Nat.lt_irrefl, ↓reduceIte]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+        omega
       · have heq1 : i = M + 1 := by omega
         subst heq1
         have h1 : ¬ (M + 1 < M) := by omega
         have h2 : ¬ (M + 1 = M) := by omega
         simp only [h1, h2, ↓reduceIte]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+        have := sum7_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env)
+        omega
   | _, .publicAssertEq prev _ _, env, i, hi => witnessOfDag_bits prev env i hi
   | _, .publicPinBit prev _ _, env, i, hi => witnessOfDag_bits prev env i hi
 
@@ -1463,12 +1486,11 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
     have hs_eq : s = (sum5Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) : Int) := by
       dsimp only [s]
       rw [hv1, hv2, hv3, hv4, hv5]
-      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-        cases e4.sem env <;> cases e5.sem env <;> decide
+      exact (sum5_cast ..).symm
     have hs_bnd : 0 ≤ s ∧ s ≤ 7 := by
       rw [hs_eq]
-      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-        cases e4.sem env <;> cases e5.sem env <;> decide
+      have := sum5_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env)
+      omega
     have hl_row := hAll.2 (LinExpr.var (M + 2) M) (by simp)
     rw [LinExpr.eval_var (M + 2) M (by omega)] at hl_row
     have hu_row := hAll.2 (skipAdder5VirtualUnitWire e1 e2 e3 e4 e5).expr (by simp)
@@ -1482,7 +1504,7 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
       have b1 := (boolDefect_eq_zero_iff _).mpr hu_simp
       have b2 := (boolDefect_eq_zero_iff _).mpr hl_row
       omega
-    have hskip := (five_input_skip_adder_two_row_iff s (w M) (w (M + 1)) hs_bnd).mp hsum_bd
+    obtain ⟨hlo, hhi⟩ := (Srel.skipAdd_iff s (w M) (w (M + 1)) hs_bnd).mp hsum_bd
     refine ⟨?_, hPrevCore.2⟩
     intro i hi
     unfold witnessOfDag
@@ -1493,17 +1515,15 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
     · by_cases heq0 : i = M
       · subst heq0
         simp only [Nat.lt_irrefl, ↓reduceIte]
-        rw [hskip.2.2.2.2.2.1, hs_eq]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> decide
+        rw [hlo, hs_eq]
+        omega
       · have heq1 : i = M + 1 := by omega
         subst heq1
         have hlt1 : ¬ (M + 1 < M) := by omega
         have hne1 : ¬ (M + 1 = M) := by omega
         simp only [hlt1, hne1, ↓reduceIte]
-        rw [hskip.2.2.2.2.2.2, hs_eq]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> decide
+        rw [hhi, hs_eq]
+        omega
   | @skipAdder7 M prev e1 e2 e3 e4 e5 e6 e7 ih =>
     obtain ⟨hWfPrev, h1, h2, h3, h4, h5, h6, h7⟩ := hWf
     simp only [compileDagRows, allRowsBoolean_append, allRowsBoolean_weaken] at hAll
@@ -1521,12 +1541,11 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
     have hs_eq : s = (sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) : Int) := by
       dsimp only [s]
       rw [hv1, hv2, hv3, hv4, hv5, hv6, hv7]
-      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-        cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+      exact (sum7_cast ..).symm
     have hs_bnd : 0 ≤ s ∧ s ≤ 7 := by
       rw [hs_eq]
-      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-        cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+      have := sum7_le (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env)
+      omega
     have hl_row := hAll.2 (LinExpr.var (M + 2) M) (by simp)
     rw [LinExpr.eval_var (M + 2) M (by omega)] at hl_row
     have hu_row := hAll.2 (skipAdder7VirtualUnitWire e1 e2 e3 e4 e5 e6 e7).expr (by simp)
@@ -1540,7 +1559,7 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
       have b1 := (boolDefect_eq_zero_iff _).mpr hu_simp
       have b2 := (boolDefect_eq_zero_iff _).mpr hl_row
       omega
-    have hskip := (five_input_skip_adder_two_row_iff s (w M) (w (M + 1)) hs_bnd).mp hsum_bd
+    obtain ⟨hlo, hhi⟩ := (Srel.skipAdd_iff s (w M) (w (M + 1)) hs_bnd).mp hsum_bd
     refine ⟨?_, hPrevCore.2⟩
     intro i hi
     unfold witnessOfDag
@@ -1551,17 +1570,15 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
     · by_cases heq0 : i = M
       · subst heq0
         simp only [Nat.lt_irrefl, ↓reduceIte]
-        rw [hskip.2.2.2.2.2.1, hs_eq]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+        rw [hlo, hs_eq]
+        omega
       · have heq1 : i = M + 1 := by omega
         subst heq1
         have hlt1 : ¬ (M + 1 < M) := by omega
         have hne1 : ¬ (M + 1 = M) := by omega
         simp only [hlt1, hne1, ↓reduceIte]
-        rw [hskip.2.2.2.2.2.2, hs_eq]
-        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
-          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+        rw [hhi, hs_eq]
+        omega
   | publicAssertEq prev e1 e2 ih =>
     simp only [compileDagRows, allRowsBoolean_append] at hAll
     have hPrevCore := ih hWf hDist hAll.1
@@ -1639,21 +1656,6 @@ def signAlphabet : List Int := [-1, 1]
 /-- Binary projection alphabet `{0, 1}` (whose bit-toggle shift is `±1 · z_{i*}` rather than
 `±2 · z_{i*}`, defeating centered half-integer `2 · (-(q - 1)/2) ≡ 1 (mod q)` wraparound!). -/
 def bitAlphabet : List Int := [0, 1]
-
-private theorem sumR_le_const (M : Nat) (f : Nat → Int) (C : Int)
-    (h : ∀ i, i < M → f i ≤ C) :
-    sumR M f ≤ (M : Int) * C := by
-  induction M with
-  | zero => simp [sumR]
-  | succ m ih =>
-    simp only [sumR]
-    have h1 := ih (fun i hi => h i (by omega))
-    have h2 := h m (by omega)
-    have hcast : ((m + 1 : Nat) : Int) * C = (m : Int) * C + C := by
-      rw [Int.natCast_add]
-      have h1_int : ((1 : Nat) : Int) = 1 := rfl
-      rw [h1_int, Int.add_mul, Int.one_mul]
-    omega
 
 /-- **Exact `ℓ_2 → ℓ_∞` Pigeonhole Lemma (`exists_coord_abs_ge_of_sq_ge`)**:
 If `1 ≤ M`, `0 ≤ T`, and `sq M z ≥ M * T^2`, then there exists at least one coordinate `iStar < M`
@@ -1787,70 +1789,13 @@ private theorem allRangeBool_congr : ∀ (n : Nat) (f g : Nat → Bool),
     simp only [allRangeBool]
     rw [allRangeBool_congr n f g (fun k hk => h k (by omega)), h n (by omega)]
 
-theorem allRangeBool_eq_true_iff : ∀ (n : Nat) (f : Nat → Bool),
-    allRangeBool n f = true ↔ (∀ k, k < n → f k = true)
-  | 0, _ => by
-    simp only [allRangeBool, true_iff]
-    intro k hk; omega
-  | n + 1, f => by
-    simp only [allRangeBool, Bool.and_eq_true, allRangeBool_eq_true_iff n f]
-    constructor
-    · rintro ⟨hpre, hn⟩ k hk
-      by_cases hkn : k = n
-      · subst hkn; exact hn
-      · exact hpre k (by omega)
-    · intro hall
-      exact ⟨fun k hk => hall k (by omega), hall n (by omega)⟩
+theorem allRangeBool_eq_true_iff (n : Nat) (f : Nat → Bool) :
+    allRangeBool n f = true ↔ ∀ k, k < n → f k = true :=
+  allRangeBool_spec n f
 
-private theorem listSumNat_map_zero : ∀ xs : List Int, listSumNat (xs.map (fun _ => 0)) = 0
-  | [] => rfl
-  | _ :: xs => by simp only [List.map_cons, listSumNat, listSumNat_map_zero xs, Nat.zero_add]
-
-private theorem sumOverVec_zero_local (S : List Int) : ∀ m : Nat, sumOverVec S m (fun _ => 0) = 0
-  | 0 => rfl
-  | m + 1 => by simp only [sumOverVec, sumOverVec_zero_local S m, listSumNat_map_zero]
-
-private theorem sumOverMat_zero (S : List Int) (M : Nat) : ∀ R : Nat,
-    sumOverMat S M R (fun _ => 0) = 0
-  | 0 => rfl
-  | r + 1 => by simp only [sumOverMat, sumOverMat_zero S M r, sumOverVec_zero_local]
-
-private theorem sumOverMat_congr (S : List Int) (M : Nat) :
-    ∀ (R : Nat) (F G : (Nat → Vec) → Nat),
-      (∀ J, F J = G J) → sumOverMat S M R F = sumOverMat S M R G
-  | 0, F, G, h => h _
-  | r + 1, F, G, h => by
-    simp only [sumOverMat]
-    have hinner : ∀ col : Vec,
-        sumOverMat S M r (fun J => F (updateCol J r col)) =
-        sumOverMat S M r (fun J => G (updateCol J r col)) :=
-      fun col => sumOverMat_congr S M r _ _ (fun J => h (updateCol J r col))
-    clear h
-    suffices hv : ∀ (k : Nat) (f1 f2 : Vec → Nat),
-        (∀ v, f1 v = f2 v) → sumOverVec S k f1 = sumOverVec S k f2 by
-      exact hv M _ _ hinner
-    intro k
-    induction k with
-    | zero => intro f1 f2 hf; exact hf _
-    | succ k ihk =>
-      intro f1 f2 hf
-      simp only [sumOverVec]
-      congr 1
-      exact List.map_congr_left (fun x _ => ihk _ _ (fun v => hf (updateAt v k x)))
-
-private theorem listSumNat_map_mul_right : ∀ (xs : List Int) (g : Int → Nat) (c : Nat),
-    listSumNat (xs.map (fun x => g x * c)) = listSumNat (xs.map g) * c
-  | [], _, _ => by simp [listSumNat]
-  | x :: xs, g, c => by
-    simp only [List.map_cons, listSumNat, listSumNat_map_mul_right xs g c, Nat.add_mul]
-
-private theorem sumOverVec_mul_right_local (S : List Int) :
-    ∀ (k : Nat) (F : Vec → Nat) (c : Nat),
-      sumOverVec S k (fun v => F v * c) = sumOverVec S k F * c
-  | 0, _, _ => rfl
-  | k + 1, F, c => by
-    simp only [sumOverVec, sumOverVec_mul_right_local S k _ c]
-    exact listSumNat_map_mul_right S (fun x => sumOverVec S k (fun v => F (updateAt v k x))) c
+private theorem sumOverMat_zero (S : List Int) (M R : Nat) :
+    sumOverMat S M R (fun _ => 0) = 0 := by
+  rw [sumOverMat_const, Nat.mul_zero]
 
 /-- General matrix independent-row product bound: if `countVec S M P ≤ C`, then across `R`
 independent rows `J ∈ (S^M)^R`, the exact count of matrices satisfying `∀ r < R, P (J r)` is
@@ -1858,76 +1803,10 @@ at most `C^R`! -/
 theorem sumOverMat_allRows_le (S : List Int) (M : Nat) (P : Vec → Bool) (C : Nat)
     (hRow : countVec S M P ≤ C) :
     ∀ R : Nat,
-      sumOverMat S M R (fun J => if allRangeBool R (fun r => P (J r)) then 1 else 0) ≤ C ^ R
-  | 0 => by simp [sumOverMat, allRangeBool]
-  | r + 1 => by
-    let tailCount := sumOverMat S M r (fun J => if allRangeBool r (fun k => P (J k)) then 1 else 0)
-    have ih : tailCount ≤ C ^ r := sumOverMat_allRows_le S M P C hRow r
-    simp only [sumOverMat]
-    have hsplit : ∀ col : Vec,
-        sumOverMat S M r (fun J =>
-          if allRangeBool (r + 1) (fun k => P (updateCol J r col k)) then 1 else 0) =
-        (if P col then 1 else 0) * tailCount := by
-      intro col
-      by_cases hp : P col = true
-      · simp only [hp, ↓reduceIte, Nat.one_mul]
-        apply sumOverMat_congr S M r
-        intro J
-        have hall : allRangeBool (r + 1) (fun k => P (updateCol J r col k)) =
-            allRangeBool r (fun k => P (J k)) := by
-          simp only [allRangeBool]
-          have hpre : allRangeBool r (fun k => P (updateCol J r col k)) =
-              allRangeBool r (fun k => P (J k)) :=
-            allRangeBool_congr r _ _ (fun k hk => by
-              have hne : k ≠ r := by omega
-              unfold updateCol
-              simp [hne])
-          have hlast : P (updateCol J r col r) = true := by
-            unfold updateCol
-            simp [hp]
-          rw [hpre, hlast, Bool.and_true]
-        rw [hall]
-      · have hpf : P col = false := by cases h : P col <;> simp_all
-        simp only [hpf, Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
-        have hzero : sumOverMat S M r (fun J =>
-            if allRangeBool (r + 1) (fun k => P (updateCol J r col k)) then 1 else 0) =
-            sumOverMat S M r (fun _ => 0) := by
-          apply sumOverMat_congr S M r
-          intro J
-          have hall : allRangeBool (r + 1) (fun k => P (updateCol J r col k)) = false := by
-            simp only [allRangeBool]
-            have hlast : P (updateCol J r col r) = false := by
-              unfold updateCol
-              simp [hpf]
-            rw [hlast, Bool.and_false]
-          rw [hall]; simp
-        rw [hzero, sumOverMat_zero]
-    have hvec_eq : sumOverVec S M (fun col =>
-        sumOverMat S M r (fun J =>
-          if allRangeBool (r + 1) (fun k => P (updateCol J r col k)) then 1 else 0)) =
-        countVec S M P * tailCount := by
-      have h1 : sumOverVec S M (fun col =>
-          sumOverMat S M r (fun J =>
-            if allRangeBool (r + 1) (fun k => P (updateCol J r col k)) then 1 else 0)) =
-          sumOverVec S M (fun col => (if P col then 1 else 0) * tailCount) := by
-        -- Prove local congruence
-        clear ih
-        suffices hv : ∀ (k : Nat) (f1 f2 : Vec → Nat),
-            (∀ v, f1 v = f2 v) → sumOverVec S k f1 = sumOverVec S k f2 by
-          exact hv M _ _ hsplit
-        intro k; induction k with
-        | zero => intro f1 f2 hf; exact hf _
-        | succ k ihk =>
-          intro f1 f2 hf
-          simp only [sumOverVec]
-          congr 1
-          exact List.map_congr_left (fun x _ => ihk _ _ (fun v => hf (updateAt v k x)))
-      rw [h1, sumOverVec_mul_right_local]
-      rfl
-    rw [hvec_eq, Nat.pow_succ]
-    calc countVec S M P * tailCount
-        ≤ C * (C ^ r) := Nat.mul_le_mul hRow ih
-      _ = C ^ r * C := Nat.mul_comm _ _
+      sumOverMat S M R (fun J => if allRangeBool R (fun r => P (J r)) then 1 else 0) ≤ C ^ R := by
+  intro R
+  rw [sumOverMat_prod_pred]
+  exact Nat.pow_le_pow_left hRow R
 
 /-- Exact count of `R × M` Rademacher matrices `J ∈ {-1, 1}^{R × M}` with `∀ r < R, |⟨J_r, z⟩| < T`. -/
 def countRademacherProjSmall (M R : Nat) (T : Int) (z : Vec) : Nat :=
@@ -2107,60 +1986,6 @@ theorem badProjEventBool_eq_true_iff (p : GramParams) (Wref : Nat → Vec) (J : 
 def countBadProjEvent (p : GramParams) (Wref : Nat → Vec) : Nat :=
   sumOverMat bitAlphabet p.M p.nProj (fun J => if badProjEventBool p Wref J then 1 else 0)
 
-private theorem listSumNat_map_le_top : ∀ (xs : List Int) (f g : Int → Nat),
-    (∀ x, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g)
-  | [], _, _, _ => Nat.le_refl _
-  | x :: xs, f, g, h =>
-    Nat.add_le_add (h x) (listSumNat_map_le_top xs f g h)
-
-private theorem listSumNat_map_add_top : ∀ (xs : List Int) (f g : Int → Nat),
-    listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g)
-  | [], _, _ => rfl
-  | x :: xs, f, g => by
-    simp only [List.map_cons, listSumNat, listSumNat_map_add_top xs f g]; omega
-
-private theorem sumOverVec_le_top (S : List Int) :
-    ∀ (m : Nat) (F G : Vec → Nat),
-      (∀ v, F v ≤ G v) → sumOverVec S m F ≤ sumOverVec S m G
-  | 0, F, G, h => h _
-  | m + 1, F, G, h => by
-    simp only [sumOverVec]
-    exact listSumNat_map_le_top S _ _ (fun x =>
-      sumOverVec_le_top S m _ _ (fun v => h (updateAt v m x)))
-
-private theorem sumOverVec_add_top (S : List Int) :
-    ∀ (m : Nat) (F G : Vec → Nat),
-      sumOverVec S m (fun v => F v + G v) = sumOverVec S m F + sumOverVec S m G
-  | 0, _, _ => rfl
-  | m + 1, F, G => by
-    simp only [sumOverVec]
-    have h1 : S.map (fun x => sumOverVec S m (fun v => F (updateAt v m x) + G (updateAt v m x))) =
-        S.map (fun x => sumOverVec S m (fun v => F (updateAt v m x)) +
-                        sumOverVec S m (fun v => G (updateAt v m x))) :=
-      List.map_congr_left (fun x _ => sumOverVec_add_top S m _ _)
-    rw [h1, listSumNat_map_add_top]
-
-private theorem sumOverMat_le_top (S : List Int) (M : Nat) :
-    ∀ (R : Nat) (F G : (Nat → Vec) → Nat),
-      (∀ J, F J ≤ G J) → sumOverMat S M R F ≤ sumOverMat S M R G
-  | 0, F, G, h => h _
-  | r + 1, F, G, h => by
-    simp only [sumOverMat]
-    exact sumOverVec_le_top S M _ _ (fun col =>
-      sumOverMat_le_top S M r _ _ (fun J => h (updateCol J r col)))
-
-private theorem sumOverMat_add_top (S : List Int) (M : Nat) :
-    ∀ (R : Nat) (F G : (Nat → Vec) → Nat),
-      sumOverMat S M R (fun J => F J + G J) = sumOverMat S M R F + sumOverMat S M R G
-  | 0, _, _ => rfl
-  | r + 1, F, G => by
-    simp only [sumOverMat]
-    have h1 : (fun col => sumOverMat S M r (fun J => F (updateCol J r col) + G (updateCol J r col))) =
-        (fun col => sumOverMat S M r (fun J => F (updateCol J r col)) +
-                    sumOverMat S M r (fun J => G (updateCol J r col))) := by
-      funext col; exact sumOverMat_add_top S M r _ _
-    rw [h1, sumOverVec_add_top]
-
 /-- **Union-Counted `BadProjEvent` Tail Bound (`countBadProjEvent_le_K_mul_twoNeg_R`)**:
 Under `0 < p.q`, `1 ≤ p.M`, `0 ≤ p.bProj`, `4 * p.bProj < p.q`, centered reference lifts `Wref`
 (`∀ a < p.K, ∀ i < p.M, -q < 2 * Wref a i < q`, which holds automatically for every lift returned
@@ -2221,12 +2046,12 @@ theorem countBadProjEvent_le_K_mul_twoNeg_R (p : GramParams) (Wref : Nat → Vec
           ≤ sumOverMat bitAlphabet p.M p.nProj
               (fun J => (if anyRangeBool m (fun a => badProjChunkBool p Wref a J) then 1 else 0) +
                         (if badProjChunkBool p Wref m J then 1 else 0)) :=
-              sumOverMat_le_top bitAlphabet p.M p.nProj _ _ hpt
+              sumOverMat_le bitAlphabet p.M p.nProj _ _ hpt
         _ = sumOverMat bitAlphabet p.M p.nProj
               (fun J => if anyRangeBool m (fun a => badProjChunkBool p Wref a J) then 1 else 0) +
             sumOverMat bitAlphabet p.M p.nProj
               (fun J => if badProjChunkBool p Wref m J then 1 else 0) :=
-              sumOverMat_add_top bitAlphabet p.M p.nProj _ _
+              sumOverMat_add bitAlphabet p.M p.nProj _ _
         _ ≤ m * ((2 ^ (p.M - 1)) ^ p.nProj) + (2 ^ (p.M - 1)) ^ p.nProj :=
               Nat.add_le_add (ihm (by omega)) (hChunk m (by omega))
         _ = (m + 1) * ((2 ^ (p.M - 1)) ^ p.nProj) := by rw [Nat.add_mul, Nat.one_mul]
@@ -3985,43 +3810,6 @@ theorem count1DMaskOutsideInterior_le (bMask bShift : Nat) (s : Int)
   dsimp only [len] at hwin
   omega
 
-private theorem sumOverVec_add_local (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat),
-      sumOverVec S k (fun v => F v + G v) = sumOverVec S k F + sumOverVec S k G
-  | 0, _, _ => rfl
-  | k + 1, F, G => by
-    have hls_add : ∀ (xs : List Int) (f g : Int → Nat),
-        listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g) := by
-      intro xs f g; induction xs with
-      | nil => rfl
-      | cons x xs ih => simp only [List.map_cons, listSumNat, ih]; omega
-    simp only [sumOverVec, sumOverVec_add_local S k, hls_add]
-
-private theorem sumOverVec_le_local (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat),
-      (∀ v, F v ≤ G v) → sumOverVec S k F ≤ sumOverVec S k G
-  | 0, _, _, h => h _
-  | k + 1, F, G, h => by
-    have hls_le : ∀ (xs : List Int) (f g : Int → Nat),
-        (∀ x ∈ xs, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g) := by
-      intro xs f g hfg; induction xs with
-      | nil => exact Nat.le_refl 0
-      | cons x xs ih =>
-        exact Nat.add_le_add (hfg x (List.Mem.head xs))
-          (ih (fun y hy => hfg y (List.Mem.tail x hy)))
-    exact hls_le S _ _ (fun x _ => sumOverVec_le_local S k _ _ (fun v => h (updateAt v k x)))
-
-private theorem sumOverVec_const_local (S : List Int) :
-    ∀ (k c : Nat), sumOverVec S k (fun _ => c) = c * (S.length ^ k)
-  | 0, c => by simp [sumOverVec]
-  | k + 1, c => by
-    have hls_const : ∀ (xs : List Int) (d : Nat), listSumNat (xs.map (fun _ => d)) = xs.length * d := by
-      intro xs d; induction xs with
-      | nil => simp [listSumNat]
-      | cons _ xs ih => simp only [List.map_cons, listSumNat, ih, List.length_cons, Nat.add_mul, Nat.one_mul]; omega
-    simp only [sumOverVec, sumOverVec_const_local S k c, hls_const, Nat.pow_succ]
-    ac_rfl
-
 /-- Exact 1-column union bound across `M` coordinates: for any shifted column `sCol` with
 `|sCol i| ≤ bShift` (`i < M`), at most `M * (2 * bShift) * (2 * bMask + 1)^{M - 1}` (equivalently,
 multiplied by `(2*bMask + 1)` or directly `≤ M * (2 * bShift) * (2 * bMask + 1)^{M - 1}` when `1 ≤ M`,
@@ -4062,8 +3850,8 @@ private theorem countVecMaskOutside_le (bMask bShift : Nat) (hLe : bShift ≤ bM
       dsimp only [badPre, badLast]
       simp only [allRangeBool]
       exact hbool_union _ _
-    have hsum_le := sumOverVec_le_local S (m + 1) _ _ hpt
-    rw [sumOverVec_add_local] at hsum_le
+    have hsum_le := sumOverVec_le S (m + 1) _ _ hpt
+    rw [sumOverVec_add] at hsum_le
     -- Bound Term 1 (`badPre`, independent of coordinate `m`):
     have hTerm1 : sumOverVec S (m + 1) badPre * S.length ≤
         m * (2 * bShift) * (S.length ^ (m + 1)) := by
@@ -4235,8 +4023,8 @@ theorem hvzk_box_mask_tv_bound
               rw [hlast, Bool.and_false]
             rw [hall_eq]; rfl
           rw [heq]; omega
-      have hvec_le := sumOverVec_le_local Box M _ _ hinner_le
-      rw [sumOverVec_add_local, sumOverVec_const_local, sumOverVec_mul_right_local] at hvec_le
+      have hvec_le := sumOverVec_le Box M _ _ hinner_le
+      rw [sumOverVec_add, sumOverVec_const, sumOverVec_mul_right] at hvec_le
       have hColBad := countVecMaskOutside_le bMask bShift hLe (S t) M (hS t (by omega))
       dsimp only at hColBad
       calc sumOverVec Box M (fun col =>
@@ -4483,7 +4271,7 @@ def katMutatedTrailingBytes : List UInt8 := katHonestProofBytes ++ [UInt8.ofNat 
 
 set_option maxRecDepth 16384 in
 /-- **Kernel-Checked End-to-End Byte-Level Known-Answer Suite (`kat_byte_verifier_suite`)**:
-Verified directly inside the Lean 4 kernel (`by decide +kernel`, zero `native_decide`!):
+Verified directly inside the Lean 4 kernel (`by decide +kernel`):
 1. Both chunks satisfy `evalDag katDag (katEnvs a) = true`, and `proveBytes` succeeds (`isSome = true`)
    producing `279` canonical bytes,
 2. `verifyProofBytes` **accepts** `katHonestProofBytes` (`= true`), and

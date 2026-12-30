@@ -52,6 +52,7 @@ pub struct Session<'a> {
     io: &'a mut dyn Channel,
     mode: Mode<'a>,
     next: u32,
+    grid: Vec<F>,
     /// The hiding prover's messages, in wire order.
     pub wire: Vec<F>,
     pub ledger: Ledger,
@@ -90,6 +91,7 @@ impl<'a> Session<'a> {
             io,
             mode,
             next: 0,
+            grid: Vec::new(),
             wire: Vec::new(),
             ledger: Ledger::default(),
         }
@@ -232,6 +234,11 @@ impl<'a> Session<'a> {
                 let k = self.alloc();
                 st.c0 = Some(k);
                 st.shift = Aff::pad(k, F::from_scalar(pow60(2, total as u64 - 1)));
+                if let Mode::Prove(_) = self.mode {
+                    let pads = n * d + extra;
+                    st.shift.terms.reserve(pads);
+                    self.wire.reserve(pads + total);
+                }
             }
         }
         st
@@ -254,7 +261,11 @@ impl<'a> Session<'a> {
             Work::Projection(..) => b"projection",
         };
         let mut st = self.begin(tr, tag, claim, n, d, extra);
-        let mut y = Vec::new();
+        let mut y = core::mem::take(&mut self.grid);
+        y.clear();
+        if matches!(self.mode, Mode::Prove(_) | Mode::Clear) {
+            y.reserve(d.max(extra).checked_add(1)?);
+        }
         if !self.dry() {
             self.io.start(work)?;
         }
@@ -269,6 +280,7 @@ impl<'a> Session<'a> {
                 self.io.bind(x);
             }
         }
+        self.grid = y;
         Some(st)
     }
 
@@ -319,6 +331,20 @@ impl<'a> Session<'a> {
         Some(x)
     }
 
+    /// Mask a prover-supplied grid in place. The caller can keep the
+    /// evaluations of a fixed-degree round on the stack.
+    pub fn prove_step(
+        &mut self,
+        tr: &mut Transcript,
+        st: &mut Reduced,
+        grid: &mut [F],
+    ) -> Option<F> {
+        let Mode::Prove(_) = self.mode else {
+            return None;
+        };
+        self.round(tr, st, grid.len().checked_sub(1)?, grid)
+    }
+
     /// One round whose polynomial the caller supplies: the prover as the
     /// true evaluations at `0..=d`, computed with its pads at hand. The
     /// verifier reads the round from the channel. Returns the coin.
@@ -354,6 +380,56 @@ impl<'a> Session<'a> {
         (x != F::ZERO).then_some(x)
     }
 
+    // Link reductions keep their largest grid for the final masking
+    // variable. Gram supplies the preceding quadratic rounds on the stack.
+    pub(super) fn extra_grid(
+        &mut self,
+        tr: &mut Transcript,
+        st: &mut Reduced,
+        d: usize,
+        fill: impl FnOnce(&[F], &mut [F]) -> Option<()>,
+    ) -> Option<F> {
+        let Mode::Prove(pads) = self.mode else {
+            return self.extra(tr, st, d, |_| None);
+        };
+        let mut local = [F::ZERO; 4];
+        let mut saved = core::mem::take(&mut self.grid);
+        let grid = if d < local.len() {
+            &mut local[..=d]
+        } else {
+            saved.clear();
+            saved.resize(d.checked_add(1)?, F::ZERO);
+            &mut saved[..]
+        };
+        fill(pads, grid)?;
+        let x = self.round(tr, st, d, grid)?;
+        self.grid = saved;
+        (x != F::ZERO).then_some(x)
+    }
+
+    /// Gram and Twist mask the product of two final evaluations with
+    /// the same cubic (1-X) ((1-X)f + Xp) ((1-X)g + Xq).
+    pub(crate) fn extra_product(
+        &mut self,
+        tr: &mut Transcript,
+        st: &mut Reduced,
+        [f, g]: [F; 2],
+        [a, b]: [u32; 2],
+    ) -> Option<F> {
+        self.extra_grid(tr, st, 3, |pads, grid| {
+            let p = *pads.get(a as usize)?;
+            let q = *pads.get(b as usize)?;
+            for (t, value) in grid.iter_mut().enumerate() {
+                let t = t as u64;
+                let keep = spliff_core::field::sub60(1, t);
+                let u = f.scale(keep).add(p.scale(t));
+                let v = g.scale(keep).add(q.scale(t));
+                *value = u.mul(v).scale(keep);
+            }
+            Some(())
+        })
+    }
+
     /// The point and the hidden value of `f` there.
     pub fn finish(&self, st: Reduced) -> Option<(Vec<F>, Aff)> {
         if st.r.len() != st.total {
@@ -377,7 +453,7 @@ mod tests {
     #[test]
     fn zero_sum_basis_spans_degree_d_with_zero_boolean_sum() {
         let mut tr = Transcript::new(&[5; 32], &[6; 32]);
-        for d in 1..=9 {
+        for d in 1..=16 {
             for (a, b) in zero_sum(d, F::ZERO).zip(zero_sum(d, F::ONE)) {
                 assert_eq!(a.add(b), F::ZERO);
             }
@@ -387,14 +463,14 @@ mod tests {
             let at: Vec<_> = zero_sum(d, x).collect();
             assert_eq!(at.len(), d);
             assert!(at[..d - 1].iter().copied().eq(zero_sum(d - 1, x)));
-            let grid: Vec<_> = (0..=d as u64)
+            let mut grid: Vec<_> = (0..=d as u64)
                 .map(|t| zero_sum(d, F::from_scalar(t)).last().unwrap())
                 .collect();
-            assert_eq!(interpolate(&grid, x), at[d - 1]);
             if d > 1 {
-                let short: Vec<_> = grid[..d].to_vec();
-                assert_ne!(interpolate(&short, x), at[d - 1]);
+                let mut short = grid[..d].to_vec();
+                assert_ne!(interpolate(&mut short, x), at[d - 1]);
             }
+            assert_eq!(interpolate(&mut grid, x), at[d - 1]);
         }
     }
 

@@ -187,62 +187,46 @@ fn fixed(key: &Key) -> TableSpec {
 // Both operands are physical here. Only the public key side is pinned.
 const KEY: u32 = 2 + 6 * 23;
 const DIV: u32 = KEY + 5 * 23;
-fn mixed() -> TableSpec {
-    let mut t = table("ntt_product_mixed", DIV + 12 - 2);
-    let mut terms = vec![];
-    for j in 0..5 {
-        for x in 0..23 {
-            for y in 0..23 {
-                let dst = and_wire(&mut t, 2 + j * 23 + x, KEY + j * 23 + y);
-                weight(&mut terms, dst, (1i64 << (x + y)) % Q);
-            }
-        }
-    }
-    // At most 5*23*23 terms < Q.
-    reduce(&mut t, terms, 2 + 5 * 23, DIV, 12);
-    t
-}
-// All products on diagonal x + y = d have the same reduced weight.
-// Reversing one operand aligns every such pair for one population count.
-fn mixed_sum(v: u64, k: u64) -> i64 {
-    let reversed = k.reverse_bits();
-    (0..45)
-        .map(|d| {
-            let pairs = (v & (reversed >> (63 - d))).count_ones();
-            i64::from(pairs) * ((1i64 << d) % Q)
-        })
-        .sum()
-}
+const PRODUCTS: u32 = DIV + 16;
 
-#[test]
-fn mixed_sum_matches_bit_products() {
-    let values = [0, 1, 2, 1 << 22, 0x555555, 0x2aaaaa, Q as u64 - 1];
-    for v in values {
-        for k in values {
-            let mut expected = 0;
-            for x in 0..23 {
-                for y in 0..23 {
-                    expected += ((1i64 << (x + y)) % Q) * ((v >> x) & (k >> y) & 1) as i64;
-                }
-            }
-            assert_eq!(mixed_sum(v, k), expected);
+// Each 46-bit product is exact in the link field. Fold it once using
+// 2^23 = 2^13 - 1 modulo Q. The sum of five folded products is below
+// 5 * 2^36, so a 16-bit quotient suffices even for all-one inputs.
+const _: () = assert!(5 * (1i64 << 36) < (Q << 16) && Q == (1 << 23) - (1 << 13) + 1);
+
+fn mixed() -> TableSpec {
+    let mut t = table("ntt_product_mixed", PRODUCTS + 5 * 46 - 2);
+    let mut terms = Vec::with_capacity(5 * 69 + 23 + 16 * 4);
+    for j in 0..5 {
+        let lo = PRODUCTS + 46 * j;
+        for i in 0..23 {
+            let hi = lo + 23 + i;
+            terms.extend([(lo + i, 1, i as u8), (hi, 1, 13 + i as u8), (hi, -1, i as u8)]);
         }
     }
+    reduce(&mut t, terms, 2 + 5 * 23, DIV, 16);
+    t
 }
 
 fn write_mixed(row: &mut Row, rec: &Record, i: usize) {
     let factors = rec.key.factors(i);
-    let mut sum = 0i64;
-    for (j, k) in factors.into_iter().enumerate() {
+    let products: [i64; 5] = from_fn(|j| {
         let v = rec.hat[j][i % 256];
         row.put(v as u64, 23);
-        sum += mixed_sum(v as u64, k as u64);
-    }
+        v * factors[j]
+    });
     row.put(rec.hat[5 + i / 256][i % 256] as u64, 23);
     for k in factors {
         row.put(k as u64, 23);
     }
-    row.put((sum / Q) as u64, 12);
+    let sum: i64 = products
+        .iter()
+        .map(|&p| (p & 0x7f_ffff) + (p >> 23) * 8191)
+        .sum();
+    row.put((sum / Q) as u64, 16);
+    for p in products {
+        row.put(p as u64, 46);
+    }
 }
 
 pub(super) fn attach(
@@ -284,6 +268,14 @@ pub(super) fn attach(
         let product = w.table(mixed(), 1024 * n, move |i, row| {
             write_mixed(row, &r[i / 1024], i % 1024)
         });
+        links.extend((0..5).map(|j| WireLink::Product {
+            table: product,
+            a: 2 + 23 * j,
+            b: KEY + 23 * j,
+            out: PRODUCTS + 46 * j,
+            a_bits: 23,
+            b_bits: 23,
+        }));
         let mut copies = Vec::with_capacity(6 * 1024);
         for (i, rec) in params.iter().enumerate() {
             for j in 0..1024 {

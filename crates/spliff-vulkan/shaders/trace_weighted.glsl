@@ -20,7 +20,6 @@ void bits(inout Writer w,uint x,uint n) {
     }
 }
 uint ror(uint x,uint k) { return (x>>k)|(x<<(32-k)); }
-uint maj(uint x,uint y,uint z) { return (x&y)^((x^y)&z); }
 
 // Track the small overflow digit without requiring shaderInt64.
 void plus(inout uvec2 x,uint value) {
@@ -39,7 +38,7 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
 
 void main() {
     uint panel=gl_WorkGroupID.y,col=gl_GlobalInvocationID.x;
-    uint stride=((p.wires+255)/256)*8, pitch=p.columns*p.pack;
+    uint stride=columnWords(), pitch=p.columns*p.pack;
     uint start=p.packedW+(panel*p.columns+col)*stride;
     Writer w=Writer(start,0,0);
     for(uint j=0;j<p.pack;j++) {
@@ -55,7 +54,9 @@ void main() {
         uvec4 m2=read4(w,base,pitch,24);
         uvec4 m3=read4(w,base,pitch,28);
         // Reused scratch wires are cleared before the final projection.
-        for(uint i=0;i<SCRATCH_WORDS;i++) word(w,0);
+        arena[w.pos++]=w.pending;
+        w.pending=0;
+        for(uint i=1;i<SCRATCH_WORDS;i++) arena[w.pos++]=0;
         bits(w,0,8);
         render(w,h0,h1,m0,m1,m2,m3);
     }

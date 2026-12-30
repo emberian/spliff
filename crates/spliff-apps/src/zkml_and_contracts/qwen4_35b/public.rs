@@ -18,13 +18,9 @@ impl<'a> Receipt<'a> {
         if expected != self.statement {
             return Err("unexpected statement metadata".into());
         }
-        let parsed = SpliffProof::from_bytes(self.proof).ok_or("invalid SPLF60 encoding")?;
-        if parsed.needs_replay()
-            || !matches!(
-                parsed.profile,
-                TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk
-            )
-            || !vk.verify(&expected, self.proof)
+        let profile = SpliffProof::profile_from_bytes(self.proof).ok_or("invalid SPLF60 header")?;
+        if !matches!(profile, TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk)
+            || !vk.verify_hiding(&expected, self.proof, profile)
         {
             return Err("standalone receipt rejected".into());
         }

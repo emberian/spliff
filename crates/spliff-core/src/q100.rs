@@ -100,6 +100,7 @@ pub const fn wide(a: u128, b: u128) -> (u128, u128) {
 pub fn scale(a: u128, b: u128, shift: u32) -> u128 {
     assert!((1..=127).contains(&shift));
     let (high, low) = wide(a, b);
+    debug_assert_eq!(high >> shift, 0);
     (high << (128 - shift)) | (low >> shift)
 }
 
@@ -139,10 +140,12 @@ pub fn exp_neg(x: i128) -> i128 {
     let correction = i128::from(f >= LN2);
     let f = f - correction * LN2;
     let n = n + correction as u128;
-    let mut acc = ONE;
-    for i in (1..=32).rev() {
+    // The initial accumulator and INV[1] are both exactly one.
+    let mut acc = ONE - mul(f, INV[32]);
+    for i in (2..32).rev() {
         acc = ONE - mul(mul(f, acc), INV[i]);
     }
+    let acc = ONE - mul(f, acc);
     // Shifts of 127 or more give zero. Clamp the count without a branch.
     let keep = u128::from(n < 127).wrapping_neg() as i128;
     (acc >> (n.min(126) as u32)) & keep
@@ -154,11 +157,11 @@ pub fn cos_quarter(t: i128) -> i128 {
     let reduced = (t.wrapping_add(2 * ONE) & (4 * ONE - 1)) - 2 * ONE;
     let angle = mul(reduced, PI_HALF);
     let square = mul(angle, angle);
-    let mut sum = ONE;
-    for i in (1..=24).rev() {
+    let mut sum = ONE - mul(mul(square, INV[48]), INV[47]);
+    for i in (2..24).rev() {
         sum = ONE - mul(mul(mul(sum, square), INV[2 * i]), INV[2 * i - 1]);
     }
-    sum
+    ONE - mul(mul(sum, square), INV[2])
 }
 
 /// ln(1 + e) for |e| < 2^-12. The omitted term is below 2^-120.
@@ -172,8 +175,8 @@ pub fn ln1p(e: i128) -> i128 {
 
 /// 1 / (1 + e) for |e| < 2^-12. The omitted term is below 2^-120.
 pub fn inv1p(e: i128) -> i128 {
-    let mut acc = ONE;
-    for _ in 0..10 {
+    let mut acc = ONE - e;
+    for _ in 1..10 {
         acc = ONE - mul(e, acc);
     }
     acc

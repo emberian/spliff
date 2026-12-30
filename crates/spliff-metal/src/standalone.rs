@@ -1,11 +1,11 @@
 //! Standalone B4 uses one logical row per column, up to 1024 columns,
 //! and a single global Gram. Keep W in shared storage across challenges.
 use crate::{
-    gpu::{fill_inputs, input_words, TracePlan},
+    gpu::{encode_dense, fill_inputs, input_words, TracePlan},
     plan,
     runtime::{wipe, Buffer, Job, Kernel, Pool},
 };
-use spliff_core::{b4, Ring60, SrelBundle, B4_RANK};
+use spliff_core::{b4, Ring60, SrelBundle};
 use spliff_cpu::cone::{Cone, XOR};
 use spliff_prover::{
     stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, BIN1_R},
@@ -14,6 +14,9 @@ use spliff_prover::{
 
 type Proof<T> = Result<T, ProveError>;
 const STANDALONE: u32 = u32::MAX;
+pub(super) const FOLD_TAU: usize = 18;
+const _: FoldRow = [0; FOLD_TAU];
+const _: () = assert!(BIN1_R == 768 && BIN1_R == 12 * spliff_core::PM60_D);
 
 // A no-copy output can already contain witness data when a command fails.
 // Keep it guarded until all checks pass and the caller takes ownership.
@@ -89,6 +92,7 @@ fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
         || pack != panels.next_power_of_two().min(32)
         || !fl.k.is_power_of_two()
         || fl.k > 1024
+        || fl.z_digits != 1
     {
         return Err(ProveError::Layout);
     }
@@ -111,7 +115,8 @@ pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec
 
 fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
     let (wr, pack, np) = geometry(fl)?;
-    let blocks = wr.div_ceil(4) * pack;
+    // A short stack has no contribution beyond its last physical panel.
+    let blocks = wr.div_ceil(4) * if d.skip_zeros { np.min(pack) } else { pack };
     let cols = np.div_ceil(pack) * fl.k;
     let splits = blocks.div_ceil(32).min(8);
     let _pool = Pool::new();
@@ -130,6 +135,7 @@ fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
         STANDALONE,
         0,
         fl.k as u32,
+        d.skip_zeros as u32,
     ]);
     let active = d.upload(&(0..blocks as u32).collect::<Vec<_>>());
     let tw = d.upload(&b4::simd_twiddles(b4::ROOTS));
@@ -138,22 +144,22 @@ fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
     for (i, tile) in b4::key_tiles(blocks, TILE).enumerate() {
         plan::native_key(&mut key, i * TILE, &tile);
     }
-    let partial = d.buffer(splits * cols * b4::IMAGE);
+    let partial = d.buffer(if splits > 1 {
+        splits * cols * b4::IMAGE
+    } else {
+        0
+    });
     let empty = d.buffer(0);
     // SAFETY: all column, key and partial bounds follow from geometry.
     // No hot selectors or masks are referenced for the dense B4 stack.
     Ok(unsafe {
         output(d, cols * b4::IMAGE, |cm, pool| {
             let mut cmd = d.commands(pool);
-            cmd.dispatch(
-                Kernel::b4_ntt_commit_1pass,
-                &[&shape, w, &active, &tw, &key, &partial, &empty],
-                [cols.div_ceil(16), 2, splits],
-            );
-            cmd.dispatch(
-                Kernel::b4_reduce,
-                &[&shape, &partial, cm],
-                [cols * B4_RANK, 1, 1],
+            encode_dense(
+                &mut cmd,
+                cols,
+                splits,
+                [&shape, w, &active, &tw, &key, &partial, &empty, cm],
             );
             cmd.commit().wait();
         })
@@ -267,6 +273,7 @@ pub(super) fn trace<'a>(
         trace.kind,
         0,
         k as u32,
+        d.skip_zeros as u32,
     ];
     let shape = d.upload(&dims);
     dims[11] = STANDALONE;
@@ -370,9 +377,9 @@ impl ResidentFold for State<'_> {
             2 * fl.w_rings[0] as u32,
             fl.p_cnt[0] as u32,
             1 << (fl.w_bits_max - 5),
-            1 << l1,
-            1 << l2,
-            1 << (l3 - 5),
+            l1 as u32,
+            l2 as u32,
+            (l3 - 5) as u32,
         ]);
         // SAFETY: validated dimensions bound the three tensor indices.
         let mut y = unsafe {
@@ -400,16 +407,21 @@ impl ResidentFold for State<'_> {
         }
         let _pool = Pool::new();
         let d = &self.d;
-        let mut bits = vec![0u32; fl.k.div_ceil(32) * 18 * 8];
+        let mut bits = vec![0u32; fl.k.div_ceil(32) * FOLD_TAU * 8];
         for (i, row) in alpha.iter().enumerate() {
             for (j, &x) in row.iter().enumerate() {
                 for b in 0..8 {
-                    bits[(i / 32 * 18 + j) * 8 + b] |= ((x as u32 >> b) & 1) << (i % 32);
+                    bits[(i / 32 * FOLD_TAU + j) * 8 + b] |= ((x as u32 >> b) & 1) << (i % 32);
                 }
             }
         }
         let masks = d.upload(&bits);
-        let dims = d.upload(&[fl.k as u32, 2 * fl.w_rings[0] as u32, self.width as u32]);
+        let dims = d.upload(&[
+            fl.k as u32,
+            2 * fl.w_rings[0] as u32,
+            self.width as u32,
+            d.skip_zeros as u32,
+        ]);
         let bad = d.upload(&[0]);
         // SAFETY: each SIMD group writes at most 32 disjoint 18-short
         // rows. The kernel checks i32 sums before narrowing to i16.
@@ -443,7 +455,10 @@ fn public_words_ignore_padding_and_cross_byte_boundaries() {
     }
     check_public(&words, 37, &statement).unwrap();
     statement[13] ^= 1 << 6;
-    assert!(matches!(check_public(&words, 37, &statement), Err(ProveError::InvalidRow)));
+    assert!(matches!(
+        check_public(&words, 37, &statement),
+        Err(ProveError::InvalidRow)
+    ));
 }
 
 #[cfg(test)]
@@ -467,8 +482,12 @@ fn standalone_shared_rounds() {
         }
     }
     let engine = MetalAmxEngine::try_new().unwrap();
-    let mode = PrivacyMode::ZkConstantTime;
-    for (n, width) in [(1025usize, 69usize), (32, 16385)] {
+    for (n, width, mode) in [
+        (1025usize, 69usize, PrivacyMode::ZkConstantTime),
+        (32, 16385, PrivacyMode::ZkConstantTime),
+        (128, 69, PrivacyMode::ZkStructuralZeroSkip),
+        (2049, 69, PrivacyMode::ZkStructuralZeroSkip),
+    ] {
         let spec = TableSpec {
             name: "shared".into(),
             num_wires: width as u32,
@@ -501,6 +520,7 @@ fn standalone_shared_rounds() {
         }
         let (l, shape) = layout(&s, n, &stmt).unwrap();
         let fl = FoldedLayout::for_schedule(&s, &l, Some(&shape)).unwrap();
+        assert_eq!(fl.z_digits, 1);
         let rows = Rows(n);
         let mut state = engine
             .resident_b4_fold(&s, &fl, &[&rows], &stmt, mode)
@@ -591,8 +611,12 @@ fn standalone_shared_rounds() {
                 assert_eq!(z[0][p * width + w], expected);
             }
         }
-        if k == 1024 {
-            assert!(state.fold(&vec![[127; 18]; k]).is_err());
+        if k == 128 {
+            let extreme = std::array::from_fn(|t| if t % 2 == 0 { 127 } else { -127 });
+            let z = state.fold(&vec![extreme; k]).unwrap();
+            assert_eq!(z[0][1], extreme.map(|x| x * 128));
+        } else if k == 1024 {
+            assert!(state.fold(&vec![[127; FOLD_TAU]; k]).is_err());
         }
         stmt[0] ^= 1;
         assert!(matches!(

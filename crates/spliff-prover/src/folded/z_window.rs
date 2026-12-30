@@ -9,12 +9,16 @@ use crate::pcs::RING_CHUNK;
 use digits::Planes;
 
 #[inline]
-fn accumulate<T: Copy + Into<i32>>(
+fn accumulate<T: Copy + Into<i32> + PartialEq + Default>(
     sums: &mut [[i64; 8]],
     planes: &[[T; PM60_D]],
     weights: &[Weight; PM60_D],
+    sparse: bool,
 ) {
     for (sum, plane) in sums.iter_mut().zip(planes) {
+        if sparse && *plane == [T::default(); PM60_D] {
+            continue;
+        }
         for (&e, &digit) in weights.iter().zip(plane) {
             e.add(sum, digit.into());
         }
@@ -30,6 +34,7 @@ pub(super) struct Basis {
 
 pub(super) struct ZTable<'a> {
     pub digits: &'a digits::ZDigits,
+    pub privacy: PrivacyMode,
     pub projected: Option<&'a [E4]>,
     pub wpr: usize,
     pub basis: &'a [Basis],
@@ -43,14 +48,20 @@ impl ZTable<'_> {
         j: &[E4],
         left: &[E4],
         eq: &[Weight; PM60_D],
-    ) -> Vec<[E4; 2]> {
-        let mut rows = vec![[E4::ZERO; 2]; self.weights.len() * RING_CHUNK];
+        rows: &mut Vec<[E4; 2]>,
+    ) {
+        let sparse = self.privacy == PrivacyMode::ZkStructuralZeroSkip;
+        rows.clear();
+        rows.resize(self.weights.len() * RING_CHUNK, [E4::ZERO; 2]);
         for r in 0..RING_CHUNK {
             let i = first + r;
             let (p, w) = (i / self.wpr, i % self.wpr);
             rows[r][0] = j[i];
             for basis in self.basis {
                 if let Some(&panel) = basis.panel.get(p) {
+                    if panel == E4::ZERO {
+                        continue;
+                    }
                     let base = basis.term + (p % basis.pack) * self.wpr + w;
                     let dst = &mut rows[basis.column * RING_CHUNK + r][0];
                     *dst = dst.add(panel.mul(left[base]));
@@ -72,12 +83,20 @@ impl ZTable<'_> {
                 }),
                 (Planes::Single(v), None) => {
                     let mut acc = [[0; 8]; TAU];
-                    accumulate(&mut acc, v, eq);
+                    accumulate(&mut acc, v, eq, sparse);
                     acc.map(Weight::finish)
                 }
                 (Planes::Split(v), None) => {
                     let mut acc = [[0; 8]; TAU];
                     for (a, [lo, hi]) in acc.iter_mut().zip(v.as_chunks::<2>().0) {
+                        if sparse && *hi == [0; PM60_D] {
+                            if *lo != [0; PM60_D] {
+                                for (&e, &d) in eq.iter().zip(lo) {
+                                    e.add(a, i32::from(d));
+                                }
+                            }
+                            continue;
+                        }
                         for (c, &e) in eq.iter().enumerate() {
                             e.add(a, i32::from(lo[c]) + Z_BASE as i32 * i32::from(hi[c]));
                         }
@@ -85,12 +104,14 @@ impl ZTable<'_> {
                     acc.map(Weight::finish)
                 }
             };
+            if sparse && z == [E4::ZERO; TAU] {
+                continue;
+            }
             for (b, weights) in self.weights.iter().enumerate() {
                 rows[b * RING_CHUNK + r][1] =
                     E4::sum_products(z.iter().copied().zip(weights.iter().copied()));
             }
         }
-        rows
     }
 
     pub fn restore(
@@ -101,6 +122,7 @@ impl ZTable<'_> {
         eq: &[[Weight; PM60_D]],
         out: &mut [[E4; 2]],
     ) {
+        let sparse = self.privacy == PrivacyMode::ZkStructuralZeroSkip;
         let digits = out.len() / TAU;
         if let Some(values) = self.projected {
             // The device already bound the six coefficient variables.
@@ -117,8 +139,8 @@ impl ZTable<'_> {
             for (r, weights) in eq.iter().enumerate() {
                 let i = first + r;
                 match self.digits.ring(i / self.wpr, i % self.wpr) {
-                    Some(Planes::Single(v)) => accumulate(&mut acc, v, weights),
-                    Some(Planes::Split(v)) => accumulate(&mut acc, v, weights),
+                    Some(Planes::Single(v)) => accumulate(&mut acc, v, weights, sparse),
+                    Some(Planes::Split(v)) => accumulate(&mut acc, v, weights, sparse),
                     None => (),
                 }
             }
@@ -176,13 +198,15 @@ mod tests {
         let digits = digits::ZDigits::new(&wires, nw, n).unwrap();
         let table = ZTable {
             digits: &digits,
+            privacy: PrivacyMode::default(),
             projected: None,
             wpr,
             basis: &basis,
             weights: &weights,
         };
         let eq: [E4; PM60_D] = core::array::from_fn(|_| tr.draw_e4(b"eq"));
-        let mut rows = table.pairs(0, &j, &left, &eq.map(Weight::new));
+        let mut rows = Vec::new();
+        table.pairs(0, &j, &left, &eq.map(Weight::new), &mut rows);
         let mut direct = vec![[E4::ZERO; 2]; n * TAU * RING_CHUNK];
         for (d, plane) in direct.chunks_exact_mut(RING_CHUNK).enumerate() {
             for (i, pair) in plane.iter_mut().enumerate() {
@@ -215,7 +239,15 @@ mod tests {
             projected: Some(&projected),
             ..table
         };
-        assert_eq!(device.pairs(0, &j, &left, &eq.map(Weight::new)), rows);
+        let mut other = Vec::new();
+        device.pairs(0, &j, &left, &eq.map(Weight::new), &mut other);
+        assert_eq!(other, rows);
+        let dense = ZTable {
+            privacy: PrivacyMode::ZkConstantTime,
+            ..table
+        };
+        dense.pairs(0, &j, &left, &eq.map(Weight::new), &mut other);
+        assert_eq!(other, rows);
         let mut point = vec![];
         for _ in 0..RING_CHUNK.ilog2() {
             assert_eq!(prefix_grid(&rows), prefix_grid(&direct));

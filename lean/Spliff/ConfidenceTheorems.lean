@@ -2,50 +2,21 @@ import Spliff.DesignLaws
 import Spliff.InteractiveRewinding
 
 /-!
-# `Spliff.ConfidenceTheorems` — Closing the Remaining Confidence Gaps in Pure-Kernel Lean 4
+# Finite probability, transcript framing and v0.3.0 parameter checks
 
-Finite probability, transcript encoding and parameter checks for SPLIFF v0.3.
-
-1. **CLT-Free Discrete `Bin1` / Rademacher Anti-Concentration & `B4` Rank-Reduction Certificate**
-   (`rademacher_fourth_moment_exact`, `bin1_fourth_moment_exact`, `paley_zygmund_expect`,
-   `rademacher_paley_zygmund_row`, `bin1_paley_zygmund_row`, `binomial_chernoff_lower_tail`,
-   `discrete_secant_quad_mgf_bound`, `bin1_256_clt_free_lower_tail`,
-   `b4_wald_rank_reduction_sound`):
-   - Exact discrete 2nd and 4th moments over `{±1}^M` and `Bin1^M` (`{-1, 0, +1}` with weights
-     `1/4, 1/2, 1/4`), universal Paley–Zygmund (`Pr[⟨j, w⟩^2 ≥ θ 𝔼[⟨j, w⟩^2]] ≥ (1 - θ)^2 / 3`),
-     exact rational binomial Chernoff across `R` i.i.d. rows, and pure-rational discrete-secant
-     quadratic MGF sharpening (zero `Real`/`exp`/`log`).
-   - Proves for `R = 256` independent `Bin1` rows both `Pr[‖J w‖₂² < (1/128)‖w‖₂²] < 2^{-144}`
-     (Paley–Zygmund at `θ = 1/64`) and `Pr[‖J w‖₂² < ‖w‖₂²] < 2^{-140}` (discrete-secant MGF),
-     plus `(V1)` no-wrap over `ℤ` (`√M · 2β_c < q_{B4}/2`) and the tightened consistency radius
-     `β_s' = 37 β_c < β_u = 1016 β_c` in a conditional model. Section 6
-     uses the unconditioned radius for the rank-six deployment.
-2. **Whiteout sampler as a sub-Markov chain and its fixed-point transfer**
-   (`sequential_kernel_tv_bound`, `whiteout_mod4_irs_subMarkov_simulation`,
-   `whiteout_step_acceptance_mass`, `whiteout_attempt_acceptance_mass`,
-   `whiteout_truncated_chain_tv`, `finite_precision_irs_tv_bound`):
-   - L1 contraction of finite-support sub-Markov kernels, one-step kernel perturbation and
-     `d`-step hybrid telescoping (`≤ ε_init + d · ε_step`).
-   - Over `ℚ`, with nonnegative move probabilities and acceptance at most one as hypotheses,
-     the Whiteout mod-4 step is a sub-Markov kernel on every finite list, its acceptance mass
-     on the target law is the constant `ρ` for every secret, and the chain truncated to a
-     finite list is within an explicit tail of the ideal accepted law `ρ^64 · law`.
-   - `finite_precision_irs_tv_bound` composes the three: a fixed-point chain within `ε_init`
-     and `ε_step` of the Whiteout kernel is within `ε_init + 64 ε_step + τ` of the ideal
-     accepted law (`< 2^-80 + τ` at the error bounds documented in
-     `crates/spliff-prover/src/terminal.rs`, which are hypotheses here).
-3. **Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity** (`encodeOp_prefix_free`,
-   `framed_transcript_injective`):
-   - Models the exact `spliff-core/src/transcript.rs` length-delimited typed framing
-     `(tag : UInt8, le64(label.len), label, le64(payload.len), payload)` and domain-separated
-     keyed BLAKE3 headers (`BEGIN_DOMAIN`, `NONCE_DOMAIN`, `CASCADE_DOMAIN`), proving strict
-     prefix-freeness, sequence injectivity, and concrete cross-type non-collision.
-4. **Machine-Checked Concrete v0.3 Parameter-Budget Certificate** (`certified_v03_profiles_budget`):
-   - Tags 1–4 use one opening and operator limits 80, 160, 160 and 160.
-     The statistical tags use 78 secret rings and 26 image rings.
-     Tag 5 is direct only with 109 free rings, Rice k = 30 and operator limit 24.
-5. Three-factor Bin1 clearing at 768 live rows and the 1024-row alternative.
-6. Stage-1 unconditioned radii, no-wrap margins and statistical sums.
+1. The moment and lower-tail results use fixed vectors and independent
+   draws. The historical consistency estimate assumes norm domination.
+2. Whiteout is modeled by rational kernels on duplicate-free finite lists.
+   Mass identities scale the target mass on the same list. The sampler
+   error and tail bounds are inputs to the transfer theorem.
+3. Frame encodings are injective before hashing. The proof covers supplied
+   digest bytes and makes no claim about hash outputs or full receipts.
+4. Ordinary tags 1–4 use ranks 22, 24, 26, 26 and secret-ring counts
+   24, 26, 78, 78. Direct-only CoSpliff uses rank 26 and 109 free rings.
+5. Tensor counts use independent Bin1 factors with explicit congruence,
+   fractional-coordinate and no-wrap premises.
+6. Stage-one radii use rank 6 for B4 and 12 for PM60 PCS. The folded
+   projection has 768 live rows. The 1024-row budget is an alternative.
 -/
 
 namespace Spliff.ConfidenceTheorems
@@ -271,7 +242,7 @@ private theorem int_natAbs_sq_cast_rat (x : Int) :
   rw [int_cast_rat_mul] at hr
   exact hr
 
-/-! ## Section 1: CLT-Free Discrete `Bin1` & Rademacher Anti-Concentration + `B4` Rank Reduction -/
+/-! ## Section 1: CLT-Free Discrete `Bin1` & Rademacher Anti-Concentration + conditional `B4` radii -/
 
 /-- Abstract linear, positive, normalized expectation functional over `Rat`. -/
 structure LinExpect (Ω : Type) where
@@ -1346,7 +1317,7 @@ theorem discrete_secant_quad_mgf_bound {Ω : Type} (μ : LinExpect Ω)
     exact Rat.le_trans h1d (by rw [h2]; exact Rat.le_refl)
   grind only
 
-/-! ### Tiny-Power Kernel Certificates (`< 1 ms` in Lean's Kernel) -/
+/-! ### Power inequalities for the 256-row estimates -/
 
 private theorem pz_256_pow_lt_two_neg_144 :
     ratPow (2773 / 4096 : Rat) 256 < 1 / ((2 ^ 144 : Nat) : Rat) := by
@@ -1823,7 +1794,7 @@ theorem bin1_256_clt_free_lower_tail {M : Nat} (w : Fin M → Int) (hnz : ∃ i,
     rw [hcongr]; exact hmain
   exact ⟨h1a, h1b, h2a, h2b⟩
 
-/-! ### `B4` No-Wrap + Tightened Consistency Radius & Rank-Reduction Certificate -/
+/-! ### `B4` no-wrap and a conditional consistency radius -/
 
 private theorem dotFin_sq_le_cauchy {M : Nat} (u v : Fin M → Int) :
     (dotFin u v) * (dotFin u v) ≤ (norm2Sq u : Int) * (norm2Sq v : Int) := by
@@ -1985,24 +1956,22 @@ def B4_P2 : Nat := 2130706433
 /-- Stage-1 `B4` CRT modulus `Q_B4 = B4_P1 * B4_P2 ≈ 2^{61.90}`. -/
 def Q_B4 : Nat := B4_P1 * B4_P2
 
-/-- **CLT-Free `B4` Rank-Reduction Soundness Certificate (`b4_wald_rank_reduction_sound`)**:
-Combines:
-1. **No-wrap over `ℤ` for `(V1)`**: whenever `J_r ∈ {-1, 0, +1}^M`, `‖x‖₂ ≤ 2 β_c`, and
-   `M · (2 β_c)^2 < (q / 2)^2`, every coordinate `⟨J_r, x⟩` lies strictly inside `(-q/2, q/2)`,
-   so `ctrMod q (⟨J_r, x⟩) = ⟨J_r, x⟩` identically over `ℤ` (hence `(V1)` bounds the true
-   integer norm `‖J x‖₂² ≤ B_J²`).
-2. **Tightened consistency radius `β_s' = β_c + K B_α B_J`**: whenever `(V1)` holds and `J`
-   satisfies the CLT-free `Bin1` lower-tail event `‖x_a‖₂² ≤ ‖J x_a‖₂²` (which fails for each
-   column with probability `< 2^{-140}` by `bin1_256_clt_free_lower_tail`), the consistency
-   difference `z_cons = Z_j - ∑_a α_a x_a` obeys `‖z_cons‖₂² ≤ (β_c + K B_α B_J)^2`.
-3. **Historical conditional calculation**. The earlier rank-four and rank-five
-   proposals do not determine the v0.3.0 key. Section 6 uses rank six for every arity.
-   The following estimates hold
-   at `M = 65,536`, `B_α = 127`, `B_J = 36 · 256 = 9,216`, `Q_B4 = B4_P1 · B4_P2`:
-   - Zero modular wrap of `J x_a` (`M · (2 β_c)^2 < (Q_B4 / 2)^2`),
-   - Tightened `β_s' = 37 β_c < 1016 β_c = β_u < Q_B4 / 2` (consistency strictly dominated by
-     Wald linear uniqueness, eliminating consistency as a rank bottleneck!),
-   - Union-bounded CLT-free tail `K / 2^140 < 1 / 2^128` for both `K = 256` and `K = 1024`. -/
+/-- The two roots in `spliff_core::b4::ROOTS`. Frequency f evaluates at
+ψ^(2f+1). The half-turn is −1, so the powers have period 512. -/
+def B4_PSI1 : Nat := 949217896
+def B4_PSI2 : Nat := 665670555
+
+theorem b4_negacyclic_layout :
+    B4_PSI1^256 % B4_P1 = B4_P1 - 1 ∧ B4_PSI2^256 % B4_P2 = B4_P2 - 1 ∧
+    B4_PSI1^512 % B4_P1 = 1 ∧ B4_PSI2^512 % B4_P2 = 1 ∧
+    2 * B4_P1 < 2^32 ∧ 2 * B4_P2 < 2^32 ∧
+    V03.b4Rank = 6 ∧ V03.b4Image = 2 * 6 * 256 := by decide +kernel
+
+/-- The first result lifts centered projections under a norm and
+no-wrap hypothesis. The second bounds consistency assuming, for each
+column, both a projection cap and domination of its original norm.
+The final arithmetic uses `M = 65536` and `K ∈ {256, 1024}`. These
+conditional estimates do not certify a lower deployment rank. -/
 theorem b4_wald_rank_reduction_sound :
     -- (1) No-wrap of `(V1)` over `ℤ` for any odd modulus `q ≥ 3`
     (∀ {M R : Nat} (q : Nat) (_hq : 3 ≤ q) (_hodd : q % 2 = 1) (β_c : Nat)
@@ -2099,7 +2068,7 @@ theorem b4_wald_rank_reduction_sound :
     · exact ⟨by decide, by decide, by decide, by decide, by decide +kernel⟩
     · exact ⟨by decide, by decide, by decide, by decide, by decide +kernel⟩
 
-/-! ## Section 2: Finite-Precision Q63 Discrete Sampler TV Transfer -/
+/-! ## Section 2: Conditional finite-precision sampler transfer -/
 
 /-- Finite sum over a support list `Ω`. -/
 def finListSum {α : Type} (Ω : List α) (f : α → Rat) : Rat :=
@@ -2540,8 +2509,8 @@ theorem whiteoutStepKernel_apply (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
     grind only
 
 open Classical in
-/-- **The Whiteout step is a sub-Markov kernel.** Under `WhiteoutStepProb` every
-entry is nonnegative and each row has mass at most `ρ (θ₀/θᵣ) ratio ≤ 1`. -/
+/-- Under `WhiteoutStepProb` the step on a duplicate-free support
+list has nonnegative entries and row sums at most one. -/
 theorem whiteoutStepKernel_subMarkov (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ)
     (b : Whiteout.Label) (j : Fin 64) (Ω : List (Point n)) (hΩ : Ω.Nodup) :
     SubMarkov Ω (whiteoutStepKernel l ρ b j) := by
@@ -2589,10 +2558,8 @@ theorem whiteoutStepKernel_subMarkov (l : Lines d x) (ρ : Rat) (hs : WhiteoutSt
     · rw [finListSum_zero_of Ω _ (fun q _ => by unfold whiteoutStepKernel; rw [ite_eq_right hL])]
       decide
 
-/-- **The acceptance mass of a step is the constant `ρ`.** Applied to the target
-law of the first `j` residues, step `j` returns exactly `ρ` times the target law of
-the first `j + 1` residues, on every finite set, for every secret `x`, every `Lines`
-structure over it and every label. The right-hand side mentions neither `x` nor `l`. -/
+/-- Starting on the current target law, the ideal step has mass on
+`L` equal to `ρ` times the next target law's mass on `L`. -/
 theorem whiteout_step_acceptance_mass (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
     (j : Fin 64) (L : List (Point n)) :
     finListSum L (l.step ρ b j (d.law (labelAt b j.val))) =
@@ -2606,11 +2573,9 @@ theorem whiteout_step_acceptance_mass (l : Lines d x) (ρ : Rat) (b : Whiteout.L
     exact h
   rw [e, finListSum_smul]
 
-/-- **The acceptance mass of an attempt is `ρ^64` for every secret.** On every
-finite set the mass of the ideal 64-step chain is `ρ^64` times the mass of the
-target law of the label, and any two secrets give the same mass. An abort therefore
-carries no information about the secret, which is what lets the prover restart.
-The label enters only through the target mass of the set. -/
+/-- For fixed target and label, the 64-step ideal mass on `L` is
+`ρ^64` times the target mass there and is the same for any two secrets
+with the indicated line structures. No normalization of `L` is assumed. -/
 theorem whiteout_attempt_acceptance_mass (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
     (L : List (Point n)) :
     finListSum L (l.run ρ b 64) = ρ^64 * finListSum L (d.law b) ∧
@@ -2832,21 +2797,10 @@ theorem whiteout_truncated_chain_tv (l : Lines d x) (ρ : Rat) (hs : WhiteoutSte
   grind only
 
 open Classical in
-/-- **Whiteout mod-4 IRS as a probability statement** (Whiteout, Def. 2.5 and
-Thm. 2.7; the kernel `Kernel::decide` of `crates/spliff-prover/src/terminal.rs`
-runs in every profile, for exact arithmetic). Over `ℚ`, under `WhiteoutStepProb`:
-
-1. every step kernel is sub-Markov on every duplicate-free list
-   (`ConfidenceTheorems.SubMarkov`);
-2. pushing a law through the kernel is `Lines.step` of the law restricted to the list;
-3. the joint law of (label, accepted point), for a uniform label, is `ρ^64` times
-   the simulator's law. The field identity behind (3) is `Lines.run_law`, which
-   `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation` states after dividing by `ρ^64`.
-
-The weights are rational here. The Gaussian weights of the protocol are real
-numbers, and this repository has no real numbers: the proofs use only the ordered
-field axioms, and nothing here establishes that the line masses of a discrete
-Gaussian satisfy `WhiteoutStepProb` for the admitted secrets (Whiteout, Lemma 2.6). -/
+/-- Under `WhiteoutStepProb` the rational kernels are sub-Markov on
+duplicate-free lists, and a pushforward agrees with `Lines.step` on
+the restricted input. For the ideal chain the uniform-label joint
+weight equals `ρ^64` times the simulator weight. -/
 theorem whiteout_mod4_irs_subMarkov_simulation (l : Lines d x) (ρ : Rat)
     (hs : WhiteoutStepProb l ρ) :
     (∀ (b : Whiteout.Label) (k : Nat) (Ω : List (Point n)), Ω.Nodup →
@@ -2874,22 +2828,12 @@ theorem whiteout_mod4_irs_subMarkov_simulation (l : Lines d x) (ρ : Rat)
     change _ = ρ^64 * ((4^64 : Rat)⁻¹ * d.law v.1 v.2)
     grind only
 
-/-- **Finite-precision 64-step IRS transfer, composed with the Whiteout kernel**
-(`finite_precision_irs_tv_bound`). `K_fp` and `μ₀_fp` are the fixed-point step
-kernels and start law the prover runs (`Kernel::decide`, `initial_lift` and
-`DiscreteGaussian::fill_fixed` in `crates/spliff-prover/src/terminal.rs`),
-restricted to a finite duplicate-free list `Ω` of points. If the start is within
-`ε_init` of the target law of the zero label and every step kernel is within
-`ε_step` of the Whiteout kernel on `Ω`, then, averaged over any label law, the
-64-step output is within `ε_init + 64 ε_step + τ` of the ideal accepted law
-`l.run ρ b 64 = ρ^64 · law b`, where `τ` bounds `whiteoutTail`, the ideal mass
-that `Ω` misses. Both laws are unconditioned: they include the abort mass.
-
-The second clause is arithmetic only. `terminal.rs` documents a start error of at
-most `64 · 19 · 2^-128 + N · 2^-110` for `N` response coordinates and a step
-error below `2^-88`; for `N ≤ 2^17` these give `ε_init + 64 ε_step < 2^-80`.
-Those two bounds are measured and documented in `terminal.rs`. They are
-hypotheses here, not theorems of this file. -/
+/-- For the supplied finite sub-Markov kernels and start laws, the
+label-averaged half-L1 distance on `Ω` is at most `ε_init + 64 ε_step + τ`.
+These are unconditioned masses, with no additional abort point in `Ω`.
+For `N ≤ 2^17` the stated initial and step error hypotheses give
+`ε_init + 64 ε_step < 2⁻⁸⁰`. Verifying such hypotheses for an
+implementation is separate. -/
 theorem finite_precision_irs_tv_bound (labels : LinExpect Whiteout.Label)
     (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ) (ht : WhiteoutTargetProb d)
     (Ω : List (Point n)) (hΩ : Ω.Nodup)
@@ -2937,10 +2881,9 @@ theorem finite_precision_irs_tv_bound (labels : LinExpect Whiteout.Label)
 
 end WhiteoutKernel
 
-/-! ## Section 3: Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity -/
+/-! ## Section 3: Injectivity of the transcript framing model -/
 
-/-- Exact 8-byte little-endian encoding of a `u64` length (matches `u64::to_le_bytes` in
-`spliff-core/src/transcript.rs`). -/
+/-- Little-endian encoding of the low 64 bits. Injectivity requires `n < 2^64`. -/
 def encodeU64LE (n : Nat) : List UInt8 :=
   [ UInt8.ofNat (n % 256),
     UInt8.ofNat ((n / 256) % 256),
@@ -2951,7 +2894,7 @@ def encodeU64LE (n : Nat) : List UInt8 :=
     UInt8.ofNat ((n / 256 ^ 6) % 256),
     UInt8.ofNat ((n / 256 ^ 7) % 256) ]
 
-/-- Inverse 8-byte little-endian decoder. -/
+/-- Decode exactly eight little-endian bytes, returning zero on other lengths. -/
 def decodeU64LE : List UInt8 → Nat
   | [b0, b1, b2, b3, b4, b5, b6, b7] =>
       b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat +
@@ -2993,12 +2936,8 @@ private theorem list_append_split_eq {α : Type} {a b c d : List α}
       obtain ⟨h1, h2⟩ := ih hlen' heq.2
       exact ⟨by rw [heq.1, h1], h2⟩
 
-/-- One length-delimited typed transcript frame matching `Transcript::frame` in
-`crates/spliff-core/src/transcript.rs`:
-`[tag] ++ le64(label.len) ++ label ++ le64(declaredLen) ++ payload`.
-Tag `5` (`squeeze_digest` pre-finalization frame) declares the requested output length
-(`declaredLen = 32`) with `payload = []` before hashing; every absorb tag (`tag ≠ 5`)
-carries `payload.length = declaredLen` bytes immediately following the header. -/
+/-- A typed frame with bounded lengths. Tag 5 carries no payload
+and stores a requested length. All other payloads have the declared length. -/
 structure FramedOp where
   tag : UInt8
   label : List UInt8
@@ -3017,10 +2956,8 @@ def encodeOp (op : FramedOp) : List UInt8 :=
 def encodeOps (ops : List FramedOp) : List UInt8 :=
   (ops.map encodeOp).flatten
 
-/-- **Single-Operation Prefix-Freeness (`encodeOp_prefix_free`)**:
-Every `FramedOp` byte encoding is strictly self-delimiting (including payload-free tag-`5`
-squeeze request frames with `declaredLen = 32`): agreeing on a concatenated stream
-`encodeOp op₁ ++ rest₁ = encodeOp op₂ ++ rest₂` forces `op₁ = op₂` AND `rest₁ = rest₂`. -/
+/-- If two frames followed by arbitrary suffixes give equal bytes,
+the frames and the respective suffixes agree. -/
 theorem encodeOp_prefix_free (op₁ op₂ : FramedOp) (rest₁ rest₂ : List UInt8)
     (heq : encodeOp op₁ ++ rest₁ = encodeOp op₂ ++ rest₂) :
     op₁ = op₂ ∧ rest₁ = rest₂ := by
@@ -3056,7 +2993,7 @@ theorem encodeOp_prefix_free (op₁ op₂ : FramedOp) (rest₁ rest₂ : List UI
   subst htag; subst hlabel; subst hdlen; subst hpayload
   exact ⟨rfl, hrest⟩
 
-/-- Pure-kernel ASCII byte list helper (avoids opaque `String.toUTF8` in `decide`). -/
+/-- Convert a list of ASCII characters to bytes. -/
 def asciiBytes (s : List Char) : List UInt8 :=
   s.map fun c => UInt8.ofNat c.toNat
 
@@ -3066,7 +3003,45 @@ def NONCE_DOMAIN : List UInt8 := asciiBytes "spliff/pm60/nonce/v2............".t
 def CASCADE_DOMAIN : List UInt8 := asciiBytes "spliff/pm60/cascade/v2..........".toList
 def TRANSCRIPT_BANNER : List UInt8 := asciiBytes "SPLIFF-PM60-V2".toList
 
-/-- Full keyed-BLAKE3 input state `(domainKey, header ++ encodeOps ops)`. -/
+/-- Replay uses unframed keyed XOF inputs. The key stream uses a zero
+key, while the other two use the fold seed. Only beta varies by panel. -/
+def b4KeyInput := asciiBytes "spliff/b4/key".toList ++ encodeU64LE 0
+def replayBin1Input := asciiBytes "spliff/bin1".toList ++ encodeU64LE 0
+def replayBetaInput (panel : Nat) := asciiBytes "spliff/beta".toList ++ encodeU64LE panel
+
+def replayWordsLE (words : List UInt32) : List UInt8 :=
+  words.flatMap fun w => (encodeU64LE w.toNat).take 4
+
+/-- The keyed panel XOF consumes the index and live row count, the B4
+words in column/rank/prime/frequency order, then row-major i32 G and Y.
+The digest and the rejection sampler start at the same XOF offset. -/
+def replayPanelInput (index rows : Nat) (cm : List UInt32) (gram bin1 : List Int32) :
+    List UInt8 :=
+  encodeU64LE index ++ encodeU64LE rows ++ replayWordsLE cm ++
+    replayWordsLE (gram.map Int32.toUInt32) ++ replayWordsLE (bin1.map Int32.toUInt32)
+
+theorem replayPanelInput_length (index rows cols : Nat) (cm : List UInt32)
+    (gram bin1 : List Int32) (hc : cm.length = cols * V03.b4Image)
+    (hg : gram.length = cols * cols) (hy : bin1.length = 256 * cols) :
+    (replayPanelInput index rows cm gram bin1).length =
+      16 + 4 * (cols * 3072 + cols * cols + 256 * cols) := by
+  have words (ws : List UInt32) : (replayWordsLE ws).length = 4 * ws.length := by
+    unfold replayWordsLE
+    induction ws with
+    | nil => rfl
+    | cons w ws ih =>
+      have size : ((encodeU64LE w.toNat).take 4).length = 4 := rfl
+      simp only [List.flatMap_cons, List.length_append, size, ih, List.length_cons]
+      omega
+  change cm.length = cols * 3072 at hc
+  simp only [replayPanelInput, List.length_append, encodeU64LE_length, words,
+    List.length_map, hc, hg, hy]
+  omega
+
+/-- The folded projection takes its key from a framed digest squeeze. -/
+def tensorBin1Label := asciiBytes "tensor-bin1/v3".toList
+
+/-- A domain key paired with the framed input bytes before hashing. -/
 def encodeTranscript (domain vk : List UInt8) (ops : List FramedOp) :
     List UInt8 × List UInt8 :=
   (domain, TRANSCRIPT_BANNER ++ vk ++ encodeOps ops)
@@ -3082,10 +3057,9 @@ inductive SpliffTranscriptAction where
       (ht : tag.length < 2 ^ 64) (hd : digest32.length = 32)
   | absorbE4 (limbs : Fin 4 → Nat)
 
-/-- Compile a high-level `SpliffTranscriptAction` into its exact `FramedOp` list matching
-`crates/spliff-core/src/transcript.rs` byte-for-byte (notably `squeezeDigest` emits
-`frame(5, tag, 32)` with `declaredLen = 32, payload = []` followed by
-`frame(6, "", 32) ++ digest32`). -/
+/-- Map modeled actions to frames. A squeeze requests 32 bytes with
+tag 5 and absorbs the supplied digest with tag 6. Numeric limbs use their
+low 64 bits. -/
 def SpliffTranscriptAction.toOps : SpliffTranscriptAction → List FramedOp
   | .absorbBytes label data hl hd =>
       [⟨1, label, data.length, data, hl, hd, by simp⟩]
@@ -3117,21 +3091,10 @@ def SpliffTranscriptAction.toOps : SpliffTranscriptAction → List FramedOp
         rw [h, List.length_finRange]
       [⟨7, [], 32, bytes, by decide, by decide, by simp [hlen]⟩]
 
-/-- **Canonical `SPLF60` Framed Transcript & Wire Injectivity (`framed_transcript_injective`)**:
-1. **Sequence injectivity**: `encodeOps ops₁ = encodeOps ops₂ → ops₁ = ops₂`.
-2. **Prefix-consistent extension**: if `encodeOps ops₁ ++ tail₁ = encodeOps ops₂ ++ tail₂` with
-   `ops₁.length = ops₂.length`, then `ops₁ = ops₂ ∧ tail₁ = tail₂`.
-3. **Full keyed-BLAKE3 domain + VK + op-sequence injectivity**: for fixed 32-byte `vk₁, vk₂`,
-   `encodeTranscript d₁ vk₁ ops₁ = encodeTranscript d₂ vk₂ ops₂ → d₁ = d₂ ∧ vk₁ = vk₂ ∧ ops₁ = ops₂`.
-4. **Disjoint 32-byte domain keys in the core transcript**: `BEGIN_DOMAIN`, `NONCE_DOMAIN`, and `CASCADE_DOMAIN` all
-   have exact length `32` and are pairwise distinct.
-5. **Cross-type & variable-length framing collision impossibility + exact `squeeze_digest` wire layout**:
-   - `absorbSlot8` never collides with `8 × absorbU64`,
-   - `absorbBytes label data` never collides with `absorbRings label data`,
-   - `squeeze("ab") ++ squeeze("c")` never collides with `squeeze("a") ++ squeeze("bc")`,
-   - `squeezeDigest tag digest32` serializes byte-for-byte to
-     `[5] ++ le64(tag.len) ++ tag ++ le64(32) ++ [6] ++ le64(0) ++ le64(32) ++ digest32`,
-     matching `crates/spliff-core/src/transcript.rs:79-85`. -/
+/-- Serialized frame lists determine their frames. With equal frame
+counts, arbitrary appended tails also agree. The transcript pair determines
+the domain, 32-byte verifier key digest and frames. The remaining conjuncts
+check domain constants and selected encodings before hashing. -/
 theorem framed_transcript_injective :
     (∀ ops₁ ops₂ : List FramedOp, encodeOps ops₁ = encodeOps ops₂ → ops₁ = ops₂) ∧
     (∀ (ops₁ ops₂ : List FramedOp) (tail₁ tail₂ : List UInt8),
@@ -3221,8 +3184,7 @@ theorem framed_transcript_injective :
 
 /-! ## Section 4: Machine-Checked Concrete v0.3 Parameter-Budget Certificate -/
 
-/-- Exact terminal parameter profile record matching `spliff-core/src/codec.rs` and
-`crates/spliff-verify/TERMINAL.md`. -/
+/-- Terminal dimensions and scalar bounds used by `ProfileBudgetOk`. -/
 structure TerminalProfileSpec where
   rank : Nat
   lSec : Nat
@@ -3290,17 +3252,11 @@ def ProfileBudgetOk (prof : TerminalProfileSpec) : Prop :=
   2 ^ (prof.dropT - 1) < 2 ^ prof.riceK ∧
   2 ^ 179 < P60 ^ prof.ties ∧ 2 ^ 128 ≤ P60 ^ prof.ties
 
-/-- **Machine-Checked Concrete v0.3 Parameter-Budget Certificate (`certified_v03_profiles_budget`)**:
-All five v0.3.0 profiles, including direct-only `CoSpliffZk` (operator limit 24), satisfy:
-1. Full `ProfileBudgetOk` (`2 * 31 = 62 ≤ 63` unit invertibility, `cOp = 80` on `CompactZk` and
-   `cOp = 160` on `ZeroAbortZk` / `StatisticalLhlZk` / `StatisticalLhlZk72` matching `terminal.rs`,
-   `maxDataRings = 1048`, 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom, `2^179 < P60^3` tie soundness);
-2. Universal constructive unit invertibility of every distinct mod-4 challenge lift pair
-   (`c₁ ≠ c₂`, `|c₁_i|, |c₂_i| ≤ 31`) in `R_60` via `p60_lyubashevsky_seiler`;
-3. For `StatisticalLhlZk` / `StatisticalLhlZk72` (`rank = 26, lSec = 78`), exact 255-slot
-   union-bounded statistical LHL entropy across ALL nonempty CRT slot supports `S : Fin 8 → Bool`
-   (`s = 1`: `14,760 ≥ 14,184`, and globally `256 * (2^128 * 2^128) * 2^(capacity S) ≤ 2^(entropy S)`
-   via `Spliff.ZK.V4.budget .threeTies`). -/
+/-- All five modeled profiles meet `ProfileBudgetOk`. Distinct bounded
+challenge vectors have two-sided invertible differences. The statistical
+profile arithmetic checks the displayed size inequalities on every
+nonempty support of the eight slots. These inequalities alone give
+no distributional statement about the sampler. -/
 theorem certified_v03_profiles_budget :
     ProfileBudgetOk profileCompactZk ∧
     ProfileBudgetOk profileZeroAbortZk ∧
@@ -3354,7 +3310,7 @@ theorem certified_v03_profiles_budget :
     unfold Spliff.ZK.V4.slots
     omega
 
-/-! ## Section 5: True All-`Bin1` Tensor Fractional Clearing (`Bin1 ⊗ Bin1` & `Bin1 ⊗ Bin1 ⊗ Bin1`) -/
+/-! ## Section 5: All-`Bin1` tensor counts (`Bin1 ⊗ Bin1` & `Bin1 ⊗ Bin1 ⊗ Bin1`) -/
 
 section TensorBin1Clearing
 
@@ -3567,7 +3523,7 @@ private theorem nowrap_v1_implies_dvd (q ν B_proj B_sum : Nat) (x y : Int)
   rw [heq, Int.natAbs_mul, Int.natAbs_natCast]
   exact Nat.mul_le_mul_left ν hpass
 
-/-- 1-factor `Bin1` divisibility clearing count (`≤ 1/2` whenever `∃ i < n, ¬ ν ∣ u i`). -/
+/-- Count the elementary one-factor Bin1 draws with divisible inner product. -/
 def countDiv1D (n ν : Nat) (u : Vec) : Nat :=
   sumBin1RowNat n (fun b => if ((ν : Int) ∣ ip n b u) then 1 else 0)
 
@@ -3605,6 +3561,29 @@ def countPass2D_R (q n1 n2 R B_proj : Nat) (wMod : Nat → Nat → Int) : Nat :=
 /-- 3-factor tensor inner product `⟨b₁ ⊗ b₂ ⊗ b₃, f⟩`. -/
 def tensorDot3 (n1 n2 n3 : Nat) (b1 b2 b3 : Vec) (f : Nat → Nat → Nat → Int) : Int :=
   ip n3 b3 (fun i3 => tensorDot2 n1 n2 b1 b2 (fun i1 i2 => f i1 i2 i3))
+
+private theorem swapAxis (m n : Nat) (a b : Vec) (f : Nat → Nat → Int) :
+    ip m a (fun i => ip n b (f i)) = ip n b (fun j => ip m a (fun i => f i j)) := by
+  unfold ip
+  simp only [← sumR_mul_left_ext]
+  rw [swapSumR m n (fun i j => a i * (b j * f i j))]
+  apply sumR_congr_ext
+  intro j _
+  apply sumR_congr_ext
+  intro i _
+  ac_rfl
+
+/-- Rust contracts the low bits (b3) first, then multiplies by the
+two outer signs. The indexing order is i3, i2, i1 from low to high. -/
+theorem tensorDot3_cpu (n1 n2 n3 : Nat) (s1 s2 b3 : Vec) (f : Nat → Nat → Nat → Int) :
+    tensorDot3 n1 n2 n3 s1 s2 b3 f =
+      sumR n1 (fun i => sumR n2 (fun j => (s1 i * s2 j) * ip n3 b3 (f i j))) := by
+  unfold tensorDot3 tensorDot2
+  rw [swapAxis n3 n2 b3 s2 (fun k j => ip n1 s1 (fun i => f i j k))]
+  have inner (j : Nat) := swapAxis n3 n1 b3 s1 (fun k i => f i j k)
+  simp only [inner]
+  rw [swapAxis n2 n1 s2 s1 (fun j i => ip n3 b3 (f i j))]
+  simp only [ip, ← sumR_mul_left_ext, Int.mul_assoc]
 
 /-- 3-factor `Bin1 ⊗ Bin1 ⊗ Bin1` divisibility clearing count over `4^{n₁ + n₂ + n₃}` coin draws. -/
 def countDiv3D (n1 n2 n3 ν : Nat) (u : Nat → Nat → Nat → Int) : Nat :=
@@ -3969,30 +3948,13 @@ set_option exponentiation.threshold 4096 in
 private theorem pow7_1024_lt : 7 ^ 1024 * 2 ^ 197 < 8 ^ 1024 := by decide +kernel
 
 /-- Deployed `B4` 2-prime product modulus `2013265921 * 2130706433` (`crates/spliff-core/src/b4.rs`). -/
-def Q_B4_DEPLOYED : Nat := 2013265921 * 2130706433
+def Q_B4_DEPLOYED : Nat := Q_B4
 
-/-- **True All-`Bin1` Tensor Fractional Clearing (`tensor_bin1_fractional_clearing`)**:
-By contrast with `tooth13_rademacher_tensor_mod2_blindspot` (where Rademacher `±1` tensor
-factors suffer a 100% `mod 2` blindspot), using `Bin1 ∈ {-1, 0, +1}` (weights `1/4, 1/2, 1/4`)
-for EVERY tensor factor achieves pure-discrete, CLT-free exponential fractional clearing:
-1. **1-Factor `Bin1^n`**: Whenever `∃ i* < n, ¬ (ν ∣ u i*)` and no-wrap `ν · B_proj + n · B_u < q`,
-   every passing `Bin1` draw forces `ν ∣ ⟨b, u⟩` and `|⟨b, u⟩| ≤ ν · B_proj`, and at most `1/2`
-   of draws pass (`2 * countPass1D ≤ 4^n`).
-2. **2-Factor `Bin1^{n₁} ⊗ Bin1^{n₂}`**: Each row passes with probability `≤ 3/4`
-   (`4 * countPass2D ≤ 3 * 4^{n₁ + n₂}`), `R` independent rows satisfy
-   `countPass2D_R = countPass2D^R` with probability `≤ (3/4)^R`, and:
-   - at `R = 384` rows: `3^384 * 2^159 < 4^384` and `Pr[all 384 rows pass] < 2^{-159}`,
-   - at power-of-two `R = 512` (`8 * 64`) rows (`FoldedLayout`): `3^512 * 2^212 < 4^512` and
-     `Pr[all 512 rows pass] < 2^{-212}`.
-3. **3-Factor `Bin1^{n₁} ⊗ Bin1^{n₂} ⊗ Bin1^{n₃}`**: Each row passes with probability `≤ 7/8`
-   (`8 * countPass3D ≤ 7 * 4^{n₁ + n₂ + n₃}`), `R` independent rows satisfy
-   `countPass3D_R = countPass3D^R` with probability `≤ (7/8)^R`, and:
-   - at `R = 688` rows: `7^688 * 2^132 < 8^688` and `Pr[all 688 rows pass] < 2^{-132}`,
-   - at deployed `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`,
-   - at the alternative `R = 1024` rows:
-     `7^1024 * 2^197 < 8^1024`, `Pr[all 1024 rows pass] < 2^{-197}`, and the exact
-     `MAX_LOG_J = 38` no-wrap margin `254 * 524800 + 2^38 * 32768 < q` holds for BOTH
-     `P60` and `Q_B4_DEPLOYED`! -/
+/-- For a nondivisible coordinate under the stated congruence and
+size bounds, the one-, two- and three-factor Bin1 pass fractions are at
+most `1/2`, `3/4` and `7/8` respectively. The tensor bounds use product
+counts for repeated independent rows. The final conjuncts give numerical
+inequalities for selected row counts and moduli. -/
 theorem tensor_bin1_fractional_clearing :
     -- (1) 1-Factor `Bin1^n` clearing (`≤ 1/2`)
     (∀ (q ν n B_proj B_u iStar : Nat) (wMod u : Vec),
@@ -4251,6 +4213,30 @@ theorem tensor_bin1_deployed_margin (ν n1 n2 n3 B_proj B_u q : Nat)
   apply Nat.lt_of_le_of_lt (Nat.add_le_add (Nat.mul_le_mul den proj) (Nat.mul_le_mul shape num))
   rcases modulus with rfl | rfl <;> decide +kernel
 
+/-- Concrete three-factor clearing over the deployed shapes and either modulus.
+The left inequality bounds the fifth power of the 768-row pass fraction by
+2⁻⁷³⁹. The right inequality covers the 1024-row alternative. -/
+theorem tensor_bin1_folded_clearing {q ν n1 n2 n3 B_proj B_u : Nat}
+    (wMod u : Nat → Nat → Nat → Int)
+    (fractional : ∃ i j k, i < n1 ∧ j < n2 ∧ k < n3 ∧ ¬ ((ν : Int) ∣ u i j k))
+    (congr : ∀ i j k, i < n1 → j < n2 → k < n3 →
+      ((ν : Int) * wMod i j k) % (q : Int) = u i j k % (q : Int))
+    (bounded : ∀ i j k, i < n1 → j < n2 → k < n3 → (u i j k).natAbs ≤ B_u)
+    (den : ν ≤ 254) (shape : n1 * n2 * n3 ≤ 2^38)
+    (proj : B_proj ≤ 524800) (num : B_u ≤ 32768)
+    (modulus : q = P60 ∨ q = Q_B4_DEPLOYED) :
+    let pass := fun r => countPass3D_R q n1 n2 n3 r B_proj wMod
+    let draws := fun r => 4 ^ (r * (n1 + n2 + n3))
+    (pass BIN1_R)^5 * 2^739 < (draws BIN1_R)^5 ∧
+    pass 1024 * 2^197 < draws 1024 := by
+  intro pass draws
+  obtain ⟨i,j,k,hi,hj,hk,hn⟩ := fractional
+  have margin := tensor_bin1_deployed_margin ν n1 n2 n3 B_proj B_u q den shape proj num modulus
+  have h := tensor_bin1_fractional_clearing.2.2.1 q ν n1 n2 n3 B_proj B_u i j k wMod u
+    (Nat.zero_lt_of_lt margin) hi hj hk hn congr bounded margin
+  exact tensor_bin1_clearing pass draws (fun _ => Nat.pow_pos (by decide : 0 < 4))
+    (fun r => (h.2.2.1 r).2.1)
+
 /-! ## Section 6. Stage-1 radii -/
 
 section DeployedStage1Radii
@@ -4317,6 +4303,45 @@ theorem deployed_b4_and_pm60_strict_radii_certified :
   exact ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by constructor <;> decide +kernel⟩
 
+open PositiveConeGram.GameExtractor in
+/-- Instantiate the independent-row game at the explicit B4 parameters.
+The rank-six strict margins and the 255-element alphabet are discharged
+here. The large fuel floors control the two timeout terms in the proof.
+The folded 768-row tensor game has a different projection law. -/
+theorem explicit_b4_operational_rewinding
+    (g : InteractiveResamplingGame explicitB4GramParams)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (T W : Nat) (hT : 255 ^ 18 * 146 ≤ T) (hW : 2 ^ 136 ≤ W + 1) :
+    let p := explicitB4GramParams
+    let ext := runExtractorOp p (proverView g) int8ChallengeAlphabet
+    let cons := runBconsOp p (proverView g) int8ChallengeAlphabet
+    let uniq := runBuniqWaldOp p (proverView g) int8ChallengeAlphabet
+    (∀ A, opExpectedCalls g A (ext A T) + opExpectedCalls g A (cons A T) +
+      opExpectedCalls g A (uniq A T W) ≤ (4100 : Frac)) ∧
+    (∀ A w n, (some w, n) ∈ (evalOracleReply g A (ext A T)).support → Witness g A w) ∧
+    keyAvg keys (acceptance int8ChallengeAlphabet g) <
+      keyAvg keys (fun A => opProb g A (ext A T) Option.isSome) +
+      keyAvg keys (fun A => opProb g A (cons A T) (won p A (betaConsUncond p))) +
+      keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
+      Frac.twoNeg 133 := by
+  have cert := deployed_b4_and_pm60_strict_radii_certified
+  have alphabet : ChallengeAlphabet explicitB4GramParams int8ChallengeAlphabet := by
+    apply ChallengeAlphabet.ofValid
+    refine ⟨int8ChallengeAlphabet_nodup, by rw [int8ChallengeAlphabet_length]; decide,
+      fun x hx => (mem_symmBoxList_iff 127 x).mp hx, by decide, ?_⟩
+    intro d hd hmax
+    have units := cert.1.2.1
+    have mem : d - 1 ∈ List.range (deployedB4GramParams 1024).deltaMax.toNat := by
+      apply List.mem_range.mpr
+      change d ≤ 254 at hmax
+      change d - 1 < 254
+      omega
+    have unit := List.all_eq_true.mp units (d - 1) mem
+    rw [Nat.sub_add_cancel hd] at unit
+    exact beq_iff_eq.mp unit
+  exact operational_wald_knowledge_soundness_133 _ _ g keys hk cert.2.2.2.2 alphabet
+    int8ChallengeAlphabet_length rfl (by decide) (by decide) T W hT hW
+
 /-- Pin both rank and radius. The first pair of radii uses the common
 15-bit digit cap. The second uses the slightly larger integral Gram parameter.
 The explicit path has its own lower norm caps. -/
@@ -4369,13 +4394,13 @@ theorem receipt_budget (r : V03.Receipt) : ReceiptBudget r := by
     cases linked <;> cases p <;> unfold ProfileBudgetOk <;> decide +kernel
   | foldedB4 p => cases p <;> unfold ProfileBudgetOk <;> decide +kernel
 
-/-- The shared stage-one key dimensions, both tensor row budgets,
-SREL and Gram equations and the per-receipt PM60 profile. -/
+/-- Modeled stage-one dimensions, tensor budgets, integer layout,
+radius checks and per-receipt PM60 profiles. -/
 structure V03Parameters : Prop where
   layout : V03IntegerLayout
   receipt : ∀ r, ReceiptBudget r
   shape : V03.pcsRank = 12 ∧ V03.b4Rank = 6 ∧ V03.b4Image = 3072 ∧
-    V03.gramDigits = 4 ∧ V03.tensorRows ∈ [768, 1024] ∧
+    V03.gramDigits = 4 ∧ V03.tensorRows = 768 ∧
     (deployedB4GramParams 1024).kappa = V03.b4Rank ∧
     (deployedPm60GramParams 1024 1024).kappa = V03.pcsRank ∧
     (deployedB4GramParams 1024).nProj = V03.tensorRows ∧
@@ -4404,6 +4429,9 @@ end Spliff.ConfidenceTheorems
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.ConfidenceTheorems.b4_negacyclic_layout
+  Spliff.ConfidenceTheorems.replayPanelInput_length
+  Spliff.ConfidenceTheorems.tensorDot3_cpu
   Spliff.ConfidenceTheorems.paley_zygmund_expect
   Spliff.ConfidenceTheorems.rademacher_fourth_moment_exact
   Spliff.ConfidenceTheorems.bin1_fourth_moment_exact
@@ -4427,4 +4455,5 @@ open PositiveConeGram.AxiomAudit in
   Spliff.ConfidenceTheorems.deployed_b4_and_pm60_strict_radii_certified
   Spliff.ConfidenceTheorems.tensor_bin1_deployed_margin
   Spliff.ConfidenceTheorems.b4_rank6_unconditioned_radii
+  Spliff.ConfidenceTheorems.explicit_b4_operational_rewinding
   Spliff.ConfidenceTheorems.closed_world_k1024_tau18_lt_2neg133

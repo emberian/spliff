@@ -11,7 +11,48 @@ use spliff_prover::{
     },
     ProveError, TableInputStream,
 };
+use spliff_verify::links::fold::TAU;
 use std::sync::MutexGuard;
+
+const _: () = assert!(TAU == 18 && BIN1_R == 768 && S1_BLOCK == 512);
+const _: () = assert!(128 * 127 < 1 << 14);
+const _: () = assert!(MAX_K * (BIN1_R + MAX_K + 1) <= INPUT_WORDS);
+
+// For c = 8q + r, X^c evaluates to TWISTS[slot]^q * ZETA16^(f*r).
+// Both axes of the prepared key are bit-reversed.
+static SPECTRUM_BASIS: [[u64; 128]; 64] = {
+    use spliff_core::field::{pow60, TWISTS, ZETA16};
+    assert!(ZETA16 == 155_081_206_635_847_819);
+    let mut powers = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        powers[i] = pow60(ZETA16, i as u64);
+        i += 1;
+    }
+    let mut basis = [[0; 128]; 64];
+    let mut point = 0usize;
+    while point < 128 {
+        let slot = point / 16;
+        let odd = 2 * (slot.reverse_bits() >> (usize::BITS - 3)) + 1;
+        assert!(TWISTS[slot] == powers[odd]);
+        let f = point.reverse_bits() >> (usize::BITS - 4);
+        let mut c = 0;
+        while c < 64 {
+            basis[c][point] = powers[(odd * (c / 8) + f * (c % 8)) % 16];
+            c += 1;
+        }
+        point += 1;
+    }
+    basis
+};
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn spectrum_basis_matches_prepared_key() {
+    for (c, row) in SPECTRUM_BASIS.iter().enumerate() {
+        assert_eq!(*row, spliff_core::field::ntt16::forward_binary(1u64 << c));
+    }
+}
 
 #[path = "quotient.rs"]
 mod quotient;
@@ -97,7 +138,7 @@ pub(crate) fn trace<'a>(
         return Err(ProveError::Layout);
     }
     for (t, spec) in tables.tables.iter().enumerate() {
-        if spec.num_wires as usize > RING_BYTES / 36 {
+        if spec.num_wires as usize > RING_BYTES / size_of::<FoldRow>() {
             return Err(ProveError::Unsupported);
         }
         let n = streams[t].total_rows();
@@ -221,11 +262,12 @@ pub(crate) fn packed(
     gpu.touch(privacy);
     let upload = |gpu: &mut Session| {
         gpu.begin()?;
-        gpu.upload_u64s(ptr, words)?;
+        gpu.stage_u64s(ptr, [words])?;
+        gpu.d.sync(gpu.compute)?;
         gpu.complete();
         Ok(())
     };
-    let result = upload(&mut gpu).and_then(|()| stacked_images(&mut gpu, fl, ptr));
+    let result = upload(&mut gpu).and_then(|()| stacked_images(&mut gpu, fl, ptr, privacy));
     let own = gpu.retire_buffers(&[ptr]);
     let scratch = gpu.scrub();
     let images = result.map_err(failure)?;
@@ -233,7 +275,12 @@ pub(crate) fn packed(
     Ok(images)
 }
 
-fn stacked_images(gpu: &mut Session, fl: &FoldedLayout, src: DevicePtr) -> Result<Vec<u32>> {
+fn stacked_images(
+    gpu: &mut Session,
+    fl: &FoldedLayout,
+    src: DevicePtr,
+    privacy: PrivacyMode,
+) -> Result<Vec<u32>> {
     let pack = fl.c_pack[0] as u32;
     let k = fl.k as u32;
     let wr = fl.w_rings[0] as u32;
@@ -247,7 +294,7 @@ fn stacked_images(gpu: &mut Session, fl: &FoldedLayout, src: DevicePtr) -> Resul
     gpu.ensure_key(rings as usize * 256)?;
     let live = [u32::MAX; KEY_BITS / 256 / 32];
     let masks = rings.div_ceil(32) as usize;
-    gpu.setup_copy(gpu.live, &live[..masks])?;
+    gpu.stage_copy(gpu.live, &live[..masks])?;
     gpu.times.upload_bytes += 4 * masks as u64;
     let n = np.div_ceil(pack) * k;
     // The prefix is shared across groups. Stripe columns, never key
@@ -259,7 +306,10 @@ fn stacked_images(gpu: &mut Session, fl: &FoldedLayout, src: DevicePtr) -> Resul
         let words = count * rings * 8;
         launch!(gpu,@kernel,[words.div_ceil(256),1,1],256,
                     src,gpu.ring,wr,k,np,pack,first,words);
-        gpu.commit_dense(gpu.ring, rings, count, gpu.serialized, 0)?;
+        gpu.commit_dense_with_key(
+            gpu.ring, rings, count, gpu.serialized, 0, gpu.key,
+            privacy == PrivacyMode::ZkStructuralZeroSkip,
+        )?;
         out.extend_from_slice(gpu.read(gpu.serialized, count as usize * CM_WORDS)?);
     }
     gpu.complete();
@@ -386,6 +436,8 @@ impl State<'_> {
                 )?;
                 // check_schedule prevents any later write to a public wire.
                 if !check_public(statement, &mut public_base, ties, &public[..n * stride]) {
+                    // Settle both input queues before allowing another proof.
+                    gpu.read(gpu.invalid, 1)?;
                     gpu.complete();
                     return Err("public wire mismatch or short statement".into());
                 }
@@ -419,7 +471,7 @@ impl State<'_> {
         let selected = indices.len() as u32;
         let mut out = Vec::with_capacity(n);
         gpu.begin()?;
-        gpu.setup_copy(gpu.program, indices)?;
+        gpu.stage_copy(gpu.program, indices)?;
         gpu.times.upload_bytes += 4 * indices.len() as u64;
         for first in (0..n).step_by(RING_BYTES / 8) {
             let count = (n - first).min(RING_BYTES / 8) as u32;
@@ -447,7 +499,7 @@ impl State<'_> {
         let kernel = gpu.d.function(c"splf_commit")?;
         let dense = u32::from(self.privacy == PrivacyMode::ZkConstantTime);
         gpu.begin()?;
-        gpu.upload_u64s(gpu.program, key.as_flattened())?;
+        gpu.stage_u64s(gpu.program, [key.as_flattened()])?;
         let mut out = Vec::new();
         for (t, &w) in self.buffers.iter().enumerate() {
             let wr = fl.w_rings[t] as u32;
@@ -487,7 +539,6 @@ impl State<'_> {
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>> {
-        use spliff_core::field::{mul60, pow60, TWISTS, ZETA16};
         const WIDTH: usize = 2048;
         const KEY: usize = WIDTH * S1_RANK;
         const _: () = assert!((KEY + 64) * 128 * 8 <= PROJECTION_BYTES);
@@ -507,25 +558,22 @@ impl State<'_> {
         let basis = gpu.projection + (KEY * 128 * 8) as u64;
         gpu.begin()?;
         if let Some(rows) = key {
-            gpu.upload_u64s(gpu.projection, rows.as_flattened())?;
-            let mut data = Vec::with_capacity(64 * 128);
-            for c in 0..64 {
-                for &twist in &TWISTS {
-                    for i in 0u32..16 {
-                        let f = (i.reverse_bits() >> 28) as u64;
-                        let w = mul60(pow60(twist, c / 8), pow60(ZETA16, f * (c % 8)));
-                        data.push(w);
-                    }
-                }
-            }
-            gpu.upload_u64s(basis, &data)?;
+            gpu.stage_u64s(
+                gpu.projection,
+                [rows.as_flattened(), SPECTRUM_BASIS.as_flattened()],
+            )?;
             self.tree_key_loaded = true;
         }
         let input = self.w0.stripe(gpu.ring, digits.len(), key.is_some())?;
-        gpu.upload_digits(input, digits.as_flattened())?;
+        gpu.stage_digits(input, digits.as_flattened())?;
         let n = digits.len() / WIDTH;
-        launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr);
-        launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile);
+        // One byte per ring. Both kernels run before the next use of program.
+        let active = match self.privacy {
+            PrivacyMode::ZkStructuralZeroSkip => gpu.program,
+            PrivacyMode::ZkConstantTime => 0,
+        };
+        launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr,active);
+        launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile,active);
         let out = gpu
             .read(gpu.tile, n * S1_RANK * 256)?
             .chunks_exact(S1_RANK * 256)
@@ -554,8 +602,13 @@ impl State<'_> {
             return Err("unexpected tensor shape".into());
         }
         let kernel = gpu.d.function(c"splf_project")?;
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity((j.s1.len() + j.s2.len()) / 4 + j.b3.len() / 16);
         for axis in [&j.s1, &j.s2] {
+            // Disjoint inner masks and unit outer signs bound Y by
+            // (4 GiB * 8 bits/byte) / K <= 2^30, including partial sums.
+            if axis.iter().any(|&x| !(-1..=1).contains(&x)) {
+                return Err("invalid Bin1 sign".into());
+            }
             data.extend(
                 axis.chunks_exact(4)
                     .map(|x| u32::from_le_bytes(std::array::from_fn(|i| x[i] as u8))),
@@ -566,9 +619,9 @@ impl State<'_> {
             data.extend([v as u32, (v >> 32) as u32]);
         }
         gpu.begin()?;
-        gpu.setup_copy(gpu.program, &data)?;
+        gpu.stage_copy(gpu.program, &data)?;
         gpu.times.upload_bytes += 4 * data.len() as u64;
-        gpu.d.clear(gpu.compute, gpu.bin, fl.k * BIN1_R * 8)?;
+        let sparse = u32::from(self.privacy == PrivacyMode::ZkStructuralZeroSkip);
         let s2 = gpu.program + j.s1.len() as u64;
         let (l1, l2, l3) = (j.l1 as u32, j.l2 as u32, j.l3 as u32 - 6);
         let pitch = fl.w_bits_max as u32 - 6;
@@ -577,23 +630,19 @@ impl State<'_> {
             let np = fl.p_cnt[t] as u32;
             let table = fl.j_base(t, 0) >> 6;
             launch!(gpu,@kernel,[k,BIN1_R as u32,1],256,
-                    w,gpu.program,s2,mask,gpu.bin,wr,k,np,table,pitch,l1,l2,l3);
+                    w,gpu.program,s2,mask,gpu.bin,wr,k,np,table,pitch,l1,l2,l3,sparse);
         }
-        let y = gpu
-            .read(gpu.bin, fl.k * BIN1_R * 2)?
-            .chunks_exact(2)
-            .map(|x| {
-                let v = (u64::from(x[0]) | (u64::from(x[1]) << 32)) as i64;
-                i32::try_from(v).map_err(|_| "projection overflow".to_string())
-            })
-            .collect::<Result<_>>();
-        let g = gpu
-            .read(gpu.gram, fl.k * (fl.k + 1))?
+        let [y, g] = gpu.read_many([
+            (gpu.bin, fl.k * BIN1_R),
+            (gpu.gram, fl.k * (fl.k + 1)),
+        ])?;
+        let y = y.iter().map(|&x| x as i32).collect();
+        let g = g
             .chunks_exact(2)
             .map(|x| u64::from(x[0]) | (u64::from(x[1]) << 32))
             .collect();
         gpu.complete();
-        Ok((y?, g))
+        Ok((y, g))
     }
 
     fn z(&mut self, alpha: &[FoldRow]) -> Result<Vec<Vec<FoldRow>>> {
@@ -604,46 +653,60 @@ impl State<'_> {
         }
         let kernel = gpu.d.function(c"splf_z")?;
         let k = fl.k as u32;
-        let mut bits = vec![0u32; fl.k / 32 * 18 * 8];
+        let mut bits = vec![0u32; fl.k / 32 * TAU * 8];
         for (a, row) in alpha.iter().enumerate() {
             for (j, &v) in row.iter().enumerate() {
                 if !(-127..=127).contains(&v) {
                     return Err("invalid Alpha".into());
                 }
                 for b in 0..8 {
-                    bits[(a / 32 * 18 + j) * 8 + b] |= ((v as u32 >> b) & 1) << (a % 32);
+                    bits[(a / 32 * TAU + j) * 8 + b] |= ((v as u32 >> b) & 1) << (a % 32);
                 }
             }
         }
         gpu.begin()?;
-        gpu.setup_copy(gpu.program, &bits)?;
+        gpu.stage_copy(gpu.program, &bits)?;
         gpu.times.upload_bytes += 4 * bits.len() as u64;
-        gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
+        // The narrow fold fits one W0 digit without a device range flag.
+        // Wide B4 also uses one digit, but must still check the raw sum.
+        let invalid = if k <= 128 {
+            0
+        } else {
+            gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
+            gpu.invalid
+        };
+        let sparse = u32::from(self.privacy == PrivacyMode::ZkStructuralZeroSkip);
         let mut out = Vec::new();
         for (t, &w) in self.buffers.iter().enumerate() {
             let wires = self.tables.tables[t].num_wires;
             let wr = fl.w_rings[t] as u32;
-            let batch = RING_BYTES / (36 * wires as usize);
+            let batch = RING_BYTES / (size_of::<FoldRow>() * wires as usize);
             let mut table = Vec::with_capacity(fl.p_cnt[t] * wires as usize);
             for p in (0..fl.p_cnt[t]).step_by(batch) {
                 let count = batch.min(fl.p_cnt[t] - p) as u32;
                 let first = p as u32;
                 let tiles = count * wires.div_ceil(32);
                 launch!(gpu,@kernel,[tiles.div_ceil(8),1,1],256,
-                        w,gpu.program,gpu.ring,wr,wires,k,first,count,gpu.invalid);
-                let data = gpu.read(gpu.ring, count as usize * wires as usize * 9)?;
-                table.extend(
-                    data.chunks_exact(9)
-                        .map(|v| std::array::from_fn(|i| (v[i / 2] >> ((i % 2) * 16)) as i16)),
-                );
+                        w,gpu.program,gpu.ring,wr,wires,k,first,count,invalid,sparse);
+                let last = t + 1 == self.buffers.len() && p + count as usize == fl.p_cnt[t];
+                let rows = count as usize * wires as usize;
+                let [data, flag] = gpu.read_many([
+                    (gpu.ring, rows * (TAU / 2)),
+                    (invalid, usize::from(last && invalid != 0)),
+                ])?;
+                if flag.iter().any(|&v| v != 0) {
+                    gpu.complete();
+                    return Err("signed fold exceeds i16".into());
+                }
+                // SAFETY: each little-endian short2 writes one u32. FoldRow
+                // is an array of TAU i16s, with weaker alignment and no padding.
+                table.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(data.as_ptr().cast::<FoldRow>(), rows)
+                });
             }
             out.push(table);
         }
-        let invalid = gpu.read(gpu.invalid, 1)?[0];
         gpu.complete();
-        if invalid != 0 {
-            return Err("signed fold exceeds i16".into());
-        }
         Ok(out)
     }
 }
@@ -657,7 +720,7 @@ impl ResidentFold for State<'_> {
         let [src] = self.buffers.as_slice() else {
             return Err(ProveError::Layout);
         };
-        stacked_images(&mut self.gpu, self.layout, *src).map_err(failure)
+        stacked_images(&mut self.gpu, self.layout, *src, self.privacy).map_err(failure)
     }
 
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {

@@ -4,6 +4,7 @@
 //! Non-routed upstream operands on nodes 1..=4 are pinned as deterministic constants.
 use super::*;
 use contracts::public_table;
+use rayon::prelude::*;
 use spliff_core::srel::{Port as LinkPort, WireLink};
 
 const NODES: [(&str, &[u8]); 7] = [
@@ -52,8 +53,7 @@ struct Node {
     input_base: u32,
     output_base: u32,
     outputs: Vec<u32>,
-    public: Vec<u8>,
-    private: Vec<u64>,
+    gates: std::ops::Range<usize>,
 }
 
 // All these descriptors use only linear gates and carry-2 gates. A
@@ -152,6 +152,7 @@ fn lower(id: usize) -> Result<Node> {
         return Err("DAG descriptor length".into());
     }
     let outputs: Vec<_> = destinations.into_iter().map(|i| wires[i]).collect();
+    let gates = spec.num_hints as usize..spec.forward_schedule.len();
     // Descriptor destinations need not be contiguous or even in wire order.
     let output_base = if sink { 2 } else { spec.num_wires };
     for (i, &o) in outputs.iter().enumerate() {
@@ -181,24 +182,20 @@ fn lower(id: usize) -> Result<Node> {
         input_base,
         output_base,
         outputs,
-        public: vec![],
-        private: vec![],
+        gates,
     })
 }
 
 impl Node {
     // Compute private edges for 64 independent executions at a time.
-    fn evaluate(&mut self, input: &[u64], lanes: usize, bits: &mut [u64], output: &mut Vec<u64>) {
-        bits[..self.spec.num_wires as usize].fill(0);
-        bits[1] = !0;
-        bits[2..2 + self.primary].copy_from_slice(&input[..self.primary]);
-        let private = &input[self.primary..];
-        self.private.extend(private);
-        for op in &self.spec.forward_schedule {
+    fn evaluate(&self, input: &[u64], public_rows: &mut [u8], bits: &mut [u64], output: &mut [u64]) {
+        // All descriptor operands are inputs or prior gate destinations.
+        // Load the contiguous input bank once and gather the descriptor
+        // outputs directly, bypassing the physical Hotwire copy gates.
+        let base = self.input_base as usize;
+        bits[base..base + input.len()].copy_from_slice(input);
+        for op in &self.spec.forward_schedule[self.gates.clone()] {
             match *op {
-                BitSliceOp::Hint { dst, hint_idx } => {
-                    bits[dst as usize] = private[hint_idx as usize]
-                }
                 BitSliceOp::Xor { dst, a, b } => {
                     bits[dst as usize] = bits[a as usize] ^ bits[b as usize]
                 }
@@ -214,11 +211,14 @@ impl Node {
                 _ => unreachable!(),
             }
         }
-        output.clear();
-        output.extend(self.outputs.iter().map(|&k| bits[k as usize]));
+        for (dst, &wire) in output.iter_mut().zip(&self.outputs) {
+            *dst = bits[wire as usize];
+        }
+        if public_rows.is_empty() {
+            return;
+        }
         let stride = self.spec.public_ties.div_ceil(32) as usize * 4;
-        let start = self.public.len();
-        self.public.resize(start + lanes * stride, 0);
+        let lanes = public_rows.len() / stride;
         let public = if self.sink {
             &output[..]
         } else {
@@ -232,37 +232,11 @@ impl Node {
                 }
                 crate::planes::transpose(&mut tile);
                 for (i, value) in tile.into_iter().take(lanes - first).enumerate() {
-                    let at = start + (first + i) * stride + 4 * word;
-                    self.public[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    let at = (first + i) * stride + 4 * word;
+                    public_rows[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
         }
-    }
-}
-
-fn push_copy_rows(
-    bindings: &mut Vec<WireLink>,
-    from: LinkPort,
-    to: LinkPort,
-    width: u16,
-    n: usize,
-) {
-    let mut done = 0usize;
-    while done < n {
-        let remain = n - done;
-        let count = if remain > usize::from(u16::MAX) {
-            1 << 15
-        } else {
-            remain
-        };
-        let a = LinkPort(from.0, from.1 + done as u32, from.2);
-        let b = LinkPort(to.0, to.1 + done as u32, to.2);
-        if count == 1 {
-            bindings.push(WireLink::Copy(a, b, width));
-        } else {
-            bindings.push(WireLink::CopyStride(a, b, width, count as u16, 1, 1));
-        }
-        done += count;
     }
 }
 
@@ -274,28 +248,20 @@ fn push_pin_rows(bindings: &mut Vec<WireLink>, port: LinkPort, bits: &[bool], n:
             .enumerate()
             .fold(0u64, |acc, (j, &b)| acc | (u64::from(b) << j));
         let wire = port.2 + 64 * chunk_idx as u32;
-        let mut done = 0usize;
-        while done < n {
-            let remain = n - done;
-            let count = if remain > usize::from(u16::MAX) {
-                1 << 15
+        for (start, count) in crate::stride_runs(n) {
+            let p = LinkPort(port.0, port.1 + start, wire);
+            bindings.push(if count == 1 {
+                WireLink::Pin(p, len, val)
             } else {
-                remain
-            };
-            let p = LinkPort(port.0, port.1 + done as u32, wire);
-            if count == 1 {
-                bindings.push(WireLink::Pin(p, len, val));
-            } else {
-                bindings.push(WireLink::PinStride(p, len, val, count as u16, 1));
-            }
-            done += count;
+                WireLink::PinStride(p, len, val, count, 1)
+            });
         }
     }
 }
 
 pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
-    let mut nodes = (0..NODES.len()).map(lower).collect::<Result<Vec<_>>>()?;
-    let mut seed =
+    let mut nodes = (0..NODES.len()).into_par_iter().map(lower).collect::<Result<Vec<_>>>()?;
+    let seed =
         blake3::Hasher::new_derive_key("spliff/heterogeneous-dag/wide/v1").finalize_xof();
     let mut const_xof =
         blake3::Hasher::new_derive_key("spliff/heterogeneous-dag/constants/v1").finalize_xof();
@@ -316,97 +282,88 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
     let mut const4 = draw_bits(nodes[4].inputs - nodes[4].routed);
     const4[380 - nodes[4].routed..].fill(false);
 
-    let mut output = vec![Vec::<u64>::new(); nodes.len()];
-    let mut bits = vec![0; nodes.iter().map(|n| n.spec.num_wires as usize).max().unwrap()];
-    let mut input = vec![0; nodes.iter().map(|n| n.inputs).max().unwrap()];
-    for node in &mut nodes {
-        node.private.reserve_exact(n.div_ceil(64) * (node.inputs - node.primary));
-        node.public.reserve_exact(n * node.spec.public_ties.div_ceil(32) as usize * 4);
-    }
-    for start in (0..n).step_by(64) {
-        for (k, node) in nodes.iter_mut().enumerate() {
-            let input = &mut input[..node.inputs];
-            input.fill(0);
-            if k == 0 {
-                let mut bytes = [[0; 8]; 128];
-                seed.fill(bytes.as_flattened_mut());
-                for (x, b) in input.iter_mut().zip(bytes) {
-                    *x = u64::from_le_bytes(b);
-                }
-            }
-            for (src, dst, offset, width) in EDGES {
-                if k == dst {
-                    input[offset..offset + width].copy_from_slice(&output[src][..width]);
-                }
-            }
-            match k {
-                1 => {
-                    for (dst, &bit) in input[64..].iter_mut().zip(&const1) {
-                        *dst = if bit { !0 } else { 0 };
-                    }
-                }
-                2 => {
-                    input.copy_within(1..64, 64);
-                    input[127] = 0;
-                    input.copy_within(64..128, 128);
-                    for (dst, &bit) in input[191..].iter_mut().zip(&const2_tail) {
-                        *dst = if bit { !0 } else { 0 };
-                    }
-                }
-                3 => {
-                    for (dst, &bit) in input[4..].iter_mut().zip(&const3) {
-                        *dst = if bit { !0 } else { 0 };
-                    }
-                }
-                4 => {
-                    for (dst, &bit) in input[129..].iter_mut().zip(&const4) {
-                        *dst = if bit { !0 } else { 0 };
-                    }
-                }
-                _ => {}
-            }
-            node.evaluate(input, (n - start).min(64), &mut bits, &mut output[k]);
+    // Prepare the fixed operands once. Each group gets disjoint slices of
+    // the final buffers, including a possibly short public tail.
+    let pins: [(usize, usize, &[bool]); 5] = [
+        (1, 64, &const1),
+        (2, 127, &[false]),
+        (2, 191, &const2_tail),
+        (3, 4, &const3),
+        (4, 129, &const4),
+    ];
+    let mut defaults: Vec<_> = nodes.iter().map(|node| vec![0; node.inputs]).collect();
+    for (id, start, values) in pins {
+        for (dst, &bit) in defaults[id][start..].iter_mut().zip(values) {
+            *dst = if bit { !0 } else { 0 };
         }
     }
+    let mut traces: Vec<_> = nodes.iter().map(|node| {
+        let public = n * node.spec.public_ties.div_ceil(32) as usize * 4;
+        let private = n.div_ceil(64) * (node.inputs - node.primary);
+        (vec![0u8; public], Zeroizing::new(vec![0u64; private]))
+    }).collect();
+    let mut groups: Vec<_> = (0..n.div_ceil(64)).map(|_| Vec::with_capacity(nodes.len())).collect();
+    for (node, (public, private)) in nodes.iter().zip(&mut traces) {
+        let stride = node.spec.public_ties.div_ceil(32) as usize * 4;
+        let mut public = public.as_mut_slice();
+        let mut private = private.as_mut_slice();
+        for group in &mut groups {
+            let (rows, tail) = public.split_at_mut(public.len().min(64 * stride));
+            public = tail;
+            let (hints, tail) = private.split_at_mut(node.inputs - node.primary);
+            private = tail;
+            group.push((rows, hints));
+        }
+    }
+    let scratch = || {
+        let mut bits = vec![0; nodes.iter().map(|node| node.spec.num_wires as usize).max().unwrap()];
+        bits[1] = !0;
+        let outputs: Vec<_> = nodes.iter().map(|node| vec![0; node.outputs.len()]).collect();
+        (bits, outputs)
+    };
+    groups.into_par_iter().enumerate().with_min_len(4).for_each_init(
+        scratch,
+        |(bits, outputs), (group, buffers)| {
+            let mut bytes = [[0; 8]; 128];
+            let mut stream = seed.clone();
+            stream.set_position((group * bytes.as_flattened().len()) as u64);
+            stream.fill(bytes.as_flattened_mut());
+            let mut source = [0; 136];
+            for (dst, b) in source.iter_mut().zip(bytes) {
+                *dst = u64::from_le_bytes(b);
+            }
+            for (k, (public, private)) in buffers.into_iter().enumerate() {
+                let input: &[u64] = if k == 0 {
+                    &source
+                } else {
+                    private.copy_from_slice(&defaults[k]);
+                    for (src, dst, offset, width) in EDGES {
+                        if k == dst {
+                            private[offset..offset + width].copy_from_slice(&outputs[src][..width]);
+                        }
+                    }
+                    if k == 2 {
+                        private.copy_within(1..64, 64);
+                        private.copy_within(1..64, 128);
+                    }
+                    private
+                };
+                nodes[k].evaluate(input, public, bits, &mut outputs[k]);
+            }
+        },
+    );
     // Hotwire requires a cycle region. Index the source by the batch row,
     // with no transition state between independent DAG executions.
     let mut bindings = Vec::new();
     for (src, dst, offset, width) in EDGES {
         let from = LinkPort(src as u16, 0, nodes[src].output_base);
         let to = LinkPort(dst as u16, 0, nodes[dst].input_base + offset as u32);
-        push_copy_rows(&mut bindings, from, to, width as u16, n);
+        crate::copy_rows(&mut bindings, from, to, width as u16, n, 1);
     }
-    // Pin all non-routed constant input wires on nodes 1..=4 across every row.
-    push_pin_rows(
-        &mut bindings,
-        LinkPort(1, 0, nodes[1].input_base + 64),
-        &const1,
-        n,
-    );
-    push_pin_rows(
-        &mut bindings,
-        LinkPort(2, 0, nodes[2].input_base + 127),
-        &[false],
-        n,
-    );
-    push_pin_rows(
-        &mut bindings,
-        LinkPort(2, 0, nodes[2].input_base + 191),
-        &const2_tail,
-        n,
-    );
-    push_pin_rows(
-        &mut bindings,
-        LinkPort(3, 0, nodes[3].input_base + 4),
-        &const3,
-        n,
-    );
-    push_pin_rows(
-        &mut bindings,
-        LinkPort(4, 0, nodes[4].input_base + 129),
-        &const4,
-        n,
-    );
+    for (id, offset, values) in pins {
+        let port = LinkPort(id as u16, 0, nodes[id].input_base + offset as u32);
+        push_pin_rows(&mut bindings, port, values, n);
+    }
     let bits = n.next_power_of_two().ilog2().max(1) as u8;
     let source = &mut nodes[0].spec;
     let first = source.num_wires;
@@ -423,10 +380,9 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
         virtual_reads: vec![],
         bindings,
     });
-    for (id, node) in nodes.into_iter().enumerate() {
+    for (id, (node, (public, private))) in nodes.into_iter().zip(traces).enumerate() {
         let width = node.inputs - node.primary;
-        let data = (node.spec.public_ties != 0).then_some(node.public);
-        let private = Zeroizing::new(node.private);
+        let data = (node.spec.public_ties != 0).then_some(public);
         let source = Packed::new(n, &node.spec, move |out| {
             if id == 0 {
                 out.pointer(bits, |i| i as u64);
@@ -448,12 +404,13 @@ mod tests {
     #[test]
     fn private_fanout_and_join_span_batches() -> Result<()> {
         let small = contract("heterogeneous-dag", 3)?;
-        let w = contract("heterogeneous-dag", 65)?;
-        assert_eq!(w.public_bits, 65 * (136 + 1 + 64));
+        let w = contract("heterogeneous-dag", 513)?;
+        assert_eq!(w.public_bits, 513 * (136 + 1 + 64));
+        assert_eq!(&w.statement[..3 * 17], &small.statement[..3 * 17]);
         let hw = w.srel.hotwire.as_ref().unwrap();
         assert_eq!(hw.bindings.len(), small.srel.hotwire.as_ref().unwrap().bindings.len());
         assert_eq!(hw.bindings.len(), EDGES.len() + 11);
-        for i in [0, 1, 63, 64] {
+        for i in [0, 1, 63, 64, 511, 512] {
             let rows: Vec<_> = (0..7)
                 .map(|id| crate::tests::check_row(&w, id, i))
                 .collect();

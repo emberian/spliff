@@ -8,7 +8,7 @@
 //! only the difference, which is zero.
 //!
 //! For parties that follow the protocol each difference packet is a
-//! function of the edge tapes alone: a party's local Gram term folds to its
+//! function of the edge tapes and public fold coins: a local Gram term folds to its
 //! local product term identically, so only its masks remain
 //! (`tests::rep3_gram_broadcasts_do_not_depend_on_the_matrix`). The check
 //! detects a share changed between commitment and fold, and nothing else.
@@ -147,8 +147,12 @@ fn commitment(id: usize, n: usize, k: usize, nonce: &[u8; 32], share: &[u32]) ->
     h.update(&(n as u64).to_le_bytes());
     h.update(&(k as u64).to_le_bytes());
     h.update(nonce);
-    for v in share {
-        h.update(&v.to_le_bytes());
+    let mut bytes = Zeroizing::new([[0u8; 4]; 256]);
+    for chunk in share.chunks(bytes.len()) {
+        for (dst, word) in bytes.iter_mut().zip(chunk) {
+            *dst = word.to_le_bytes();
+        }
+        h.update(bytes[..chunk.len()].as_flattened());
     }
     *h.finalize().as_bytes()
 }
@@ -186,8 +190,7 @@ fn difference(
             }
             for (x, y) in own.iter().zip(next) {
                 let local = x[s]
-                    .wrapping_mul(x[t])
-                    .wrapping_add(x[s].wrapping_mul(y[t]))
+                    .wrapping_mul(x[t].wrapping_add(y[t]))
                     .wrapping_add(y[s].wrapping_mul(x[t]));
                 v = v.wrapping_sub(local);
             }
@@ -243,15 +246,15 @@ fn fold_with(
     };
     let mut parties = PartyState::setup(&mut traffic.setup)?;
     let len = k * (k + 1) / 2;
-    let mut gram_shares = parties
-        .each_mut()
-        .map(|p| {
-            let masks = Zeroizing::new(p.random(4 * len));
-            inputs[p.id].triangle(n, k, &masks)
-        });
+    let mut gram_shares = map_parties(parties.each_mut(), n.saturating_mul(len) >= 65536, |p| {
+        let masks = Zeroizing::new(p.random(4 * len));
+        inputs[p.id].triangle(n, k, &masks)
+    });
     let mut nonces = [[0; 32]; 3];
     entropy(nonces.as_flattened_mut())?;
-    let commitments = array::from_fn(|p| commitment(p, n, k, &nonces[p], &gram_shares[p]));
+    let commitments = map_parties([0, 1, 2], len >= 4096, |p| {
+        commitment(p, n, k, &nonces[p], &gram_shares[p])
+    });
     traffic.proof.broadcast(commitments.map(|c| c.to_vec()));
     let mut tr = Transcript::new(blake3::hash(b"spliff/rep3/gram/v2").as_bytes(), &[0; 32]);
     tr.absorb_u64(n as u64);
@@ -259,8 +262,8 @@ fn fold_with(
     tr.absorb_bytes(b"gram-share-commitments", commitments.as_flattened());
     let alpha = alpha(&mut tr, k);
     after_commit(&mut gram_shares);
-    let shares = inputs.map(|p| p.fold(n, &alpha));
-    let packets = parties.each_mut().map(|p| {
+    let shares = map_parties(inputs, size >= 4096, |p| p.fold(n, &alpha));
+    let packets = map_parties(parties.each_mut(), len >= 4096 || n >= 256, |p| {
         let masks = Zeroizing::new(p.random(4 * CHECKS));
         difference(k, &alpha, &gram_shares[p.id], &shares[p.id], &masks)
     });

@@ -113,9 +113,11 @@ impl Program {
                         }
                         4 => {
                             t.num_wires += 1;
-                            t.forward_schedule
-                                .push(BitSliceOp::And { dst: w + 1, a, b });
-                            t.forward_schedule.push(BitSliceOp::Xor { dst: w, a, b });
+                            t.forward_schedule.push(BitSliceOp::SkipAdd {
+                                dst_lo: w,
+                                dst_hi: w + 1,
+                                inputs: [a, a, b, b, 0, 0, 0],
+                            });
                             // Booleanity of w forces w+1 to equal a AND b.
                             linear(t, [(w, 1), (w + 1, 2), (a, -1), (b, -1)]);
                         }

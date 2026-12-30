@@ -5,8 +5,6 @@ layout(local_size_x=32) in;
 layout(std430,binding=0) coherent buffer Arena { uint a[]; };
 shared uint win[4096];
 
-uint maj(uint x,uint y,uint z) { return (x&y)^((x^y)&z); }
-
 uint hint(uint i,uint word,uint row,uint stride) {
     uint off=p.hints+gl_WorkGroupID.y*p.hintWords+i*stride*p.pack;
     if(p.pack==1) return a[off+word];
@@ -53,12 +51,18 @@ void main() {
     uint valid=min(32u,(remaining-min(row,remaining)+p.pack-1)/p.pack);
     uint live=valid==0 ? 0 : 0xffffffffu>>(32-valid);
     uint base=p.planes+(panel*p.wires+slot*p.width)*stride+group;
+    // The live mask depends only on public dimensions. Empty groups
+    // must overwrite the previous batch before bypassing all barriers.
+    if(valid==0) {
+        for(uint i=lane;i<p.width;i+=32) a[base+i*stride]=0;
+        return;
+    }
     if(lane<2) {
         win[lane]=lane==0 ? 0 : live;
         a[base+lane*stride]=win[lane];
     }
-    uint pc=p.code;
-    while(pc<p.code+p.steps) {
+    uint pc=0;
+    while(pc<p.steps) {
         uint loads=a[pc], levels=a[pc+1], stores=a[pc+2];
         pc+=3;
         for(uint i=lane;i<loads;i+=32) {

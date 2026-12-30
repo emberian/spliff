@@ -2,27 +2,6 @@
 //! are exact differences, so each prefix stays in [0, 2^32) by induction.
 use super::*;
 
-pub(super) fn carries(old: u64, delta: u64) -> u64 {
-    u64::from((old as u32).overflowing_add(delta as u32).1)
-        | (u64::from(old.overflowing_add(delta).1) << 1)
-}
-pub(super) fn update(t: &mut TableSpec, old: u32, delta: u32, new: u32, carry: u32) {
-    for j in 0..2 {
-        let mut eq = vec![(carry + j, -1, 32)];
-        if j != 0 {
-            eq.push((carry, 1, 0));
-        }
-        for i in 0..32 {
-            let k = j * 32 + i;
-            eq.extend([
-                (old + k, 1, i as u8),
-                (delta + k, 1, i as u8),
-                (new + k, -1, i as u8),
-            ]);
-        }
-        t.constraints.push(SparseRow::weighted(eq));
-    }
-}
 fn twist(w: &mut Witness, id: u16, name: &str, addr: Vec<OneHotChunkSpec>, old: u32, new: u32) {
     for j in [0, 32] {
         let index = w.srel.twist_memories.len() as u16;
@@ -176,7 +155,7 @@ pub(super) fn ram(
     let clock = addr + 64;
     let mut t = table("ram", clock + u32::from(time) - 2);
     let ptr = pointer(&mut t, 2, address_bits);
-    update(&mut t, old, delta, old + 64, carry);
+    crate::add64(&mut t, old, delta, old + 64, carry);
     if chase {
         // The first digit mixes lane and node. The remaining digits
         // are contiguous high bits of the architectural word address.
@@ -220,7 +199,7 @@ pub(super) fn ram(
         out.bits(64, |i| event(i).2);
         out.bits(2, |i| {
             let (_, _, d, old) = event(i);
-            carries(old, d)
+            crate::add64_carries(old, d)
         });
         out.generated::<3>(|i| {
             let (_, a, d, old) = event(i);

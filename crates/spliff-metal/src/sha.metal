@@ -57,10 +57,13 @@ inline void table_sha(thread Writer& w,thread uint* in) {
         uint a=m[1],b=m[14];
         uint p=sha_parity(w,weighted,ror(a,7),ror(a,18),a>>3);
         uint q=sha_parity(w,weighted,ror(b,17),ror(b,19),b>>10);
-        ulong sum=ulong(m[0])+p+m[9]+q;
-        if (weighted) {w.bits(uint(sum)); w.bits(uint(sum>>32),2);}
-        else skip_sum(w,m[0],p,m[9],q,0);
-        advance_sha(m,uint(sum));
+        uint next;
+        if (weighted) {
+            ulong sum=ulong(m[0])+p+m[9]+q;
+            next=uint(sum);
+            w.bits(next); w.bits(uint(sum>>32),2);
+        } else next=skip_sum(w,m[0],p,m[9],q,0);
+        advance_sha(m,next);
     }
     #pragma unroll
     for(uint i=0;i<16;++i) m[i]=in[8+i];
@@ -87,9 +90,14 @@ inline void table_sha(thread Writer& w,thread uint* in) {
             ne=pair_add(w,s[3],first);
             na=pair_add(w,first,second);
         }
-        uint x=m[1],y=m[14];
-        advance_sha(m,m[0]+m[9]+xor3(ror(x,7),ror(x,18),x>>3)
-                              +xor3(ror(y,17),ror(y,19),y>>10));
+        // The last sixteen rounds only drain the existing schedule.
+        uint next=0;
+        if (i<48) {
+            uint x=m[1],y=m[14];
+            next=m[0]+m[9]+xor3(ror(x,7),ror(x,18),x>>3)
+                           +xor3(ror(y,17),ror(y,19),y>>10);
+        }
+        advance_sha(m,next);
         #pragma unroll
         for(uint j=7;j>0;--j) s[j]=s[j-1];
         s[0]=na; s[4]=ne;
@@ -117,8 +125,7 @@ inline void table_blake(thread Writer& w,thread uint* in) {
                 s[a]=uint(x); w.bits(s[a]); w.bits(uint(x>>32),2);
                 if (r || i>=4 || j) w.bits(s[d]&s[a]);
                 s[d]=ror(s[d]^s[a],j ? 8:16);
-                ulong y=ulong(s[c])+s[d];
-                s[c]=uint(y); w.bits(s[c]); w.bits(uint(y>>32),1);
+                s[c]+=s[d]; w.bits(s[c]); w.bits(uint(s[c]<s[d]),1);
                 w.bits(s[b]&s[c]);
                 s[b]=ror(s[b]^s[c],j ? 7:12);
             }

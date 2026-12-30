@@ -1,63 +1,38 @@
-// A full workgroup enters with 64 coefficients in sh[0..64]. The first
-// butterfly can use a bit mask when its inputs are binary.
-shared uint64_t sh[128];
-void forwardSpectrum(uint tid,bool binaryInput) {
-    barrier();
-    if(tid<32u) {
-        uint64_t x=sh[tid], y=sh[tid+32u];
-        uint64_t t=binaryInput ? (FWD[1]&(0ul-y)) : mul60(y,FWD[1]);
-        sh[tid]=add60(x,t);
-        sh[tid+32u]=sub60(x,t);
-    }
-    barrier();
-    for(uint step=1u;step<3u;step++) {
-        uint n=32u>>step;
-        if(tid<32u) {
-            uint i=tid/n, j=tid&(n-1u);
-            uint base=i*(2u*n)+j;
-            uint64_t x=sh[base];
-            uint64_t t=mul60(sh[base+n],FWD[(1u<<step)+i]);
-            sh[base]=add60(x,t);
-            sh[base+n]=sub60(x,t);
-        }
-        barrier();
-    }
-    // Fused zero-padded duplicate (8 -> 16) and stage N = 4 of the 16-point NTT.
-    uint64_t lo_out=0ul, hi_out=0ul;
-    uint dst_base=0u;
-    if(tid<64u) {
-        uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
-        uint64_t x=sh[(slot<<3)+j];
-        uint64_t y=sh[(slot<<3)+j+4u];
-        uint64_t t=i==0u?y:mul60(y,FWD[1]);
-        lo_out=add60(x,t);
-        hi_out=sub60(x,t);
-        dst_base=(slot<<4)+(i<<3)+j;
-    }
-    barrier();
-    if(tid<64u) {
-        sh[dst_base]=lo_out;
-        sh[dst_base+4u]=hi_out;
-    }
-    barrier();
-    // Stage N = 2 of the 16-point NTT.
-    if(tid<64u) {
-        uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
-        uint base=(slot<<4)+(i<<2)+j;
-        uint64_t x=sh[base], y=sh[base+2u];
-        uint64_t t=i==0u?y:mul60(y,FWD[i]);
-        sh[base]=add60(x,t);
-        sh[base+2u]=sub60(x,t);
-    }
-    barrier();
-    // Stage N = 1 of the 16-point NTT.
-    if(tid<64u) {
-        uint slot=tid>>3, i=tid&7u;
-        uint base=(slot<<4)+(i<<1);
-        uint64_t x=sh[base], y=sh[base+1u];
-        uint64_t t=i==0u?y:mul60(y,FWD[i]);
-        sh[base]=add60(x,t);
-        sh[base+1u]=sub60(x,t);
-    }
-    barrier();
+// One full wave owns a ring. Exchange one lane bit with the register
+// index, keeping each butterfly local and the final four points adjacent.
+void exchange(inout uint64_t x,inout uint64_t y,uint bit) {
+    bool odd=(gl_SubgroupInvocationID&bit)!=0;
+    uint64_t other=packUint2x32(subgroupShuffleXor(unpackUint2x32(odd?x:y),bit));
+    if(odd) x=other;
+    else y=other;
+}
+void butterfly(inout uint64_t x,inout uint64_t y,uint64_t t) {
+    y=sub60(x,t);
+    x=add60(x,t);
+}
+u64vec4 forwardSpectrum(uint64_t x,uint64_t y,bool binaryInput) {
+    uint lane=gl_SubgroupInvocationID;
+    butterfly(x,y,binaryInput ? FWD[1]&(0ul-y) : mul60(y,FWD[1]));
+    exchange(x,y,16u);
+    butterfly(x,y,mul60(y,FWD[2+(lane>>4)]));
+    exchange(x,y,8u);
+    butterfly(x,y,mul60(y,FWD[4+(lane>>3)]));
+    exchange(x,y,4u);
+
+    // lane = 4*slot + j. The implicit zero half duplicates the input
+    // before the length-four butterflies at offsets 0 and 8.
+    uint64_t z=x,w=y;
+    butterfly(x,y,y);
+    butterfly(z,w,mul60(w,FWD[1]));
+    exchange(x,z,2u);
+    exchange(y,w,2u);
+    uint i=lane&2u;
+    butterfly(x,z,i==0u?z:mul60(z,FWD[2]));
+    butterfly(y,w,mul60(w,FWD[i+1]));
+    exchange(x,y,1u);
+    exchange(z,w,1u);
+    i=2*(lane&3u);
+    butterfly(x,y,i==0u?y:mul60(y,FWD[i]));
+    butterfly(z,w,mul60(w,FWD[i+1]));
+    return u64vec4(x,y,z,w);
 }

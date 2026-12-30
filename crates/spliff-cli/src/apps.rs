@@ -4,8 +4,8 @@ mod co_spliff;
 use spliff_apps::{
     hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
-use spliff_core::{PrivacyMode, SpliffProof, TerminalProfile};
-use spliff_ffi::fleet::Fleet;
+use spliff_core::{PrivacyMode, SpliffProof, TerminalProfile, PROOF_MAGIC};
+use spliff_ffi::{fleet::Fleet, parse_privacy};
 use spliff_prover::{try_prove_relation_with_profile, FusedTableEngine};
 use spliff_verify::VerifierKey;
 use std::{
@@ -21,13 +21,14 @@ pub const HELP: &str = r#"Quick start
   spliff cospliff spl|shielded|simon128 [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
              Local REP3 simulation. The input owner finalizes wide traces.
+             --privacy controls the owner's folded proof only.
              Append --profile co-spliff when verifying direct three-party receipts.
              Hash traces and Gram experiments omit receipts.
   spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
   spliff verify note.srel note.pub note.proof
 
-spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
-  recursion  aggregate [--rows 1..64] [--levels 1] [--profile compact|zero-abort]
+spliff SUITE WORKLOAD [--rows N] [--input PATH]
+  recursion  aggregate [--rows 1..64] [--profile compact|zero-abort]
              [--slot-product ntt16|schoolbook] (default ntt16)
              Verify fresh direct product receipts in one folded proof.
              --srel writes a generated product key for spliff verify.
@@ -37,7 +38,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              BLAKE3 state step per extension, two folded proofs each.
              Defaults to 3 steps on CPU. --tip saves every extension.
              chain --replay FILE verifies a saved history, all of it.
-  hashes     sha256 | blake3 | simon128 | keccak
+  hashes     sha256 | blake3 | simon128 | keccak [--fastbool]
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
   rv64im     fibonacci | sha256 | mul_chain50 | mul_chain88 | ram_pointer_chase
@@ -71,7 +72,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
 
 Options
   --profile compact|zero-abort|stat-lhl
-             Demos and shielded transfers default to compact.
+             Demos, recursion and shielded transfers default to compact.
              Other workloads default to zero-abort.
   --engine auto (default) tries CUDA, Metal, Vulkan, then CPU
   --engine cpu|metal|cuda|vulkan|xdna2|composite or a list such as cpu+vulkan+xdna2
@@ -79,6 +80,7 @@ Options
              For identical inputs and coins both modes produce the same receipt.
              Structural mode allows witness-dependent timing and cache accesses.
              Constant-time pads selected operations and scrubs engine scratch.
+             Both modes mask standalone direct and folded transcripts.
   --stage1   reduce tables and print panel counts without producing a receipt
   --sample   inspect local equations, including every signature root
   --trace    consume all input batches without proving
@@ -277,11 +279,13 @@ fn profile_name(profile: TerminalProfile) -> &'static str {
     }
 }
 
-fn parse_privacy(value: &str) -> Result<PrivacyMode> {
+fn parse_verify_profile(value: &str) -> Result<TerminalProfile> {
     match value {
-        "structural" => Ok(PrivacyMode::ZkStructuralZeroSkip),
-        "constant-time" | "constant" => Ok(PrivacyMode::ZkConstantTime),
-        _ => Err("expected --privacy structural|constant-time".into()),
+        "stat-lhl-72" => Ok(TerminalProfile::StatisticalLhlZk72),
+        "co-spliff" => Ok(TerminalProfile::CoSpliffZk),
+        _ => parse_profile(value).map_err(|_| {
+            "expected --profile compact|zero-abort|stat-lhl|stat-lhl-72|co-spliff".into()
+        }),
     }
 }
 
@@ -294,6 +298,31 @@ fn parse_profile(value: &str) -> Result<TerminalProfile> {
     })
 }
 
+// Only peek at the two tags before timing. The verifier parses the complete
+// receipt, including the profile-specific size and column restrictions.
+fn receipt_header(proof: &[u8], required: Option<TerminalProfile>) -> Result<(TerminalProfile, u8)> {
+    let Some(&[tag, mode]) = proof.strip_prefix(PROOF_MAGIC).and_then(|b| b.get(64..66)) else {
+        return Err("malformed SPLF60 receipt".into());
+    };
+    let profile = if required == Some(TerminalProfile::CoSpliffZk) {
+        TerminalProfile::from_co_spliff_tag(tag)
+    } else {
+        TerminalProfile::from_tag(tag)
+    }
+    .ok_or("unknown or unexpected terminal profile")?;
+    if required.is_some_and(|expected| expected != profile) {
+        return Err("receipt has the wrong terminal profile".into());
+    }
+    let columns = match (mode, profile) {
+        (2, _) => 1,
+        (_, TerminalProfile::CoSpliffZk) => return Err("expected a direct co-spliff receipt".into()),
+        (0, _) => 0,
+        (4 | 6, _) => mode - 1,
+        _ => return Err("unexpected receipt mode".into()),
+    };
+    Ok((profile, columns))
+}
+
 fn verify(
     vk: &VerifierKey,
     statement: &[u8],
@@ -301,21 +330,17 @@ fn verify(
     prove_time: Option<Duration>,
     required: Option<TerminalProfile>,
 ) -> Result<()> {
-    let parsed = if required == Some(TerminalProfile::CoSpliffZk) {
-        SpliffProof::from_bytes_co_spliff(proof)
-    } else {
-        SpliffProof::from_bytes(proof)
-    }
-    .ok_or("malformed SPLF60 receipt or unexpected profile")?;
-    let profile = required.unwrap_or(parsed.profile);
-    if profile != parsed.profile {
-        return Err("receipt has the wrong terminal profile".into());
-    }
-    if matches!(parsed.columns, 3 | 5) {
+    let (profile, columns) = receipt_header(proof, required)?;
+    if matches!(columns, 3 | 5) {
         vk.warm_folded();
     }
     let start = Instant::now();
-    if !vk.verify_with_profile(statement, proof, profile) {
+    let valid = if columns == 0 {
+        vk.verify_with_profile(statement, proof, profile)
+    } else {
+        vk.verify_hiding(statement, proof, profile)
+    };
+    if !valid {
         return Err("receipt rejected".into());
     }
     let us = start.elapsed().as_secs_f64() * 1e6;
@@ -325,35 +350,33 @@ fn verify(
         format!("{:.3} ms", us / 1000.0)
     };
     if prove_time.is_some() {
-        let mut changed = statement.to_vec();
-        changed.push(0);
-        if vk.verify_with_profile(&changed, proof, profile) {
+        let changed = statement.get(1..).unwrap_or(&[0]);
+        if vk.verify_with_profile(changed, proof, profile) {
             return Err("verifier accepted a changed statement".into());
         }
     }
-    let mode = if parsed.needs_replay() {
-        "replay-bound"
+    let (mode, transcript) = if vk.masks_transcript(proof) {
+        ("standalone", "masked")
     } else {
-        "standalone"
+        eprintln!("  Replay binds a digest of unmasked witness images, which can reveal a witness match.");
+        ("replay-bound", "unmasked")
     };
     let timing = prove_time.map_or(String::new(), |t| {
         format!("  prove {:.3} ms", t.as_secs_f64() * 1e3)
     });
     println!(
-        "  {}  {} bytes ({:.2} KiB){timing}  {mode} verify {latency}  vk={}  ✓",
-        profile_name(parsed.profile),
+        "  {}  {} bytes ({:.2} KiB){timing}  {mode} verify {latency}  columns={columns} transcript={transcript}  vk={}  ✓",
+        profile_name(profile),
         proof.len(),
         proof.len() as f64 / 1024.0,
         blake3::Hash::from(vk.vk_digest)
     );
-    if !vk.masks_transcript(proof) {
-        eprintln!("  This receipt has an unmasked transcript. A candidate witness can be checked against it.");
-    }
     Ok(())
 }
 
 fn prove(
     w: Witness,
+    vk_digest: [u8; 32],
     backend: &dyn FusedTableEngine,
     privacy: PrivacyMode,
     profile: TerminalProfile,
@@ -372,7 +395,7 @@ fn prove(
             (prepared + elapsed).as_secs_f64() * 1e3
         );
     }
-    let vk = VerifierKey::from_srel(w.srel);
+    let vk = VerifierKey::from_srel_with_digest(w.srel, vk_digest);
     verify(&vk, &w.statement, &proof, Some(elapsed), Some(profile))?;
     outputs.publish(&proof)
 }
@@ -452,7 +475,8 @@ fn demo(
             _ => unreachable!(),
         };
         println!("\n{label}");
-        prove(w, backend, privacy, profile, Outputs::default(), None)?;
+        let digest = w.srel.vk_digest();
+        prove(w, digest, backend, privacy, profile, Outputs::default(), None)?;
     }
     println!(
         "\nAll selected proofs verified in {:.1} ms",
@@ -473,11 +497,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let receipt = args.next().ok_or(HELP)?;
         let profile = match args.next().as_deref() {
             None => None,
-            Some("--profile") => Some(match option_value(&mut args, "--profile")?.as_str() {
-                "co-spliff" => TerminalProfile::CoSpliffZk,
-                "stat-lhl-72" => TerminalProfile::StatisticalLhlZk72,
-                name => parse_profile(name)?,
-            }),
+            Some("--profile") => Some(parse_verify_profile(&option_value(&mut args, "--profile")?)?),
             _ => return Err(HELP.into()),
         };
         if args.next().is_some() {
@@ -518,14 +538,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut wide = false;
     let mut full_trace = None;
     let vm_capture = suite == "solana-vm" && name.parse::<u64>().is_ok();
-    let mut levels = 1usize;
     let mut product = recursion::SlotProduct::default();
     let mut profile = None;
     let mut statement = None;
     let mut stage1 = false;
     let mut replay = None;
     let mut engine = "auto".to_owned();
-    let mut privacy = None;
+    let mut privacy = PrivacyMode::default();
     let (mut sample, mut trace, mut fast) = (false, false, false);
     let (mut rows, mut input, mut out, mut srel) = (None, None, None, None);
     let mut seen = std::collections::HashSet::new();
@@ -547,15 +566,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--layer" if gguf => layer = val()?.parse()?,
             "--position" if gguf => position = val()?.parse()?,
-            "--levels" if suite == "recursion" => levels = val()?.parse()?,
             "--profile" => profile = Some(parse_profile(&val()?)?),
             "--engine" => engine = val()?,
-            "--privacy" => privacy = Some(parse_privacy(&val()?)?),
+            "--privacy" => privacy = parse_privacy(&val()?)?,
             "--stage1" => stage1 = true,
             "--replay" => replay = Some(PathBuf::from(val()?)),
             "--sample" => sample = true,
             "--trace" => trace = true,
-            "--fastbool" => fast = true,
+            "--fastbool" if suite == "hashes" => fast = true,
             "--fold-k" if suite == "rv64im" => {
                 if val()? != "1024" {
                     return Err("expected --fold-k 1024".into());
@@ -576,7 +594,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => return Err(format!("unknown argument {k}").into()),
         }
     }
-    let privacy = privacy.unwrap_or(PrivacyMode::ZkStructuralZeroSkip);
     if suite == "demo" {
         return demo(
             &name,
@@ -587,10 +604,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         );
     }
     if suite == "recursion" {
-        if name != "aggregate" || levels != 1 {
-            return Err("recursion supports direct one-column leaves at --levels 1. A second level needs a folded PCS verifier circuit".into());
+        if name != "aggregate" {
+            return Err("expected recursion aggregate or chain".into());
         }
-        if input.is_some() || fast || trace || sample || stage1 || replay.is_some() {
+        if input.is_some() || trace || sample || stage1 || replay.is_some() {
             return Err("recursion generates fresh child proofs. Use --srel, --statement and --out to save the outer receipt".into());
         }
         let mut outputs = Outputs::open(srel, statement, out)?;
@@ -606,14 +623,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         );
         let w = recursive_witness(backend, count, profile, product, privacy)?;
         let prepared = start.elapsed();
+        let digest = w.srel.vk_digest();
         outputs.prepare(&w.statement, || {
-            recursion::key::Program::Direct(product).encode(count, profile, w.srel.vk_digest())
+            recursion::key::Program::Direct(product).encode(count, profile, digest)
         })?;
-        return prove(w, backend, privacy, profile, outputs, Some(prepared));
+        return prove(w, digest, backend, privacy, profile, outputs, Some(prepared));
     }
     let shielded = suite == "contract" && name == "shielded-transfer";
     if (trace || sample || stage1 || replay.is_some()) && profile.is_some() {
         return Err("--profile applies to proof generation only".into());
+    }
+    if (trace || sample) && (seen.contains("--engine") || seen.contains("--privacy")) {
+        return Err("--sample and --trace read input streams without a proving engine".into());
     }
     if replay.is_some()
         && (trace
@@ -626,7 +647,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if (trace || sample || stage1) && out.is_some()
         || [trace, sample, stage1].into_iter().filter(|&x| x).count() > 1
-        || fast && suite != "hashes"
     {
         return Err("incompatible options".into());
     }
@@ -659,7 +679,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         engine = "cpu".into();
     }
-    Fleet::validate(&engine)?;
     let mut outputs = Outputs::open(srel, statement, out)?;
     outputs.protect_inputs(&[input.as_deref(), full_trace.as_deref(), replay.as_deref()])?;
     let fleet = if sample || trace {
@@ -856,21 +875,26 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if let Some(path) = replay {
         let proof = std::fs::read(path)?;
-        let mut vk = VerifierKey::from_srel_with_digest(w.srel.clone(), *digest.as_bytes());
-        if SpliffProof::from_bytes(&proof)
-            .ok_or("malformed SPLF60 receipt")?
-            .needs_replay()
-        {
+        let vk = if receipt_header(&proof, None)?.1 == 0 {
+            let parsed = SpliffProof::from_bytes(&proof).ok_or("malformed SPLF60 receipt")?;
+            if !parsed.needs_replay() || parsed.vk_digest != *digest.as_bytes()
+                || parsed.statement_digest != *blake3::hash(&w.statement).as_bytes()
+            {
+                return Err("replay receipt does not match the workload".into());
+            }
+            let vk = VerifierKey::from_srel_with_digest(w.srel.clone(), digest.into());
             let replay_start = Instant::now();
             let binding =
                 spliff_prover::replay_relation(backend, &vk, &w.statement, &w.streams(), privacy)
                     .map_err(|e| format!("CPU replay failed: {e:?}"))?;
-            vk = vk.with_fold_binding(binding);
             println!(
                 "CPU replay {:.3} ms",
                 replay_start.elapsed().as_secs_f64() * 1e3
             );
-        }
+            vk.with_fold_binding(binding)
+        } else {
+            VerifierKey::from_srel_with_digest(w.srel, digest.into())
+        };
         verify(&vk, &w.statement, &proof, None, None)?;
         return outputs.publish(&[]);
     }
@@ -894,7 +918,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         verify(&vk, &w.statement, &proof, Some(start.elapsed()), Some(profile))?;
         return outputs.publish(&proof);
     }
-    prove(w, backend, privacy, profile, outputs, None)
+    prove(w, digest.into(), backend, privacy, profile, outputs, None)
 }
 
 #[cfg(test)]
@@ -903,6 +927,58 @@ mod tests {
 
     fn invoke(args: &[&str]) -> Result<()> {
         run(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn profile_tags_and_masked_modes_are_independent() -> Result<()> {
+        let w = zkml_and_contracts::contract("spl", 1)?;
+        let vk = VerifierKey::from_srel(w.srel);
+        let mut header = [0u8; 76];
+        header[..8].copy_from_slice(PROOF_MAGIC);
+        for (tag, name) in [
+            (1, "compact"), (2, "zero-abort"), (3, "stat-lhl"),
+            (4, "stat-lhl-72"), (5, "co-spliff"),
+        ] {
+            let profile = parse_verify_profile(name)?;
+            assert_eq!(profile as u8, tag);
+            assert_eq!(profile_name(profile), name);
+            header[72] = tag;
+            for (mode, columns) in [(0, 0), (2, 1), (4, 3), (6, 5)] {
+                header[73] = mode;
+                assert_eq!(vk.masks_transcript(&header), columns != 0);
+                assert!(!vk.verify_hiding(&w.statement, &header, profile));
+                assert_eq!(receipt_header(&header, None).is_ok(), tag != 5);
+                if tag == 5 && columns != 1 {
+                    assert!(receipt_header(&header, Some(profile)).is_err());
+                } else {
+                    assert_eq!(receipt_header(&header, Some(profile))?, (profile, columns));
+                }
+            }
+        }
+        assert!(parse_profile("co-spliff").is_err());
+        assert!(parse_profile("stat-lhl-72").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn app_statement_and_key_use_canonical_bytes() -> Result<()> {
+        let w = zkml_and_contracts::contract("spl", 3)?;
+        let rows = [3];
+        let bits = rows[0] * w.srel.tables[0].public_ties as usize;
+        let mut trailer = b"SPLIFF-APP\x01".to_vec();
+        trailer.extend(3u32.to_le_bytes());
+        trailer.extend(b"spl");
+        trailer.extend(8u64.to_le_bytes());
+        trailer.extend(3u64.to_le_bytes());
+        trailer.extend(3u64.to_le_bytes());
+        assert_eq!(&w.statement[bits.div_ceil(8)..], trailer);
+        let check = spliff_verify::relation::check_app_statement;
+        assert!(check(&w.srel, &rows, bits, &w.statement).is_some());
+        assert!(check(&w.srel, &[2], bits, &w.statement).is_none());
+        let bytes = w.srel.encode();
+        let key = recursion::key::decode(&bytes).ok_or("invalid key")?;
+        assert_eq!(key.vk_digest, *blake3::hash(&bytes).as_bytes());
+        Ok(())
     }
 
     #[test]
@@ -983,6 +1059,9 @@ mod tests {
             &["recursion", "chain", "--profile", "stat-lhl"],
             &["recursion", "chain", "--replay", ".", "--tip", "x"],
             &["recursion", "chain", "--replay", ".", "--engine", "metal"],
+            &["recursion", "chain", "--replay", ".", "--engine", "cpu"],
+            &["hashes", "blake3", "--trace", "--engine", "cpu"],
+            &["hashes", "blake3", "--sample", "--privacy", "constant-time"],
             &["hashes", "blake3", "--levels", "1"],
             &["hashes", "blake3", "--out", "--sample"],
             &["hashes", "blake3", "--privacy", "constant", "--privacy", "structural"],

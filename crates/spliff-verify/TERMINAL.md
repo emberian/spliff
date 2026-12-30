@@ -21,8 +21,8 @@ assert!(vk.verify_with_profile(&statement, &bytes, profile));
 
 ## Parameters
 
-`ZeroAbortZk` is the default. Ordinary `verify` accepts every supported
-profile. Use `verify_with_profile` to pin the tag. The two statistical
+`ZeroAbortZk` is the default. Ordinary `verify` accepts tags 1 through 4.
+Use `verify_with_profile` to pin the tag. The two statistical
 tags share parameters and remain distinct in the wire format and transcript.
 
 | Profile | Tag | Rank | Secret rings | Bank rings at `r` rounds | Rice k | Lift |
@@ -122,15 +122,15 @@ The transcript binds the key, statement, profile, column tag, table
 summaries and roots. Terminal roots use 42-bit bin indices, dropping
 18 low bits in coefficient order. The separate PCS roots in the folded
 format use 32-bit indices for trees and pairs of words (32 and 20 bits)
-for the last column fold. Ordinary field elements use canonical 60-bit
-packing.
+for the last column fold. The largest legal leaf index is
+`(P60 - 1) >> 8`. Ordinary field elements use canonical 60-bit packing.
 
 Every profile uses the same **32-byte lift**. The nonce digest supplies
 64 two-bit residues. Each signed four-bit nibble supplies the high part
 of one coefficient, with the low nibble first in each byte. The decoder
 reconstructs `c[j] = residue[j] + 4 * nibble[j]` and rejects −32. Thus
 `|c[j]| <= 31` for all profiles. The verifier also checks the operator
-bound, 80 for CompactZk and 160 for the other profiles.
+bound of 80 for CompactZk, 24 for CoSpliffZk and 160 for tags 2 through 4.
 
 The lift is followed by carry hints and the Rice-coded data and secret
 responses. The verifier reconstructs the rounded nonce from the response,

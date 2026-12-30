@@ -26,6 +26,7 @@ struct Adapter {
     physical: vk::PhysicalDevice,
     family: u32,
     valid_bits: u32,
+    gram_wave32: bool,
 }
 
 struct Loader {
@@ -40,7 +41,7 @@ impl Drop for Loader {
 }
 
 pub struct Gpu {
-    loader: Loader,
+    _loader: Loader,
     device: Device,
     pub name: String,
     queue: vk::Queue,
@@ -193,9 +194,7 @@ impl<'a> Lease<'a> {
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        for slot in 1..=5 {
-            self.bind(slot, None);
-        }
+        self.bind_aux(None);
         if let Err(msg) = self.scrub() {
             eprintln!("Vulkan arena scrub failed: {msg}");
         }
@@ -236,8 +235,8 @@ impl Loader {
                 if (!discrete && p.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU)
                     || p.api_version < vk::API_VERSION_1_3
                     || u64::from(p.limits.max_storage_buffer_range) < BYTES
-                    || p.limits.max_per_stage_descriptor_storage_buffers < 6
-                    || p.limits.max_descriptor_set_storage_buffers < 6
+                    || p.limits.max_per_stage_descriptor_storage_buffers < 2
+                    || p.limits.max_descriptor_set_storage_buffers < 2
                     || p.limits.max_compute_shared_memory_size < 16384
                     || p.limits.max_compute_work_group_invocations < 256
                 {
@@ -270,7 +269,7 @@ impl Loader {
                     || !sub.supported_stages.contains(compute)
                     || !sub
                         .supported_operations
-                        .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+                        .contains(vk::SubgroupFeatureFlags::SHUFFLE | vk::SubgroupFeatureFlags::VOTE)
                 {
                     continue;
                 }
@@ -304,6 +303,7 @@ impl Loader {
                         physical,
                         family: family as u32,
                         valid_bits: q.timestamp_valid_bits,
+                        gram_wave32: props.max_compute_workgroup_subgroups >= 8,
                     });
                 }
             }
@@ -320,6 +320,10 @@ impl Loader {
 }
 
 impl Gpu {
+    pub fn zero_skip(&self) -> u32 {
+        u32::from(self.privacy == PrivacyMode::ZkStructuralZeroSkip)
+    }
+
     pub fn available_devices() -> Result<Vec<VulkanDeviceInfo>> {
         if SHADERS.is_empty() {
             return Ok(Vec::new());
@@ -342,6 +346,7 @@ impl Gpu {
             physical,
             family,
             valid_bits,
+            gram_wave32,
             info,
         } = adapters.into_iter().nth(index).ok_or_else(|| {
             format!("Vulkan device index {index} out of range ({count} compatible hardware GPUs)")
@@ -369,7 +374,7 @@ impl Gpu {
                 .map_err(err)?;
             let props = instance.get_physical_device_properties(physical);
             let mut gpu = Self {
-                loader,
+                _loader: loader,
                 queue: device.get_device_queue(family, 0),
                 device,
                 name: info.name,
@@ -394,7 +399,7 @@ impl Gpu {
                 period: f64::from(props.limits.timestamp_period),
                 valid_bits,
             };
-            gpu.setup(physical, family)?;
+            gpu.setup(family, gram_wave32)?;
             gpu.fence = gpu
                 .device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
@@ -403,17 +408,13 @@ impl Gpu {
         }
     }
 
-    unsafe fn setup(&mut self, physical: vk::PhysicalDevice, family: u32) -> Result<()> {
+    unsafe fn setup(&mut self, family: u32, gram_wave32: bool) -> Result<()> {
         let d = &self.device;
-        let props = self
-            .loader
-            .instance
-            .get_physical_device_memory_properties(physical);
         use vk::MemoryPropertyFlags as M;
-        self.vram.create(d, &props, M::DEVICE_LOCAL, BYTES)?;
+        self.vram.create(d, &self.memory, M::DEVICE_LOCAL, BYTES)?;
         self.staging.create(
             d,
-            &props,
+            &self.memory,
             M::HOST_VISIBLE | M::HOST_CACHED | M::HOST_COHERENT,
             BYTES,
         )?;
@@ -424,7 +425,7 @@ impl Gpu {
         );
         let storage = vk::DescriptorType::STORAGE_BUFFER;
         let compute = vk::ShaderStageFlags::COMPUTE;
-        let bindings = [0, 1, 2, 3, 4, 5].map(|binding| {
+        let bindings = [0, 1].map(|binding| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
                 .descriptor_type(storage)
@@ -451,7 +452,7 @@ impl Gpu {
             .map_err(err)?;
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(storage)
-            .descriptor_count(6)];
+            .descriptor_count(bindings.len() as u32)];
         self.descriptors = d
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -477,9 +478,7 @@ impl Gpu {
                 .buffer_info(&info)],
             &[],
         );
-        for slot in 1..=5 {
-            self.bind(slot, None);
-        }
+        self.bind_aux(None);
         self.pool = d
             .create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
@@ -502,12 +501,7 @@ impl Gpu {
             )
             .map_err(err)?;
         for (kernel, bytes) in SHADERS.iter().enumerate() {
-            if !self.int64
-                && matches!(
-                    kernel,
-                    PM60 | SPECTRUM | TREE_DOT
-                )
-            {
+            if !self.int64 && matches!(kernel, PM60 | SPECTRUM | TREE_DOT) {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
@@ -521,9 +515,9 @@ impl Gpu {
                 .stage(compute)
                 .module(module)
                 .name(c"main");
-            // The transpose and NTT index 32-lane shuffle networks.
-            // Use the same wave size on both PCS passes across adapters.
-            if matches!(kernel, TRACE_BITSLICE | B4_NTT_PANEL | SPECTRUM | TREE_DOT) {
+            // Gram can use the native subgroup size on devices limited
+            // to four waves. All shuffle networks require full wave32.
+            if kernel != GRAM_BIN1 || gram_wave32 {
                 stage = stage
                     .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
                     .push_next(&mut wave);
@@ -547,10 +541,9 @@ impl Gpu {
         Ok(())
     }
 
-    // Update only between submissions. Unused slots alias the arena so
-    // shaders with both replay and resident paths always see valid bindings.
-    pub fn bind(&self, slot: u32, storage: Option<&Storage<'_>>) {
-        assert!((1..=5).contains(&slot));
+    // Binding 1 holds the trace or retained digits between submissions.
+    // Replay aliases it to the arena so both shader paths have valid buffers.
+    pub fn bind_aux(&self, storage: Option<&Storage<'_>>) {
         let (buf, bytes) = storage.map_or((self.vram.handle, BYTES), |s| {
             (s.buffer.handle, 4 * u64::from(s.words))
         });
@@ -559,7 +552,7 @@ impl Gpu {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
                     .dst_set(self.set)
-                    .dst_binding(slot)
+                    .dst_binding(1)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&info)],
                 &[],

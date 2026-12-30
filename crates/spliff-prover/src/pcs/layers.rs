@@ -54,11 +54,28 @@ impl<'a> LinearMask<'a> {
     }
 }
 
+// Batch OS draws for complete limbs. PadCodec still rejects residues
+// outside the field and asks for fresh bytes on every retry.
+fn draw_pads(codec: PadCodec, data: &mut [Ring]) -> Result<()> {
+    let mut bytes = Zeroizing::new([0u8; PM60_D * 4 * 8]);
+    let batch = bytes.len().min(data.len() * codec.per_ring() * 4 * 8);
+    let mut left = 0;
+    codec
+        .draw(data, &mut |dst| {
+            if left < dst.len() {
+                getrandom::fill(&mut bytes[..batch]).ok()?;
+                left = batch;
+            }
+            left -= dst.len();
+            dst.copy_from_slice(&bytes[left..left + dst.len()]);
+            Some(())
+        })
+        .ok_or(ProveError::Entropy)
+}
+
 pub(crate) fn pads(n: usize) -> Result<(Zeroizing<Vec<Ring>>, Zeroizing<Vec<E4>>)> {
     let mut data = Zeroizing::new(vec![[0; 64]; PadCodec::WIDE.rings(n)]);
-    PadCodec::WIDE
-        .draw(&mut data, &mut |buf| getrandom::fill(buf).ok())
-        .ok_or(ProveError::Entropy)?;
+    draw_pads(PadCodec::WIDE, &mut data)?;
     let values = Zeroizing::new(PadCodec::WIDE.values(&data));
     Ok((data, values))
 }
@@ -72,8 +89,9 @@ fn blind(out: &mut [Ring], profile: TerminalProfile, capacity: usize) -> Result<
     if pack > capacity {
         return Err(ProveError::Layout);
     }
-    let mut bytes = Zeroizing::new(vec![0u8; n * 16]);
-    getrandom::fill(&mut bytes).map_err(|_| ProveError::Entropy)?;
+    let mut storage = Zeroizing::new([0u8; BLIND * 16]);
+    let bytes = &mut storage[..n * 16];
+    getrandom::fill(bytes).map_err(|_| ProveError::Entropy)?;
     for (j, chunk) in bytes.chunks(16 * pack).enumerate() {
         for k in 0..64 {
             let mut v = 0;
@@ -87,30 +105,22 @@ fn blind(out: &mut [Ring], profile: TerminalProfile, capacity: usize) -> Result<
 }
 
 pub(crate) fn hide_tree(
-    tree: &mut PcsTree,
+    mut levels: Levels,
     key: &PcsKey,
     bank: &[Ring],
     profile: TerminalProfile,
     privacy: PrivacyMode,
-) -> Result<()> {
-    let top = tree.levels.last_mut().ok_or(ProveError::Layout)?;
-    top.extend_from_slice(bank);
-    let start = top.len();
+) -> Result<PcsTree> {
+    let top = levels.last_mut().ok_or(ProveError::Layout)?;
+    let start = top.len() + bank.len();
     if start + BLIND > PCS_BLOCK {
         return Err(ProveError::Layout);
     }
+    top.reserve(bank.len() + BLIND);
+    top.extend_from_slice(bank);
     top.resize(start + BLIND, [0; 64]);
     blind(&mut top[start..], profile, 1)?;
-    let full = BlockScratch::default().commit(key, top.iter().copied(), privacy);
-    for (k, ring) in full.iter().enumerate() {
-        for (i, &v) in ring.iter().enumerate() {
-            let (hi, [a, b]) = decomp_ulo(v);
-            tree.root[k][i] = hi;
-            tree.root_lo[2 * k][i] = a;
-            tree.root_lo[2 * k + 1][i] = b;
-        }
-    }
-    Ok(())
+    Ok(PcsTree::finish(key, levels, privacy))
 }
 
 fn digits(x: i32, narrow: bool) -> Option<[i8; 8]> {
@@ -180,19 +190,7 @@ impl Columns {
                 // coefficient-wise so reading q commutes with the fold.
                 let codec = PadCodec::PARTIAL;
                 let mut packed = Zeroizing::new([[0; PM60_D]; PadCodec::PARTIAL.rings(PM60_D)]);
-                let mut bytes = Zeroizing::new([0u8; PM60_D * 4 * 8]);
-                let mut left = 0;
-                codec
-                    .draw(&mut packed[..], &mut |dst| {
-                        if left < dst.len() {
-                            getrandom::fill(&mut bytes[..]).ok()?;
-                            left = bytes.len();
-                        }
-                        left -= dst.len();
-                        dst.copy_from_slice(&bytes[left..left + dst.len()]);
-                        Some(())
-                    })
-                    .ok_or(ProveError::Entropy)?;
+                draw_pads(codec, &mut packed[..])?;
                 for (i, value) in q.iter_mut().enumerate() {
                     let start = i % codec.per_ring() * PARTIAL_RINGS;
                     let d = &packed[i / codec.per_ring()][start..][..PARTIAL_RINGS];
@@ -264,9 +262,9 @@ impl Committed {
             let (cols, roots) = Columns::commit(key, &data, &mask_bank, profile, privacy)?;
             (None, Some(cols), roots)
         } else {
-            let mut tree =
-                PcsTree::commit_source(key, shape.size, &|i| Self::ring(&data, i), None, privacy)?;
-            hide_tree(&mut tree, key, &mask_bank, profile, privacy)?;
+            let levels =
+                PcsTree::source_levels(key, shape.size, &|i| Self::ring(&data, i), None, privacy)?;
+            let tree = hide_tree(levels, key, &mask_bank, profile, privacy)?;
             let roots = tree.root.to_vec();
             (Some(tree), None, roots)
         };
@@ -506,8 +504,8 @@ pub(crate) fn prove(
                 }
             }
         }
-        let mut z = PcsTree::commit_with(key, z, privacy);
-        hide_tree(&mut z, key, &[], profile, privacy)?;
+        let z = PcsTree::build_levels(key, z, privacy);
+        let z = hide_tree(z, key, &[], profile, privacy)?;
         roots.extend_from_slice(&z.root);
         tr.absorb_rings(b"layer/u-z", &z.root);
         let c = fold_challenges(tr, b"layer/fold", lay.m);
@@ -541,7 +539,7 @@ pub(crate) fn prove(
         let ops = operators(key, &lay, &coins, &end, &checks);
         claim = checks.target;
         let mask = LinearMask::new(&next.linear, &mut claim);
-        (point, scale) = layer_sumcheck(ops, &data, tr, sink, checks.target, Some(mask))
+        (point, scale) = layer_sumcheck(ops, &data, tr, sink, checks.target, Some(mask), privacy)
             .ok_or(ProveError::Sumcheck)?;
         current = next;
     }
@@ -565,6 +563,45 @@ mod tests {
             }
             assert!(digits(-bias - 1, narrow).is_none());
             assert!(digits(bias, narrow).is_none());
+        }
+    }
+
+    #[test]
+    fn hidden_source_matches_materialized_tree() {
+        let key = PcsKey::universal();
+        let len = PCS_LEAF_MAX + 1;
+        let get = |i| if i == len - 1 { [-3; 64] } else { [0; 64] };
+        let bank = [[5; 64]];
+        for (profile, n, mode) in [
+            (
+                TerminalProfile::ZeroAbortZk,
+                64,
+                PrivacyMode::ZkConstantTime,
+            ),
+            (
+                TerminalProfile::StatisticalLhlZk,
+                377,
+                PrivacyMode::ZkStructuralZeroSkip,
+            ),
+        ] {
+            let levels = PcsTree::source_levels(key, len, &get, None, mode).unwrap();
+            let tree = hide_tree(levels, key, &bank, profile, mode).unwrap();
+            assert!(tree.levels[0].is_empty());
+            let full = PcsTree::commit_with(key, (0..len).map(get).collect(), mode);
+            let top = tree.levels.last().unwrap();
+            let data = full.levels.last().unwrap();
+            assert_eq!(&top[..data.len()], data);
+            assert_eq!(top[data.len()], bank[0]);
+            let blind = &top[data.len() + 1..];
+            assert_eq!(blind_rings(profile), n);
+            assert!(blind[..n]
+                .as_flattened()
+                .iter()
+                .all(|v| (-2..=1).contains(v)));
+            assert!(blind[n..].iter().all(|r| *r == [0; 64]));
+            let expected = PcsTree::commit_with(key, top.clone(), mode);
+            assert_eq!(tree.root, expected.root);
+            assert_eq!(tree.root_lo, expected.root_lo);
         }
     }
 
@@ -603,10 +640,10 @@ mod tests {
         let (bank, masks) = pads(shape.masks()).unwrap();
         let profile = TerminalProfile::ZeroAbortZk;
         let privacy = PrivacyMode::ZkStructuralZeroSkip;
-        let mut t = PcsTree::commit_with(key, t, privacy);
-        let mut z = PcsTree::commit_with(key, z, privacy);
-        hide_tree(&mut t, key, &bank, profile, privacy).unwrap();
-        hide_tree(&mut z, key, &[], profile, privacy).unwrap();
+        let t = PcsTree::build_levels(key, t, privacy);
+        let z = PcsTree::build_levels(key, z, privacy);
+        let t = hide_tree(t, key, &bank, profile, privacy).unwrap();
+        let z = hide_tree(z, key, &[], profile, privacy).unwrap();
         let clear = r.iter().fold(E4::ONE, |s, &x| s.mul(E4::ONE.sub(x)));
         let w = clear.add(masks[shape.masks() - 1].mul(spliff_verify::range::p2(r[0])));
         let residual = spliff_verify::range::mask_weights(&r, false)
@@ -631,7 +668,7 @@ mod tests {
         let mask = LinearMask::new(&fresh, &mut statement);
         let mut vt = tr.clone();
         let (r, scale) =
-            layer_sumcheck(ops, &data, &mut tr, &mut io, ch.target, Some(mask)).unwrap();
+            layer_sumcheck(ops, &data, &mut tr, &mut io, ch.target, Some(mask), privacy).unwrap();
         let wire = io.finish();
         let mut cursor = E4Cursor::new(&wire);
         let (rv, claim) = run_e4_sumcheck(

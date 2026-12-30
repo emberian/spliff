@@ -1,4 +1,4 @@
-//! End-to-end tests of the Universal Standalone Zero-Replay `SPLF60` Closure (`columns = 3`).
+//! Standalone SPLF60 proofs for PM60 and B4.
 use spliff_core::{srel::SparseRow, BitSliceOp::*, SrelBundle, TableSpec, TerminalProfile};
 use spliff_prover::{folded::prove_folded_standalone, TableInputStream};
 use spliff_verify::VerifierKey;
@@ -352,7 +352,7 @@ impl TableInputStream for UniformStream {
         for i in 0..count {
             let row = start + i as u64;
             // Wire 2 = public input (always 1), wire 3 = private hint (1, flipped to 0 on tamper_row).
-            // Wire 4 = wire 2 AND wire 3 satisfies TableSpec locally on EVERY row, including tamper_row!
+            // The AND gate remains locally valid even on the changed row.
             pub_out[i] = 1;
             let hint = if self.tamper_row == Some(row) {
                 0u32
@@ -477,7 +477,7 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
 
     let vk_plain = VerifierKey::from_srel(plain);
     let vk_uniform = VerifierKey::from_srel(uniform.clone());
-    // Also test Wasm single-table decoder path!
+    // Exercise the Wasm single-table decoder.
     let (decoded_single, digest) =
         SrelBundle::decode_single_table_for_verify(&uniform.encode()).unwrap();
     let vk_wasm = VerifierKey::from_srel_with_digest(decoded_single, digest);
@@ -510,7 +510,7 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
         "Off-Diagonal Gram check must add 0 commitments"
     );
 
-    // Also works with B4 rank-6 standalone at K = 256!
+    // Run the same check with rank-six B4 at K = 256.
     let n256 = 256usize;
     let stmt256 = vec![0xffu8; n256 / 8];
     let honest256 = UniformStream {
@@ -536,13 +536,13 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
         rows: n as u64,
         tamper_row: Some(7),
     };
-    // Confirm the tampered witness is 100% locally valid on the plain (non-uniform) relation!
+    // The modified witness satisfies the local relation.
     let p_plain_tampered =
         prove_folded_standalone(&vk_plain, &stmt, &[&tampered], TerminalProfile::ZeroAbortZk)
             .expect("column-7 tampered witness must be locally valid under TableSpec");
     assert!(vk_plain.verify(&stmt, &p_plain_tampered));
 
-    // On the Off-Diagonal Gram uniform relation, column 7 mismatch MUST be rejected!
+    // The off-diagonal Gram check must reject the mismatch at column 7.
     let err = prove_folded_standalone(
         &vk_uniform,
         &stmt,
@@ -552,7 +552,7 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
     .expect_err("column-7 1-bit tamper MUST be rejected by Off-Diagonal Gram check");
     assert!(matches!(err, ProveError::InvalidRow));
 
-    // Also rejected on B4 rank-6 standalone!
+    // Rank-six B4 must reject the same mismatch.
     let tampered256 = UniformStream {
         rows: n256 as u64,
         tamper_row: Some(7),

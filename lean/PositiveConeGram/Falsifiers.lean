@@ -556,21 +556,6 @@ private theorem ip_sparseCoord0Vec (t : Int) (j : Vec) :
     rw [ih]
     simp [sparseCoord0Vec]
 
-private theorem sumR_le_const_fals (R : Nat) (f : Nat → Int) (C : Int)
-    (h : ∀ r, r < R → f r ≤ C) :
-    sumR R f ≤ (R : Int) * C := by
-  induction R with
-  | zero => simp [sumR]
-  | succ r ih =>
-    simp only [sumR]
-    have h1 := ih (fun k hk => h k (by omega))
-    have h2 := h r (by omega)
-    have hcast : ((r + 1 : Nat) : Int) * C = (r : Int) * C + C := by
-      rw [Int.natCast_add]
-      have h1_int : ((1 : Nat) : Int) = 1 := rfl
-      rw [h1_int, Int.add_mul, Int.one_mul]
-    omega
-
 /-- **Tooth 7 (`tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta`) — 1-Sparse `w = θ · e_0` Passes `(V1)` Identically When `R · θ^2 ≤ B_proj^2`**:
 1. **General Counterexample**: Whenever `(p.nProj : Int) * (p.theta * p.theta) ≤ p.bProj * p.bProj`
    (with `3 ≤ p.q`, `p.q % 2 = 1`, `1 ≤ p.M`, `0 ≤ p.theta`, and `2 * p.theta < p.q`), the 1-sparse
@@ -637,7 +622,7 @@ theorem tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta :
           p.theta * p.theta - (J r 0 * p.theta) * (J r 0 * p.theta) := by
         rw [Int.sub_mul, Int.mul_add, Int.mul_add, Int.mul_comm (J r 0 * p.theta) p.theta]; omega
       omega
-    have hsum := sumR_le_const_fals p.nProj _ (p.theta * p.theta) hrow_sq
+    have hsum := sumR_le_const p.nProj _ (p.theta * p.theta) hrow_sq
     unfold sq
     exact Int.le_trans hsum hRth
   · decide
@@ -689,5 +674,67 @@ theorem tooth7_sparse_theta_passes_when_R_theta_sq_le_bProj_sq :
             (fun r => ctrMod profileB3_M20_K256_Bin1.q
               (ip profileB3_M20_K256_Bin1.M (J r) (sparseCoord0Vec profileB3_M20_K256_Bin1.theta))))) :=
   tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta
+
+/-! ## Sharpness of integer and machine bounds -/
+
+open PositiveConeGram.Gates.Srel (p60)
+open PositiveConeGram.Gates.Defect (accumulate)
+
+/-- One more nonzero defect reaches the excluded endpoint. The word still represents it. -/
+theorem tooth_p60_half_boundary :
+    let xs : List Int := [-759250124, -27388, -166, -11]
+    (accumulate xs).toNat = p60 / 2 - 2 ∧
+    (accumulate (xs ++ [-1])).toNat = p60 / 2 ∧
+    sumBoolDefect (xs ++ [-1]) = ((p60 / 2 : Nat) : Int) := by
+  decide +kernel
+
+/-- The first possible positive multiple of P60 is attained with just six inputs. -/
+theorem tooth_p60_first_zero :
+    let xs : List Int := [-1518500249, -38497, -270, -14, -3, -2]
+    sumBoolDefect xs = 2 * (p60 : Int) ∧ (accumulate xs).toNat = 2 * p60 ∧
+    (accumulate xs).toNat % p60 = 0 ∧ ¬ (∀ x ∈ xs, x = 0 ∨ x = 1) := by
+  decide +kernel
+
+/-- All seven summands fit. Only the last addition wraps the u64 accumulator. -/
+theorem tooth_u64_first_wrap :
+    let xs : List Int := [-4294967295, -65535, -255, -15, -3, -1]
+    (accumulate xs).toNat = 2^64 - 2 ∧ sumBoolDefect (xs ++ [-1]) = 2^64 ∧
+    accumulate (xs ++ [-1]) = 0 ∧ (∀ x ∈ xs ++ [-1], boolDefect x < 2^64) := by
+  decide +kernel
+
+/-- The signed i8 endpoints at shift 45 attain both bounds. A shift of 46 is
+rejected even on a zero coefficient and a zero wire. -/
+theorem tooth_weighted_shift_boundary :
+    Srel.weight (45 * 2^24, -128) = -(2^52) ∧
+    Srel.weight (45 * 2^24, 127) = 127 * 2^45 ∧
+    Spliff.Srel.checkRow #[false,true] ⟨#[(45 * 2^24, 0)], .weighted⟩ = true ∧
+    Spliff.Srel.checkRow #[false,true] ⟨#[(46 * 2^24, 0)], .weighted⟩ = false := by
+  decide +kernel
+
+/-- Releasing the top bit is unsound at the very next input sum. -/
+theorem tooth_compressor_arity :
+    ∃ hi : Int, hi ≠ 0 ∧ hi ≠ 1 ∧
+      boolDefect (8 - 4*hi) + boolDefect 0 = 0 ∧
+      boolDefect 0 + boolDefect 0 + boolDefect (16 - 8*hi) = 0 ∧
+      boolDefect 0 + boolDefect 0 + boolDefect 0 + boolDefect (32 - 16*hi) = 0 :=
+  ⟨2, by decide⟩
+
+/-- A symmetric nonzero off-diagonal by itself does not guarantee two pivots.
+The all-ones block has three kernel vectors over the ternary alphabet. -/
+theorem tooth_rank_one_coupling :
+    let D : Mat := fun _ _ => 1
+    IsSymm 2 D ∧ D 0 1 ≠ 0 ∧ ¬ HasNonzero2x2Minor 2 D ∧
+    countVec [-1,0,1] 2 (fun v => allRangeBool 2 (fun r => decide (matVec 2 D v r = 0))) = 3 := by
+  refine ⟨fun _ _ _ _ => rfl, by decide, ?_, by decide +kernel⟩
+  rintro ⟨_,_,_,_,_,_,_,_,h⟩
+  exact h rfl
+
+/-- Dropping the mixed columns accepts two different isotropic axes. -/
+theorem tooth_diagonal_only_gram :
+    let M : Mat := fun i j => if i = j then 1 else 0
+    quadForm 2 offDiag2 (M 0) (M 0) = 0 ∧ quadForm 2 offDiag2 (M 1) (M 1) = 0 ∧
+    quadForm 2 offDiag2 (M 0) (M 1) = 1 ∧ gramZeroBool 2 2 offDiag2 M = false := by
+  decide +kernel
+
 
 end PositiveConeGram.Falsifiers

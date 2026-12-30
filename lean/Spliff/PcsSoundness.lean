@@ -1,12 +1,14 @@
 import Spliff.UnifiedProtocol
 
 /-!
-# `Spliff.PcsSoundness` — Executable Delegated Digit-Splitting Recursive PCS & Bottom-Up AoK Soundness
+# Delegated digit-splitting PCS and bottom-up extraction
 
-Closes the pre-publication recursive PCS formalization gap (`F1`, `P0-1`, `P0-2`, `lean-a.md` `#3`):
+This file treats the earlier 15-bit construction. The deployed rank-12
+quaternary construction is in `FastHidingPcs`. The extraction theorems
+take a verified rewinding tree as input, including its coverage conditions.
 
 1. **`Slot.E4` Field & Cubic/Quadratic Sumcheck Engine**:
-   Establishes `Domain Slot.E4` and constructive field inversion `invE4` over
+   Uses the shared `Domain Slot.E4` and constructive field inversion `invE4` over
    `F_{P60}[T]/(T^4 - ZETA16)`, multilinear equality basis `eqE4`, Schwartz–Zippel MLE zero-counting
    (`mle_zero_count_le`), and `Degree 3` cubic zerocheck soundness (`cubicSumcheck_sound_count_le`)
    alongside `LeafSumcheck.quadSumcheck_sound_count_le`.
@@ -67,60 +69,10 @@ local macro:max "uprot% " n:ident : term =>
 
 /-! ## Section 1: `Slot.E4` Field Structure & `E4[Y]/(Y^{64} + 1)` Algebra -/
 
-abbrev E4 := Slot.E4
-
-/-- Unpack a 2-level tower tuple back into `E4 = F_{P60}[T]/(T^4 - ZETA16)`. -/
-def unpack4 (u : Tower2 P60 2) : E4 :=
-  ⟨⟨u.1.1, u.1.2⟩, ⟨u.2.1, u.2.2⟩⟩
-
-theorem pack4_unpack4 (u : Tower2 P60 2) : Slot.pack4 (unpack4 u) = u := rfl
-
-theorem unpack4_pack4 (x : E4) : unpack4 (Slot.pack4 x) = x := rfl
-
-theorem pack4_inj {x y : E4} (h : Slot.pack4 x = Slot.pack4 y) : x = y :=
-  congrArg unpack4 h
-
-theorem pack4_mul (x y : E4) :
-    Slot.pack4 (x * y) = towerMul P60 Slot.z 2 (Slot.pack4 x) (Slot.pack4 y) := by
-  have h2 (a b : Slot.E2) : Slot.pack2 (a * b) = towerMul P60 Slot.z 1 (Slot.pack2 a) (Slot.pack2 b) := rfl
-  have a2 (a b : Slot.E2) : Slot.pack2 (a + b) = towerAdd P60 1 (Slot.pack2 a) (Slot.pack2 b) := rfl
-  have y2 (a : Slot.E2) : Slot.pack2 (Slot.Double.gen Slot.z * a) = towerMulY P60 Slot.z 1 (Slot.pack2 a) := by
-    rw [Slot.Double.gen_mul]; rfl
-  rw [Slot.Double.mul]
-  unfold Slot.pack4
-  dsimp only
-  rw [a2, a2, y2, h2, h2, h2, h2]
-  rfl
-
-/-- Constructive field inverse in `E4 = F_{P60}[T]/(T^4 - ZETA16)` (`0⁻¹ = 0`). -/
-def invE4 (x : E4) : E4 :=
-  if x = 0 then 0 else unpack4 (towerInv P60 Slot.z 2 (Slot.pack4 x))
-
-theorem invE4_spec (x : E4) (hx : x ≠ 0) :
-    invE4 x * x = 1 ∧ x * invE4 x = 1 := by
-  have ns (u : F) (nz : u ≠ 0) (e : modPowGen u.val ((P60 - 1) / 2) P60 ≠ 1) :=
-    nonSquare_of_euler_criterion P60 (by decide) (by decide) lucas60.2 u nz (by
-      intro he; apply e; rw [modPowGen_spec (by decide) u _ (by decide), he]; rfl)
-  have hinv := (tower2_field_inv_spec P60 (by decide) (by decide) (by decide)
-    lucas60.2 Slot.z (ns Slot.z (by decide +kernel) (by decide +kernel))
-    (ns (-Slot.z) (by decide +kernel) (by decide +kernel)) 2 (Slot.pack4 x)
-    (fun e => hx (pack4_inj (y := 0) e))).2.2
-  have hleft : invE4 x * x = 1 := by
-    unfold invE4
-    rw [ite_eq_right hx]
-    exact pack4_inj (by rw [pack4_mul, pack4_unpack4, hinv]; rfl)
-  exact ⟨hleft, (CommSemiring.mul_comm x (invE4 x)).trans hleft⟩
-
-instance : Domain E4 where
-  distinct := fun h => (by decide : (1 : F) ≠ 0) (congrArg (fun x : E4 => x.a.a) h)
-  cancel {x y} hx h := by
-    have hleft := (invE4_spec x hx).1
-    have t := congrArg (invE4 x * ·) h
-    change invE4 x * (x * y) = invE4 x * 0 at t
-    rwa [← Semiring.mul_assoc, hleft, Semiring.one_mul, Semiring.mul_zero] at t
-
-/-- Canonical base-field embedding `F = Fin P60 ↪ E4`. -/
-def embedF4 (x : F) : E4 := ⟨⟨x, 0⟩, ⟨0, 0⟩⟩
+-- Preserve the PCS API with the tower and proofs from Spliff.P60.
+export Spliff.SingleRingZeroBridge.Slot
+  (E4 unpack4 invE4 invE4_spec embedF4 embedF4_zero embedF4_one embedF4_inj
+   embedF4_add embedF4_neg embedF4_sub embedF4_mul pack4_unpack4 unpack4_pack4 pack4_inj pack4_mul)
 
 /-- Extract the 4 `F`-limbs of an `E4` element. -/
 def e4Limb (x : E4) : Fin 4 → F
@@ -156,46 +108,6 @@ theorem e4Limb_mul_embedF4 (w : E4) (s : F) (c : Fin 4) :
   | 2, _ => rfl
   | 3, _ => rfl
   | _ + 4, h => omega
-
-theorem embedF4_zero : embedF4 0 = (0 : E4) := rfl
-theorem embedF4_one : embedF4 1 = (1 : E4) := rfl
-
-theorem embedF4_inj {x y : F} : embedF4 x = embedF4 y ↔ x = y :=
-  ⟨fun h => congrArg (fun u : E4 => u.a.a) h, fun h => h ▸ rfl⟩
-
-theorem embedF4_add (x y : F) : embedF4 (x + y) = embedF4 x + embedF4 y := by
-  have ha0 : (0 : F) + 0 = 0 := Semiring.add_zero 0
-  change (⟨⟨x + y, 0⟩, ⟨0, 0⟩⟩ : E4) = ⟨⟨x + y, (0 : F) + 0⟩, ⟨(0 : F) + 0, (0 : F) + 0⟩⟩
-  rw [ha0]
-
-theorem embedF4_neg (x : F) : embedF4 (-x) = -embedF4 x := by
-  have hn0 : -(0 : F) = 0 := by grind only
-  change (⟨⟨-x, 0⟩, ⟨0, 0⟩⟩ : E4) = ⟨⟨-x, -(0 : F)⟩, ⟨-(0 : F), -(0 : F)⟩⟩
-  rw [hn0]
-
-theorem embedF4_sub (x y : F) : embedF4 (x - y) = embedF4 x - embedF4 y := by
-  change embedF4 (x - y) = embedF4 x + -embedF4 y
-  rw [← embedF4_neg, ← embedF4_add]
-  apply congrArg embedF4
-  grind only
-
-theorem embedF4_mul (x y : F) : embedF4 (x * y) = embedF4 x * embedF4 y := by
-  have hm0 (u : F) : u * 0 = 0 := Semiring.mul_zero u
-  have h0m (u : F) : 0 * u = 0 := Semiring.zero_mul u
-  have ha0 (u : F) : u + 0 = u := Semiring.add_zero u
-  have h0a (u : F) : 0 + u = u := by rw [AddCommMagma.add_comm, Semiring.add_zero]
-  change (⟨⟨x * y, 0⟩, ⟨0, 0⟩⟩ : E4) =
-    ⟨⟨x * y + Slot.z * ((0 : F) * 0) + (Slot.Double.gen Slot.z * (⟨(0 : F) * 0 + Slot.z * ((0 : F) * 0), (0 : F) * 0 + (0 : F) * 0⟩ : Slot.E2)).a,
-      x * 0 + 0 * y + (Slot.Double.gen Slot.z * (⟨(0 : F) * 0 + Slot.z * ((0 : F) * 0), (0 : F) * 0 + (0 : F) * 0⟩ : Slot.E2)).b⟩,
-     ⟨(x * 0 + Slot.z * ((0 : F) * 0)) + ((0 : F) * y + Slot.z * ((0 : F) * 0)),
-      (x * 0 + (0 : F) * 0) + ((0 : F) * 0 + 0 * y)⟩⟩
-  dsimp only [Slot.Double.gen]
-  change (⟨⟨x * y, 0⟩, ⟨0, 0⟩⟩ : E4) =
-    ⟨⟨(x * y + Slot.z * ((0 : F) * 0)) + ((0 : F) * ((0 : F) * 0 + Slot.z * ((0 : F) * 0)) + Slot.z * ((1 : F) * ((0 : F) * 0 + (0 : F) * 0))),
-      (x * 0 + 0 * y) + ((0 : F) * ((0 : F) * 0 + (0 : F) * 0) + (1 : F) * ((0 : F) * 0 + Slot.z * ((0 : F) * 0)))⟩,
-     ⟨(x * 0 + Slot.z * ((0 : F) * 0)) + ((0 : F) * y + Slot.z * ((0 : F) * 0)),
-      (x * 0 + (0 : F) * 0) + ((0 : F) * 0 + 0 * y)⟩⟩
-  rw [hm0, hm0, h0m, hm0, hm0, h0m, hm0, ha0, ha0, ha0, ha0, hm0, ha0]
 
 theorem embedF4_bit_iff (x : F) :
     embedF4 x * (embedF4 x - 1) = 0 ↔ (x = 0 ∨ x = 1) := by
@@ -244,23 +156,10 @@ theorem rqToE4Poly_mul (a b : R60) :
   funext k
   unfold rqToE4Poly mulRq mulE4Poly
   rw [sumFq_embedF4]
-  have aux : ∀ n, Spliff.total n (fun i =>
-      embedF4 (let j := if i ≤ k.val then k.val - i else k.val + 64 - i
-               let term := a ⟨i % 64, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 64, Nat.mod_lt _ (by decide)⟩
-               if i ≤ k.val then term else -term)) =
-    Spliff.total n (fun i =>
-      let j := if i ≤ k.val then k.val - i else k.val + 64 - i
-      let term := embedF4 (a ⟨i % 64, Nat.mod_lt _ (by decide)⟩) *
-                  embedF4 (b ⟨j % 64, Nat.mod_lt _ (by decide)⟩)
-      if i ≤ k.val then term else -term) := by
-    intro n; induction n with
-    | zero => rfl
-    | succ n ih =>
-      rw [Spliff.total, Spliff.total, ih]
-      congr 1; dsimp only; split
-      · exact embedF4_mul _ _
-      · rw [embedF4_neg, embedF4_mul]
-  exact aux 64
+  apply Spliff.total_congr
+  intro i _
+  dsimp only
+  split <;> simp only [embedF4_neg, embedF4_mul]
 
 theorem mulE4Poly_sub_left (a b z : E4Poly) (k : Fin 64) :
     mulE4Poly (fun i => a i - b i) z k = mulE4Poly a z k - mulE4Poly b z k := by
@@ -318,51 +217,22 @@ theorem mulE4Poly_one_left (z : E4Poly) :
 theorem mulE4Poly_zero_left (z : E4Poly) (k : Fin 64) :
     mulE4Poly (rqToE4Poly (zeroRq P60 64)) z k = 0 := by
   unfold mulE4Poly rqToE4Poly zeroRq
-  have aux : ∀ n, Spliff.total n (fun i =>
-      let j := if i ≤ k.val then k.val - i else k.val + 64 - i
-      let term := embedF4 0 * z ⟨j % 64, Nat.mod_lt _ (by decide)⟩
-      if i ≤ k.val then term else -term) = 0 := by
-    intro n; induction n with
+  have hz (n : Nat) : Spliff.total n (fun _ => (0 : E4)) = 0 := by
+    induction n with
     | zero => rfl
-    | succ n ih =>
-      rw [Spliff.total, ih, embedF4_zero]
-      dsimp only
-      rw [Semiring.zero_mul]
-      split <;> grind only
-  exact aux 64
+    | succ n ih => rw [Spliff.total, ih, Semiring.add_zero]
+  refine Eq.trans ?_ (hz 64)
+  apply Spliff.total_congr
+  intro i _
+  dsimp only
+  rw [embedF4_zero, Semiring.zero_mul]
+  split <;> grind only
 
 /-! ## Section 2: Multilinear `eqE4`, MLE Zero-Counting & Cubic (`Degree 3`) Zerocheck -/
 
-/-- Little-endian multilinear Lagrange basis `eq(rs, idx)` over any commutative ring `K`. -/
-def eqBasis {K : Type} [CommRing K] : List K → Nat → K
-  | [], idx => if idx = 0 then 1 else 0
-  | r :: rs, idx =>
-    (if idx % 2 = 0 then 1 - r else r) * eqBasis rs (idx / 2)
+export Spliff (eqBasis mle_eq_total_eqBasis mle_zero_count_le)
 
 abbrev eqE4 := @eqBasis E4 _
-
-theorem mle_eq_total_eqBasis {K : Type} [CommRing K] (rs : List K) (f : Nat → K) :
-    Spliff.mle f rs = Spliff.total (2 ^ rs.length) (fun idx => eqBasis rs idx * f idx) := by
-  induction rs generalizing f with
-  | nil =>
-    simp only [Spliff.mle, List.length_nil, Nat.pow_zero, Spliff.total, eqBasis, ↓reduceIte]
-    grind only
-  | cons r rs ih =>
-    rw [Spliff.mle, ih (Spliff.restrictBit r f), List.length_cons, Nat.pow_succ]
-    have pairSum : ∀ n : Nat,
-        Spliff.total n (fun j => eqBasis rs j * Spliff.restrictBit r f j) =
-        Spliff.total (n * 2) (fun idx => eqBasis (r :: rs) idx * f idx) := by
-      intro n; induction n with
-      | zero => rfl
-      | succ n ihn =>
-        have hmul : (n + 1) * 2 = n * 2 + 1 + 1 := by omega
-        rw [Spliff.total, ihn, hmul, Spliff.total, Spliff.total]
-        have heven : (n * 2) % 2 = 0 ∧ (n * 2) / 2 = n := by omega
-        have hodd : (n * 2 + 1) % 2 = 1 ∧ (n * 2 + 1) / 2 = n := by omega
-        simp only [eqBasis, heven.1, heven.2, hodd.1, hodd.2, ↓reduceIte,
-          show ¬(1 = 0) by decide, Spliff.restrictBit]
-        grind only
-    exact pairSum (2 ^ rs.length)
 
 theorem eqBasis_append {K : Type} [CommRing K] (rLo rHi : List K) (j ρ : Nat)
     (hρ : ρ < 2 ^ rLo.length) :
@@ -391,78 +261,6 @@ theorem mle_sub_const {K : Type} [CommRing K] (f : Nat → K) (c : K) (rs : List
     have hrb : Spliff.restrictBit r (fun i => f i - c) = fun i => Spliff.restrictBit r f i - c := by
       funext i; unfold Spliff.restrictBit; grind only
     rw [Spliff.mle, hrb, ih]; rfl
-
-private theorem degree_affine {K : Type} [CommRing K] (a b : K) :
-    Spliff.Degree 1 (fun x => a + x * b) := by
-  intro r
-  exact ⟨fun _ => b, Spliff.degree_const 0 b, fun x => by grind only⟩
-
-/-- **Schwartz–Zippel Multilinear Zero-Count Bound**:
-Over any integral domain `K`, a multilinear polynomial `mle f` that is nonzero at some
-Boolean hypercube vertex `i0 < 2^m` vanishes on at most `m * |S|^{m - 1}` points of `S^m`. -/
-theorem mle_zero_count_le {K : Type} [CommRing K] [DecidableEq K] [Domain K]
-    (S : List K) (nd : S.Nodup) (m : Nat) (f : Nat → K)
-    (hnz : ∃ i, i < 2 ^ m ∧ f i ≠ 0) :
-    ((Spliff.tuples S m).filter (fun rs => decide (Spliff.mle f rs = 0))).length ≤
-      m * S.length ^ (m - 1) := by
-  induction m generalizing f with
-  | zero =>
-    obtain ⟨i, hi, hfi⟩ := hnz
-    have hi0 : i = 0 := by simpa using hi
-    subst hi0
-    simp [Spliff.tuples, Spliff.mle, hfi]
-  | succ m ih =>
-    obtain ⟨i0, hi0, hfi0⟩ := hnz
-    let q : Nat := i0 / 2
-    have hqLt : q < 2 ^ m := by rw [Nat.pow_succ] at hi0; omega
-    let bad (r : K) : Bool := decide (∀ j < 2 ^ m, Spliff.restrictBit r f j = 0)
-    have hbadRoots : (S.filter bad).length ≤ 1 := by
-      let lin (r : K) : K := f (2 * q) + r * (f (2 * q + 1) - f (2 * q))
-      have hdeg : Spliff.Degree 1 lin := degree_affine (f (2 * q)) (f (2 * q + 1) - f (2 * q))
-      apply Spliff.roots_le hdeg _ (nd.filter _)
-      · intro r hr
-        have hall := _root_.of_decide_eq_true (List.mem_filter.mp hr).2
-        exact hall q hqLt
-      · by_cases heven : i0 % 2 = 0
-        · refine ⟨0, ?_⟩
-          have h2q : 2 * q = i0 := by omega
-          dsimp only [lin]; rw [h2q]; intro hz; apply hfi0; grind only
-        · refine ⟨1, ?_⟩
-          have h2q1 : 2 * q + 1 = i0 := by omega
-          dsimp only [lin]; rw [h2q1]; intro hz; apply hfi0; grind only
-    let cost (r : K) : Nat :=
-      ((Spliff.tuples S m).filter (fun rs => decide (Spliff.mle (Spliff.restrictBit r f) rs = 0))).length
-    have hexpand :
-        ((Spliff.tuples S (m + 1)).filter (fun rs => decide (Spliff.mle f rs = 0))).length =
-        (S.map cost).sum := by
-      simp only [Spliff.tuples, List.filter_flatMap, List.length_flatMap, List.filter_map,
-        List.length_map, Function.comp_def, Spliff.mle, cost]
-      rfl
-    rw [hexpand]
-    have hcap : ∀ r, cost r ≤ if bad r then S.length ^ m else m * S.length ^ (m - 1) := by
-      intro r
-      split
-      · rw [← Spliff.tuples_size S m]; exact List.length_filter_le ..
-      · next hnb =>
-        have hex : ∃ j, j < 2 ^ m ∧ Spliff.restrictBit r f j ≠ 0 := by
-          apply Classical.byContradiction
-          intro hno; apply hnb
-          exact decide_eq_true (fun j hj => Classical.byContradiction fun ne => hno ⟨j, hj, ne⟩)
-        exact ih (Spliff.restrictBit r f) hex
-    apply Nat.le_trans (Spliff.sum_cap S cost bad _ _ hcap)
-    rw [Nat.add_sub_cancel]
-    cases m with
-    | zero =>
-      simp only [Nat.pow_zero, Nat.zero_mul, Nat.mul_zero, Nat.add_zero, Nat.mul_one]
-      exact hbadRoots
-    | succ k =>
-      have hpow : S.length * ((k + 1) * S.length ^ k) = (k + 1) * S.length ^ (k + 1) := by
-        rw [Nat.pow_succ]; ac_rfl
-      simp only [Nat.add_sub_cancel]
-      rw [hpow, show (k + 1 + 1) * S.length ^ (k + 1) =
-          1 * S.length ^ (k + 1) + (k + 1) * S.length ^ (k + 1) by
-        rw [Nat.add_comm (k + 1) 1, Nat.add_mul]]
-      exact Nat.add_le_add_right (Nat.mul_le_mul_right (S.length ^ (k + 1)) hbadRoots) _
 
 /-- Explicit degree-3 polynomial `c0 + r * (c1 + r * (c2 + r * c3))` for cubic zerocheck rounds. -/
 structure Cubic (K : Type) where
@@ -881,8 +679,8 @@ private theorem total_succ_shift (n : Nat) (f : Nat → E4) :
 private theorem sumFq_succ_shift (n : Nat) (f : Nat → F) :
     sumFq P60 (n + 1) f = f 0 + sumFq P60 n (fun i => f (i + 1)) := by
   induction n with
-  | zero => rw [sumFq, sumFq]; grind only
-  | succ m ih => rw [sumFq, ih, sumFq]; grind only
+  | zero => change 0 + f 0 = f 0 + 0; grind only
+  | succ m ih => rw [sumFq, ih, sumFq]; exact Semiring.add_assoc _ _ _
 
 private theorem finRange_map_sum_eq_total :
     ∀ (n : Nat) (g : Fin n → E4),
@@ -916,7 +714,7 @@ private theorem finRange_foldr_add_eq_sumFq :
   | 0, _ => rfl
   | n + 1, g => by
     rw [List.finRange_succ, List.foldr_cons, List.foldr_map,
-        finRange_foldr_add_eq_sumFq n (g ∘ Fin.succ), sumFq_succ_shift]
+        finRange_foldr_add_eq_sumFq n (fun i => g i.succ), sumFq_succ_shift]
     simp only [Nat.zero_lt_succ, ↓reduceDIte]
     congr 1
     have hshift : ∀ k : Nat,
@@ -1184,125 +982,81 @@ theorem compileDigitLinearForm_eval {sLeaf nVars : Nat}
     List.map_congr_left fun i _ => hcomb2 _ _ _
   rw [hinnerComb, finRange_map_sum_eq_total sLeaf]
   obtain ⟨_, hAdd, hNeg, hMul⟩ := paper% intToFq_hom P60
-  have hiCongr : ∀ M : Nat, M ≤ sLeaf →
-      Spliff.total M (fun i => Spliff.total 64 (fun k =>
-        Spliff.total 15 (fun b =>
-          bitW ((i * 64 + k) * 15 + b) * embedF4 (B_leaf ((i * 64 + k) * 15 + b))))) =
-      Spliff.total M (fun i =>
-        if hi : i < sLeaf then
-          ((List.finRange 64).map fun k =>
-            totW ⟨i, hi⟩ k * embedF4 (digitsToR60 (digitsOfBitTable sLeaf B_leaf) ⟨i, hi⟩ k) -
-            (-(16384 : E4) * totW ⟨i, hi⟩ k)).sum
-        else 0) := by
-    intro M hM; induction M with
-    | zero => rfl
-    | succ M ihM =>
-      rw [Spliff.total, Spliff.total, ihM (by omega)]
-      congr 1
-      have hMlt : M < sLeaf := hM
-      simp only [hMlt, ↓reduceDIte]
-      rw [finRange_map_sum_eq_total 64]
-      have hkCongr : ∀ c : Nat, c ≤ 64 →
-          Spliff.total c (fun k =>
-            Spliff.total 15 (fun b =>
-              bitW ((M * 64 + k) * 15 + b) * embedF4 (B_leaf ((M * 64 + k) * 15 + b)))) =
-          Spliff.total c (fun k =>
-            if hk : k < 64 then
-              totW ⟨M, hMlt⟩ ⟨k, hk⟩ *
-                embedF4 (digitsToR60 (digitsOfBitTable sLeaf B_leaf) ⟨M, hMlt⟩ ⟨k, hk⟩) -
-              (-(16384 : E4) * totW ⟨M, hMlt⟩ ⟨k, hk⟩)
-            else 0) := by
-        intro c hc; induction c with
-        | zero => rfl
-        | succ c ihc =>
-          rw [Spliff.total, Spliff.total, ihc (by omega)]
-          congr 1
-          have hcLt : c < 64 := hc
-          simp only [hcLt, ↓reduceDIte]
-          -- Show the 15-bit sum equals `totW * embedF4 digit - (-16384 * totW)`
-          unfold digitsToR60 digitsOfBitTable digit15OfBitsInt intToRq
-          change Spliff.total 15 _ =
-            totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
-              embedF4 (paper% intToFq P60 (-(16384 : Int) +
-                ((List.finRange 15).map fun b =>
-                  ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) -
-            (-(16384 : E4) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩)
-          rw [hAdd, hNeg, embedF4_add, embedF4_neg]
-          have h16384 : embedF4 (paper% intToFq P60 (16384 : Int)) = (16384 : E4) := by decide +kernel
-          rw [h16384]
-          have hdist : ∀ a b : E4, a * (-16384 + b) - (-16384 * a) = a * b := by intros; grind only
-          rw [hdist]
-          -- Convert `(List.finRange 15).map` inside `intToFq` into `Spliff.total 15`
-          have hsum15 :
-              totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
-                embedF4 (paper% intToFq P60 (((List.finRange 15).map fun b =>
-                  ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) =
-              ((List.finRange 15).map fun b =>
-                (((2 : E4) ^ b.val) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩) *
-                  embedF4 (B_leaf ((M * 64 + c) * 15 + b.val))).sum := by
-            have aux : ∀ l : List (Fin 15),
-                totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
-                  embedF4 (paper% intToFq P60 ((l.map fun b =>
-                    ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) =
-                (l.map fun b =>
-                  (((2 : E4) ^ b.val) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩) *
-                    embedF4 (B_leaf ((M * 64 + c) * 15 + b.val))).sum := by
-              intro l; induction l with
-              | nil =>
-                simp only [List.map_nil, List.sum_nil]
-                have hz0 : embedF4 (paper% intToFq P60 0) = (0 : E4) := by decide +kernel
-                rw [hz0, Semiring.mul_zero]
-              | cons b bs ihb =>
-                simp only [List.map_cons, List.sum_cons, hAdd, hMul, embedF4_add, embedF4_mul]
-                rw [Semiring.left_distrib, ihb]
-                congr 1
-                have hbitIdx : (M * 64 + c) * 15 + b.val < 2 ^ nVars := by
-                  have hbLt := b.isLt
-                  have h1 : (M * 64 + c + 1) * 15 ≤ sLeaf * 64 * 15 := by
-                    apply Nat.mul_le_mul_right 15
-                    have : (M + 1) * 64 ≤ sLeaf * 64 := Nat.mul_le_mul_right 64 hMlt
-                    omega
-                  omega
-                have hB_eq : paper% intToFq P60 (centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))) =
-                    B_leaf ((M * 64 + c) * 15 + b.val) := by
-                  rcases hBits _ hbitIdx with h0 | h1
-                  · rw [h0]; decide +kernel
-                  · rw [h1]; decide +kernel
-                have hpow2 : ∀ n : Nat,
-                    embedF4 (paper% intToFq P60 ((2 ^ n : Nat) : Int)) = (2 : E4) ^ n := by
-                  intro n; induction n with
-                  | zero => rw [Semiring.pow_zero]; decide +kernel
-                  | succ n ihn =>
-                    rw [Nat.pow_succ, Int.natCast_mul, hMul, embedF4_mul, ihn, Semiring.pow_succ]
-                    have h2Eq : embedF4 (paper% intToFq P60 2) = (2 : E4) := by decide +kernel
-                    rw [h2Eq]
-                rw [hB_eq, hpow2 b.val]
-                grind only
-            exact aux (List.finRange 15)
-          rw [hsum15, finRange_map_sum_eq_total 15]
-          have hbCongr : ∀ d : Nat, d ≤ 15 →
-              Spliff.total d (fun b =>
-                bitW ((M * 64 + c) * 15 + b) * embedF4 (B_leaf ((M * 64 + c) * 15 + b))) =
-              Spliff.total d (fun b =>
-                if hb : b < 15 then
-                  (((2 : E4) ^ (⟨b, hb⟩ : Fin 15).val) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩) *
-                    embedF4 (B_leaf ((M * 64 + c) * 15 + (⟨b, hb⟩ : Fin 15).val))
-                else 0) := by
-            intro d hd; induction d with
-            | zero => rfl
-            | succ d ihd =>
-              rw [Spliff.total, Spliff.total, ihd (by omega)]
-              congr 1
-              have hdLt : d < 15 := hd
-              have h15Mod : ((M * 64 + c) * 15 + d) % 15 = d := by omega
-              have h15Div : ((M * 64 + c) * 15 + d) / 15 = M * 64 + c := by omega
-              have h64Mod : (M * 64 + c) % 64 = c := by omega
-              have h64Div : (M * 64 + c) / 64 = M := by omega
-              dsimp only [bitW]
-              simp only [hdLt, h15Mod, h15Div, h64Mod, h64Div, hMlt, ↓reduceDIte]
-          exact hbCongr 15 (Nat.le_refl 15)
-      exact hkCongr 64 (Nat.le_refl 64)
-  exact hiCongr sLeaf (Nat.le_refl sLeaf)
+  apply Spliff.total_congr
+  intro M hMlt
+  rw [dite_eq_left hMlt, finRange_map_sum_eq_total 64]
+  apply Spliff.total_congr
+  intro c hcLt
+  rw [dite_eq_left hcLt]
+  -- Show the 15-bit sum equals `totW * embedF4 digit - (-16384 * totW)`
+  unfold digitsToR60 digitsOfBitTable digit15OfBitsInt intToRq
+  change Spliff.total 15 _ =
+    totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
+      embedF4 (paper% intToFq P60 (-(16384 : Int) +
+        ((List.finRange 15).map fun b =>
+          ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) -
+    (-(16384 : E4) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩)
+  rw [hAdd, hNeg, embedF4_add, embedF4_neg]
+  have h16384 : embedF4 (paper% intToFq P60 (16384 : Int)) = (16384 : E4) := by decide +kernel
+  rw [h16384]
+  have hdist : ∀ a b : E4, a * (-16384 + b) - (-16384 * a) = a * b := by intros; grind only
+  rw [hdist]
+  -- Convert `(List.finRange 15).map` inside `intToFq` into `Spliff.total 15`
+  have hsum15 :
+      totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
+        embedF4 (paper% intToFq P60 (((List.finRange 15).map fun b =>
+          ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) =
+      ((List.finRange 15).map fun b =>
+        (((2 : E4) ^ b.val) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩) *
+          embedF4 (B_leaf ((M * 64 + c) * 15 + b.val))).sum := by
+    have aux : ∀ l : List (Fin 15),
+        totW ⟨M, hMlt⟩ ⟨c, hcLt⟩ *
+          embedF4 (paper% intToFq P60 ((l.map fun b =>
+            ((2 ^ b.val : Nat) : Int) * centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))).sum)) =
+        (l.map fun b =>
+          (((2 : E4) ^ b.val) * totW ⟨M, hMlt⟩ ⟨c, hcLt⟩) *
+            embedF4 (B_leaf ((M * 64 + c) * 15 + b.val))).sum := by
+      intro l; induction l with
+      | nil =>
+        simp only [List.map_nil, List.sum_nil]
+        have hz0 : embedF4 (paper% intToFq P60 0) = (0 : E4) := by decide +kernel
+        rw [hz0, Semiring.mul_zero]
+      | cons b bs ihb =>
+        simp only [List.map_cons, List.sum_cons, hAdd, hMul, embedF4_add, embedF4_mul]
+        rw [Semiring.left_distrib, ihb]
+        congr 1
+        have hbitIdx : (M * 64 + c) * 15 + b.val < 2 ^ nVars := by
+          have hbLt := b.isLt
+          have h1 : (M * 64 + c + 1) * 15 ≤ sLeaf * 64 * 15 := by
+            apply Nat.mul_le_mul_right 15
+            have : (M + 1) * 64 ≤ sLeaf * 64 := Nat.mul_le_mul_right 64 hMlt
+            omega
+          omega
+        have hB_eq : paper% intToFq P60 (centeredF60 (B_leaf ((M * 64 + c) * 15 + b.val))) =
+            B_leaf ((M * 64 + c) * 15 + b.val) := by
+          rcases hBits _ hbitIdx with h0 | h1
+          · rw [h0]; decide +kernel
+          · rw [h1]; decide +kernel
+        have hpow2 : ∀ n : Nat,
+            embedF4 (paper% intToFq P60 ((2 ^ n : Nat) : Int)) = (2 : E4) ^ n := by
+          intro n; induction n with
+          | zero => rw [Semiring.pow_zero]; decide +kernel
+          | succ n ihn =>
+            rw [Nat.pow_succ, Int.natCast_mul, hMul, embedF4_mul, ihn, Semiring.pow_succ]
+            have h2Eq : embedF4 (paper% intToFq P60 ((2 : Nat) : Int)) = (2 : E4) := by decide +kernel
+            rw [h2Eq]
+        rw [hB_eq, hpow2 b.val]
+        grind only
+    exact aux (List.finRange 15)
+  rw [hsum15, finRange_map_sum_eq_total 15]
+  apply Spliff.total_congr
+  intro d hdLt
+  have h15Mod : ((M * 64 + c) * 15 + d) % 15 = d := by omega
+  have h15Div : ((M * 64 + c) * 15 + d) / 15 = M * 64 + c := by omega
+  have h64Mod : (M * 64 + c) % 64 = c := by omega
+  have h64Div : (M * 64 + c) / 64 = M := by omega
+  dsimp only [bitW]
+  simp only [hdLt, h15Mod, h15Div, h64Mod, h64Div, hMlt, ↓reduceDIte]
 
 /-- Coefficients of the 4 `F`-limb constant-term ties reading `Spliff.mle B_leaf rBitPt : E4`
 directly out of the terminal witness `xExt : Fin termWidth → R60`. -/
@@ -1632,8 +1386,9 @@ private theorem sub_eq_zero_imp_eq_F {a b : F} (h : a - b = 0) : a = b := by
 private theorem intToRq_sub_64 (a b : Fin 64 → Int) :
     intToRq P60 64 (fun i => a i - b i) = fun k => intToRq P60 64 a k - intToRq P60 64 b k := by
   obtain ⟨_, hAdd, hNeg, _⟩ := paper% intToFq_hom P60
-  funext k; change paper% intToFq P60 (a k - b k) = _
-  rw [Int.sub_eq_add_neg, hAdd, hNeg]; grind only
+  funext k
+  change paper% intToFq P60 (a k - b k) = paper% intToFq P60 (a k) - paper% intToFq P60 (b k)
+  rw [Int.sub_eq_add_neg, hAdd, hNeg, Ring.sub_eq_add_neg]
 
 private theorem unpack_verifyTerminalUseHint (vk : PcsVk) {sLeaf : Nat}
     (uLeaf : Power2RoundRoot vk.pcsRank) (rLeafPt : List E4) (valLeaf : E4)
@@ -1782,6 +1537,12 @@ def extractLeafTerminalRq {vk : PcsVk} {sLeaf : Nat}
   let uInv := invRq P60 3 ZETA16 fDiff
   fun col => mulRq P60 64 uInv
     (fun k => intToRq P60 64 (p1.z1Int col) k - intToRq P60 64 (p2.z1Int col) k)
+
+private theorem hint_diff (a b c d r s : F) (h : a - c + r = b - d + s) :
+    (a - b) + (r - s) = c - d := by grind only
+
+private theorem compatible_diff (a b c d : F) (h : a + c = b + d) :
+    (a - b) + (c - d) = 0 := by grind only
 
 /-- Cross-clearing two distinct 2-fork terminal openings `(p1, p2)` and `(q1, q2)` of the same
 compressed commitment `T1_term` (`riceK ≤ 26`, `termWidth + termRank ≤ 410`) yields an explicit
@@ -1979,16 +1740,15 @@ theorem collisionOfDistinctTerminalOpenings (vk : PcsVk) {sLeaf : Nat}
         exact sub_eq_zero_imp_eq_F hj
       -- Multiply both sides by `up` and `uq` to obtain `extractLeafTerminalRq p1 p2 col = extractLeafTerminalRq q1 q2 col`
       have h1 := congrArg (fun z => mulRq P60 64 up (mulRq P60 64 uq z)) heqCross
-      dsimp only at h1
       rw [← uprot% mulRq_assoc uq fq, huq_f, uprot% mulRq_one_left] at h1
       rw [uprot% mulRq_comm uq (mulRq P60 64 fp _), ← uprot% mulRq_assoc up,
-          ← uprot% mulRq_assoc up fp, hup_f, uprot% mulRq_one_left, uprot% mulRq_comm] at h1
+          ← uprot% mulRq_assoc up fp, hup_f, uprot% mulRq_one_left,
+          uprot% mulRq_comm (intToRq P60 64 (Δz1_q col)) uq] at h1
       unfold extractLeafTerminalRq
       have hpSub : (fun j => intToRq P60 64 (p1.z1Int col) j - intToRq P60 64 (p2.z1Int col) j) =
           intToRq P60 64 (Δz1_p col) := (hSubRq (p1.z1Int col) (p2.z1Int col)).symm
       have hqSub : (fun j => intToRq P60 64 (q1.z1Int col) j - intToRq P60 64 (q2.z1Int col) j) =
           intToRq P60 64 (Δz1_q col) := (hSubRq (q1.z1Int col) (q2.z1Int col)).symm
-      dsimp only
       rw [hpSub, hqSub]
       exact congrFun h1 k
   -- `[A_term | I] · (v1, v2) = 0` in `R_60` (`T1_term` cancels identically!)
@@ -2051,14 +1811,18 @@ theorem collisionOfDistinctTerminalOpenings (vk : PcsVk) {sLeaf : Nat}
         dotR60 (vk.A_term r) (fun col => intToRq P60 64 (a2.z1Int col)) k) +
       (paper% intToFq P60 (useHintResidual (vk.riceK + 2) hb1 (a1.hintDelta r k)) -
         paper% intToFq P60 (useHintResidual (vk.riceK + 2) hb2 (a2.hintDelta r k))) = _
-    dsimp only [hb1, hb2] at hu1 hu2
-    rw [← hT] at hu2
-    grind only
+    have same := hu1.trans hu2.symm
+    dsimp only [hb1, hb2] at same ⊢
+    rw [← hT] at same ⊢
+    rw [hmd]
+    exact hint_diff _ _ _ _ _ _ same
   have hker : ∀ r : Fin vk.termRank, ∀ k : Fin 64,
       dotR60 (vk.A_term r) (digitsToR60 v1) k + intToRq P60 64 (v2 r) k = 0 := by
     intro r k
     have hp := hforkDiff (rPt := rPt₁) (val := val₁) p1 p2 hT_p hhigh_p r
     have hq := hforkDiff (rPt := rPt₂) (val := val₂) q1 q2 hT_q hhigh_q r
+    change (fun j => dotR60 (vk.A_term r) (digitsToR60 Δz1_q) j + intToRq P60 64 (Δz2_q r) j) =
+      mulRq P60 64 fq (fun j => (262144 : F) * q1.T1_term r j) at hq
     rw [← hT_pq] at hq
     have hv1Fun : digitsToR60 v1 =
         fun col j => mulRq P60 64 fq (intToRq P60 64 (Δz1_p col)) j -
@@ -2073,9 +1837,7 @@ theorem collisionOfDistinctTerminalOpenings (vk : PcsVk) {sLeaf : Nat}
     have hmulQ := congrArg (mulRq P60 64 fp) hq
     rw [uprot% mulRq_add_right, ← uprot% mulRq_assoc] at hmulP hmulQ
     rw [uprot% mulRq_comm fq fp] at hmulP
-    have hkp := congrFun hmulP k
-    have hkq := congrFun hmulQ k
-    grind only
+    exact compatible_diff _ _ _ _ (congrFun (hmulP.trans hmulQ.symm) k)
   exact ⟨⟨v1, v2, hnz, hker, hnw1, hnw2⟩⟩
 
 /-- Unit-step coordinate increment `cBase + e_j` (`+1` at constant coefficient `k = 0` of block `j`). -/
@@ -2136,138 +1898,30 @@ theorem commitInnerWeightsE4_spec (vk : PcsVk) {s : Nat} (hs : s ≤ vk.maxBlock
     apply congrArg List.sum
     apply List.map_congr_left
     intro m _
-    -- Match negacyclic convolution index `i = (m + 64 - k) % 64` for fixed `m : Fin 64`
+    -- Commute the convolution once, so the summation index belongs to x.
+    rw [uprot% mulRq_comm a x]
     unfold mulRq
-    rw [sumFq_embedF4]
-    have hpullU : ((List.finRange 64).map fun k : Fin 64 =>
-        (let term := embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * u m
-         if k.val ≤ m.val then term else -term) * embedF4 (x k)).sum =
-      u m * ((List.finRange 64).map fun k : Fin 64 =>
-        let term := embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * embedF4 (x k)
-        if k.val ≤ m.val then term else -term).sum := by
-      have hpullPoly : ∀ {α : Type} (l : List α) (um : E4) (fa fb : α → E4) (p : α → Bool),
-          (l.map fun k => (if p k = true then fa k * um else -(fa k * um)) * fb k).sum =
-          um * (l.map fun k => if p k = true then fa k * fb k else -(fa k * fb k)).sum := by
-        intro α l um fa fb p; induction l with
-        | nil => simp [Semiring.mul_zero]
-        | cons k ks ihk =>
-          simp only [List.map_cons, List.sum_cons, ihk]
-          cases p k <;> simp only [↓reduceIte, Bool.false_eq_true] <;> grind only
-      have hLmap : ((List.finRange 64).map fun k : Fin 64 =>
-          (let term := embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * u m
-           if k.val ≤ m.val then term else -term) * embedF4 (x k)) =
-        ((List.finRange 64).map fun k : Fin 64 =>
-          (if decide (k.val ≤ m.val) = true then
-            embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * u m
-           else -(embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * u m)) * embedF4 (x k)) := by
-        apply List.map_congr_left; intro k _
-        by_cases hle : k.val ≤ m.val <;> simp [hle]
-      have hRmap : ((List.finRange 64).map fun k : Fin 64 =>
-          let term := embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * embedF4 (x k)
-          if k.val ≤ m.val then term else -term) =
-        ((List.finRange 64).map fun k : Fin 64 =>
-          if decide (k.val ≤ m.val) = true then
-            embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * embedF4 (x k)
-          else -(embedF4 (a ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩) * embedF4 (x k))) := by
-        apply List.map_congr_left; intro k _
-        by_cases hle : k.val ≤ m.val <;> simp [hle]
-      rw [hLmap, hRmap]
-      exact hpullPoly (List.finRange 64) (u m) _ _ _
-    rw [hpullU]
-    congr 1
-    -- Permute `k ∈ 0..63` to `i = (m + 64 - k) % 64 ∈ 0..63`
-    have htotEq : Spliff.total 64 (fun i =>
-        embedF4 (let j := if i ≤ m.val then m.val - i else m.val + 64 - i
-                 let term := a ⟨i % 64, Nat.mod_lt _ (by decide)⟩ * x ⟨j % 64, Nat.mod_lt _ (by decide)⟩
-                 if i ≤ m.val then term else -term)) =
-      ((List.finRange 64).map fun i : Fin 64 =>
-        let j : Fin 64 := ⟨(m.val + 64 - i.val) % 64, Nat.mod_lt _ (by decide)⟩
-        let term := embedF4 (a i) * embedF4 (x j)
-        if i.val ≤ m.val then term else -term).sum := by
-      rw [finRange_map_sum_eq_total 64]
-      have hcongr64 : ∀ c : Nat, c ≤ 64 →
-          Spliff.total c (fun i =>
-            embedF4 (let j := if i ≤ m.val then m.val - i else m.val + 64 - i
-                     let term := a ⟨i % 64, Nat.mod_lt _ (by decide)⟩ * x ⟨j % 64, Nat.mod_lt _ (by decide)⟩
-                     if i ≤ m.val then term else -term)) =
-          Spliff.total c (fun i =>
-            if hi : i < 64 then
-              let ii : Fin 64 := ⟨i, hi⟩
-              let j : Fin 64 := ⟨(m.val + 64 - ii.val) % 64, Nat.mod_lt _ (by decide)⟩
-              let term := embedF4 (a ii) * embedF4 (x j)
-              if ii.val ≤ m.val then term else -term
-            else 0) := by
-        intro c hc; induction c with
-        | zero => rfl
-        | succ c ihc =>
-          rw [Spliff.total, Spliff.total, ihc (by omega)]
-          congr 1
-          have hcLt : c < 64 := hc
-          have hiMod : c % 64 = c := Nat.mod_eq_of_lt hcLt
-          simp only [hcLt, ↓reduceDIte]
-          by_cases hle : c ≤ m.val
-          · have hjMod : (m.val - c) % 64 = (m.val + 64 - c) % 64 := by
-              have hmLt := m.isLt; omega
-            dsimp only
-            simp only [hle, ↓reduceIte, embedF4_mul]
-            congr 2
-            · apply Fin.ext; exact hiMod
-            · apply Fin.ext; exact hjMod
-          · dsimp only
-            simp only [hle, ↓reduceIte, embedF4_neg, embedF4_mul]
-            congr 3; apply Fin.ext; exact hiMod
-      exact hcongr64 64 (Nat.le_refl 64)
-    rw [htotEq]
-    let perm (k : Fin 64) : Fin 64 := ⟨(m.val + 64 - k.val) % 64, Nat.mod_lt _ (by decide)⟩
-    have hinv (k : Fin 64) : perm (perm k) = k := by
-      apply Fin.ext; dsimp only [perm]
-      have hk := k.isLt; have hm := m.isLt; omega
-    have hpermList : ((List.finRange 64).map perm).Perm (List.finRange 64) := by
-      have hinj : ∀ k1 k2 : Fin 64, perm k1 = perm k2 → k1 = k2 :=
-        fun k1 k2 h => (hinv k1).symm.trans ((congrArg perm h).trans (hinv k2))
-      have hnd : ((List.finRange 64).map perm).Nodup :=
-        (List.nodup_finRange 64).map hinj
-      have hsub : List.finRange 64 ⊆ (List.finRange 64).map perm := fun y _ =>
-        List.mem_map.mpr ⟨perm y, List.mem_finRange _, hinv y⟩
-      have hpermAux : ∀ {l1 l2 : List (Fin 64)}, l1.Nodup → l1 ⊆ l2 → l2.Nodup →
-          l1.length = l2.length → l2.Perm l1 := by
-        intro l1; induction l1 with
-        | nil =>
-          intro l2 _ _ _ hlen
-          have : l2 = [] := List.eq_nil_of_length_eq_zero hlen.symm
-          subst l2; exact .nil
-        | cons a as iha =>
-          intro l2 hnd1 hsub1 hnd2 hlen
-          have haMem : a ∈ l2 := hsub1 (.head _)
-          obtain ⟨hna, hndAs⟩ := List.nodup_cons.mp hnd1
-          apply (List.perm_cons_erase haMem).trans
-          apply List.Perm.cons
-          apply iha hndAs _ (hnd2.erase a)
-          · rw [List.length_erase_of_mem haMem, ← hlen, List.length_cons, Nat.add_sub_cancel]
-          · intro b hb
-            have hne : b ≠ a := fun e => hna (e ▸ hb)
-            exact (List.mem_erase_of_ne hne).mpr (hsub1 (.tail _ hb))
-      exact hpermAux (List.nodup_finRange 64) hsub hnd
-        (by rw [List.length_finRange, List.length_map, List.length_finRange])
-    have hsumPerm : ∀ {l1 l2 : List (Fin 64)} (hp : l1.Perm l2) (g : Fin 64 → E4),
-        (l1.map g).sum = (l2.map g).sum := by
-      intro l1 l2 hp g; induction hp with
-      | nil => rfl
-      | cons _ _ ih => simp only [List.map_cons, List.sum_cons, ih]
-      | swap _ _ _ => simp only [List.map_cons, List.sum_cons]; grind only
-      | trans _ _ ih1 ih2 => exact ih1.trans ih2
-    rw [← hsumPerm hpermList, List.map_map]
-    apply congrArg List.sum
-    apply List.map_congr_left
-    intro k _
-    dsimp only [Function.comp_def]
-    rw [hinv k]
-    have hk := k.isLt; have hm := m.isLt
-    by_cases hkm : k.val ≤ m.val
-    · have hpm : (perm k).val ≤ m.val := by dsimp only [perm]; omega
-      simp only [hkm, hpm, ↓reduceIte]
-    · have hnpm : ¬ ((perm k).val ≤ m.val) := by dsimp only [perm]; omega
-      simp only [hkm, hnpm, ↓reduceIte]
+    have scale (v : E4) (n : Nat) (f : Nat → E4) :
+        v * Spliff.total n f = Spliff.total n (fun i => v * f i) := by
+      induction n with
+      | zero => exact Semiring.mul_zero _
+      | succ n ih => rw [Spliff.total, Spliff.total, Semiring.left_distrib, ih]
+    rw [sumFq_embedF4, scale, finRange_map_sum_eq_total]
+    apply Spliff.total_congr
+    intro i hi
+    rw [dite_eq_left hi]
+    have hx : (⟨i % 64, Nat.mod_lt _ (by decide)⟩ : Fin 64) = ⟨i, hi⟩ :=
+      Fin.ext (Nat.mod_eq_of_lt hi)
+    by_cases h : i ≤ m.val
+    · have hj : (⟨(m.val - i) % 64, Nat.mod_lt _ (by decide)⟩ : Fin 64) =
+          ⟨(m.val + 64 - i) % 64, Nat.mod_lt _ (by decide)⟩ := by
+        apply Fin.ext
+        dsimp only
+        omega
+      simp only [h, ↓reduceIte, hx, hj, embedF4_mul]
+      grind only
+    · simp only [h, ↓reduceIte, hx, embedF4_neg, embedF4_mul]
+      grind only
   -- Sum `hsingle` across `i : Fin s` and `r : Fin vk.pcsRank`
   have hswapSR : ∀ (g : Fin s → Fin vk.pcsRank → E4),
       ((List.finRange s).map fun i => ((List.finRange vk.pcsRank).map fun r => g i r).sum).sum =
@@ -2418,7 +2072,7 @@ theorem commitInnerWeightsE4_spec (vk : PcsVk) {s : Nat} (hs : s ≤ vk.maxBlock
       have hz : ∀ ls : List (Fin 64), (ls.map fun m => (eta r * u m) * (0 : E4)).sum = 0 := by
         intro ls; induction ls with
         | nil => rfl
-        | cons _ _ ih2 => simp only [List.map_cons, List.sum_cons, Semiring.mul_zero, ih2]; grind only
+        | cons _ _ ih2 => rw [List.map_cons, List.sum_cons, ih2, Semiring.mul_zero, Semiring.add_zero]
       exact (hz _).symm
     | cons i is ih =>
       simp only [List.map_cons, List.sum_cons, List.foldr_cons]
@@ -2436,8 +2090,8 @@ theorem commitInnerWeightsE4_spec (vk : PcsVk) {s : Nat} (hs : s ≤ vk.maxBlock
         intro ls; induction ls with
         | nil => simp [Semiring.mul_zero, Semiring.add_zero]
         | cons m ms ihm =>
-          simp only [List.map_cons, List.sum_cons, embedF4_add]
-          rw [← ihm]
+          rw [List.map_cons, List.sum_cons, List.map_cons, List.sum_cons, List.map_cons,
+            List.sum_cons, ← ihm, embedF4_add]
           grind only
       exact hpull (List.finRange 64)
   exact hfoldDot (List.finRange s)
@@ -2815,7 +2469,7 @@ theorem pcs_leaf_use_hint_aok_extraction (vk : PcsVk) {sLeaf : Nat}
         obtain ⟨_, _, hrB_eq, _, heta_eq, hu_eq, hγ_eq, _, hlS_eq, _, _, _, _, hv1, _, _, _⟩ :=
           hall r0 hr0Mem eta heta u hu γ hγ rBit hrB
         obtain ⟨_, _, _, _, _, _, hlinIf⟩ := unpack_verifyTerminalUseHint vk uLeaf rLeafPt valLeaf _ hv1
-        rw [dif_pos hsMax] at hlinIf
+        rw [dite_eq_left hsMax] at hlinIf
         rw [hrB_eq, heta_eq, hu_eq, hγ_eq, hlS_eq,
             ← hBitValEq r0 hr0Mem eta heta u hu γ hγ rBit hrB] at hlinIf
         exact hlinIf
@@ -3162,6 +2816,14 @@ private theorem liftFoldWeights_sum {rBlk sNext : Nat} (wDigits : Nat)
         grind only
     exact htwo rBlk (Nat.le_refl rBlk)
 
+private theorem centered_bit {z : Int} (bound : z.natAbs ≤ B_UNIT_STEP_2DIGIT)
+    (bit : embedF4 (paper% intToFq P60 z) * (embedF4 (paper% intToFq P60 z) - 1) = 0) :
+    z = 0 ∨ z = 1 := by
+  have h := centeredF60_intToFq z (Nat.le_trans bound (by decide))
+  rcases (embedF4_bit_iff _).mp bit with h0 | h1
+  · left; rw [← h, h0]; decide
+  · right; rw [← h, h1]; decide
+
 private theorem masked_cubic_zerocheck_forces_bit_rings
     {sTot : Nat} (sData nVarsCur : Nat)
     (S : List E4) (hnd : S.Nodup) (hScur : 3 * nVarsCur < S.length)
@@ -3209,15 +2871,13 @@ private theorem masked_cubic_zerocheck_forces_bit_rings
       rw [hall0, Spliff.tuples_size] at hzeroCnt; omega
     obtain ⟨rRange, hrR, hrNz⟩ := hexRange
     have hinnerEq : inner3 nVarsCur (mask rRange) fW fWm1 = Spliff.mle defect rRange := by
-      rw [mle_eq_total_eqBasis, tuples_len_eq hrR]; unfold inner3
-      have aux : ∀ N, Spliff.total N (fun i => mask rRange i * (fW i * fWm1 i)) =
-          Spliff.total N (fun i => eqE4 rRange i * defect i) := by
-        intro N; induction N with
-        | zero => rfl
-        | succ N ih =>
-          rw [Spliff.total, Spliff.total, ih]
-          dsimp only [mask, defect]; split <;> grind only
-      exact aux (2 ^ nVarsCur)
+      rw [mle_eq_total_eqBasis, tuples_len_eq hrR]
+      apply Spliff.total_congr
+      intro i _
+      dsimp only [mask, defect]
+      split
+      · rfl
+      · rw [Semiring.zero_mul, Semiring.mul_zero]
     have hne0 : (0 : E4) ≠ inner3 nVarsCur (mask rRange) fW fWm1 := by
       rw [hinnerEq]; exact fun h => hrNz h.symm
     have hcnt := cubicSumcheck_sound_count_le S hnd nVarsCur 0 (rangeCur rRange)
@@ -3241,7 +2901,7 @@ private theorem masked_cubic_zerocheck_forces_bit_rings
         simp only [Nat.add_sub_cancel, Nat.pow_succ]
         rw [Nat.mul_comm (S.length ^ k') S.length]
         exact Nat.mul_lt_mul_of_pos_right (by omega) (Nat.pow_pos hSpos)
-    omega
+    exact (Nat.not_lt_of_ge (hallAcc ▸ hcnt)) h3Lt
   intro ring hr1 hr2 k
   let idx := ring * 64 + k.val
   have hidxRange : sData * 64 ≤ idx ∧ idx < sTot * 64 := by
@@ -3264,15 +2924,76 @@ private theorem masked_cubic_zerocheck_forces_bit_rings
     · exact Fin.ext hmod
   dsimp only [fWm1] at hd0
   rw [hfwEq] at hd0
-  have hFbit := (embedF4_bit_iff _).mp hd0
-  have hsmall : (W_cur ⟨ring, hr2⟩ k).natAbs ≤ P60 / 2 :=
-    Nat.le_trans (hWcurPreBnd _ k) (by decide)
-  have hctr := centeredF60_intToFq (W_cur ⟨ring, hr2⟩ k) hsmall
-  change centeredF60 (digitsToR60 W_cur ⟨ring, hr2⟩ k) = W_cur ⟨ring, hr2⟩ k at hctr
-  rcases hFbit with h0 | h1
-  · left; rw [← hctr, h0]; decide
-  · right; rw [← hctr, h1]; decide
+  exact centered_bit (hWcurPreBnd _ k) hd0
 
+private theorem sum_swap_neg {α β : Type} (xs : List α) (ys : List β) (g : α → β → E4) :
+    (xs.map fun x => (ys.map fun y => -(g x y)).sum).sum =
+    (ys.map fun y => -(xs.map fun x => g x y).sum).sum := by
+  induction xs with
+  | nil =>
+    simp only [List.map_nil, List.sum_nil]
+    induction ys with
+    | nil => rfl
+    | cons y ys ih => rw [List.map_cons, List.sum_cons, ← ih]; grind only
+  | cons x xs ih =>
+    simp only [List.map_cons, List.sum_cons, ih]
+    clear ih
+    induction ys with
+    | nil => simp [Semiring.add_zero]
+    | cons y ys ih => simp only [List.map_cons, List.sum_cons]; grind only
+
+private theorem sum_chunk_neg {α : Type} {n : Nat} (ys : List α)
+    (f : Nat → E4) (g : Fin n → α → E4)
+    (hf : ∀ b, f b.val = (ys.map fun y => -(g b y)).sum) :
+    Spliff.total n f = (ys.map fun y => -((List.finRange n).map fun x => g x y).sum).sum := by
+  rw [← sum_swap_neg, finRange_map_sum_eq_total]
+  apply Spliff.total_congr
+  intro i hi
+  rw [dite_eq_left hi]
+  exact hf ⟨i, hi⟩
+
+
+private theorem cancel_mix (a b c d : E4) (h : a = c) (h' : a + b = c + d) : b = d := by
+  grind only
+
+private theorem mul_sub_e4 (x y z : E4) : x * (y - z) = x * y - x * z := by
+  grind only
+
+private theorem eval_block_heq {m n : Nat} (hm : m = n) (rc rk : List E4)
+    {x : Fin m → E4Poly} {y : Fin n → E4Poly} (h : HEq x y) :
+    evalBlockPartialsE4 rc rk x = evalBlockPartialsE4 rc rk y := by
+  subst n
+  rw [eq_of_heq h]
+
+private theorem haddL (γ : E4) : ∀ {α : Type} (l : List α) (f g : α → E4),
+    (l.map fun x => f x + γ * g x).sum = (l.map f).sum + γ * (l.map g).sum := by
+  intro α l f g; induction l with
+  | nil => simp [Semiring.mul_zero, Semiring.add_zero]
+  | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ihy]; grind only
+
+private theorem hlistSub {m : Nat} : ∀ (l : List (Fin m)) (f g : Fin m → F),
+    (l.map f).sum - (l.map g).sum = (l.map fun j' => f j' - g j').sum := by
+  intro l f g; induction l with
+  | nil => simp only [List.map_nil, List.sum_nil]; decide +kernel
+  | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ← ihy]; grind only
+
+private theorem hlistSubE4 : ∀ {α : Type} (l : List α) (f g : α → E4),
+    (l.map f).sum - (l.map g).sum = (l.map fun x => f x - g x).sum := by
+  intro α l f g; induction l with
+  | nil => simp; grind only
+  | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ← ihy]; grind only
+
+private theorem hcomb3 : ∀ {α : Type} (l : List α) (a b c : α → E4),
+    (l.map a).sum + (l.map b).sum - (-(16384 : E4) * (l.map c).sum) =
+    (l.map fun x => a x + b x - (-(16384 : E4) * c x)).sum := by
+  intro α l a b c; induction l with
+  | nil => simp [Semiring.mul_zero]; grind only
+  | cons y ys ihy =>
+    simp only [List.map_cons, List.sum_cons]
+    have := ihy
+    grind only
+
+set_option maxHeartbeats 6000000 in
 /-- **Single-Hop Bottom-Up Delegation Extraction (`pcs_single_hop_aok_extraction`)**:
 Given extracted (or collision-producing) child outcomes on `uNextBase` (`cBase`) and
 `uNextStep j` (`cBase + e_j`) together with executable `verifyPcsLayer = true` acceptance and
@@ -3291,7 +3012,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
     (hScur : 3 * nVarsCur < S.length) (hSnext : 2 * nVarsNext < S.length)
     (h0S : (0 : E4) ∈ S) (h1S : (1 : E4) ∈ S)
     (hwDig : checkWDigits wDigits = true)
-    (_hm : 1 ≤ m ∧ m ≤ 1024)
     (hLayout : 16 * sData = m * rBlk ∧ (m * rBlk) * 64 ≤ 2 ^ nVarsCur)
     (hNextFit : wDigits * rBlk + tLen ≤ sNext ∧ sNext ≤ vk.maxBlock ∧ sNext * 64 ≤ 2 ^ nVarsNext)
     (hrCurShape : 6 ≤ rCurPt.length ∧
@@ -3514,7 +3234,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
             intro eta heta u hu γ hγ
             let cmWeights := liftFoldWeights (sNext := sNext) wDigits
               (commitInnerWeightsE4 vk hrMax eta u)
-            let foldWeights := liftFoldWeights (sNext := sNext) wDigits
+            let foldWeights := liftFoldWeights (rBlk := rBlk) (sNext := sNext) wDigits
               (fun ρ k => eqE4 rRow ρ.val * u k)
             let totWeights : Fin sNext → Fin 64 → E4 :=
               fun i k => cmWeights i k + γ * foldWeights i k
@@ -3533,12 +3253,14 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 (rhsCommit + γ * rhsFold) (linF eta u γ)
                 (cubeWeightsOfRing totWeights) (ringTableToCubeE4 (digitsToR60 W_n))
               intro rNext hrN
-              obtain ⟨hmE, hrE, hsDE, hwE, hsNE, hnVE, hTE, hZE, hcE, huNE, hetaE, huE, hγE, hlinE, hrNE, hvL⟩ :=
-                hVerF eta heta u hu γ hγ rNext hrN
+              have verified := hVerF eta heta u hu γ hγ rNext hrN
+              have hev := hWnEval eta heta u hu γ hγ rNext hrN
+              generalize layF eta u γ rNext = layer at verified hev
+              obtain ⟨hmE, hrE, hsDE, hwE, hsNE, hnVE, hTE, hZE, hcE, huNE, hetaE, huE, hγE, hlinE, hrNE, hvL⟩ := verified
               unfold verifyPcsLayer at hvL
               simp only [Bool.and_eq_true] at hvL
               have hq := hvL.2.2
-              cases layF eta u γ rNext with
+              cases layer with
               | mk m' rBlk' sData' wDigits' sNext' nVarsCur' nVarsNext'
                    rRC' rgC' rBC' bVC' rRec' recS' curEv' Tb' Zp' cFd' uNx'
                    eta' uF' gam' linS' rNx' valNx' =>
@@ -3550,7 +3272,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 subst hTE'; subst hZE'; subst hcE'
                 subst huNE; subst hetaE; subst huE; subst hγE; subst hlinE; subst hrNE
                 simp only [dite_eq_left ⟨hrMax, hNextFit.2.1⟩] at hq
-                have hev := hWnEval eta heta u hu γ hγ rNext hrN
                 dsimp only [evalDigitsMleE4] at hev
                 rw [← hev] at hq
                 exact hq
@@ -3562,11 +3283,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                   ((List.finRange 64).map fun k => cmWeights i k * embedF4 (digitsToR60 W_n i k)).sum).sum +
                 γ * ((List.finRange sNext).map fun i =>
                   ((List.finRange 64).map fun k => foldWeights i k * embedF4 (digitsToR60 W_n i k)).sum).sum := by
-              have haddL : ∀ {α : Type} (l : List α) (f g : α → E4),
-                  (l.map fun x => f x + γ * g x).sum = (l.map f).sum + γ * (l.map g).sum := by
-                intro α l f g; induction l with
-                | nil => simp [Semiring.mul_zero, Semiring.add_zero]
-                | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ihy]; grind only
               have hring (i : Fin sNext) :
                   ((List.finRange 64).map fun k => totWeights i k * embedF4 (digitsToR60 W_n i k)).sum =
                   ((List.finRange 64).map fun k => cmWeights i k * embedF4 (digitsToR60 W_n i k)).sum +
@@ -3574,9 +3290,9 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 have heq : (fun k : Fin 64 => totWeights i k * embedF4 (digitsToR60 W_n i k)) =
                     (fun k : Fin 64 => cmWeights i k * embedF4 (digitsToR60 W_n i k) +
                       γ * (foldWeights i k * embedF4 (digitsToR60 W_n i k))) :=
-                  funext fun k => by dsimp only [totWeights]; grind only
-                rw [heq, haddL]
-              rw [show ((List.finRange sNext).map _) = _ from List.map_congr_left fun i _ => hring i, haddL]
+                  funext fun k => by dsimp only [totWeights]; rw [Semiring.right_distrib, Semiring.mul_assoc]
+                rw [heq, haddL γ]
+              rw [show ((List.finRange sNext).map _) = _ from List.map_congr_left fun i _ => hring i, haddL γ]
             have hwFit : wDigits * rBlk ≤ sNext := by omega
             rw [hsplit, liftFoldWeights_sum wDigits hwDig hwFit _ W_n,
                 liftFoldWeights_sum wDigits hwDig hwFit _ W_n,
@@ -3603,7 +3319,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 ((List.finRange m).map fun j =>
                   ((List.finRange 64).map fun m' =>
                     basisE4 k m' * mulE4Poly (rqToE4Poly (intToRq P60 64 (cF j))) (Z_anchor j) m').sum).sum := by
-              grind only
+              exact cancel_mix _ _ _ _ h0 h1
             have hL (ρ : Fin rBlk) :
                 ((List.finRange 64).map fun m' =>
                   (eqE4 rRow ρ.val * basisE4 k m') * embedF4 (digitsToR60 wN ρ m')).sum =
@@ -3653,11 +3369,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
             intToRq P60 64 (fun k => unitStepChallenge cBase j j' k - cBase j' k) =
             if j' = j then oneRq P60 64 else zeroRq P60 64 := by
           funext k
-          have hpt : (if j' = j ∧ k.val = 0 then cBase j' k + 1 else cBase j' k) - cBase j' k =
-              if j' = j ∧ k.val = 0 then (1 : Int) else 0 := by
-            by_cases hcond : j' = j ∧ k.val = 0
-            · rw [ite_eq_left hcond, ite_eq_left hcond]; omega
-            · rw [ite_eq_right hcond, ite_eq_right hcond]; omega
           have hfn : (fun i : Fin 64 => unitStepChallenge cBase j j' i - cBase j' i) =
               (fun i : Fin 64 => if j' = j ∧ i.val = 0 then (1 : Int) else 0) := by
             funext i; unfold unitStepChallenge
@@ -3668,10 +3379,8 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
           by_cases hjj : j' = j
           · subst hjj
             by_cases hk0 : k.val = 0
-            · have hkMod0 : k.val % 64 = 0 := by rw [hk0]
-              simp only [intToRq, oneRq, hk0, hkMod0, and_self, ↓reduceIte]; decide +kernel
-            · have hkModNe : k.val % 64 ≠ 0 := by rw [Nat.mod_eq_of_lt k.isLt]; exact hk0
-              simp only [intToRq, oneRq, hk0, hkModNe, and_false, ↓reduceIte]; decide +kernel
+            · simp only [intToRq, oneRq, hk0, and_self, ↓reduceIte]; decide +kernel
+            · simp only [intToRq, oneRq, hk0, and_false, ↓reduceIte]; decide +kernel
           · simp only [intToRq, zeroRq, hjj, false_and, ↓reduceIte]; decide +kernel
         have hxBlkCommit : ∀ (j : Fin m) (r : Fin vk.pcsRank),
             commitInnerR60 vk hrMax (digitsToR60 (xBlk j)) r = T_anchor j r := by
@@ -3684,11 +3393,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
             funext fun ρ => hSubRq (wStep j ρ) (wBase ρ)
           rw [hxRq, uprot% dotR60_sub, h1, h0]
           funext k
-          have hlistSub : ∀ (l : List (Fin m)) (f g : Fin m → F),
-              (l.map f).sum - (l.map g).sum = (l.map fun j' => f j' - g j').sum := by
-            intro l f g; induction l with
-            | nil => simp only [List.map_nil, List.sum_nil]; decide +kernel
-            | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ← ihy]; grind only
           rw [hlistSub]
           have hterm (j' : Fin m) :
               mulRq P60 64 (intToRq P60 64 (unitStepChallenge cBase j j')) (T_anchor j' r) k -
@@ -3715,7 +3419,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 rw [ite_eq_left rfl, ite_eq_right hny, ite_eq_left (.inl rfl)]
                 exact Semiring.add_zero _
               · have hne : ¬ (j = y) := fun e => hy e.symm
-                simp only [hy, hne, ↓reduceIte, false_or]; grind only
+                simp only [hy, hne, ↓reduceIte, false_or, Semiring.zero_add]
           have hp := hpick (List.finRange m) (List.nodup_finRange m)
           rwa [ite_eq_left (List.mem_finRange j)] at hp
         -- Unmix `(Eq-Fold)`: `∑_{ρ < rBlk} eq(rRow, ρ) · xBlk[j, ρ, k] = Z_anchor[j, k]`
@@ -3730,11 +3434,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
           intro j k
           have h1 := (hStepEqs j).2 k
           have h0 := hBaseFold k
-          have hlistSubE4 : ∀ {α : Type} (l : List α) (f g : α → E4),
-              (l.map f).sum - (l.map g).sum = (l.map fun x => f x - g x).sum := by
-            intro α l f g; induction l with
-            | nil => simp; grind only
-            | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ← ihy]; grind only
           have hL : ((List.finRange rBlk).map fun ρ =>
               eqE4 rRow ρ.val * embedF4 (digitsToR60 (xBlk j) ρ k)).sum =
             ((List.finRange rBlk).map fun ρ =>
@@ -3747,8 +3446,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
             intro ρ _
             have hxRq : digitsToR60 (xBlk j) ρ k = digitsToR60 (wStep j) ρ k - digitsToR60 wBase ρ k :=
               congrFun (hSubRq (wStep j ρ) (wBase ρ)) k
-            rw [hxRq, embedF4_sub]
-            grind only
+            rw [hxRq, embedF4_sub, mul_sub_e4]
           rw [hL, h1, h0, hlistSubE4]
           have hterm (j' : Fin m) :
               mulE4Poly (rqToE4Poly (intToRq P60 64 (unitStepChallenge cBase j j'))) (Z_anchor j') k -
@@ -3778,7 +3476,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                 rw [ite_eq_left rfl, ite_eq_right hny, ite_eq_left (.inl rfl)]
                 exact Semiring.add_zero _
               · have hne : ¬ (j = y) := fun e => hy e.symm
-                simp only [hy, hne, ↓reduceIte, false_or]; grind only
+                simp only [hy, hne, ↓reduceIte, false_or, Semiring.zero_add]
           have hp := hpick (List.finRange m) (List.nodup_finRange m)
           rwa [ite_eq_left (List.mem_finRange j)] at hp
         -- Step 4: Tighten `|W_cur| ≤ DIGIT_BOUND = 2^{14}` via pre-batching cubic zerocheck & bit-recomposition!
@@ -3952,8 +3650,8 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                             intro e l; induction l with
                             | nil => simp [Semiring.mul_zero]
                             | cons b bs ihb => simp only [List.map_cons, List.sum_cons, ihb]; grind only
-                          have hsubDist : ∀ a b c' : E4, a * (b - (c' + (List.map _ _).sum)) =
-                              a * b - (c' * a + a * (List.map _ _).sum) := by intros; grind only
+                          have hsubDist : ∀ a b c' d : E4, a * (b - (c' + d)) =
+                              a * b - (c' * a + a * d) := by intros; grind only
                           rw [hsubDist, hdist]
                       exact hkCongr 64 (Nat.le_refl 64)
                   exact hdCongr sData (Nat.le_refl sData)
@@ -4023,70 +3721,40 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                     else 0
                   rw [finRange_map_sum_eq_total (15 * sData), finRange_map_sum_eq_total sData]
                   change Spliff.total (15 * sData) cell = Spliff.total sData rowD
-                  rw [Nat.mul_comm 15 sData]
-                  have hdInd : ∀ M : Nat, M ≤ sData →
-                      Spliff.total (M * 15) cell = Spliff.total M rowD := by
-                    intro M hM; induction M with
-                    | zero => rfl
-                    | succ M ihM =>
-                      rw [Nat.succ_mul, Spliff.total, ← ihM (by omega)]
-                      have h15Step : Spliff.total (M * 15 + 15) cell =
-                          Spliff.total (M * 15) cell + rowD M := by
-                        have hMlt : M < sData := hM
-                        dsimp only [rowD]; simp only [hMlt, ↓reduceDIte]
-                        have hfr15 : List.finRange 15 =
-                            [⟨0, by decide⟩, ⟨1, by decide⟩, ⟨2, by decide⟩, ⟨3, by decide⟩, ⟨4, by decide⟩,
-                             ⟨5, by decide⟩, ⟨6, by decide⟩, ⟨7, by decide⟩, ⟨8, by decide⟩, ⟨9, by decide⟩,
-                             ⟨10, by decide⟩, ⟨11, by decide⟩, ⟨12, by decide⟩, ⟨13, by decide⟩, ⟨14, by decide⟩] := rfl
-                        -- Swap `b < 15` and `k' < 64`
-                        have hbCell (b : Fin 15) :
-                            cell (M * 15 + b.val) =
-                            ((List.finRange 64).map fun k' =>
-                              -((((2 : E4) ^ b.val) * eqE4 rRec (M * 64 + k'.val)) *
-                                embedF4 (digitsToR60 W_cur ⟨sData + 15 * M + b.val, by have := b.isLt; omega⟩ k'))).sum := by
-                          have hrelLt : M * 15 + b.val < 15 * sData := by have := b.isLt; omega
-                          dsimp only [cell]; simp only [hrelLt, ↓reduceDIte]
-                          apply congrArg List.sum; apply List.map_congr_left
-                          intro k' _
-                          have hringDiv : ((sData + (M * 15 + b.val)) * 64 + k'.val) / 64 = sData + (M * 15 + b.val) := by
-                            have := k'.isLt; omega
-                          have hringMod : ((sData + (M * 15 + b.val)) * 64 + k'.val) % 64 = k'.val := by
-                            have := k'.isLt; omega
-                          have hgeS : ¬ (sData + (M * 15 + b.val) < sData) := by omega
-                          have hlt16 : sData + (M * 15 + b.val) < 16 * sData := by have := b.isLt; omega
-                          have hsubS : (sData + (M * 15 + b.val)) - sData = M * 15 + b.val := by omega
-                          have hbDiv : (M * 15 + b.val) / 15 = M := by have := b.isLt; omega
-                          have hbMod : (M * 15 + b.val) % 15 = b.val := by have := b.isLt; omega
-                          have hidxEq : (⟨sData + (M * 15 + b.val), by omega⟩ : Fin (m * rBlk)) =
-                              ⟨sData + 15 * M + b.val, by have := b.isLt; omega⟩ := by
-                            apply Fin.ext; dsimp only; omega
-                          dsimp only [rwRing, recompWeights]
-                          simp only [hringDiv, hringMod, hgeS, hlt16, hsubS, hbDiv, hbMod, ↓reduceIte, hidxEq]
-                          grind only
-                        have hsum64Add : ∀ (f g : Fin 64 → E4),
-                            ((List.finRange 64).map f).sum + ((List.finRange 64).map g).sum =
-                            ((List.finRange 64).map fun k' => f k' + g k').sum := by
-                          intro f g
-                          have aux : ∀ l : List (Fin 64), (l.map f).sum + (l.map g).sum = (l.map fun k' => f k' + g k').sum := by
-                            intro l; induction l with
-                            | nil => simp [Semiring.add_zero]
-                            | cons y ys ihy => simp only [List.map_cons, List.sum_cons, ← ihy]; grind only
-                          exact aux _
-                        simp only [Spliff.total,
-                          hbCell ⟨0, by decide⟩, hbCell ⟨1, by decide⟩, hbCell ⟨2, by decide⟩,
-                          hbCell ⟨3, by decide⟩, hbCell ⟨4, by decide⟩, hbCell ⟨5, by decide⟩,
-                          hbCell ⟨6, by decide⟩, hbCell ⟨7, by decide⟩, hbCell ⟨8, by decide⟩,
-                          hbCell ⟨9, by decide⟩, hbCell ⟨10, by decide⟩, hbCell ⟨11, by decide⟩,
-                          hbCell ⟨12, by decide⟩, hbCell ⟨13, by decide⟩, hbCell ⟨14, by decide⟩,
-                          hfr15, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]
-                        rw [Nat.add_assoc (Spliff.total (M * 15) cell)]
-                        congr 1
-                        repeat rw [← Nat.add_assoc]
-                        repeat rw [hsum64Add]
-                        apply congrArg List.sum; apply List.map_congr_left
-                        intro k' _; grind only
-                      exact h15Step
-                  exact hdInd sData (Nat.le_refl sData)
+                  rw [Nat.mul_comm 15 sData, total_mul_chunk]
+                  apply Spliff.total_congr
+                  intro M hMlt
+                  unfold rowD
+                  rw [dite_eq_left hMlt]
+                  have hbCell (b : Fin 15) :
+                      cell (M * 15 + b.val) =
+                      ((List.finRange 64).map fun k' =>
+                        -((((2 : E4) ^ b.val) * eqE4 rRec (M * 64 + k'.val)) *
+                          embedF4 (digitsToR60 W_cur ⟨sData + 15 * M + b.val, by have := b.isLt; omega⟩ k'))).sum := by
+                    have hrelLt : M * 15 + b.val < 15 * sData := by have := b.isLt; omega
+                    dsimp only [cell]; simp only [hrelLt, ↓reduceDIte]
+                    apply congrArg List.sum; apply List.map_congr_left
+                    intro k' _
+                    have hringDiv : ((sData + (M * 15 + b.val)) * 64 + k'.val) / 64 = sData + (M * 15 + b.val) := by
+                      have := k'.isLt; omega
+                    have hringMod : ((sData + (M * 15 + b.val)) * 64 + k'.val) % 64 = k'.val := by
+                      have := k'.isLt; omega
+                    have hgeS : ¬ (sData + (M * 15 + b.val) < sData) := by omega
+                    have hlt16 : sData + (M * 15 + b.val) < 16 * sData := by have := b.isLt; omega
+                    have hsubS : (sData + (M * 15 + b.val)) - sData = M * 15 + b.val := by omega
+                    have hbDiv : (M * 15 + b.val) / 15 = M := by have := b.isLt; omega
+                    have hbMod : (M * 15 + b.val) % 15 = b.val := by have := b.isLt; omega
+                    have hidxEq : (⟨sData + (M * 15 + b.val), by omega⟩ : Fin (m * rBlk)) =
+                        ⟨sData + 15 * M + b.val, by have := b.isLt; omega⟩ := by
+                      apply Fin.ext; dsimp only; omega
+                    dsimp only [rwRing, recompWeights]
+                    simp only [hringDiv, hringMod, hgeS, hlt16, hsubS, hbDiv, hbMod, ↓reduceIte, hidxEq]
+                    grind only
+                  exact sum_chunk_neg (List.finRange 64) (fun b => cell (M * 15 + b))
+                    (fun (b : Fin 15) k' =>
+                      (((2 : E4) ^ b.val) * eqE4 rRec (M * 64 + k'.val)) *
+                        embedF4 (digitsToR60 W_cur ⟨sData + 15 * M + b.val,
+                          by have := b.isLt; omega⟩ k')) hbCell
                 rw [h15Group]
                 -- Combine the three `List.finRange sData` sums (`data + bit_part - recompConst`)
                 have hdataEq :
@@ -4104,15 +3772,6 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                   simp [hdiv, hmod, d.isLt]
                 rw [hdataEq]
                 dsimp only [recompConst]
-                have hcomb3 : ∀ {α : Type} (l : List α) (a b c : α → E4),
-                    (l.map a).sum + (l.map b).sum - (-(16384 : E4) * (l.map c).sum) =
-                    (l.map fun x => a x + b x - (-(16384 : E4) * c x)).sum := by
-                  intro α l a b c; induction l with
-                  | nil => simp [Semiring.mul_zero]; grind only
-                  | cons y ys ihy =>
-                    simp only [List.map_cons, List.sum_cons]
-                    have := ihy
-                    grind only
                 rw [hcomb3]
                 apply congrArg List.sum; apply List.map_congr_left; intro d _
                 rw [hcomb3]
@@ -4213,8 +3872,8 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
               have hmod : (j.val * rBlk + ρ.val) % rBlk = ρ.val := by
                 rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt ρ.isLt]
               dsimp only [W_cur, digitsToR60]
-              have hjF : (⟨(j.val * rBlk + ρ.val) / rBlk, _⟩ : Fin m) = j := Fin.ext hdiv
-              have hρF : (⟨(j.val * rBlk + ρ.val) % rBlk, _⟩ : Fin rBlk) = ρ := Fin.ext hmod
+              have hjF : (⟨(j.val * rBlk + ρ.val) / rBlk, by rw [hdiv]; exact j.isLt⟩ : Fin m) = j := Fin.ext hdiv
+              have hρF : (⟨(j.val * rBlk + ρ.val) % rBlk, by rw [hmod]; exact ρ.isLt⟩ : Fin rBlk) = ρ := Fin.ext hmod
               rw [hjF, hρF]
             rw [hsliceEq, hxBlkCommit j r, hTanchorDecomp j r]
           have hWcurEval : evalDigitsMleE4 (digitsToR60 W_cur) rCurPt = valCur := by
@@ -4225,8 +3884,7 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
             simp only [Bool.and_eq_true, decide_eq_true_eq] at hvL
             have hEvalPart : evalBlockPartialsE4 rCol rCoeff Z_anchor = valCur := by
               have h1 := hvL.2.1.2
-              rw [hZE] at h1
-              exact h1
+              exact (eval_block_heq hmE rCol rCoeff hZE).symm.trans h1
             rw [← hEvalPart]
             -- Factor `rCurPt = rCoeff ++ rRow ++ rCol` via `eqBasis_append`!
             have hrSplit1 : rCoeff ++ (rRow ++ rCol) = rCurPt := by
@@ -4355,8 +4013,8 @@ theorem pcs_single_hop_aok_extraction (vk : PcsVk) {Col : Type}
                         have hwEq : digitsToR60 W_cur ⟨J * rBlk + c, huLt⟩ k =
                             digitsToR60 (xBlk ⟨J, hJlt⟩) ⟨c, hcLt⟩ k := by
                           dsimp only [W_cur, digitsToR60]
-                          have hjF : (⟨(J * rBlk + c) / rBlk, _⟩ : Fin m) = ⟨J, hJlt⟩ := Fin.ext hdivJ
-                          have hcF : (⟨(J * rBlk + c) % rBlk, _⟩ : Fin rBlk) = ⟨c, hcLt⟩ := Fin.ext hmodC
+                          have hjF : (⟨(J * rBlk + c) / rBlk, by rw [hdivJ]; exact hJlt⟩ : Fin m) = ⟨J, hJlt⟩ := Fin.ext hdivJ
+                          have hcF : (⟨(J * rBlk + c) % rBlk, by rw [hmodC]; exact hcLt⟩ : Fin rBlk) = ⟨c, hcLt⟩ := Fin.ext hmodC
                           rw [hjF, hcF]
                         rw [heqFac, hwEq]
                       rw [hcellEq]; grind only
@@ -4444,7 +4102,7 @@ theorem pcs_bottom_up_aok_extraction (vk : PcsVk) :
   | L + 1, _, _, uCur, rCurPt, valCur,
     .hop (m := m) (rBlk := rBlk) (sData := sData) (tLen := tLen) (wDigits := wDigits)
       (sNext := sNext) (nVarsCur := nVarsCur) (nVarsNext := nVarsNext)
-      hrMax hrHard planeIdx tShape nextShape _ _ _ S hnd hS h0S h1S hwDig hm hLayout hNextFit hrCurShape
+      hrMax hrHard planeIdx tShape nextShape _ _ _ S hnd hS h0S h1S hwDig _ hLayout hNextFit hrCurShape
       T_anchor Z_anchor cBase uNextBase uNextStep
       linBase layBase childBase linStep layStep childStep hVerBase hVerStep
       rangeCur recompCur hPreRangeAndTree =>
@@ -4453,7 +4111,7 @@ theorem pcs_bottom_up_aok_extraction (vk : PcsVk) :
       (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 3 (Nat.le_max_left _ _)) hS)
       (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.mul_le_mul_right _ (by decide : 2 ≤ 3))
         (Nat.mul_le_mul_left 3 (Nat.le_max_right _ _))) hS)
-      h0S h1S hwDig hm hLayout hNextFit hrCurShape
+      h0S h1S hwDig hLayout hNextFit hrCurShape
       T_anchor Z_anchor cBase uNextBase uNextStep
       linBase layBase
       (fun eta _ u _ γ _ rNext _ => pcs_bottom_up_aok_extraction vk (childBase eta u γ rNext))
@@ -4614,7 +4272,7 @@ theorem exists_nonzero_kernel_linear :
             intro l; induction l with
             | nil => rfl
             | cons y ys ihy =>
-              simp only [List.foldr_cons, hBLast y, Semiring.mul_zero, ihy]; grind only
+              simp only [List.foldr_cons, hBLast y, Semiring.mul_zero, ihy, Semiring.add_zero]
           exact hz _
     · -- All basis images vanish on `lastK`: restrict directly to the first `N'` coordinates!
       have hall0 : ∀ p : Fin (N' + 1), L (basisVecF p) lastK = 0 :=
@@ -4671,7 +4329,7 @@ theorem exists_nonzero_kernel_linear :
             | cons y ys ihy =>
               simp only [List.foldr_cons, ihy]
               have hBy0 : L (B y) lastK = 0 := hall0 ⟨y.val, Nat.lt_succ_of_lt y.isLt⟩
-              rw [hBy0, Semiring.mul_zero]; grind only
+              rw [hBy0, Semiring.mul_zero, Semiring.add_zero]
           exact hz _
 
 /-- Bottom-up extracted norm bound at recursion depth `L` when per-layer digit-range checks
@@ -4786,8 +4444,8 @@ theorem unbounded_pcs_layer4_forgery_witness
       dsimp only [L, idx] at h0
       have hdiv : (r.val * 64 + k.val) / 64 = r.val := by have := k.isLt; omega
       have hmod : (r.val * 64 + k.val) % 64 = k.val := by have := k.isLt; omega
-      have hrF : (⟨(r.val * 64 + k.val) / 64, _⟩ : Fin rank) = r := Fin.ext hdiv
-      have hkF : (⟨(r.val * 64 + k.val) % 64, _⟩ : Fin 64) = k := Fin.ext hmod
+      have hrF : (⟨(r.val * 64 + k.val) / 64, by rw [hdiv]; exact r.isLt⟩ : Fin rank) = r := Fin.ext hdiv
+      have hkF : (⟨(r.val * 64 + k.val) % 64, by rw [hmod]; exact k.isLt⟩ : Fin 64) = k := Fin.ext hmod
       rw [hrF, hkF] at h0
       exact h0
     · intro W_0 r
@@ -4801,8 +4459,8 @@ theorem unbounded_pcs_layer4_forgery_witness
         dsimp only [L, idx] at h0
         have hdiv : (r.val * 64 + k.val) / 64 = r.val := by have := k.isLt; omega
         have hmod : (r.val * 64 + k.val) % 64 = k.val := by have := k.isLt; omega
-        have hrF : (⟨(r.val * 64 + k.val) / 64, _⟩ : Fin rank) = r := Fin.ext hdiv
-        have hkF : (⟨(r.val * 64 + k.val) % 64, _⟩ : Fin 64) = k := Fin.ext hmod
+        have hrF : (⟨(r.val * 64 + k.val) / 64, by rw [hdiv]; exact r.isLt⟩ : Fin rank) = r := Fin.ext hdiv
+        have hkF : (⟨(r.val * 64 + k.val) % 64, by rw [hmod]; exact k.isLt⟩ : Fin 64) = k := Fin.ext hmod
         rw [hrF, hkF] at h0
         exact h0
       rw [uprot% dotR60_add, hkerR]

@@ -55,6 +55,9 @@ impl<T: Zeroize> Drop for Scratch<T> {
 #[derive(Default)]
 struct PanelScratch {
     trace: trace::TraceScratch,
+    packed: Vec<u32>,
+    selected: Vec<(usize, usize)>,
+    partial: Vec<i32>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     projection: accelerate::ProjectionScratch,
 }
@@ -85,6 +88,9 @@ fn with_scratch<T>(
             }
             let (scratch, panel, products) = &mut *self.0;
             scratch.trace.scrub();
+            wipe(&mut scratch.packed);
+            wipe(&mut scratch.selected);
+            wipe(&mut scratch.partial);
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             scratch.projection.zeroize();
             wipe(&mut panel.alpha);
@@ -167,12 +173,33 @@ impl CpuEngine {
     ) {
         let start = Instant::now();
         let (w, v) = trace::render_into(self.isa, s, p, stream, true, &mut scratch.trace);
+        let structural = s.privacy == PrivacyMode::ZkStructuralZeroSkip;
+        let compact = s.compact.as_ref().filter(|_| structural);
+        scratch.selected.clear();
+        if compact.is_some_and(|plan| plan.gather) {
+            b4::visit_selectors(s.spec, w, s.stride, s.pack, Some(p.rows), |col, bit| {
+                scratch.selected.push((col, bit));
+            });
+        } else {
+            b4::check_selectors(s.spec, w, s.stride, s.pack, Some(p.rows));
+        }
         products.trace_ms = start.elapsed().as_secs_f64() * 1e3;
-        product::counts_into(self.isa, v, v, s.vstride, &mut products.gram);
+        let words = if structural { &s.gram_words[..] } else { &[] };
+        product::gram_into(
+            self.isa,
+            v,
+            s.vstride,
+            words,
+            &mut scratch.packed,
+            &mut products.gram,
+        );
         let y = &mut products.bin1;
-        match self.isa {
+        match (self.isa, compact) {
+            (_, Some(plan)) => {
+                plan.project(self.isa, &s.j, w, &scratch.selected, &mut scratch.packed, y)
+            }
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            Isa::Neon => s.projection().project_into(w, &mut scratch.projection, y),
+            (Isa::Neon, None) => s.projection().project_into(w, &mut scratch.projection, y),
             _ => {
                 let (diff, neg, bias) = s.signed_j();
                 product::signed_counts_into(self.isa, diff, neg, bias, w, s.stride, y);
@@ -181,7 +208,19 @@ impl CpuEngine {
         s.plan
             .commit_into(self.isa, w, s.stride, &p.active, &mut products.cm, s.privacy);
         s.bind(p, &products.cm, &products.gram, y);
-        product::fold_into(self.isa, w, s.stride, &p.alpha, &mut products.z);
+        if let Some(plan) = compact {
+            products.z.resize(s.stride * 32, 0);
+            plan.fold(
+                self.isa,
+                &scratch.packed,
+                &scratch.selected,
+                &p.alpha,
+                &mut scratch.partial,
+                &mut products.z,
+            );
+        } else {
+            product::fold_into(self.isa, w, s.stride, &p.alpha, &mut products.z);
+        }
     }
 }
 impl Default for CpuEngine {
@@ -274,9 +313,9 @@ impl FusedTableEngine for CpuEngine {
         privacy: PrivacyMode,
     ) -> FoldedTableState {
         let begin = Instant::now();
-        let s = Session::for_cpu_replay(spec, inputs.total_rows(), fold_seed, privacy);
+        let s = Session::new(spec, inputs.total_rows(), fold_seed, privacy);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.isa == Isa::Neon && s.count > 0 {
+        if self.isa == Isa::Neon && s.count > 0 && s.compact.is_none() {
             s.prepare_projection();
         }
         let mut fold = Reduction::new(&s, table_idx, self.name());

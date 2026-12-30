@@ -359,9 +359,6 @@ pub(super) fn batch(w: &mut Witness, n: usize, flow: bool) -> Result<()> {
         .enumerate()
         .with_min_len(16)
         .try_for_each_init(|| vec![0; spec.num_wires as usize], fill)?;
-    w.output_table(spec, n, Some(public), 1, move |i, r| {
-        r.data.copy_from_slice(&rows[i * words..][..words]);
-        r.pos = width;
-    });
+    w.prepacked_table(spec, n, public, rows);
     Ok(())
 }

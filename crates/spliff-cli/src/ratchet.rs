@@ -4,7 +4,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use spliff_apps::Result;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fmt, fs,
     io::Write,
     path::Path,
@@ -41,9 +41,15 @@ fn limit(doc: &DocumentMut, name: &str) -> Result<f64> {
 // Only remove a whole direction token. Hardware names such as m2max
 // must survive the conversion from a bound to a measurement key.
 fn direction(name: &str) -> Result<(bool, usize)> {
+    if name.ends_with('_') {
+        return Err(format!("invalid bound name: {name}").into());
+    }
     let mut found = None;
     let mut offset = 0;
     for token in name.split_inclusive('_') {
+        if matches!(token, "_" | "max" | "min") {
+            return Err(format!("invalid bound name: {name}").into());
+        }
         if matches!(token, "max_" | "min_") {
             if found.is_some() || offset + token.len() == name.len() {
                 return Err(format!("ambiguous bound direction: {name}").into());
@@ -126,9 +132,14 @@ impl<'de> Visitor<'de> for Fields {
         mut map: M,
     ) -> std::result::Result<Self::Value, M::Error> {
         let mut fields = BTreeMap::new();
-        while let Some((name, value)) = map.next_entry::<String, Value>()? {
-            if fields.insert(name.clone(), value).is_some() {
-                return Err(de::Error::custom(format!("duplicate field {name}")));
+        while let Some(name) = map.next_key::<String>()? {
+            match fields.entry(name) {
+                Entry::Vacant(field) => {
+                    field.insert(map.next_value::<Value>()?);
+                }
+                Entry::Occupied(field) => {
+                    return Err(de::Error::custom(format!("duplicate field {}", field.key())));
+                }
             }
         }
         Ok(fields)
@@ -174,20 +185,25 @@ fn measurements(doc: &DocumentMut, json: &str) -> Result<BTreeMap<String, f64>> 
 
     let mut values = BTreeMap::new();
     for (key, value) in fields {
-        let number = value
-            .as_f64()
-            .ok_or_else(|| format!("expected a number for {key}"))?;
+        let number = || value.as_f64().ok_or_else(|| format!("expected a number for {key}"));
         if matches!(key.as_str(), "prepare_ms" | "p95_ms") {
-            validate(&key, number)?;
+            validate(&key, number()?)?;
             continue;
         }
         let name = *aliases
             .get(&key)
             .ok_or_else(|| format!("unknown metric {key}"))?;
-        if values
-            .insert(name.to_owned(), validate(name, number)?)
-            .is_some()
-        {
+        // Parse byte counts as integers before any floating-point rounding.
+        let measured = if name.ends_with("_bytes") {
+            let bytes = value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("expected a u32 byte count for {key}"))?;
+            f64::from(bytes)
+        } else {
+            number()?
+        };
+        if values.insert(name.to_owned(), validate(name, measured)?).is_some() {
             return Err(format!("duplicate metric {name}").into());
         }
     }
@@ -223,14 +239,14 @@ fn apply(root: &Path, json: &str, update: bool) -> Result<()> {
     let path = root.join(FILE);
     let original = fs::read_to_string(&path)?;
     let mut doc = original.parse::<DocumentMut>()?;
-    history(root, &doc)?;
     let values = measurements(&doc, json)?;
+    history(root, &doc)?;
     let mut changed = 0;
     for (name, &value) in &values {
         let bound = limit(&doc, name)?;
         check(name, value, bound)?;
         if update && value != bound {
-            let item = doc[name].as_value_mut().unwrap();
+            let item = doc[name].as_value_mut().ok_or("invalid ratchet bound")?;
             let decor = item.decor().clone();
             *item = if name.ends_with("_bytes") {
                 (value as i64).into()
@@ -251,8 +267,8 @@ fn apply(root: &Path, json: &str, update: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(2).collect();
+pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let args: Vec<_> = args.collect();
     let (update, file) = match args.as_slice() {
         [op, file] if op == "check" => (false, file),
         [op, flag, file] if op == "update" && flag == "--tighten-only" => (true, file),
@@ -287,5 +303,22 @@ mod tests {
         assert!(measurements(&doc, json).is_err());
         assert!(check("min_speed", 1.0, 2.0).is_err());
         assert!(direction("a_min_max_ms").is_err());
+        assert!(direction("max__ms").is_err());
+        assert!(direction("max_ms_").is_err());
+    }
+
+    #[test]
+    fn byte_counts_and_clean_metadata_are_exact() {
+        let doc = BUILT_IN.parse::<DocumentMut>().unwrap();
+        let json = r#"{"clean":true,"wasm_imports":0,"false_accepts":0,"trials":200,
+            "tamper_rejections":25,"proof_bytes":42}"#;
+        assert_eq!(measurements(&doc, json).unwrap()["single_table_max_bytes"], 42.0);
+        for value in ["0", "-1", "42.00000000000000001", "4294967296", "null"] {
+            assert!(measurements(&doc, &json.replace(":42", &format!(":{value}"))).is_err());
+        }
+        assert!(measurements(&doc, &json.replace("true", r#"false,"clean":true"#)).is_err());
+        assert!(measurements(&doc, &format!("{json} {{}}")).is_err());
+        assert!(check_previous(&doc, "single_table_max_bytes = 1").is_err());
+        assert!(check_previous(&doc, "removed_min_speed = 1").is_err());
     }
 }

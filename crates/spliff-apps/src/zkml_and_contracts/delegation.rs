@@ -2,11 +2,12 @@
 //! authenticated roster positions. Never accept W_i or M_i from the party
 //! whose response is being adjudicated as the reference opening.
 use super::{masks::MaskRing, Result};
-use zeroize::{Zeroize, Zeroizing};
+use rayon::prelude::*;
 use spliff_core::{
     field::{add60, inner60, mul60, pow60, sub60},
     transform_ring60, Ring60, P60, PM60_D, PM60_RANK,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Threshold {
@@ -33,24 +34,35 @@ impl Threshold {
         {
             return Err("invalid threshold committee".into());
         }
-        indices
-            .iter()
-            .enumerate()
-            .map(|(pos, &i)| {
-                let (mut num, mut den) = (1, 1);
-                for (other, &j) in indices.iter().enumerate() {
-                    if pos == other {
-                        continue;
-                    }
-                    if i == j {
-                        return Err("duplicate roster position".into());
-                    }
-                    num = mul60(num, j as u64 + 1);
-                    den = mul60(den, sub60(j as u64, i as u64));
+        if indices.len() == 1 {
+            return Ok(vec![1]);
+        }
+        // At zero, lambda_i = product(x_j) / (x_i * product_{j != i}(x_j - x_i)).
+        // Form both signed differences per pair, then invert the batch once.
+        let mut den: Vec<_> = indices.iter().map(|&i| i as u64 + 1).collect();
+        let numerator = den.iter().copied().fold(1, mul60);
+        for (i, &x) in indices.iter().enumerate() {
+            for (j, &y) in indices[..i].iter().enumerate() {
+                if x == y {
+                    return Err("duplicate roster position".into());
                 }
-                Ok(mul60(num, pow60(den, P60 - 2)))
-            })
-            .collect()
+                let delta = sub60(x as u64, y as u64);
+                den[j] = mul60(den[j], delta);
+                den[i] = mul60(den[i], P60 - delta);
+            }
+        }
+        let mut weights = Vec::with_capacity(den.len());
+        let mut product = 1;
+        for &d in &den {
+            weights.push(product);
+            product = mul60(product, d);
+        }
+        let mut inverse = mul60(numerator, pow60(product, P60 - 2));
+        for (w, d) in weights.iter_mut().zip(den).rev() {
+            *w = mul60(*w, inverse);
+            inverse = mul60(inverse, d);
+        }
+        Ok(weights)
     }
 }
 
@@ -137,6 +149,12 @@ fn canonical(r: &Ring60) -> bool {
     r.iter().all(|&v| v < P60)
 }
 fn scaled_add(dst: &mut Ring60, src: &Ring60, k: u64) {
+    if k == 1 {
+        for (a, &b) in dst.iter_mut().zip(src) {
+            *a = add60(*a, b);
+        }
+        return;
+    }
     for (a, &b) in dst.iter_mut().zip(src) {
         *a = add60(*a, mul60(b, k));
     }
@@ -415,10 +433,12 @@ impl Custody<'_> {
         response: &ShareImage,
     ) -> Result<Option<ShareFault>> {
         let expected = self.key.image(self.share(i)?)?;
-        Ok((expected != *response).then_some(ShareFault {
+        let commitment_failed = expected.commitment != response.commitment;
+        let projection_failed = expected.projection != response.projection;
+        Ok((commitment_failed || projection_failed).then_some(ShareFault {
             custodian: i,
-            commitment_failed: expected.commitment != response.commitment,
-            projection_failed: expected.projection != response.projection,
+            commitment_failed,
+            projection_failed,
         }))
     }
 
@@ -446,15 +466,16 @@ impl Custody<'_> {
             }
         }
         let aggregate_matches = valid && self.key.image(&opening)? == sum;
-        let mut faults = vec![];
-        for (i, y) in responses {
-            if let Some(fault) = self.verify_custodian_share(*i, y)? {
-                faults.push(fault);
-            }
-        }
+        // An indexed collection keeps faults in authenticated response order.
+        let check = |(i, y): &(usize, ShareImage)| self.verify_custodian_share(*i, y);
+        let checks: Result<Vec<_>> = if responses.len() >= 4 {
+            responses.par_iter().map(check).collect()
+        } else {
+            responses.iter().map(check).collect()
+        };
         Ok(Audit {
             aggregate_matches,
-            faults,
+            faults: checks?.into_iter().flatten().collect(),
         })
     }
 }
@@ -462,6 +483,15 @@ impl Custody<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpolation_preserves_roster_order() -> Result<()> {
+        let threshold = Threshold::new(2, 7)?;
+        assert_eq!(threshold.interpolation(&[2, 0, 1])?, [1, 3, P60 - 3]);
+        assert!(threshold.interpolation(&[2, 1, 2]).is_err());
+        assert!(threshold.interpolation(&[7, 0]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn additive_opening_has_only_integer_totals() -> Result<()> {

@@ -28,7 +28,8 @@ pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]
     let np = fl.p_cnt[0];
     let pack = fl.c_pack[0];
     let blocks = pack * width.div_ceil(256);
-    let batch = np.div_ceil(pack) * 18;
+    let batch = np.div_ceil(pack) * TAU;
+    let sparse = u32::from(state.privacy == PrivacyMode::ZkStructuralZeroSkip);
     let words = batch * 4 * CM_WORDS;
     let gpu = &mut *state.gpu;
     if z.len() != np * width
@@ -49,13 +50,13 @@ pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]
         let transform = gpu.d.function(c"quotient_z")?;
         let dot = gpu.d.function(c"quotient_dot")?;
         gpu.begin()?;
-        gpu.setup_copy(gpu.program, &twiddles())?;
-        gpu.upload_digits(input, z.as_flattened())?;
+        gpu.stage_copy(gpu.program, &twiddles())?;
+        gpu.stage_digits(input, z.as_flattened())?;
         gpu.times.upload_bytes += 4096;
         let blocks = blocks as u32;
         let batch = batch as u32;
         launch!(gpu,@key,[blocks,2*B4_RANK as u32,1],128,gpu.key,gpu.program,base,blocks,u32::from(gpu.imma.is_some()));
-        launch!(gpu,@transform,[blocks,batch,2],128,input,gpu.program,freq,width as u32,np as u32,pack as u32,blocks);
+        launch!(gpu,@transform,[blocks,batch,2],128,input,gpu.program,freq,width as u32,np as u32,pack as u32,blocks,sparse);
         launch!(gpu,@dot,[8*B4_RANK as u32,batch,1],256,base,freq,gpu.ring,blocks);
         let result = gpu
             .read(gpu.ring, words)?

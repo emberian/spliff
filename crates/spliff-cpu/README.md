@@ -17,8 +17,14 @@ selection off. Use the explicit folded prover to select PM60.
 For a standalone fold the composite asks shared engines in estimated
 cost order. The first engine accepting the layout keeps the trace through
 projection and folding. A Rayon worker can prepare the public PCS key
-during tracing. Only `Unsupported` permits trying another engine. The replay queue and host trace partitioning still apply to their
-respective workloads. See the [RTX 3080 measurements](../../benchmarks/e2e/rtx3080_resident.md).
+during tracing. Only `Unsupported` permits trying another engine.
+
+The folded prover draws 768 TensorBin1 rows under `tensor-bin1/v3`.
+Each sign is the first bit minus the second. The low coordinate selects
+the inner factor. The two outer signs multiply that inner dot product.
+The global Gram counts are `u64` values below `P60 / 2`, encoded with
+four centered 15-bit digits. B4 uses six ranks, two primes and 256
+odd-root evaluations per prime, for 3,072 words per image.
 
 ## Shared-column openings
 
@@ -42,18 +48,23 @@ the replay-only private router profiles.
   mask. Skip add stores bits 1 and 2 of the sum.
 - `spliff_core::b4::layout` gives the vertical packing and panel width.
   Consecutive logical rows are concatenated without gaps in each column.
-  Only the end of the column is rounded up to a 256-bit ring. In structural
-  skip mode only the public schedule and row bounds determine occupancy.
+  Only the end of the column is rounded up to a 256-bit ring. The CPU
+  derives possible wire values from the public schedule and clips the
+  list of occupied rings to the live rows of each panel.
 - V contains physical wires, the AND and XOR forms for each valid
   product, and signed affine bit rows. Linear equations remain ports.
   Affine sums outside {0,1} are rejected before bit packing. CPU and
   Metal mirror the upper triangle. The shared-column protocol also adds
   live-mask complements for the partially populated last panel.
-- B4 and Bin1 reuse decoded one-hot positions. Each segment stays in
-  one key ring. A fully covered ring bypasses the dense NTT. Partial
-  rings retain the dense complement. The bit stream still has to be
-  scanned once. Public key addresses are independent of the selected
-  bit. The replay Bin1 uses the difference of two binary projections.
+- In the default `ZkStructuralZeroSkip` mode the CPU skips empty
+  ring groups. When each lane has at most one bit set, it gathers
+  precomputed monomial spectra. Other groups use the dense NTT.
+  Compact Bin1 and folding reuse positions decoded while validating
+  whole selectors, including selectors split across ring boundaries.
+  Each selected bit takes two mask reads per projection row. Bits
+  outside selectors in the same word still use packed arithmetic.
+  Timing and cache addresses can depend on witness values. Use
+  `ZkConstantTime` for dense processing without witness-indexed reads.
 - Before folding a panel, keyed BLAKE3 absorbs its little-endian u64 index
   and live row count, then its u32 commitments by column, rank, prime and
   frequency, then row-major i32 Gram and Bin1. Reject XOF bytes of 255 and
@@ -67,14 +78,19 @@ the replay-only private router profiles.
 - Each CPU worker owns at most 2 MiB of packed W. Each Metal slot can
   hold up to eight of these panels. Additional memory includes
   the trace planes, V, public key and projection, and in-flight reductions.
-  The CPU backend’s public Accelerate projection contains 256 rows of f32. At 65,536
-  coordinates it occupies 64 MiB, shared by workers. The signed projection
+  The dense Accelerate replay projection contains 256 rows of f32. At
+  65,536 coordinates it occupies 64 MiB, shared by workers. Accelerate
+  selects the execution units. The signed projection
   uses SGEMM with stripes of at most 1 MiB of expanded W. On Apple Silicon
   the single-row fold consumes packed words directly with NEON. ARM
   dot-product hardware accumulates byte popcounts with UDOT and signed
   fold terms with SDOT. AVX2 accumulates up to 31 vector popcounts per
   byte before widening. The AVX-512 kernel uses 6 by 4 tiles and masks
   only the final incomplete vector.
+- The XDNA 2 replay worker submits signed int8 products in tiles of
+  256 rows by 256 columns with depth 16,384. The device returns i32
+  partial sums. Replay binds 256 projection rows and a panel-local
+  i32 Gram. The host folded prover owns the global Gram and its digits.
 - The fused CPU engine claims panels dynamically. At most twice the
   worker count can be in flight. Ring slots hold the panel root, folded
   integer column, folded B4 image and timing. A worker drains consecutive
@@ -90,8 +106,10 @@ the replay-only private router profiles.
   `pin_current_rayon_worker()` affects only the calling Rayon worker.
 - Use `physical_core_count()` for one worker per physical core or
   `performance_core_count()` for the fastest class. Neither changes the
-  pool size. Linux ranks allowed CPUs by capacity, maximum frequency and
-  cache locality. Windows x64 requests an ideal processor by efficiency
+  pool size. `CompositeEngine::for_host` reserves feeder slots from the
+  physical core budget and retains at least one CPU worker. Linux ranks
+  allowed CPUs by capacity, base and maximum clocks, then cache locality.
+  Windows x64 requests an ideal processor by efficiency
   class within the worker's group. Both rank one allowed thread per core
   before SMT siblings. Apple Silicon reports physical cores by performance
   level and uses best-effort QoS and Mach affinity hints.
@@ -118,24 +136,8 @@ RAYON_NUM_THREADS=1 target/release/examples/metal_fused 8192 19
 RAYON_NUM_THREADS=12 target/release/examples/metal_fused 98304 5
 ```
 
-The measurements below predate the packed Metal projection and GPU fold.
 Each run warms up once, then times complete `prove_table_fused` calls,
 including input production. The programs check the digest, folded integer
 column and folded commitments on each trial. The 1,024-wire synthetic table
 has 62 hint planes, 480 AND constraints, 240 XORs and 240 majority gates.
 With 8,192 rows this fills one 1 MiB panel. It exercises stage one only.
-
-| Engine | Samples | Median (ns) |
-| --- | ---: | ---: |
-| Zen 5, 4 GHz, AVX-512 IFMA | 19 | 43,865,407 |
-| Core i9-12900 P-core, AVX2 VNNI | 19 | 58,415,799 |
-| M2 Max, NEON and Accelerate | 19 | 91,809,458 |
-| M2 Max, Metal 4 and Accelerate | 19 | 31,163,584 |
-
-The two Linux measurements used the same release binary, pinned to CPU 2.
-The i9 load averages were 1.78, 3.19 and 3.16. All four runs returned
-`65e22223e35924d67eba51ddae9190dd3b37fb15a30ac7678d1c1a2742781866`.
-For 98,304 rows across twelve panels, the Metal feeder and CPU workers
-together took a median 202,115,875 ns over five trials on the M2 Max.
-The Mac was in interactive use. Accelerate selects its execution units.
-These timings do not establish AMX utilization or complete latency hiding.

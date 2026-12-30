@@ -1179,6 +1179,16 @@ def Certified (d : ConeDesc) (p : Public) (expected : Array Nat) : Prop :=
     ∀ out w, evalCone d p out w = true ↔
       (∀ i, i < d.n → w i = trace i) ∧ ∀ j, j < 256 → out j = unpack expected 32 j
 
+/-- Hide the trace of a certified descriptor and keep the full output port. -/
+theorem Certified.accepts_iff {d : ConeDesc} {p : Public} {expected : Array Nat}
+    (h : Certified d p expected) (out : Public) :
+    (∃ w, evalCone d p out w = true) ↔ ∀ i, i < 256 → out i = unpack expected 32 i := by
+  obtain ⟨_,_,trace,_,accept⟩ := h
+  constructor
+  · rintro ⟨w,hw⟩
+    exact ((accept out w).mp hw).2
+  · exact fun bits => ⟨trace,(accept out trace).mpr ⟨fun _ _ => rfl,bits⟩⟩
+
 private theorem output_get (key : String) (f : Block n regs regs) (j : Nat) (hj : j < 256) :
     (descriptor key f).outputs.getD j 0 =
       ((f.run (768+n) inputs startCode).1[j/32]?.getD (fun _ => 0)) (j%32) := by
@@ -1241,6 +1251,11 @@ theorem rotated (x : W) (k i : Nat) (hi : i < 32) :
   · congr 1; omega
   · rw [decide_eq_true hi,Bool.true_and]
     congr 1; omega
+
+theorem rotateRight_zero (x : W) : x.rotateRight 0 = x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [rotated _ _ _ hi,Nat.add_zero,Nat.mod_eq_of_lt hi]
 
 namespace Sha
 

@@ -4,9 +4,9 @@ mod compact;
 #[cfg(target_os = "macos")]
 mod gpu;
 #[cfg(target_os = "macos")]
-mod standalone;
-#[cfg(target_os = "macos")]
 mod plan;
+#[cfg(target_os = "macos")]
+mod standalone;
 pub use spliff_core::b4::CompactHash;
 #[cfg(target_os = "macos")]
 mod runtime;
@@ -40,8 +40,16 @@ impl MetalAmxEngine {
         {
             Ok(Self {
                 device: runtime::Device::new(&format!(
-                    "#define B4_RANK {}u\n{}",
+                    concat!(
+                        "#define B4_RANK {}u\n#define B4_P1 {}u\n#define B4_P2 {}u\n",
+                        "#define REPLAY_ROWS {}u\n#define BIN1_R {}u\n#define FOLD_TAU {}u\n{}"
+                    ),
                     spliff_core::B4_RANK,
+                    spliff_core::b4::PRIMES[0],
+                    spliff_core::b4::PRIMES[1],
+                    spliff_cpu::panel::PROJECTIONS,
+                    spliff_prover::stage1::BIN1_R,
+                    standalone::FOLD_TAU,
                     concat!(
                         include_str!("kernels.metal"),
                         include_str!("compact.metal"),
@@ -122,7 +130,8 @@ impl FusedTableEngine for MetalAmxEngine {
         #[cfg(target_os = "macos")]
         return self.commit_binary_tiles(columns, width, chunks, privacy);
         #[cfg(not(target_os = "macos"))]
-        self.fallback.commit_binary_packed(columns, width, chunks, privacy)
+        self.fallback
+            .commit_binary_packed(columns, width, chunks, privacy)
     }
     fn prove_table_fused(
         &self,
@@ -193,6 +202,14 @@ fn partial_public_words_and_popcount_at_window_boundary() {
         dst: 8160,
         inputs: (8129..8160).collect(),
     });
+    // Exercise both sides of the four/five-bit boundary. Each tree
+    // captures its inputs before overwriting any aliased destination.
+    for (dst, arity) in [(8100, 15), (8110, 16), (8120, 1)] {
+        ops.push(PopCount {
+            dst,
+            inputs: (0..arity).map(|i| dst + i % 5).collect(),
+        });
+    }
     let spec = TableSpec {
         name: "window".into(),
         num_wires: 8165,
@@ -454,6 +471,26 @@ fn global_columns_match_reference() {
         spliff_prover::links::prove_with_engine(&metal, &s, &[], &[&Pointer], mode).unwrap();
     assert!(proof == spliff_prover::links::prove(&s, &[], &[&Pointer]).unwrap());
     let cpu = spliff_cpu::CpuEngine::new();
+    // An odd number of selectors exercises the final half-word. With
+    // no dense rings the gather must initialize the complete image.
+    let full = [OneHotChunkSpec {
+        base_wire: 0,
+        log_width: 8,
+    }];
+    let mut only = vec![vec![0u64; 4]; 33];
+    only[0][0] = 1;
+    only[32][3] = 1 << 63;
+    let skip = PrivacyMode::ZkStructuralZeroSkip;
+    assert_eq!(
+        metal.commit_binary_packed(&only, 256, &full, skip).unwrap(),
+        cpu.commit_binary_packed(&only, 256, &full, mode).unwrap()
+    );
+    only.fill(vec![0; 4]);
+    assert!(metal
+        .commit_binary_packed(&only, 256, &[], skip)
+        .unwrap()
+        .iter()
+        .all(|&x| x == 0));
     // A misaligned 8192-bit chunk spans two device descriptors.
     let chunks = [OneHotChunkSpec {
         base_wire: 2,

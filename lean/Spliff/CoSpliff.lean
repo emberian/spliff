@@ -3,8 +3,14 @@ import Spliff.UnifiedProtocol
 /-!
 # `Spliff.CoSpliff` — Three-party `REP3` collaborative proving (`co-SPLIFF`)
 
-The v0.3.0 wire allows `columns ∈ {0, 1, 3, 5}`. Three-party direct
-receipts use profile `CoSpliffZk` (tag 5) and one opening (`columns = 1`).
+The v0.3.0 wire allows `columns ∈ {0, 1, 3, 5}`, encoded as 0, 2, 4, 6.
+Three-party direct receipts use profile `CoSpliffZk` (tag 5), one opening
+(`columns = 1`), Rice parameter 30 and fewer than 112000 bytes.
+Rust uses `spliff/rep3/session/v1` for edge tapes and `spliff/rep3/lift-sign/v1`
+for signs. The direct loop caps sumcheck depth at 16 and attempts at 256.
+The separate Gram experiment commits under `spliff/rep3/gram/share-commitment/v1`
+and absorbs `gram-share-commitments` under `spliff/rep3/gram/v2` before folding.
+The algebra below takes the coins and lift as inputs.
 
 1. **Zero-Communication Local Gram Decomposition (`rep3_local_gram_decomposition`)**:
    Under `REP3` sharing `V = V0 + V1 + V2` of an `N × K` integer matrix (party `p` holds
@@ -84,12 +90,7 @@ set_option maxHeartbeats 1200000
 /-! ## Common finite-sum helpers over `ℤ` and `CommRing` -/
 
 private theorem finSum_congr {n : Nat} {f g : Fin n → Int} (h : ∀ i, f i = g i) :
-    finSum f = finSum g := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-    simp only [finSum]
-    rw [ih (fun i => h ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩), h ⟨n, Nat.lt_succ_self n⟩]
+    finSum f = finSum g := congrArg finSum (funext h)
 
 private theorem finSum_add {n : Nat} (f g : Fin n → Int) :
     finSum (fun i => f i + g i) = finSum f + finSum g := by
@@ -516,11 +517,7 @@ def finSumR {R : Type} [CommRing R] : {n : Nat} → (Fin n → R) → R
   | n + 1, f => finSumR (fun i : Fin n => f i.castSucc) + f (Fin.last n)
 
 private theorem finSumR_congr {R : Type} [CommRing R] {n : Nat} {f g : Fin n → R}
-    (h : ∀ i, f i = g i) : finSumR f = finSumR g := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-    simp only [finSumR, ih (fun i => h i.castSucc), h (Fin.last n)]
+    (h : ∀ i, f i = g i) : finSumR f = finSumR g := congrArg finSumR (funext h)
 
 private theorem finSumR_add {R : Type} [CommRing R] {n : Nat} (f g : Fin n → R) :
     finSumR (fun i => f i + g i) = finSumR f + finSumR g := by
@@ -1168,13 +1165,9 @@ def gramDifferencePacket {N K tau : Nat} (U W : Fin N → Fin K → Int)
 
     A party's local Gram term folds to its local product term identically, so the packet of
     `gram.rs::difference` equals `alphaᵀ mask alpha + check`: the matrix components cancel. Hence
-    two matrices, shared in any way, give the same three packets for the same edge tapes (the
-    identity is the bijection of the unseen tape), and nothing the parties broadcast after the
-    commitments depends on `G`. Mirrors the Rust test
-    `rep3_gram_broadcasts_do_not_depend_on_the_matrix`.
-
-    Not modelled: the hash commitments to the Gram shares (hiding by their nonces in the
-    random-oracle model), and reduction modulo `2^32` (a ring homomorphism applied to both sides). -/
+    two matrices give identical packets for fixed tapes and fixed public Alpha. Rust derives
+    Alpha under `spliff/rep3/gram/v2` from nonce commitments under
+    `spliff/rep3/gram/share-commitment/v1`. Hiding of those hashes is a separate assumption. -/
 theorem rep3_gram_difference_packet_is_tape_only {N K tau : Nat}
     (U W U' W' : Fin N → Fin K → Int) (Alpha : Fin K → Fin tau → Int)
     (mask : Fin K → Fin K → Int) (check : Fin tau → Fin tau → Int) (s t : Fin tau) :
@@ -1208,6 +1201,15 @@ theorem rep3_gram_difference_packets_sum_to_zero {N K tau : Nat}
   rw [hz, foldForm_zero] at a1
   have := hc s t
   omega
+
+/-- The hidden Gram check sends 171 little-endian words for the upper triangle
+of 18 folded columns. Reduction to wrapping u32 preserves the fixed-coin identity. -/
+theorem gram_packet_word {N K : Nat} (U W : Fin N → Fin K → Int)
+    (Alpha : Fin K → Fin 18 → Int) (mask : Fin K → Fin K → Int)
+    (check : Fin 18 → Fin 18 → Int) (s t : Fin 18) :
+    gramDifferencePacket U W Alpha mask check s t % 2^32 =
+      (foldForm Alpha mask s t + check s t) % 2^32 := by
+  rw [(rep3_gram_difference_packet_is_tape_only U W U W Alpha mask check s t).1]
 
 /-! ## 4b. Exact rejection on the data coordinates -/
 
@@ -1322,12 +1324,22 @@ theorem acceptingMasks_eq (beta top : Nat) (v : Int)
   repeat' split
   all_goals omega
 
-/-! ## 4c. Masks, pads and the composed public view -/
+/-- The nine low adder bits and their carry in `direct.rs::predicate`.
+The upper 17 bits of u are tested for all zeros or all ones. -/
+theorem tag5_predicate (u v : Int) (hu : 0 ≤ u ∧ u < 2^26) (hv : -128 ≤ v ∧ v ≤ 128) :
+    let low := u % 512 + v + 128
+    let high := u / 512
+    (boxAccepts 128 (2^26) v u ↔
+      ¬ (high = 0 ∧ low < 256) ∧ ¬ (high = 131071 ∧ 512 ≤ low)) ∧
+    acceptingMasks 128 (2^26) v = 67108608 := by
+  intro low high
+  constructor
+  · unfold boxAccepts
+    dsimp [low, high]
+    omega
+  · exact acceptingMasks_eq 128 (2^26) v hv (by decide)
 
-private theorem onePreimage_of_inverse {α : Type} (f g : α → α)
-    (hgf : ∀ t, g (f t) = t) (hfg : ∀ t, f (g t) = t) : OnePreimage f := by
-  intro y
-  exact ⟨g y, hfg y, fun z hz => by rw [← hz, hgf]⟩
+/-! ## 4c. Masks, pads and the composed public view -/
 
 /-- Translation of a residue: of one coordinate of the shared data mask by `(c (W - W'))_i`
     modulo `top`, or of one uniform pad by the change of the value it hides modulo `p`. -/
@@ -1399,8 +1411,7 @@ theorem three_party_pad_hides {p : Int} (hp : 0 < p) (w w' : Int) (u0 u2 : Resid
       omega
     rw [hfn]
     exact residue_shift_onePreimage hp (w + u0.val + u2.val)
-  · exact onePreimage_of_inverse _ (shiftResidue hp (-(w - w')))
-      (shiftResidue_cancel hp (w - w')) (shiftResidue_cancel' hp (w - w'))
+  · exact residue_shift_onePreimage hp (w - w')
   · intro u1
     apply residue_eq_of_mod_eq hp
     show (w + u0.val + u1.val + u2.val) % p =
@@ -1588,7 +1599,7 @@ theorem cospliff_public_transcript_witness_independent
 
 /-- **Tag-5 parameters as run (`cospliff_tag5_parameters`)**, mirroring the constants of
     `co_spliff/direct.rs` and its tests: on every nonempty set of CRT slots one party's 13-bit
-    salt on the 109 free rings and 14 credited error rings covers the 26-ring root image with
+    salt on the 109 free rings and just 14 of the 26 error rings covers the 26-ring root image with
     `256 + 8` bits to spare; the short-norm cap `⌊2^58 / (36 · 24)^2⌋` gives
     `sigma ≥ ALPHA · OPERATOR · ‖s_p‖`; three Gaussians of width `2^29` have variance below
     `2^60`; and the verifier's bound `12 · 2^30` does not wrap modulo `P60`. -/
@@ -1694,13 +1705,13 @@ private theorem raw_entropy (s : Sample Block) {bits : Nat} (fresh : CoordinateE
     exact ⟨u, hu, fun r i hi => (eq r i (by omega)).symm.trans (au r i (by omega))⟩
 
 /-- The 255 supports all have the same worst case at one slot.
-Even charging all 192 mask-tie coefficients and four further bits leaves
+Even charging 192 mask-tie coefficients, four outcome bits and 128 bits for conditioning leaves
 at least 1024 spare bits above the statistical budget. -/
 theorem budgets (S : Support) (hn : ∃ j, S j) :
     let n := 8 * slots S * (109 + 26)
     let cost := slots S * 8 * 60 * 26 + 256 + 8
     cost + 1024 ≤ n * 13 ∧
-    cost + 1024 + (3 * 64 * 60 + 4) ≤ n * 30 ∧
+    cost + 1024 + (3 * 64 * 60 + 4 + 128) ≤ n * 30 ∧
     entropy .threeTies S ≤ n * 13 ∧
     entropy .threeTies S + (3 * 64 * 60 + 4 + 128) ≤ n * 30 := by
   have pos : 0 < slots S := (stat_lhl_v4_all_255_slot_characters_bound S hn).2.2.1

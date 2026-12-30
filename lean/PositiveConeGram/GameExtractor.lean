@@ -118,67 +118,11 @@ theorem alphaBounded_of_inAlphabetMat {p : GramParams} {S : List Int} {M : Nat �
 
 /-! ## 2. Basic Finite-Sum Algebra & Row-Fiber Double-Counting on `sumOverMat` -/
 
-private theorem listSumNat_const_ge : ∀ (xs : List Int) (c : Nat),
-    listSumNat (xs.map (fun _ => c)) = xs.length * c
-  | [], _ => by simp [listSumNat]
-  | _ :: xs, c => by
-    simp only [List.map_cons, listSumNat, listSumNat_const_ge xs c, List.length_cons,
-      Nat.add_mul, Nat.one_mul]
-    omega
-
-private theorem listSumNat_map_add_ge : ∀ (xs : List Int) (f g : Int → Nat),
-    listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g)
-  | [], _, _ => rfl
-  | x :: xs, f, g => by
-    simp only [List.map_cons, listSumNat, listSumNat_map_add_ge xs f g]; omega
-
-private theorem listSumNat_map_le_ge : ∀ (xs : List Int) (f g : Int → Nat),
-    (∀ x, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g)
-  | [], _, _, _ => Nat.le_refl _
-  | x :: xs, f, g, h => Nat.add_le_add (h x) (listSumNat_map_le_ge xs f g h)
-
 private theorem listSumNat_map_mul_left_ge : ∀ (xs : List Int) (c : Nat) (f : Int → Nat),
     listSumNat (xs.map (fun x => c * f x)) = c * listSumNat (xs.map f)
   | [], _, _ => by simp [listSumNat]
   | x :: xs, c, f => by
     simp only [List.map_cons, listSumNat, listSumNat_map_mul_left_ge xs c f, Nat.mul_add]
-
-private theorem listSumNat_comm_ge : ∀ (xs ys : List Int) (f : Int → Int → Nat),
-    listSumNat (xs.map (fun x => listSumNat (ys.map (fun y => f x y)))) =
-    listSumNat (ys.map (fun y => listSumNat (xs.map (fun x => f x y))))
-  | [], ys, _ => by
-    have hz : ∀ zs : List Int, listSumNat (zs.map (fun _ => 0)) = 0 := by
-      intro zs; induction zs with | nil => rfl | cons _ zs ih => simp [listSumNat, ih]
-    simp [listSumNat, hz]
-  | x :: xs, ys, f => by
-    simp only [List.map_cons, listSumNat, listSumNat_comm_ge xs ys f, ← listSumNat_map_add_ge]
-
-private theorem sumOverVec_congr_ge (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat), (∀ v, F v = G v) → sumOverVec S k F = sumOverVec S k G
-  | 0, F, G, h => h _
-  | k + 1, F, G, h => by
-    simp only [sumOverVec]
-    congr 1
-    exact List.map_congr_left (fun x _ => sumOverVec_congr_ge S k _ _ (fun v => h (updateAt v k x)))
-
-private theorem sumOverVec_le_ge (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat), (∀ v, F v ≤ G v) → sumOverVec S k F ≤ sumOverVec S k G
-  | 0, F, G, h => h _
-  | k + 1, F, G, h => by
-    simp only [sumOverVec]
-    exact listSumNat_map_le_ge S _ _ (fun x => sumOverVec_le_ge S k _ _ (fun v => h (updateAt v k x)))
-
-private theorem sumOverVec_add_ge (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat),
-      sumOverVec S k (fun v => F v + G v) = sumOverVec S k F + sumOverVec S k G
-  | 0, _, _ => rfl
-  | k + 1, F, G => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x) + G (updateAt v k x))) =
-        S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x)) +
-                        sumOverVec S k (fun v => G (updateAt v k x))) :=
-      List.map_congr_left (fun x _ => sumOverVec_add_ge S k _ _)
-    rw [hmap, listSumNat_map_add_ge]
 
 private theorem sumOverVec_mul_left_ge (S : List Int) :
     ∀ (k c : Nat) (F : Vec → Nat),
@@ -191,68 +135,11 @@ private theorem sumOverVec_mul_left_ge (S : List Int) :
       List.map_congr_left (fun x _ => sumOverVec_mul_left_ge S k c _)
     rw [hmap, listSumNat_map_mul_left_ge]
 
-private theorem sumOverVec_const_ge (S : List Int) :
-    ∀ (k c : Nat), sumOverVec S k (fun _ => c) = (S.length ^ k) * c
-  | 0, c => by simp [sumOverVec]
-  | k + 1, c => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun _ => sumOverVec S k (fun _ => c)) = S.map (fun _ => (S.length ^ k) * c) :=
-      List.map_congr_left (fun _ _ => sumOverVec_const_ge S k c)
-    rw [hmap, listSumNat_const_ge, Nat.pow_succ]
-    ac_rfl
-
 private theorem sumOverVec_comm_listSum_ge (S : List Int) (xs : List Int) :
     ∀ (k : Nat) (F : Vec → Int → Nat),
       sumOverVec S k (fun v => listSumNat (xs.map (fun x => F v x))) =
       listSumNat (xs.map (fun x => sumOverVec S k (fun v => F v x)))
-  | 0, _ => rfl
-  | k + 1, F => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun y => sumOverVec S k (fun v => listSumNat (xs.map (fun x => F (updateAt v k y) x)))) =
-        S.map (fun y => listSumNat (xs.map (fun x => sumOverVec S k (fun v => F (updateAt v k y) x)))) :=
-      List.map_congr_left (fun y _ => sumOverVec_comm_listSum_ge S xs k (fun v x => F (updateAt v k y) x))
-    rw [hmap, listSumNat_comm_ge]
-
-private theorem sumOverMat_congr_ge (S : List Int) (K : Nat) :
-    ∀ (tau : Nat) (F G : (Nat → Vec) → Nat),
-      (∀ M, F M = G M) → sumOverMat S K tau F = sumOverMat S K tau G
-  | 0, F, G, h => h _
-  | t + 1, F, G, h => by
-    simp only [sumOverMat]
-    exact sumOverVec_congr_ge S K _ _ (fun col =>
-      sumOverMat_congr_ge S K t _ _ (fun M => h (updateCol M t col)))
-
-private theorem sumOverMat_le_ge (S : List Int) (K : Nat) :
-    ∀ (tau : Nat) (F G : (Nat → Vec) → Nat),
-      (∀ M, F M ≤ G M) → sumOverMat S K tau F ≤ sumOverMat S K tau G
-  | 0, F, G, h => h _
-  | t + 1, F, G, h => by
-    simp only [sumOverMat]
-    exact sumOverVec_le_ge S K _ _ (fun col =>
-      sumOverMat_le_ge S K t _ _ (fun M => h (updateCol M t col)))
-
-private theorem sumOverMat_add_ge (S : List Int) (K : Nat) :
-    ∀ (tau : Nat) (F G : (Nat → Vec) → Nat),
-      sumOverMat S K tau (fun M => F M + G M) = sumOverMat S K tau F + sumOverMat S K tau G
-  | 0, _, _ => rfl
-  | t + 1, F, G => by
-    simp only [sumOverMat]
-    have h1 : (fun col => sumOverMat S K t (fun M => F (updateCol M t col) + G (updateCol M t col))) =
-        (fun col => sumOverMat S K t (fun M => F (updateCol M t col)) +
-                    sumOverMat S K t (fun M => G (updateCol M t col))) := by
-      funext col; exact sumOverMat_add_ge S K t _ _
-    rw [h1, sumOverVec_add_ge]
-
-private theorem sumOverMat_const_ge (S : List Int) (K : Nat) :
-    ∀ (tau c : Nat), sumOverMat S K tau (fun _ => c) = (S.length ^ (K * tau)) * c
-  | 0, c => by simp [sumOverMat]
-  | t + 1, c => by
-    simp only [sumOverMat]
-    rw [sumOverVec_congr_ge S K _ (fun _ => (S.length ^ (K * t)) * c)
-          (fun _ => sumOverMat_const_ge S K t c),
-        sumOverVec_const_ge, ← Nat.mul_assoc, ← Nat.pow_add]
-    have hexp : K + K * t = K * (t + 1) := by rw [Nat.mul_succ]; omega
-    rw [hexp]
+  | k, F => (sumOverVec_comm_listSum S k xs (fun x v => F v x)).symm
 
 private theorem sumOverMat_comm_listSum_ge (S : List Int) (xs : List Int) (K : Nat) :
     ∀ (tau : Nat) (F : (Nat → Vec) → Int → Nat),
@@ -261,7 +148,7 @@ private theorem sumOverMat_comm_listSum_ge (S : List Int) (xs : List Int) (K : N
   | 0, _ => rfl
   | t + 1, F => by
     simp only [sumOverMat]
-    rw [sumOverVec_congr_ge S K _
+    rw [sumOverVec_congr S K _
           (fun col => listSumNat (xs.map (fun x => sumOverMat S K t (fun M => F (updateCol M t col) x))))
           (fun col => sumOverMat_comm_listSum_ge S xs K t (fun M x => F (updateCol M t col) x)),
         sumOverVec_comm_listSum_ge]
@@ -283,7 +170,7 @@ theorem sumOverVec_sum_updateAt (S : List Int) :
           sumOverVec S a (fun v => listSumNat (S.map (fun x => H (updateAt (updateAt v a y) a x)))) =
           listSumNat (S.map (fun x => sumOverVec S a (fun v => H (updateAt v a x)))) := by
         intro y
-        rw [sumOverVec_congr_ge S a _
+        rw [sumOverVec_congr S a _
               (fun v => listSumNat (S.map (fun x => H (updateAt v a x))))
               (fun v => by
                 congr 1
@@ -293,7 +180,7 @@ theorem sumOverVec_sum_updateAt (S : List Int) :
           sumOverVec S a (fun v => listSumNat (S.map (fun x => H (updateAt (updateAt v a y) a x))))) =
           S.map (fun _ => listSumNat (S.map (fun x => sumOverVec S a (fun v => H (updateAt v a x))))) :=
         List.map_congr_left (fun y _ => hinner y)
-      rw [hmap, listSumNat_const_ge]
+      rw [hmap, listSumNat_const]
     · have ha_lt : a < m := by omega
       have hcomm : ∀ (v : Vec) (y x : Int),
           updateAt (updateAt v m y) a x = updateAt (updateAt v a x) m y := by
@@ -304,7 +191,7 @@ theorem sumOverVec_sum_updateAt (S : List Int) :
           sumOverVec S m (fun v => listSumNat (S.map (fun x => H (updateAt (updateAt v m y) a x)))) =
           S.length * sumOverVec S m (fun v => H (updateAt v m y)) := by
         intro y
-        rw [sumOverVec_congr_ge S m _
+        rw [sumOverVec_congr S m _
               (fun v => listSumNat (S.map (fun x => H (updateAt (updateAt v a x) m y))))
               (fun v => by
                 congr 1
@@ -339,11 +226,11 @@ theorem sumOverMat_sumOverVec_setMatRow (S : List Int) (K a : Nat) (ha : a < K) 
       rw [sumOverMat_comm_listSum_ge]
       congr 1
       apply List.map_congr_left; intro x _
-      rw [sumOverMat_congr_ge S K t _
+      rw [sumOverMat_congr S K t _
             (fun M => sumOverVec S t (fun r => F (updateCol (setMatRow t M a r) t (updateAt col a x))))
-            (fun M => sumOverVec_congr_ge S t _ _ (fun r => by rw [setMatRow_updateCol]))]
+            (fun M => sumOverVec_congr S t _ _ (fun r => by rw [setMatRow_updateCol]))]
       exact sumOverMat_sumOverVec_setMatRow S K a ha t (fun M' => F (updateCol M' t (updateAt col a x)))
-    rw [sumOverVec_congr_ge S K _ _ hcol,
+    rw [sumOverVec_congr S K _ _ hcol,
         sumOverVec_sum_updateAt S K a ha
           (fun col => (S.length ^ t) * sumOverMat S K t (fun M => F (updateCol M t col))),
         sumOverVec_mul_left_ge, ← Nat.mul_assoc, Nat.mul_comm S.length (S.length ^ t), ← Nat.pow_succ]
@@ -359,7 +246,7 @@ theorem rowFiberAcceptCount_setMatRow (S : List Int) (tau : Nat) (acc : (Nat →
     (a : Nat) (M : Nat → Vec) (r0 : Vec) :
     rowFiberAcceptCount S tau acc a (setMatRow tau M a r0) = rowFiberAcceptCount S tau acc a M := by
   unfold rowFiberAcceptCount
-  exact sumOverVec_congr_ge S tau _ _ (fun r => by rw [setMatRow_idem])
+  exact sumOverVec_congr S tau _ _ (fun r => by rw [setMatRow_idem])
 
 /-- Exact count of accepting matrices `M ∈ S^{K × τ}` that are isolated (`≤ 1` accepting point)
 in their row-`a` fiber `S^τ`. -/
@@ -382,7 +269,7 @@ theorem countIsolatedRow_le (S : List Int) (hPos : 1 ≤ S.length)
     · have heq : sumOverVec S tau (fun r => F (setMatRow tau M a r)) =
           rowFiberAcceptCount S tau acc a M := by
         unfold F rowFiberAcceptCount
-        apply sumOverVec_congr_ge S tau
+        apply sumOverVec_congr S tau
         intro r
         have hinv := rowFiberAcceptCount_setMatRow S tau acc a M r
         unfold rowFiberAcceptCount at hinv hle1
@@ -390,17 +277,17 @@ theorem countIsolatedRow_le (S : List Int) (hPos : 1 ≤ S.length)
         simp [hle1]
       rw [heq]; exact hle1
     · have hz : sumOverVec S tau (fun r => F (setMatRow tau M a r)) = 0 := by
-        rw [sumOverVec_congr_ge S tau _ (fun _ => 0) (fun r => by
+        rw [sumOverVec_congr S tau _ (fun _ => 0) (fun r => by
               unfold F
               rw [rowFiberAcceptCount_setMatRow, decide_eq_false hle1, Bool.and_false]
               rfl),
-            sumOverVec_const_ge, Nat.mul_zero]
+            sumOverVec_const, Nat.zero_mul]
       rw [hz]; omega
   have hlhs_le : sumOverMat S K tau (fun M => sumOverVec S tau (fun r => F (setMatRow tau M a r))) ≤
       S.length ^ (K * tau) := by
     calc sumOverMat S K tau (fun M => sumOverVec S tau (fun r => F (setMatRow tau M a r)))
-        ≤ sumOverMat S K tau (fun _ => 1) := sumOverMat_le_ge S K tau _ _ hinner_le1
-      _ = (S.length ^ (K * tau)) * 1 := sumOverMat_const_ge S K tau 1
+        ≤ sumOverMat S K tau (fun _ => 1) := sumOverMat_le S K tau _ _ hinner_le1
+      _ = (S.length ^ (K * tau)) * 1 := sumOverMat_const S K tau 1
       _ = S.length ^ (K * tau) := Nat.mul_one _
   rw [hid] at hlhs_le
   have hpow : S.length ^ (K * tau) = (S.length ^ tau) * (S.length ^ ((K - 1) * tau)) := by
@@ -437,8 +324,8 @@ theorem countAnyIsolatedRow_le (S : List Int) (hPos : 1 ≤ S.length)
   · subst hK0
     have hcnt0 : countAnyIsolatedRow S 0 tau acc = 0 := by
       unfold countAnyIsolatedRow anyIsolatedRowBool
-      rw [sumOverMat_congr_ge S 0 tau _ (fun _ => 0) (fun M => by simp [anyRangeBool]),
-          sumOverMat_const_ge, Nat.mul_zero]
+      rw [sumOverMat_congr S 0 tau _ (fun _ => 0) (fun M => by simp [anyRangeBool]),
+          sumOverMat_const, Nat.mul_zero]
     rw [hcnt0, Nat.zero_mul]
     refine ⟨Nat.le_refl 0, ?_⟩
     have hd2 : 0 < S.length ^ tau := Nat.pow_pos hPos
@@ -452,8 +339,8 @@ theorem countAnyIsolatedRow_le (S : List Int) (hPos : 1 ≤ S.length)
       intro k hk
       induction k with
       | zero =>
-        rw [sumOverMat_congr_ge S K tau _ (fun _ => 0) (fun M => by simp [anyRangeBool]),
-            sumOverMat_const_ge, Nat.mul_zero, Nat.zero_mul]
+        rw [sumOverMat_congr S K tau _ (fun _ => 0) (fun M => by simp [anyRangeBool]),
+            sumOverMat_const, Nat.mul_zero, Nat.zero_mul]
         exact Nat.le_refl 0
       | succ m ihm =>
         have hpt : ∀ M : Nat → Vec,
@@ -475,12 +362,12 @@ theorem countAnyIsolatedRow_le (S : List Int) (hPos : 1 ≤ S.length)
                 (fun M => (if acc M && anyRangeBool m (fun a => decide (rowFiberAcceptCount S tau acc a M ≤ 1))
                            then 1 else 0) +
                           (if acc M && decide (rowFiberAcceptCount S tau acc m M ≤ 1) then 1 else 0)) :=
-                sumOverMat_le_ge S K tau _ _ hpt
+                sumOverMat_le S K tau _ _ hpt
           _ = sumOverMat S K tau
                 (fun M => if acc M && anyRangeBool m (fun a => decide (rowFiberAcceptCount S tau acc a M ≤ 1))
                           then 1 else 0) +
               countIsolatedRow S K tau acc m :=
-                sumOverMat_add_ge S K tau _ _
+                sumOverMat_add S K tau _ _
           _ ≤ m * (S.length ^ ((K - 1) * tau)) + S.length ^ ((K - 1) * tau) :=
                 Nat.add_le_add (ihm (by omega)) (countIsolatedRow_le S hPos K tau acc m (by omega))
           _ = (m + 1) * (S.length ^ ((K - 1) * tau)) := by rw [Nat.add_mul, Nat.one_mul]
@@ -510,8 +397,8 @@ theorem acceptCount_le_nonIsolated_add_isolated (S : List Int) (K tau : Nat)
     sumOverMat S K tau (fun M => if acc M then 1 else 0) ≤
       countNonIsolatedAccept S K tau acc + countAnyIsolatedRow S K tau acc := by
   unfold countNonIsolatedAccept countAnyIsolatedRow
-  rw [← sumOverMat_add_ge]
-  apply sumOverMat_le_ge
+  rw [← sumOverMat_add]
+  apply sumOverMat_le
   intro M
   by_cases hAcc : acc M = true
   · by_cases hAll : allRangeBool K (fun a => decide (2 ≤ rowFiberAcceptCount S tau acc a M)) = true
@@ -595,7 +482,7 @@ private theorem nodup_listSum_eq_le_one :
           List.map_congr_left (fun y hy => by
             have hne : y ≠ x := fun heq => hx_not_mem (heq ▸ hy)
             simp [hne])
-        rw [hmap, listSumNat_const_ge, Nat.mul_zero]
+        rw [hmap, listSumNat_const, Nat.mul_zero]
       rw [hzero]
       simp
     · simp only [hxt, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
@@ -619,7 +506,7 @@ private theorem sumOverVec_sameVecBool_le_one (S : List Int) (hNodup : S.Nodup) 
       · simp only [hxt, decide_true, ↓reduceIte]
         calc sumOverVec S t (fun r => if sameVecBool (t + 1) r0 (updateAt r t (r0 t)) then 1 else 0)
             ≤ sumOverVec S t (fun r => if sameVecBool t r0 r then 1 else 0) := by
-              apply sumOverVec_le_ge
+              apply sumOverVec_le
               intro r
               have hsame_eq : sameVecBool (t + 1) r0 (updateAt r t (r0 t)) = sameVecBool t r0 r := by
                 unfold sameVecBool
@@ -641,13 +528,13 @@ private theorem sumOverVec_sameVecBool_le_one (S : List Int) (hNodup : S.Nodup) 
           _ ≤ 1 := sumOverVec_sameVecBool_le_one S hNodup t r0
       · simp only [hxt, decide_false, Bool.false_eq_true, ↓reduceIte]
         have hz : sumOverVec S t (fun r => if sameVecBool (t + 1) r0 (updateAt r t x) then 1 else 0) = 0 := by
-          rw [sumOverVec_congr_ge S t _ (fun _ => 0) (fun r => by
+          rw [sumOverVec_congr S t _ (fun _ => 0) (fun r => by
                 unfold sameVecBool
                 simp only [allRangeBool, updateAt, ↓reduceIte, hxt, decide_false, Bool.and_false]
                 rfl),
-              sumOverVec_const_ge, Nat.mul_zero]
+              sumOverVec_const, Nat.zero_mul]
         omega
-    exact Nat.le_trans (listSumNat_map_le_ge S _ _ hpt) (nodup_listSum_eq_le_one S hNodup (r0 t))
+    exact Nat.le_trans (listSumNat_le S _ _ (fun x _ => hpt x)) (nodup_listSum_eq_le_one S hNodup (r0 t))
 
 /-- **Constructive Distinct Row-Fork Lemma (`exists_distinct_row_fork`)**:
 Whenever `S.Nodup` and `2 ≤ rowFiberAcceptCount S tau acc a M`, there exists an accepting row
@@ -666,15 +553,15 @@ theorem exists_distinct_row_fork (S : List Int) (hNodup : S.Nodup)
       sumOverVec S tau (fun r => if acc (setMatRow tau M a r) && !sameVecBool tau r0 r then 1 else 0) +
       sumOverVec S tau (fun r => if acc (setMatRow tau M a r) && sameVecBool tau r0 r then 1 else 0) := by
     unfold rowFiberAcceptCount
-    rw [← sumOverVec_add_ge]
-    apply sumOverVec_congr_ge
+    rw [← sumOverVec_add]
+    apply sumOverVec_congr
     intro r
     cases acc (setMatRow tau M a r) <;> cases sameVecBool tau r0 r <;> rfl
   have hsame_le1 :
       sumOverVec S tau (fun r => if acc (setMatRow tau M a r) && sameVecBool tau r0 r then 1 else 0) ≤ 1 := by
     calc sumOverVec S tau (fun r => if acc (setMatRow tau M a r) && sameVecBool tau r0 r then 1 else 0)
         ≤ sumOverVec S tau (fun r => if sameVecBool tau r0 r then 1 else 0) :=
-          sumOverVec_le_ge S tau _ _ (fun r => by
+          sumOverVec_le S tau _ _ (fun r => by
             cases acc (setMatRow tau M a r) <;> cases sameVecBool tau r0 r <;> decide)
       _ ≤ 1 := sumOverVec_sameVecBool_le_one S hNodup tau r0
   have hdiff_pos :
@@ -839,15 +726,6 @@ private theorem delta_props_of_alphabet {p : GramParams} {S : List Int}
   have hdm_eq : ((p.deltaMax.toNat : Nat) : Int) = p.deltaMax := Int.toNat_of_nonneg hdm_nn
   rw [← hdm_eq] at habs_le
   exact Int.ofNat_le.mp habs_le
-
-private theorem sumR_comm_ge (n m : Nat) (f : Nat → Nat → Int) :
-    sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
-  induction n with
-  | zero =>
-    have hz : ∀ k, sumR k (fun _ => (0 : Int)) = 0 := by
-      intro k; induction k with | zero => rfl | succ k ih => simp [sumR, ih]
-    simp [sumR, hz]
-  | succ n ih => simp only [sumR, ih, sumR_add_ext]
 
 private theorem frac_le_add_right (x y : Frac) : x ≤ x + y := by
   rw [Frac.le_def]
@@ -1197,7 +1075,7 @@ theorem adversary_heavy_accept_extracts_witness_or_msis
         have s2 : sumR p.M (fun c => Wstar_ref b c * sumR p.M (fun r => spec.Q c r * Wstar_ref a r)) =
             sumR p.M (fun c => sumR p.M (fun r => Wstar_ref b c * (spec.Q c r * Wstar_ref a r))) :=
           sumR_congr_ext p.M _ _ (fun c _ => (sumR_mul_left_ext p.M (Wstar_ref b c) _).symm)
-        rw [s1, s2, sumR_comm_ge]
+        rw [s1, s2, sumR_comm]
         apply sumR_congr_ext; intro c hc; apply sumR_congr_ext; intro r hr
         rw [spec.symm r c hr hc]; ac_rfl
       rw [hQsymm, hGsymm]
@@ -1237,8 +1115,8 @@ theorem adversary_heavy_accept_extracts_witness_or_msis
                         then 1 else 0) +
             countGramZero S p.K p.tau D_ref := by
           unfold countNonIsolatedAccept countGramZero
-          rw [← sumOverMat_add_ge]
-          apply sumOverMat_le_ge
+          rw [← sumOverMat_add]
+          apply sumOverMat_le
           intro M
           cases nonIsolatedAcceptBool S p.K p.tau acc M <;> cases gramZeroBool p.K p.tau D_ref M <;> decide
         omega
@@ -1598,11 +1476,11 @@ theorem adversary_per_column_public_io_extracts_witness_or_msis
     unfold foldedPerColAffineWire at h
     rw [sumR_add_ext] at h
     have hL : sumR N (fun r => ip p.M (L r) (W' j)) = ip p.M specL.ell (W' j) := by
-      unfold ip specL wireExpansionSpec; dsimp only; rw [sumR_comm_ge]
+      unfold ip specL wireExpansionSpec; dsimp only; rw [sumR_comm]
       apply sumR_congr_ext; intro i _; exact sumR_mul_right_ext N (W' j i) (fun r => L r i)
     have hC : sumR N (fun r => sumR p.K (fun a => c_col a r * Al a j)) =
         sumR p.K (fun a => sumR N (c_col a) * Al a j) := by
-      rw [sumR_comm_ge]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro a _; exact sumR_mul_right_ext N (Al a j) (c_col a)
     rw [hL, hC] at h
     have hrhs : sumR p.K (fun a => Gshift a a * Al a j) =
@@ -1670,8 +1548,8 @@ theorem adversary_per_column_public_io_extracts_witness_or_msis
                         then 1 else 0) +
             countGramZero S p.K p.tau D_ref := by
           unfold countNonIsolatedAccept countGramZero
-          rw [← sumOverMat_add_ge]
-          apply sumOverMat_le_ge
+          rw [← sumOverMat_add]
+          apply sumOverMat_le
           intro M
           cases nonIsolatedAcceptBool S p.K p.tau acc M <;> cases gramZeroBool p.K p.tau D_ref M <;> decide
         omega
@@ -1783,7 +1661,7 @@ private theorem sumOverMat_mul_right_ge (S : List Int) (K : Nat) :
             S.map (fun x => sumOverVec S k (fun v => G (updateAt v k x)) * c) :=
           List.map_congr_left (fun x _ => ihk _)
         rw [hmap, hls]
-    rw [sumOverVec_congr_ge S K _
+    rw [sumOverVec_congr S K _
           (fun col => sumOverMat S K t (fun M => F (updateCol M t col)) * c)
           (fun col => sumOverMat_mul_right_ge S K t _ c),
         hmul_v]
@@ -1875,8 +1753,8 @@ theorem two_stage_adversary_knowledge_soundness
         unfold countAdversaryAccept
         calc sumOverMat S p.K p.tau _
             ≤ sumOverMat S p.K p.tau (fun _ => 1) :=
-              sumOverMat_le_ge S p.K p.tau _ _ (fun _ => by split <;> decide)
-          _ = NA * 1 := sumOverMat_const_ge S p.K p.tau 1
+              sumOverMat_le S p.K p.tau _ _ (fun _ => by split <;> decide)
+          _ = NA * 1 := sumOverMat_const S p.K p.tau 1
           _ = NA := Nat.mul_one NA
       exact Nat.le_trans (Nat.mul_le_mul_right E.den hle_tot) (Nat.le_add_right _ _)
     · have hHf : heavyJBool J = false := by cases h : heavyJBool J <;> simp_all
@@ -1897,10 +1775,10 @@ theorem two_stage_adversary_knowledge_soundness
            (fun J => countAdversaryAccept p spec S A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J) * E.den)
         ≤ sumOverMat bitAlphabet p.M p.nProj
             (fun J => (if heavyJBool J then 1 else 0) * (NA * E.den) + E.num * NA) :=
-          sumOverMat_le_ge bitAlphabet p.M p.nProj _ _ hPtJ
+          sumOverMat_le bitAlphabet p.M p.nProj _ _ hPtJ
       _ = countHeavyJ * (NA * E.den) + NJ * (E.num * NA) := by
           have hlen_bit : bitAlphabet.length = 2 := rfl
-          rw [sumOverMat_add_ge, sumOverMat_mul_right_ge, sumOverMat_const_ge, hlen_bit]
+          rw [sumOverMat_add, sumOverMat_mul_right_ge, sumOverMat_const, hlen_bit]
   have hPowJ : ((2 ^ (p.M - 1)) ^ p.nProj) * (2 ^ p.nProj) = NJ := by
     dsimp only [NJ]
     rw [← Nat.pow_mul, ← Nat.pow_add]
@@ -2006,8 +1884,8 @@ theorem two_stage_adversary_knowledge_soundness
             (fun J => if heavyJBool J && !badProjEventBool p Wref J then 1 else 0) +
           countBadProjEvent p Wref := by
         dsimp only [countHeavyJ]; unfold countBadProjEvent
-        rw [← sumOverMat_add_ge]
-        apply sumOverMat_le_ge
+        rw [← sumOverMat_add]
+        apply sumOverMat_le
         intro J
         cases heavyJBool J <;> cases badProjEventBool p Wref J <;> decide
       omega
@@ -2153,39 +2031,9 @@ def IsBin1Row (M : Nat) (j : Vec) : Prop := ∀ i, i < M → IsBin1Val (j i)
 /-- Support of an `R × M` `Bin_1` projection matrix `J`. -/
 def IsBin1Mat (M R : Nat) (J : Mat) : Prop := ∀ r, r < R → IsBin1Row M (J r)
 
-private theorem sumBin1RowNat_congr_ge : ∀ (M : Nat) (F G : Vec → Nat),
-    (∀ j, F j = G j) → sumBin1RowNat M F = sumBin1RowNat M G
-  | 0, F, G, h => h _
-  | m + 1, F, G, h => by
-    simp only [sumBin1RowNat]
-    rw [sumBin1RowNat_congr_ge m _ _ (fun j => h _),
-        sumBin1RowNat_congr_ge m _ _ (fun j => h _),
-        sumBin1RowNat_congr_ge m _ _ (fun j => h _)]
-
-private theorem sumBin1RowNat_add_ge : ∀ (M : Nat) (F G : Vec → Nat),
-    sumBin1RowNat M (fun j => F j + G j) = sumBin1RowNat M F + sumBin1RowNat M G
-  | 0, _, _ => rfl
-  | m + 1, F, G => by
-    simp only [sumBin1RowNat, sumBin1RowNat_add_ge m]
-    omega
-
-private theorem sumBin1RowNat_le_ge : ∀ (M : Nat) (F G : Vec → Nat),
-    (∀ j, F j ≤ G j) → sumBin1RowNat M F ≤ sumBin1RowNat M G
-  | 0, _, _, h => h _
-  | m + 1, F, G, h => by
-    simp only [sumBin1RowNat]
-    have h0 := sumBin1RowNat_le_ge m _ _ (fun j => h (updateAt j m 0))
-    have hm1 := sumBin1RowNat_le_ge m _ _ (fun j => h (updateAt j m (-1)))
-    have hp1 := sumBin1RowNat_le_ge m _ _ (fun j => h (updateAt j m 1))
-    omega
-
-private theorem sumBin1RowNat_const_ge : ∀ (M c : Nat),
-    sumBin1RowNat M (fun _ => c) = (4 ^ M) * c
-  | 0, c => by simp [sumBin1RowNat]
-  | m + 1, c => by
-    simp only [sumBin1RowNat, sumBin1RowNat_const_ge m c, Nat.pow_succ]
-    have : (4 ^ m * 4) * c = 4 * ((4 ^ m) * c) := by ac_rfl
-    omega
+private theorem sumBin1RowNat_congr_ge (M : Nat) (F G : Vec → Nat) (h : ∀ j, F j = G j) :
+    sumBin1RowNat M F = sumBin1RowNat M G :=
+  congrArg (sumBin1RowNat M) (funext h)
 
 private theorem sumBin1RowNat_mul_right_ge : ∀ (M : Nat) (F : Vec → Nat) (c : Nat),
     sumBin1RowNat M (fun j => F j * c) = sumBin1RowNat M F * c
@@ -2216,38 +2064,9 @@ private theorem exists_of_sumBin1RowNat_pos : ∀ (M : Nat) (F : Vec → Nat),
     · obtain ⟨j, hj, hfj⟩ := exists_of_sumBin1RowNat_pos m _ hp1
       exact ⟨updateAt j m 1, hUpd j 1 hj (Or.inr (Or.inr rfl)), hfj⟩
 
-private theorem sumBin1MatNat_congr_ge (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
-    (∀ J, F J = G J) → sumBin1MatNat M R F = sumBin1MatNat M R G
-  | 0, F, G, h => h _
-  | r + 1, F, G, h => by
-    simp only [sumBin1MatNat]
-    exact sumBin1RowNat_congr_ge M _ _ (fun row => sumBin1MatNat_congr_ge M r _ _ (fun J => h _))
-
-private theorem sumBin1MatNat_add_ge (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
-    sumBin1MatNat M R (fun J => F J + G J) = sumBin1MatNat M R F + sumBin1MatNat M R G
-  | 0, _, _ => rfl
-  | r + 1, F, G => by
-    simp only [sumBin1MatNat]
-    rw [sumBin1RowNat_congr_ge M _
-          (fun row => sumBin1MatNat M r (fun J => F (updateRow J r row)) +
-                      sumBin1MatNat M r (fun J => G (updateRow J r row)))
-          (fun row => sumBin1MatNat_add_ge M r _ _),
-        sumBin1RowNat_add_ge]
-
-private theorem sumBin1MatNat_le_ge (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
-    (∀ J, F J ≤ G J) → sumBin1MatNat M R F ≤ sumBin1MatNat M R G
-  | 0, _, _, h => h _
-  | r + 1, F, G, h => by
-    simp only [sumBin1MatNat]
-    exact sumBin1RowNat_le_ge M _ _ (fun row => sumBin1MatNat_le_ge M r _ _ (fun J => h _))
-
-private theorem sumBin1MatNat_const_ge (M : Nat) : ∀ (R c : Nat),
-    sumBin1MatNat M R (fun _ => c) = (4 ^ (R * M)) * c
-  | 0, c => by simp [sumBin1MatNat]
-  | r + 1, c => by
-    simp only [sumBin1MatNat, sumBin1MatNat_const_ge M r c, sumBin1RowNat_const_ge]
-    rw [Nat.add_mul, Nat.one_mul, Nat.pow_add]
-    ac_rfl
+private theorem sumBin1MatNat_congr_ge (M R : Nat) (F G : Mat → Nat) (h : ∀ J, F J = G J) :
+    sumBin1MatNat M R F = sumBin1MatNat M R G :=
+  congrArg (sumBin1MatNat M R) (funext h)
 
 private theorem sumBin1MatNat_mul_right_ge (M : Nat) : ∀ (R : Nat) (F : Mat → Nat) (c : Nat),
     sumBin1MatNat M R (fun J => F J * c) = sumBin1MatNat M R F * c
@@ -2399,8 +2218,8 @@ theorem two_stage_bin1_strict_knowledge_soundness
         unfold countAdversaryAccept
         calc sumOverMat S p.K p.tau _
             ≤ sumOverMat S p.K p.tau (fun _ => 1) :=
-              sumOverMat_le_ge S p.K p.tau _ _ (fun _ => by split <;> decide)
-          _ = NA * 1 := sumOverMat_const_ge S p.K p.tau 1
+              sumOverMat_le S p.K p.tau _ _ (fun _ => by split <;> decide)
+          _ = NA * 1 := sumOverMat_const S p.K p.tau 1
           _ = NA := Nat.mul_one NA
       exact Nat.le_trans (Nat.mul_le_mul_right E.den hle_tot) (Nat.le_add_right _ _)
     · have hHf : heavyJBool J = false := by cases h : heavyJBool J <;> simp_all
@@ -2421,9 +2240,9 @@ theorem two_stage_bin1_strict_knowledge_soundness
            (fun J => countAdversaryAccept p spec S A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J) * E.den)
         ≤ sumBin1MatNat p.M p.nProj
             (fun J => (if heavyJBool J then 1 else 0) * (NA * E.den) + E.num * NA) :=
-          sumBin1MatNat_le_ge p.M p.nProj _ _ hPtJ
+          Bin1.sumBin1MatNat_le p.M p.nProj _ _ hPtJ
       _ = countHeavyJ * (NA * E.den) + NJ * (E.num * NA) := by
-          rw [sumBin1MatNat_add_ge, sumBin1MatNat_mul_right_ge, sumBin1MatNat_const_ge]
+          rw [Bin1.sumBin1MatNat_add, sumBin1MatNat_mul_right_ge, Bin1.sumBin1MatNat_const]
   have hPowJ : (2 ^ (2 * p.nProj * p.M - p.nProj)) * (2 ^ p.nProj) = NJ := by
     dsimp only [NJ]
     rw [← Nat.pow_add]
@@ -2564,10 +2383,10 @@ theorem two_stage_bin1_strict_knowledge_soundness
         exact hclr.2.2.1.1
     · calc sumBin1MatNat p.M p.nProj (fun J => if badFracChunkBool a J then 1 else 0)
           ≤ sumBin1MatNat p.M p.nProj (fun _ => 0) :=
-            sumBin1MatNat_le_ge p.M p.nProj _ _ (fun J => by
+            Bin1.sumBin1MatNat_le p.M p.nProj _ _ (fun J => by
               simp only [badFracChunkBool, decide_eq_false hda2, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
               exact Nat.le_refl 0)
-        _ = 0 := by rw [sumBin1MatNat_const_ge, Nat.mul_zero]
+        _ = 0 := by rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]
         _ ≤ 2 ^ (2 * p.nProj * p.M - p.nProj) := Nat.zero_le _
   have hUnionFracBound : ∀ k, k ≤ p.K →
       sumBin1MatNat p.M p.nProj
@@ -2576,7 +2395,7 @@ theorem two_stage_bin1_strict_knowledge_soundness
     intro k hk; induction k with
     | zero =>
       simp only [anyRangeBool, Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
-      rw [sumBin1MatNat_const_ge, Nat.mul_zero]; exact Nat.le_refl _
+      rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]; exact Nat.le_refl _
     | succ k ihk =>
       have hor : ∀ b1 b2 : Bool, (if b1 || b2 then 1 else 0) ≤ (if b1 then 1 else 0) + (if b2 then 1 else 0) := by
         intro b1 b2; cases b1 <;> cases b2 <;> decide
@@ -2585,10 +2404,10 @@ theorem two_stage_bin1_strict_knowledge_soundness
           ≤ sumBin1MatNat p.M p.nProj
               (fun J => (if anyRangeBool k (fun a => badFracChunkBool a J) then 1 else 0) +
                         (if badFracChunkBool k J then 1 else 0)) :=
-            sumBin1MatNat_le_ge p.M p.nProj _ _ (fun J => hor _ _)
+            Bin1.sumBin1MatNat_le p.M p.nProj _ _ (fun J => hor _ _)
         _ = sumBin1MatNat p.M p.nProj (fun J => if anyRangeBool k (fun a => badFracChunkBool a J) then 1 else 0) +
             sumBin1MatNat p.M p.nProj (fun J => if badFracChunkBool k J then 1 else 0) :=
-            sumBin1MatNat_add_ge p.M p.nProj _ _
+            Bin1.sumBin1MatNat_add p.M p.nProj _ _
         _ ≤ k * (2 ^ (2 * p.nProj * p.M - p.nProj)) + (2 ^ (2 * p.nProj * p.M - p.nProj)) :=
             Nat.add_le_add (ihk (by omega)) (hChunkFracBound k (by omega))
         _ = (k + 1) * (2 ^ (2 * p.nProj * p.M - p.nProj)) := by rw [Nat.add_mul, Nat.one_mul]
@@ -2604,8 +2423,8 @@ theorem two_stage_bin1_strict_knowledge_soundness
           sumBin1MatNat p.M p.nProj (fun J => if heavyJBool J && !badFracBool J then 1 else 0) +
           sumBin1MatNat p.M p.nProj (fun J => if badFracBool J then 1 else 0) := by
         dsimp only [countHeavyJ]
-        rw [← sumBin1MatNat_add_ge]
-        apply sumBin1MatNat_le_ge
+        rw [← Bin1.sumBin1MatNat_add]
+        apply Bin1.sumBin1MatNat_le
         intro J; cases heavyJBool J <;> cases badFracBool J <;> decide
       omega
     · omega
@@ -2652,7 +2471,7 @@ theorem two_stage_bin1_strict_knowledge_soundness
       have s2 : sumR p.M (fun c => Wref b c * sumR p.M (fun r => spec.Q c r * Wref a r)) =
           sumR p.M (fun c => sumR p.M (fun r => Wref b c * (spec.Q c r * Wref a r))) :=
         sumR_congr_ext p.M _ _ (fun c _ => (sumR_mul_left_ext p.M (Wref b c) _).symm)
-      rw [s1, s2, sumR_comm_ge]
+      rw [s1, s2, sumR_comm]
       apply sumR_congr_ext; intro c hc; apply sumR_congr_ext; intro r hr
       rw [spec.symm r c hr hc]; ac_rfl
     rw [hQsymm, hMauxAcc.1.2.1 a b ha hb]
@@ -2696,8 +2515,8 @@ theorem two_stage_bin1_strict_knowledge_soundness
                           then 1 else 0) +
               countGramZero S p.K p.tau D_J0 := by
             unfold countNonIsolatedAccept countGramZero
-            rw [← sumOverMat_add_ge]
-            apply sumOverMat_le_ge
+            rw [← sumOverMat_add]
+            apply sumOverMat_le
             intro M; cases nonIsolatedAcceptBool S p.K p.tau acc_J0 M <;> cases gramZeroBool p.K p.tau D_J0 M <;> decide
           omega
         · omega

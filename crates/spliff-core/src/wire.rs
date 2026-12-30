@@ -9,6 +9,7 @@ pub type TieRings = [Ring60; TIES];
 
 pub const PROOF_MAGIC: &[u8; 8] = b"SPLF60\x02\x00";
 const TABLE_BYTES: usize = 48;
+const _: () = assert!(60 - crate::codec::DROP_T == 42);
 const ROOT_BYTES: usize = 64 * 42 / 8;
 const ROUND_BYTES: usize = 16 * 60 / 8;
 const RING_BYTES: usize = 64 * 60 / 8;
@@ -22,7 +23,7 @@ fn cascade_bytes(columns: u8) -> usize {
     }
 }
 
-/// Exclusive byte limit for direct and replay receipts (column tags 0 and 1).
+/// Exclusive byte limit for replay and direct receipts (wire modes 0 and 2).
 pub const fn direct_size_limit(tables: usize) -> usize {
     if tables == 1 {
         42_000
@@ -32,9 +33,8 @@ pub const fn direct_size_limit(tables: usize) -> usize {
 }
 
 /// Exclusive byte limit for a three-party direct receipt (profile tag 5).
-/// A parser guard, not a security parameter. No response inside the
-/// verifier's norm bound is cut off by it: at the widest opening the tag
-/// allows (208 data rings, 138 bank rings, rank 26, 16 rounds, k = 30)
+/// This parser guard covers all responses within the verifier's norm bound.
+/// At the widest opening (208 data rings, 138 bank rings, rank 26, 16 rounds, k = 30)
 /// the Rice code takes at most 93,926 bytes and everything else at most
 /// 15,950 bytes. The co-SPLIFF tests recompute both numbers.
 pub const CO_SPLIFF_SIZE_LIMIT: usize = 112_000;
@@ -68,7 +68,7 @@ pub struct SpliffProof {
     pub cascade_commitments: Vec<Ring60>,
     /// Independently masked linear ties, each with a checked constant term.
     pub linear_tie_rings: TieRings,
-    /// Implicit `32 B` Schnorr nonce digest `d = H(tr, A_term * z - c * T)`.
+    /// Schnorr nonce digest binding the transcript, linear ties and recovered high bits.
     pub schnorr_digest: [u8; 32],
     /// Packed lift, carry hints and Rice-packed data and secret response.
     pub rice_response: Vec<u8>,
@@ -130,29 +130,35 @@ impl Reader<'_> {
     }
 }
 
-fn root32(out: &mut Vec<u8>, high: &Ring60) {
+fn root32(out: &mut Vec<u8>, high: &Ring60) -> Option<()> {
     for &v in high {
-        assert!(v < 1 << 32);
-        out.extend_from_slice(&(v as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(v).ok()?.to_le_bytes());
     }
+    Some(())
 }
 
-fn root(out: &mut Vec<u8>, high: &Ring60) {
+fn root(out: &mut Vec<u8>, high: &Ring60) -> Option<()> {
     for &[a, b, c, d] in high.as_chunks::<4>().0 {
-        assert!((a | b | c | d) < 1 << 42);
+        if (a | b | c | d) >= 1 << 42 {
+            return None;
+        }
         out.extend_from_slice(&(a | b << 42).to_le_bytes());
         out.extend_from_slice(&(b >> 22 | c << 20 | d << 62).to_le_bytes());
         out.extend_from_slice(&(d >> 2).to_le_bytes()[..5]);
     }
+    Some(())
 }
 
-fn field<const N: usize>(out: &mut Vec<u8>, values: &[u64; N]) {
+fn field<const N: usize>(out: &mut Vec<u8>, values: &[u64; N]) -> Option<()> {
     const { assert!(N % 2 == 0) };
     for &[x, y] in values.as_chunks::<2>().0 {
-        assert!(x < P60 && y < P60, "noncanonical PM60 coefficient");
+        if x >= P60 || y >= P60 {
+            return None;
+        }
         let both = u128::from(x) | (u128::from(y) << 60);
         out.extend_from_slice(&both.to_le_bytes()[..15]);
     }
+    Some(())
 }
 
 impl SpliffProof {
@@ -163,25 +169,34 @@ impl SpliffProof {
     pub fn needs_replay(&self) -> bool {
         self.columns == 0 && !self.cascade_commitments.is_empty()
     }
-    /// Lengths are little-endian. The rank fixes the root length. The
-    /// response is the last field and has its own byte count. Panics for
-    /// invalid column tags, noncanonical limbs or unrepresentable lengths.
+
+    /// Encode a proof. Panics if [`Self::try_to_bytes`] fails.
     pub fn to_bytes(&self) -> Vec<u8> {
-        assert!(matches!(self.columns, 0 | 1 | 3 | 5));
-        assert_eq!(self.root_commitment.len(), self.profile.rank());
-        let tables = u16::try_from(self.tables.len()).unwrap();
-        let rounds = u16::try_from(self.sumcheck_rounds.len()).unwrap();
-        let cascade = u16::try_from(self.cascade_commitments.len()).unwrap();
-        let response = u32::try_from(self.rice_response.len()).unwrap();
+        self.try_to_bytes().expect("cannot encode SPLF60 receipt")
+    }
+
+    /// Check wire widths, column tag and root rank before returning an encoding.
+    /// The parser separately enforces profile and table constraints.
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        if !matches!(self.columns, 0 | 1 | 3 | 5)
+            || self.root_commitment.len() != self.profile.rank()
+        {
+            return None;
+        }
+        let tables = u16::try_from(self.tables.len()).ok()?;
+        let rounds = u16::try_from(self.sumcheck_rounds.len()).ok()?;
+        let cascade = u16::try_from(self.cascade_commitments.len()).ok()?;
+        let response = u32::try_from(self.rice_response.len()).ok()?;
         // Magic, two digests, two tags and three u16 counts.
         let len = PROOF_MAGIC.len() + 64 + 2 + 6
             + self.tables.len() * TABLE_BYTES
             + self.profile.rank() * ROOT_BYTES
             + self.sumcheck_rounds.len() * ROUND_BYTES
             + self.cascade_commitments.len() * cascade_bytes(self.columns)
-            + TAIL_BYTES
-            + self.rice_response.len();
-        let mut out = Vec::with_capacity(len);
+            + TAIL_BYTES;
+        let len = len.checked_add(self.rice_response.len())?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
         out.extend(PROOF_MAGIC);
         out.extend(self.vk_digest);
         out.extend(self.statement_digest);
@@ -196,29 +211,29 @@ impl SpliffProof {
             out.extend(t.stage1_digest);
         }
         for x in &self.root_commitment {
-            root(&mut out, x);
+            root(&mut out, x)?;
         }
         out.extend(rounds.to_le_bytes());
         for (a, b) in &self.sumcheck_rounds {
-            field(&mut out, &a.0);
-            field(&mut out, &b.0);
+            field(&mut out, &a.0)?;
+            field(&mut out, &b.0)?;
         }
         out.extend(cascade.to_le_bytes());
         for x in &self.cascade_commitments {
             if self.columns >= 3 {
-                root32(&mut out, x);
+                root32(&mut out, x)?;
             } else {
-                field(&mut out, x);
+                field(&mut out, x)?;
             }
         }
         for tie in &self.linear_tie_rings {
-            field(&mut out, tie);
+            field(&mut out, tie)?;
         }
         out.extend(self.schnorr_digest);
         out.extend(response.to_le_bytes());
         out.extend_from_slice(&self.rice_response);
         debug_assert_eq!(out.len(), len);
-        out
+        Some(out)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -328,7 +343,7 @@ mod tests {
             }
         }
         let mut bytes = Vec::new();
-        root(&mut bytes, &high);
+        root(&mut bytes, &high).unwrap();
         assert_eq!(bytes, reference);
         assert_eq!(Reader(&reference).root(), Some(high));
         assert!(Reader(&reference[..335]).root().is_none());
@@ -370,5 +385,17 @@ mod tests {
             assert!(SpliffProof::from_bytes(&bytes).is_none());
             assert_eq!(SpliffProof::from_bytes_co_spliff(&bytes).is_some(), columns == 1);
         }
+        proof.columns = 2;
+        assert!(proof.try_to_bytes().is_none());
+        proof.columns = 5;
+        proof.cascade_commitments[0][63] = 1 << 32;
+        assert!(proof.try_to_bytes().is_none());
+        proof.columns = 1;
+        assert!(proof.try_to_bytes().is_some());
+        proof.linear_tie_rings[0][0] = P60;
+        assert!(proof.try_to_bytes().is_none());
+        proof.linear_tie_rings[0][0] = 0;
+        proof.root_commitment[0][3] = 1 << 42;
+        assert!(proof.try_to_bytes().is_none());
     }
 }

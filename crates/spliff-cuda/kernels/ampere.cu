@@ -9,6 +9,7 @@ constexpr U FULL = ~0u;
 #endif
 static_assert(B4_RANK == 6, "update the PTX entry point when changing the B4 layout");
 constexpr U B4_IMAGE = 512 * B4_RANK;
+constexpr U TAU = 18;
 #ifdef SPLIFF_PTX_ABI_SYMBOL
 extern "C" __global__ void SPLIFF_PTX_ABI_SYMBOL() {}
 #endif
@@ -242,13 +243,15 @@ extern "C" __global__ void bmma_gram_and_bin1(
 // One warp owns 32 Z coordinates. Alpha is supplied in signed byte planes.
 // Transpose in registers, then dot with eight popcounts per 32 columns.
 extern "C" __global__ void fold_int8_popc(const U *W, const U *alpha, int *Z,
-                                         U words, U columns, int beta) {
+                                         U words, U columns, int beta, U sparse) {
     U lane = threadIdx.x & 31;
     U w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (w >= words) return;
     int z = 0;
     for (U j=0;j<columns;j+=32) {
-        U bits = transpose32(W[index32(j+lane,w,words)]);
+        U bits = W[index32(j+lane,w,words)];
+        if (sparse && __all_sync(FULL,bits==0)) continue;
+        bits = transpose32(bits);
         U a = alpha[(j/32)*8+(lane&7)];
 #pragma unroll
         for (int k=0;k<8;++k) {
@@ -310,7 +313,7 @@ D void binary_ntt(U byte,const U *table,U p,U *out) {
 // prime. Reuse each key load across all columns and each NTT across ranks.
 extern "C" __global__ __launch_bounds__(1024)
 void b4_commit_tiled_r6(const U *__restrict__ W,const U *__restrict__ live,const U *table,
-                     const uint4 *__restrict__ key,U *cm,U *partial,U rings,U cols) {
+                     const uint4 *__restrict__ key,U *cm,U *partial,U rings,U cols,U sparse) {
     U tid=threadIdx.x, lane=tid&31, warp=tid/32;
     U first=blockIdx.x*4, slot=tid&255, prime=tid/512, parity=(tid>>8)&1;
     U p=prime ? P2:P1;
@@ -325,7 +328,8 @@ void b4_commit_tiled_r6(const U *__restrict__ W,const U *__restrict__ live,const
     if (blockIdx.y) cm=partial;
     for (U group=32*blockIdx.y;group<rings;group+=32*gridDim.y) {
         U mask=live[group/32];
-        if (!mask) continue; // Public support only. No data-dependent skips.
+        if (!mask) continue;
+        U nonzero=0;
         if (tid<256) {
             U c=tid&3,h=(tid>>2)&1,ring=group+tid/8;
             uint4 w={};
@@ -334,8 +338,12 @@ void b4_commit_tiled_r6(const U *__restrict__ W,const U *__restrict__ live,const
                 w=*reinterpret_cast<const uint4 *>(W+off);
             }
             input[tid/8][h][c]=w;
+            nonzero=w.x|w.y|w.z|w.w;
         }
-        __syncthreads();
+        // The vote doubles as the input fence. Non-loaders vote zero.
+        if (sparse) {
+            if (__syncthreads_and(nonzero==0)) continue;
+        } else __syncthreads();
         for (U base=group;base<min(group+32,rings);base+=4) {
             if (!(mask & (15u<<(base&31)))) continue;
             U r=(warp>>2)&3,c=warp&3;
@@ -488,28 +496,31 @@ extern "C" __global__ void b4_commit_imma(const uint4 *__restrict__ bytes,
 // signed fold. The metadata and all addresses are public. The low bit
 // of every wire is packed in the same panel order as the dense NTT.
 extern "C" __global__ void b4_hot_prepare(const U *W,const U *plan,U *dense,
-        unsigned short *indices,U words,U cols,U count) {
+        unsigned short *indices,U words,U cols,U count,U wide) {
     U i=blockIdx.x*blockDim.x+threadIdx.x;
     U padded=(cols+31)&~31u;
     if (i<words*padded) {
         U word=((i%(words*32))/128)*4+(i&3);
         dense[i]=W[i]&~plan[word];
     }
-    if (i<cols*count) {
-        U chunk=i/cols,col=i%cols;
-        const U *desc=plan+words+2*chunk;
-        U base=desc[0],n=desc[1],shift=base&31;
-        U idx=0,seen=0;
-        for (U j=0;j<n;j+=32) {
-            U a=base/32+j/32;
-            U x=W[index32(col,a,words)]>>shift;
-            if (shift && a+1<words) x|=W[index32(col,a+1,words)]<<(32-shift);
-            x&=FULL>>(32-min(n-j,32u));
-            idx|=x ? j+__ffs(x)-1:0;
-            seen|=x;
-        }
-        indices[i]=seen ? idx:8192;
+    // OneHotPlan limits each descriptor to 32 rings. A wide descriptor
+    // takes at most eight loads per lane, including unaligned endpoints.
+    bool cooperative=i<32*wide*cols;
+    U task=cooperative ? i/32:i-31*wide*cols;
+    if (task>=cols*count) return;
+    U chunk=task/cols,col=task%cols;
+    const U *desc=plan+words+2*chunk;
+    U base=desc[0],shift=base&31,end=shift+desc[1];
+    U lane=cooperative ? i&31:0, hit=0;
+    for (U j=lane*32;j<end;j+=cooperative ? 1024:32) {
+        U x=W[index32(col,(base+j)/32,words)];
+        if (!j) x&=FULL<<shift;
+        if (end-j<32) x&=FULL>>(32-(end-j));
+        if (x) hit=j+__ffs(x)-shift;
     }
+    if (cooperative) hit=__reduce_or_sync(FULL,hit);
+    // A logical selector split over descriptors has empty pieces.
+    if (!lane) indices[task]=hit ? hit-1:8192;
 }
 
 // Read one public key candidate in the layout chosen at load_key.
@@ -590,6 +601,8 @@ extern "C" __global__ void fold_commitments(const U *cm, U *acc, const signed ch
 }
 
 constexpr L MOD=(1ull<<60)-399;
+constexpr L RADIX64=16*399;
+static_assert(RADIX64==6384 && L(-1)%MOD+1==RADIX64, "PM60 limb reduction");
 D L add60(L x, L y) { L z=x+y; return z>=MOD ? z-MOD : z; }
 
 // Keyed BLAKE3 over one canonical little-endian panel. One thread owns
@@ -911,33 +924,54 @@ void splf_commit(const L *w,const L *key,L *out,U wr,U k,U np,U pack,U first,U c
     if (row<count) { out[row*64+lane]=lo; out[row*64+lane+32]=hi; }
 }
 
+// Split a signed dot at bit 60. Arithmetic shift supplies the signed
+// carry and adding MOD keeps the input of splf_reduce nonnegative.
+D L signed_dot60(long long lo,long long hi) {
+    long long x=lo+((hi&0xfffffffll)<<32)+(hi>>28)*399;
+    return splf_reduce(L(x)+MOD);
+}
+
 // Fused evaluation of a signed digit ring at the 8 twists and 16
 // frequencies used by the native prepared key. Each half accumulator
 // is bounded by 64 * 2^15 * 2^32, so signed 64-bit sums are exact.
-extern "C" __global__ void splf_spectrum(const short *digits,const L *basis,L *freq) {
+extern "C" __global__ void splf_spectrum(const short *digits,const L *basis,L *freq,
+                                        unsigned char *active) {
     U ring=blockIdx.x, point=threadIdx.x;
+    __shared__ short coeff[64];
+    short digit=point<64 ? digits[ring*64+point]:0;
+    if (point<64) coeff[point]=digit;
+    if (active) {
+        bool empty=__syncthreads_and(digit==0);
+        if (!point) active[ring]=!empty;
+        if (empty) return;
+    } else __syncthreads();
     long long low=0, high=0;
 #pragma unroll 8
     for (U c=0;c<64;++c) {
-        long long v=digits[ring*64+c];
+        long long v=coeff[c];
         L a=basis[c*128+point];
         low+=v*U(a);
         high+=v*U(a>>32);
     }
-    long long x=low+((high&0xfffffffll)<<32)+(high>>28)*399;
-    freq[ring*128+point]=splf_reduce(L(x)+MOD);
+    freq[ring*128+point]=signed_dot60(low,high);
 }
 
 // One warp per signed ring. Each lane reads two adjacent i16s and
 // contracts all four E4 limbs. The weights are laid out [limb][coeff].
 // For each half, 64 * 2^15 * 2^32 < 2^54, including all shuffle sums.
-extern "C" __global__ void splf_contract_w0(const short2 *digits,const L *weights,L *out,U n) {
+extern "C" __global__ void splf_contract_w0(const short2 *digits,const ulonglong2 *weights,
+                                         L *out,U n,U sparse) {
     U tid=blockIdx.x*blockDim.x+threadIdx.x, ring=tid/32, lane=tid&31;
     if (ring>=n) return;
     short2 v=digits[tid];
+    if (sparse && __all_sync(FULL,(v.x|v.y)==0)) {
+        if (lane<4) out[4*ring+lane]=0;
+        return;
+    }
 #pragma unroll
     for (U i=0;i<4;++i) {
-        L a=weights[i*64+2*lane], b=weights[i*64+2*lane+1];
+        ulonglong2 pair=weights[i*32+lane];
+        L a=pair.x,b=pair.y;
         long long lo=(long long)v.x*U(a)+(long long)v.y*U(b);
         long long hi=(long long)v.x*U(a>>32)+(long long)v.y*U(b>>32);
 #pragma unroll
@@ -945,44 +979,54 @@ extern "C" __global__ void splf_contract_w0(const short2 *digits,const L *weight
             lo+=__shfl_down_sync(FULL,lo,delta);
             hi+=__shfl_down_sync(FULL,hi,delta);
         }
-        // 2^60 = 399 mod P60. The signed high carry is exact even
-        // for negative digits; adding MOD keeps the input nonnegative.
-        if (lane==0) {
-            long long x=lo+((hi&0xfffffffll)<<32)+(hi>>28)*399;
-            out[4*ring+i]=splf_reduce(L(x)+MOD);
-        }
+        if (lane==0) out[4*ring+i]=signed_dot60(lo,hi);
     }
+}
+
+D void tree_product(const L *freq,const L *key,U j,L &lo,L &hi) {
+    L a=freq[j*128], b=key[j*128], product=a*b;
+    lo+=product;
+    hi+=__umul64hi(a,b)+(lo<product);
 }
 
 // 64 products of canonical PM60 elements sum to less than 2^126.
 // Fold the upper limb using 2^64 = 6384 (mod P), including its carry.
-extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out) {
+extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out,
+                                        const unsigned char *active) {
     U block=blockIdx.x, rank=blockIdx.y, point=threadIdx.x;
+    freq+=block*2048*128+point;
+    key+=rank*2048*128+point;
     L total=0;
     for (U group=0;group<2048;group+=64) {
         L lo=0,hi=0;
+#pragma unroll
+        for (U base=group;base<group+64;base+=32) {
+            // Every rank uses the same flags. Empty spectra are never written.
+            U mask=active ? __ballot_sync(FULL,active[block*2048+base+(point&31)]) : FULL;
+            if (mask==FULL) {
 #pragma unroll 8
-        for (U j=0;j<64;++j) {
-            L a=freq[(block*2048+group+j)*128+point];
-            L b=key[(rank*2048+group+j)*128+point];
-            L product=a*b;
-            lo+=product;
-            hi+=__umul64hi(a,b)+(lo<product);
+                for (U j=0;j<32;++j) tree_product(freq,key,base+j,lo,hi);
+            } else {
+                while (mask) {
+                    tree_product(freq,key,base+__ffs(mask)-1,lo,hi);
+                    mask&=mask-1;
+                }
+            }
         }
-        L v=lo+6384*hi, carry=__umul64hi(hi,6384ull)+(v<lo);
+        L v=lo+RADIX64*hi, carry=__umul64hi(hi,RADIX64)+(v<lo);
         total=add60(total,splf_reduce((v&((1ull<<60)-1))+((v>>60)+(carry<<4))*399));
     }
     out[(block*gridDim.y+rank)*128+point]=total;
 }
 
 // x is a global *word* index. The two high axes can cross panel and
-// table boundaries, so do the addressing in 64 bits. Successive tables
-// accumulate on one stream, and the host checks the i64 before narrowing.
+// table boundaries, so do the addressing in 64 bits. At most 4 GiB
+// across K >= 32 rows bounds every signed partial sum by 2^30.
 extern "C" __global__ void splf_project(const L *w,const signed char *s1,
-    const signed char *s2,const L *masks,long long *out,
-    U wr,U k,U np,L table,U pitch,U l1,U l2,U l3) {
+    const signed char *s2,const L *masks,int *out,
+    U wr,U k,U np,L table,U pitch,U l1,U l2,U l3,U sparse) {
     U a=blockIdx.x,r=blockIdx.y,tid=threadIdx.x;
-    long long sum=0;
+    int sum=0;
     for (U i=tid;i<np*wr;i+=blockDim.x) {
         U p=i/wr, c=i%wr;
         L x=table+(L(p)<<pitch)+c;
@@ -990,36 +1034,43 @@ extern "C" __global__ void splf_project(const L *w,const signed char *s1,
         int s=int(s1[(r<<l1)+hi])*int(s2[(r<<l2)+mid]);
         if (!s) continue;
         L v=w[(p*k+a)*wr+c];
+        if (sparse && !v) continue;
         U b=U(x)&((1u<<l3)-1);
         U index=2*((r<<l3)+b);
         int d=__popcll(v&masks[index])-__popcll(v&masks[index+1]);
         sum+=d*s;
     }
-    __shared__ long long sums[8];
-    for (U d=16;d;d>>=1) sum+=__shfl_down_sync(FULL,sum,d);
+    __shared__ int sums[8];
+    sum=__reduce_add_sync(FULL,sum);
     if (!(tid&31)) sums[tid/32]=sum;
     __syncthreads();
     if (!tid) {
-        long long total=0;
+        int total=0;
         for (U i=0;i<8;++i) total+=sums[i];
-        out[a*gridDim.y+r]+=total;
+        // Table zero initializes every output on the same stream.
+        U i=a*gridDim.y+r;
+        out[i]=table ? out[i]+total : total;
     }
 }
 
 // Each warp transposes 32x32 bits once for all 18 signed challenge
 // columns. Alpha's high bit has weight -128.
-extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
-    U wr,U wires,U k,U first,U count,U *invalid) {
+extern "C" __global__ void splf_z(const U *w,const U *alpha,short2 *out,
+    U wr,U wires,U k,U first,U count,U *invalid,U sparse) {
     U lane=threadIdx.x&31;
     U tile=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     U words=(wires+31)/32,p=tile/words,word=tile%words;
     if (p>=count) return;
-    int z[18]={};
+    int z[TAU]={};
     for (U a=0;a<k;a+=32) {
-        U v=transpose32(w[(((first+p)*k+a+lane)*wr)*2+word]);
+        U v=w[(((first+p)*k+a+lane)*wr)*2+word];
+        // A partial final CTA can have inactive warps. The transpose
+        // and its zero test share exactly the same 32 lanes.
+        if (sparse && __all_sync(FULL,v==0)) continue;
+        v=transpose32(v);
 #pragma unroll
-        for (U j=0;j<18;++j) {
-            const U *mask=alpha+((a/32)*18+j)*8;
+        for (U j=0;j<TAU;++j) {
+            const U *mask=alpha+((a/32)*TAU+j)*8;
 #pragma unroll
             for (U b=0;b<8;++b)
                 z[j]+=__popc(v&mask[b])*(b==7 ? -128 : 1<<b);
@@ -1027,11 +1078,16 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
     }
     U wire=32*word+lane;
     if (wire<wires) {
+        // K <= 128 gives |Z| <= 16256, one centered 15-bit digit.
+        if (invalid) {
+            bool overflow=false;
 #pragma unroll
-        for (U j=0;j<18;++j) {
-            if (z[j]<-32768 || z[j]>32767) atomicOr(invalid,1u);
-            out[(p*wires+wire)*18+j]=short(z[j]);
+            for (U j=0;j<TAU;++j) overflow|=z[j]<-32768 || z[j]>32767;
+            if (overflow) atomicOr(invalid,1u);
         }
+#pragma unroll
+        for (U j=0;j<TAU;j+=2)
+            out[(p*wires+wire)*(TAU/2)+j/2]=make_short2(short(z[j]),short(z[j+1]));
     }
 }
 

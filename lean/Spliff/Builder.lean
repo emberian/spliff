@@ -1102,6 +1102,12 @@ def evalCone (d : ConeDesc) (pubIn pubOut : Nat → Bool) (w : Vec) : Bool :=
   (List.range d.outputs.length).all (fun j =>
     decide (d.evalWire pubIn w (d.outputs.getD j 0) = boolToInt (pubOut j)))
 
+/-- Project a single output without unfolding the interpreter in clients. -/
+theorem evalCone_output {d : ConeDesc} {x y : Nat → Bool} {w : Vec}
+    (h : evalCone d x y w = true) {i : Nat} (hi : i < d.outputs.length) :
+    d.evalWire x w (d.outputs.getD i 0) = boolToInt (y i) :=
+  of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp h).2 i (List.mem_range.mpr hi))
+
 theorem evalCone_sound_over_Z {a : Machine s} (key : String) (ha : CodeInvariant a)
     (hm_slots : a.m = s.slots)
     (hTiesCover : ∀ k, FreshInputs a.dag k = false → k < s.ties)

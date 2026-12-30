@@ -271,8 +271,8 @@ pub struct CompositeEngine {
     history: Mutex<History>,
 }
 impl CompositeEngine {
-    /// One CPU job per thread. For the normal fleet reserve one logical
-    /// CPU for each accelerator feeder via `for_host`.
+    /// One CPU job per requested thread. Use `for_host` to reserve
+    /// physical cores for accelerator feeders.
     pub fn new(cpu_threads: usize) -> Self {
         // Accelerator-only fleets still use Rayon for the host prover.
         crate::pin_rayon_pool();
@@ -281,13 +281,16 @@ impl CompositeEngine {
             cpu_threads,
             history: Mutex::default(),
         };
+        let isa = crate::Isa::detect();
         for _ in 0..cpu_threads {
-            e.add(CpuEngine::new(), Duration::from_millis(40));
+            e.add(CpuEngine { isa }, Duration::from_millis(40));
         }
         e
     }
     pub fn for_host(feeders: usize) -> Self {
-        let n = rayon::current_num_threads().saturating_sub(feeders);
+        let n = rayon::current_num_threads()
+            .min(crate::physical_core_count())
+            .saturating_sub(feeders);
         Self::new(n.max(1))
     }
     /// The cold start estimate is per worker, not whole-device throughput.
@@ -326,11 +329,7 @@ impl CompositeEngine {
         if !spec.check_schedule() {
             return Err("invalid table schedule".into());
         }
-        let s = if self.cpu_threads == self.workers.len() {
-            Session::for_cpu_replay(spec, rows, seed, mode)
-        } else {
-            Session::new(spec, rows, seed, mode)
-        };
+        let s = Session::new(spec, rows, seed, mode);
         let mut reduction = Reduction::new(&s, idx, self.name());
         let shape = (
             spec.num_wires,
@@ -365,8 +364,18 @@ impl CompositeEngine {
             cancel: AtomicBool::new(false),
             micros,
         };
+        // Feeders own the first slots. At equal cost, start CPU jobs in
+        // placement order so a short table reaches the fastest cores first.
+        let feeders = self.workers.len() - self.cpu_threads;
+        let placement = |id: usize| {
+            if id < self.cpu_threads {
+                feeders + id
+            } else {
+                id - self.cpu_threads
+            }
+        };
         let mut spawn_order: Vec<usize> = (0..self.workers.len()).collect();
-        spawn_order.sort_by_key(|&id| q.micros[id].load(Relaxed));
+        spawn_order.sort_unstable_by_key(|&id| (q.micros[id].load(Relaxed), placement(id)));
         let stats = thread::scope(|scope| -> Result<Vec<_>, String> {
             // Cancellation also wakes backpressured workers if a driver
             // returns early or unwinds while owning an unfilled range.
@@ -381,6 +390,7 @@ impl CompositeEngine {
             let mut handles = Vec::new();
             for id in spawn_order {
                 let w = &self.workers[id];
+                let slot = placement(id);
                 let mut lane = Lane {
                     queue: &q,
                     id,
@@ -395,9 +405,7 @@ impl CompositeEngine {
                     id,
                     scope.spawn(move || -> Result<WorkerStats, String> {
                         let cancel = Cancel(lane.queue);
-                        // Accelerators are added last. Reserve the first
-                        // physical cores in the placement order for feeders.
-                        crate::affinity::worker(lane.queue.micros.len() - 1 - id);
+                        crate::affinity::worker(slot);
                         w.backend
                             .run(session, input, &mut lane)
                             .map_err(|e| format!("{}: {e}", w.backend.label()))?;

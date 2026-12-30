@@ -142,6 +142,34 @@ impl Product {
     }
 }
 
+// The dividend is already available. Only the carry between its limbs
+// needs a wire. Omitting a final carry forces exact integer addition.
+fn exact_sum(t: &mut TableSpec, lo: Word, r: Word, dividend: Word) {
+    let scratch = t.num_hints + 2;
+    let mid = t.num_wires;
+    t.num_wires += 1;
+    let mut carry = 0;
+    for i in 0..32 {
+        let dst = if i == 31 { mid } else { scratch };
+        t.forward_schedule.push(BitSliceOp::Maj3 {
+            dst,
+            a: lo[i],
+            b: r[i],
+            c: carry,
+        });
+        carry = dst;
+    }
+    for start in [0, 32] {
+        let boundary = if start == 0 { (mid, -1, 32) } else { (mid, 1, 0) };
+        let limb = (0..32).flat_map(|i| {
+            let j = start + i;
+            let shift = i as u8;
+            [(lo[j], 1, shift), (r[j], 1, shift), (dividend[j], -1, shift)]
+        });
+        t.constraints.push(SparseRow::weighted(limb.chain([boundary])));
+    }
+}
+
 pub(super) fn result(t: &mut TableSpec, x: Word, y: Word, f: u32, word: bool, base: u32) -> Word {
     let product = base + prefix(f);
     let (lo, hi) = (bits(product), bits(product + 64));
@@ -170,9 +198,7 @@ pub(super) fn result(t: &mut TableSpec, x: Word, y: Word, f: u32, word: bool, ba
     let divisor = negate_if(t, y, sy);
     equal(t, &b, &divisor);
     equal(t, &hi, &[0; 64]);
-    let (sum, overflow) = add(t, lo, r, 0);
-    equal(t, &dividend, &sum);
-    linear(t, [(overflow, 1)]);
+    exact_sum(t, lo, r, dividend);
     let div_zero = zero(t, b);
     let (_, less) = sub(t, r, b);
     linear(t, [(less, 1), (div_zero, 1), (1, -1)]);

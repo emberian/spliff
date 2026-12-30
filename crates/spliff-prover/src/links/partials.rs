@@ -57,7 +57,7 @@ pub(super) fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
         columns.len(),
         weights,
         |a, i| bit(&columns[a], i),
-        |a, i| word_slice(&columns[a], i, 8) as u8,
+        |a, i, bits| word_slice(&columns[a], i, bits) as u8,
     )
 }
 
@@ -78,22 +78,36 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
         }
         let stride = ws.len().div_ceil(64);
         let high = eq_table(&op.r[l.k.ilog2() as usize..protocol::row_log(l, t)]);
-        let panels = tables[t].par_chunks_exact(l.k * stride);
-        let term = panels
+        // Amortize subset tables across adjacent panels and bound
+        // each temporary contraction to at most 1024 field elements.
+        let batch = (1024 / l.k).max(1);
+        let pitch = l.k * stride;
+        let term = tables[t]
+            .par_chunks(batch * pitch)
             .enumerate()
-            .map(|(p, panel)| {
-                let mut part = contract_rows(
-                    l.k,
+            .map(|(block, panel)| {
+                let count = panel.len() / pitch;
+                let part = contract_rows(
+                    count * l.k,
                     &weights,
                     |a, i| bit(panel, a * stride * 64 + i),
-                    |a, i| word_slice(panel, a * stride * 64 + i, 8) as u8,
+                    |a, i, bits| word_slice(panel, a * stride * 64 + i, bits) as u8,
                 );
-                if high[p] != F::ONE {
-                    for v in &mut part {
-                        *v = v.mul(high[p]);
-                    }
+                if count == 1 && high[block * batch] == F::ONE {
+                    return part;
                 }
-                part
+                let coeff = &high[block * batch..][..count];
+                let mut out = vec![F::ZERO; l.k];
+                for (a, value) in out.iter_mut().enumerate() {
+                    *value = F::sum_products(
+                        part[a..]
+                            .iter()
+                            .step_by(l.k)
+                            .zip(coeff)
+                            .filter_map(|(&w, &h)| (w != F::ZERO).then_some((w, h))),
+                    );
+                }
+                out
             })
             .reduce_with(poly::plus)
             .unwrap();
@@ -106,7 +120,7 @@ fn contract_rows(
     k: usize,
     weights: &[(usize, F)],
     bit: impl Fn(usize, usize) -> u8 + Sync,
-    byte: impl Fn(usize, usize) -> u8 + Sync,
+    byte: impl Fn(usize, usize, usize) -> u8 + Sync,
 ) -> Vec<F> {
     // The small matrix opening has just one column. A subset table
     // would cost more than the entire direct sum in that case.
@@ -127,18 +141,18 @@ fn contract_rows(
         let mut table = [F::ZERO; 256];
         // Use a smaller table when fewer columns
         // share its construction cost.
-        let width = if k >= 128 { 8 } else { 4 };
+        let width = if k >= 256 { 8 } else { 4 };
         for group in rows.chunks(width) {
-            if group.len() == 8 {
+            let start = group[0].0;
+            if group.iter().enumerate().all(|(j, &(i, _))| i == start + j) {
+                accumulate(&mut table, group, &mut sums, |a| {
+                    byte(a, start, group.len())
+                });
+            } else if group.len() == 8 {
                 let ids: [usize; 8] = std::array::from_fn(|i| group[i].0);
-                let start = ids[0];
-                if ids == std::array::from_fn(|i| start + i) {
-                    accumulate(&mut table, group, &mut sums, |a| byte(a, start));
-                } else {
-                    accumulate(&mut table, group, &mut sums, |a| {
-                        pack8(ids.map(|i| bit(a, i)))
-                    });
-                }
+                accumulate(&mut table, group, &mut sums, |a| {
+                    pack8(ids.map(|i| bit(a, i)))
+                });
             } else {
                 accumulate(&mut table, group, &mut sums, |a| {
                     group
@@ -150,11 +164,16 @@ fn contract_rows(
         }
         sums
     };
-    if weights.len() <= 256 {
+    if weights.len() <= 256 || rayon::current_num_threads() == 1 {
         block(weights)
     } else {
         weights
-            .par_chunks(256)
+            .par_chunks(
+                weights
+                    .len()
+                    .div_ceil(rayon::current_num_threads())
+                    .next_multiple_of(256),
+            )
             .map(block)
             .reduce_with(poly::plus)
             .unwrap()
@@ -246,13 +265,13 @@ mod tests {
     fn one_hot_bytes_across_reused_tables() {
         let mut tr = Transcript::new(&[31; 32], &[17; 32]);
         let weights: Vec<_> = (0..24).map(|i| (i, tr.draw_e4(b"weights"))).collect();
-        let columns: Vec<_> = (0..128)
+        let columns: Vec<_> = (0..256)
             .map(|c| {
                 let mut col = vec![0; 24];
                 col[..8].fill(1);
                 col[8 + c % 8] = 1;
                 // Only the last column needs the third group's table.
-                if c == 127 {
+                if c == 255 {
                     col[16] = 1;
                     col[23] = 1;
                 }
@@ -261,9 +280,9 @@ mod tests {
             .collect();
         let first = weights[..8].iter().fold(F::ZERO, |s, &(_, x)| s.add(x));
         let result = contract(&pack(&columns), &weights);
-        for c in 0..128 {
+        for c in 0..256 {
             let mut expected = first.add(weights[8 + c % 8].1);
-            if c == 127 {
+            if c == 255 {
                 expected = expected.add(weights[16].1).add(weights[23].1);
             }
             assert_eq!(result[c], expected);
@@ -283,7 +302,7 @@ mod tests {
                 (row, tr.draw_e4(b"partial"))
             })
             .collect();
-        let columns: Vec<Vec<_>> = (0usize..128)
+        let columns: Vec<Vec<_>> = (0usize..256)
             .map(|c| {
                 (0..547)
                     .map(|i| {
@@ -298,7 +317,7 @@ mod tests {
             })
             .collect();
         let packed = pack(&columns);
-        for k in [1, 8, 16, 64, 128] {
+        for k in [1, 8, 16, 64, 128, 256] {
             for n in [0, 1, 7, 8, 16, 17, 256, 257, 523] {
                 let got = contract(&packed[..k], &weights[..n]);
                 for (col, &sum) in columns[..k].iter().zip(&got) {

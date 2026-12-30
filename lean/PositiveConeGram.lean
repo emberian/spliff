@@ -14,17 +14,19 @@ import PositiveConeGram.GameExtractor
 
 Imports all nine mechanization modules of **Positive-Cone Integer Arithmetization + High-Arity
 Gram Folding**:
-1. `PositiveConeGram.Gates` — Positive-cone gates, topological 1-row `AND`/`FA`, 2-row 5-input
-   skip-adder, `Williams–Xi` Lemma 3.3 2D `√N_lut` lookup, and `MemCheck` address monotonicity.
+1. `PositiveConeGram.Gates` — Integer cones for the SREL schedule and sparse row checker,
+   four- and five-bit PopCount, two-row SkipAdd, direct and folded headroom, exact UInt64
+   accumulation, 2D lookup, and `MemCheck` address monotonicity.
 2. `PositiveConeGram.SchwartzZippel` — Exact `Frac` arithmetic, Theorem 2.1 off-diagonal-coupled
-   matrix Gram bound, `D = [[0, 1], [1, 0]]` tightness, and `INT8`/`INT16` `< 2^-128` certificates.
+   matrix Gram bound, affine fibers of a nonsingular minor, sharp padded kernels, and `INT8`/`INT16` `< 2^-128` certificates.
 3. `PositiveConeGram.Extraction` — Two-outer-root transcript quantifier order (`u_1` pre-`J`,
    `u_2` post-`J` pre-`Alpha`), `Π_Gram` `(V1)–(V7)`, zero-error completeness, Bézout centered
    modular denominator-clearing over `ℤ`, pre-`J` witness pinning (`β_uniq`), Theorem 1.1
    deterministic extraction dichotomy, affine and per-column public-I/O `(V1)–(V8)` circuit
    folding (`per_column_public_io_gram_soundness_or_msis`), and certified `Profile B3` & `Profile B4`
    (`bProj < theta`).
-4. `PositiveConeGram.Falsifiers` — Negative falsifiability teeth (`δ = 2` `[1, 1, 1, 3]`
+4. `PositiveConeGram.Falsifiers` — Counterexamples at the half-modulus, first modular
+   zero and word overflow, plus rank-one, diagonal-only and compressor boundaries (`δ = 2` `[1, 1, 1, 3]`
    half-integer collapse, modular wraparound without projection, omitting `(V6)`, 16-bit RNS `12289`
    Stage-2 coprimality failure, and Tooth 7 1-sparse `w = θ · e_0` bypass when `R · θ^2 ≤ B_proj^2`).
 5. `PositiveConeGram.Composition` — Streaming bit-plane norm-reset & compression, transpose tie
@@ -146,6 +148,44 @@ open PositiveConeGram.GameExtractor
   thirtyone_input_popcount_four_row_complete
   popcount15_zero_and_iff
   popcount31_zero_and_iff
+  sumBoolDefect_eq_zero_iff_bounds
+  bits_and_sum_one_iff_isOneHot
+  finSum_nonneg
+  finSum_eq_zero_iff_of_nonneg
+  Srel.bit_cases
+  Srel.linear_iff
+  Srel.hint_iff
+  Srel.and_iff
+  Srel.and_bit_iff
+  Srel.xor_iff
+  Srel.not_iff
+  Srel.maj3_iff
+  Srel.skipAdd_iff
+  Srel.sum_bits_bounds
+  Srel.skipAdd5_7_iff
+  Srel.skip_forward_iff
+  Srel.binary_row_iff
+  Srel.popCount_zero_and_iff
+  Srel.popcountForward_iff
+  Srel.linear_row_iff
+  Srel.affineBit_iff
+  Srel.product_iff
+  Srel.weighted_iff
+  Srel.bilinearProduct_iff
+  Srel.weight_bounds
+  Srel.weighted_sum_bounds
+  Srel.weighted_fits_i128
+  Srel.weighted_direct_headroom
+  Srel.folded_headroom
+  Defect.boolDefect_le
+  Defect.sum_le
+  Defect.worst_case
+  Defect.uniform_cap_iff
+  Defect.accumulate_mod
+  Defect.accumulate_exact_iff
+  Defect.mod_p60_zero_iff
+  Defect.accumulate_prefix
+  Defect.uniform_prefix_iff
   sqNorm_nonneg
   sumBoolDefect_nonneg
   sumBoolDefect_even
@@ -171,8 +211,17 @@ open PositiveConeGram.GameExtractor
   tooth3_omitting_v6_linear_tie_breaks_soundness
   tooth4_composite_rns_12289_coprimality_failure
   tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta
+  -- Compatibility name for the same sparse-vector theorem.
   tooth7_sparse_theta_passes_when_R_theta_sq_le_bProj_sq
+  tooth_p60_half_boundary
+  tooth_p60_first_zero
+  tooth_u64_first_wrap
+  tooth_weighted_shift_boundary
+  tooth_compressor_arity
+  tooth_rank_one_coupling
+  tooth_diagonal_only_gram
   -- Module 3: SchwartzZippel
+  -- Definitional rewrites used by the arithmetic proofs.
   Frac.le_def
   Frac.lt_def
   Frac.le_refl
@@ -180,6 +229,38 @@ open PositiveConeGram.GameExtractor
   Frac.lt_of_le_of_lt
   Frac.add_le_add
   epsGramExact_le_epsGram
+  sumR_congr
+  sumR_add
+  sumR_mul_left
+  sumR_mul_right
+  sumR_const
+  sumR_zero_const
+  sumR_mono
+  sumR_le_const
+  sumR_comm
+  sumR_extract_one
+  listSumNat_const
+  listSumNat_le
+  listSumNat_add
+  sumOverVec_const
+  sumOverVec_le
+  sumOverVec_add
+  sumOverVec_mul_right
+  sumOverVec_comm_listSum
+  sumOverVec_congr
+  sumOverMat_congr
+  sumOverMat_add
+  sumOverMat_const
+  allRangeBool_spec
+  matVec_minor2_pinning_iff
+  offdiag_nonzero_minor
+  countVec_matVec_eq_minor2_le
+  countVec_kernel_offdiag_le
+  sumOverMat_le
+  sumOverMat_prod_pred
+  kernel_offDiag2_iff
+  countVec_kernel_offDiag2_eq
+  gram_zero_offdiag2_iff
   countVec_total
   sumOverMat_total
   sumOverVec_fiber_bound_1
@@ -224,6 +305,8 @@ open PositiveConeGram.GameExtractor
   ctrMod_emod_eq
   ctrMod_two_mul_abs_lt
   ctrMod_eq_of_dvd_sub
+  ip_self_eq_sum_iff_bits
+  wireExpansion_energy_eq_sum
   wireExpansion_energy_eq_zero_iff
   two_outer_roots_preserve_quantifier_order
   quadForm_honestFold
@@ -268,6 +351,7 @@ open PositiveConeGram.GameExtractor
   LinExpr.eval_comb
   boolToInt_bit
   two_row_zero_pin_iff
+  -- Definitional conversion between the row and matrix APIs.
   CompiledAffineCone.affineWire_eq_rowAt_eval
   eval_sum5LinExpr
   eval_sum7LinExpr
@@ -341,6 +425,9 @@ open PositiveConeGram.GameExtractor
   kat_byte_verifier_suite
   -- Module 7: Reduction
   ctrMod_eq_self_of_abs_le
+  Bin1.sumBin1MatNat_const
+  Bin1.sumBin1MatNat_add
+  Bin1.sumBin1MatNat_le
   honest_bin1_variance_and_fourth_moment
   honest_bin1_markov_and_multicolumn_nonvacuous
   frac_pow_le_pow

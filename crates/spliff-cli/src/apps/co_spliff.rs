@@ -249,9 +249,10 @@ fn measure(name: &str, csv: bool, files: Files, privacy: PrivacyMode) -> Result<
     let mut proof_bytes = String::new();
     if let (Some(w), Some(_)) = (&witness, vk) {
         let encoded = w.srel.encode();
-        let key = VerifierKey::from_srel(SrelBundle::decode(&encoded).ok_or("relation decode")?);
-        let mut other = w.statement.clone();
-        other.push(0);
+        let key = VerifierKey::from_srel_with_digest(
+            SrelBundle::decode(&encoded).ok_or("relation decode")?,
+            blake3::hash(&encoded).into(),
+        );
         // The owner's folded receipt is a single-prover receipt. A
         // three-party direct receipt has its own tag and entry point.
         let profile = if s.scope == DIRECT {
@@ -259,9 +260,9 @@ fn measure(name: &str, csv: bool, files: Files, privacy: PrivacyMode) -> Result<
         } else {
             TerminalProfile::StatisticalLhlZk72
         };
-        let verify = |statement: &[u8]| key.verify_with_profile(statement, &s.proof, profile);
-        if !verify(&w.statement) || verify(&other)
-            || runs.iter().any(|r| !key.verify_with_profile(&w.statement, &r.proof, profile))
+        let verify = |statement: &[u8]| key.verify_hiding(statement, &s.proof, profile);
+        if !verify(&w.statement) || verify(w.statement.get(1..).unwrap_or(&[0]))
+            || runs.iter().any(|r| !key.verify_hiding(&w.statement, &r.proof, profile))
         {
             return Err("independent verifier mismatch".into());
         }
@@ -319,9 +320,9 @@ fn measure(name: &str, csv: bool, files: Files, privacy: PrivacyMode) -> Result<
                 s.n, s.k
             );
         } else if s.scope == "rep3_trace_owner_pcs" {
-            println!("  Owner-generated PCS receipt · {proof_bytes} bytes · warm verify {verify_us} µs");
+            println!("  Owner-generated PCS receipt · stat-lhl-72 · transcript=masked · {proof_bytes} bytes · warm verify {verify_us} µs");
         } else if !s.proof.is_empty() {
-            println!("  {} row rounds · SPLF60 v2 tag 5 · {proof_bytes} bytes · warm verify {verify_us} µs ✓",s.rows);
+            println!("  {} row rounds · co-spliff (tag 5) · transcript=masked · {proof_bytes} bytes · warm verify {verify_us} µs ✓", s.rows);
         }
     }
     Ok(())

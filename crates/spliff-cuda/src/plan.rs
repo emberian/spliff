@@ -14,8 +14,17 @@ pub const CM_WORDS: usize = spliff_core::field::B4_RANK * 2 * 256;
 include!("limits.rs");
 pub const PLAN_WORDS: usize = 1 << 23;
 pub const INPUT_WORDS: usize = (1 << 22) + MAX_K / 2;
-pub const PROJECTIONS: usize = 256;
 pub use spliff_core::b4::{simd_twiddles as twiddles, TWIDDLE_WORDS};
+// Replay uses two flat masks. Resident folds use the separate tensor layout.
+pub use spliff_cpu::panel::PROJECTIONS;
+
+// The two primes are literal device constants. Check the host parameters
+// even when the build machine has no device compiler.
+const _: () = {
+    assert!(spliff_core::B4_P1 == 2_013_265_921 && spliff_core::B4_P2 == 2_130_706_433);
+    assert!(spliff_core::P60 == (1u64 << 60) - 399);
+    assert!(PROJECTIONS == 256 && CM_WORDS == 3072);
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Work {
@@ -25,6 +34,16 @@ pub enum Work {
     Resident,
 }
 
+impl Work {
+    pub fn sparse(self) -> bool {
+        matches!(
+            self,
+            Self::Replay(PrivacyMode::ZkStructuralZeroSkip)
+                | Self::Binary(PrivacyMode::ZkStructuralZeroSkip)
+        )
+    }
+}
+
 pub struct Plan {
     pub work: Work,
     pub active_rings: u32,
@@ -32,6 +51,7 @@ pub struct Plan {
     pub physical: u32,
     pub hot_offset: u32,
     pub hot_count: u32,
+    pub hot_wide: u32,
     pub data: Vec<u32>,
     pub groups: u32,
     pub pair_offset: u32,
@@ -66,6 +86,7 @@ impl Plan {
             physical: 0,
             hot_offset: 0,
             hot_count: 0,
+            hot_wide: 0,
             data: vec![u32::MAX; 8],
             groups: 0,
             pair_offset: 8,
@@ -313,12 +334,13 @@ impl Plan {
         }
         // Append [dense exclusion mask, (base,length) pairs, Shoup powers].
         // The instruction and nonlinear-pair offsets remain unchanged.
-        let hot = if sparse || work == Work::Binary(PrivacyMode::ZkStructuralZeroSkip) {
+        let mut hot = if work.sparse() {
             spliff_core::b4::OneHotPlan::new(spec, pack)
         } else {
             Default::default()
         };
         let mut hot_count = 0;
+        let mut hot_wide = 0;
         let hot_offset = data.len().next_multiple_of(2);
         let end = hot_offset + hot.mask.len() + 2 * hot.chunks.len() + hot.powers.len();
         if !hot.chunks.is_empty()
@@ -333,6 +355,10 @@ impl Plan {
             data.resize(hot_offset, 0);
             data.extend(hot.mask);
             hot_count = hot.chunks.len() as u32;
+            // Decode wide selectors with a full warp. The order of these
+            // disjoint contributions does not change the modular sum.
+            hot.chunks.sort_unstable_by_key(|&[_, n]| n <= 256);
+            hot_wide = hot.chunks.partition_point(|&[_, n]| n > 256) as u32;
             data.extend(hot.chunks.into_iter().flatten());
             data.extend(hot.powers);
         }
@@ -351,6 +377,7 @@ impl Plan {
             physical: 1,
             hot_offset: hot_offset as u32,
             hot_count,
+            hot_wide,
             data,
             groups,
             pair_offset: pair_offset as u32,

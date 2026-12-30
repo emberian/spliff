@@ -258,7 +258,7 @@ fn contraction(keys: &[Split], z: &[B4Ring]) -> Split {
     })
 }
 
-fn host_contractions(shape: &Shape, z: &[Row]) -> Vec<Split> {
+fn host_contractions(shape: &Shape, z: &[Row], privacy: PrivacyMode) -> Vec<Split> {
     let stride = shape.stride() / B4_N;
     let blocks = shape.pack * stride;
     let key = split_key(blocks);
@@ -273,17 +273,27 @@ fn host_contractions(shape: &Shape, z: &[Row]) -> Vec<Split> {
                 let t = j % TAU;
                 // Each Z spectrum is shared by both split digits and every rank.
                 freq.clear();
+                let mut live = 0;
                 freq.extend((0..blocks).map(|block| {
                     let p = g * shape.pack + block / stride;
                     let start = p * shape.width + block % stride * B4_N;
                     let end = ((p + 1) * shape.width).min(start + B4_N);
                     match z.get(start..end) {
-                        Some(v) => b4::spectrum(v.iter().map(|row| i32::from(row[t]))),
-                        None => B4Ring::default(),
+                        Some(v)
+                            if privacy == PrivacyMode::ZkConstantTime
+                                || v.iter().any(|row| row[t] != 0) =>
+                        {
+                            live = block + 1;
+                            b4::spectrum(v.iter().map(|row| i32::from(row[t])))
+                        }
+                        _ => B4Ring::default(),
                     }
                 }));
+                if live == 0 {
+                    return;
+                }
                 polys.par_iter_mut().enumerate().for_each(|(poly, dst)| {
-                    *dst = contraction(&key[poly * pitch..][..blocks], freq);
+                    *dst = contraction(&key[poly * pitch..][..live], &freq[..live]);
                 });
             },
         );
@@ -320,6 +330,7 @@ impl Responses {
         cm: &Columns,
         z: &[Row],
         alpha: &[Row],
+        privacy: PrivacyMode,
         device: impl FnOnce() -> Result<Vec<Split>, ProveError>,
     ) -> Result<Self, ProveError> {
         let count = shape
@@ -338,7 +349,7 @@ impl Responses {
                 *slot = Some(Zeroizing::new(image_response(cm, alpha)));
             });
             match device() {
-                Err(ProveError::Unsupported) => Ok(host_contractions(shape, z)),
+                Err(ProveError::Unsupported) => Ok(host_contractions(shape, z, privacy)),
                 result => result,
             }
         })?);

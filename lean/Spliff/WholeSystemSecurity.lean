@@ -10,8 +10,9 @@ The direct entry point checks bytes given three rows and targets. Deriving those
 rows from a relation is a separate step in Rust (`sumcheck::linear_rows`).
 The small-radix opening of W0 uses seven quaternary planes and one bit.
 That encoding is distinct from the four 15-bit planes of a Gram entry.
-The extraction interface below starts from opened blocks and algebraic
-fork conditions. It does not derive them from the folded wire parser.
+Folded extraction starts from PCS chains and algebraic fork conditions
+on active and padded columns. It does not derive them from the folded wire parser.
+The offsets inside W0 and the key flattening are supplied by the caller.
 -/
 
 namespace Spliff.WholeSystemSecurity
@@ -47,7 +48,7 @@ def keyRank : DeployedKeyId → Nat
   | .termCompact22   => 22
   | .termZeroAbort24 => 24
   | .termStatLhl26   => 26
-  | .stage1B4Rank6   => 6
+  | .stage1B4Rank6   => B4_RANK
 
 /-- Cyclotomic ring degree `d` of each deployed commitment key (`64` for `R_60`, `256` for `B4`). -/
 def keyRingDeg : DeployedKeyId → Nat
@@ -70,7 +71,8 @@ def betaInfExtracted : DeployedKeyId → Nat
   | .stage1B4Rank6   => (1 + 2 * 1024 * 127) * (1024 * 127 * 256)
 
 /-- Squared norm budgets for the indicated parameters.
-Covers up to `256` data rings (`16,384` coordinates) in 1-column terminal mode! -/
+The direct terminal budgets allow 256 rings before the secret bank.
+Folded leaves use the separate width and Rice parameters in `Radix.foldedTerminalSq`. -/
 def betaExtractedSq : DeployedKeyId → Nat
   | .pcsUniversal12  => FastHidingPcs.R_BLK_FAST * 64 * (betaInfExtracted .pcsUniversal12) ^ 2
   | .termCompact22   => (8 * 80) * (8 * 80) * (2 * (256 + 24 + 22) * 64 * 2 ^ (2 * 24))
@@ -80,11 +82,10 @@ def betaExtractedSq : DeployedKeyId → Nat
     let bc := (1 + 2 * 1024 * 127) * (1024 * 127 * 256)
     bc * bc
 
-
 def terminalKey (tag : Nat) : DeployedKeyId :=
   if tag = 1 then .termCompact22 else if tag = 2 then .termZeroAbort24 else .termStatLhl26
 
-/-- Relate the budgets to the profile actually selected by the parser. -/
+/-- Direct opening budgets for the four ordinary profiles. -/
 theorem terminal_profile_parameters (tag : Nat) (lo : 1 ≤ tag) (hi : tag ≤ 4) :
     keyRank (terminalKey tag) = profileRank tag ∧
     keyModulus (terminalKey tag) = P60 ∧
@@ -119,14 +120,9 @@ theorem fact_pos (n : Nat) : 0 < fact n := by
   | succ n ih => unfold fact; exact Nat.mul_pos (Nat.succ_pos n) ih
 
 theorem fact_dvd_of_le {j n : Nat} (h : j ≤ n) : fact j ∣ fact n := by
-  induction n with
-  | zero =>
-    have hj0 : j = 0 := by omega
-    subst hj0; exact Nat.dvd_refl _
-  | succ m ih =>
-    by_cases hEq : j = m + 1
-    · subst hEq; exact Nat.dvd_refl _
-    · exact Nat.dvd_trans (ih (by omega)) ⟨m + 1, by rw [fact, Nat.mul_comm]⟩
+  induction h with
+  | refl => exact Nat.dvd_refl _
+  | step _ ih => exact Nat.dvd_trans ih (by rw [fact]; exact Nat.dvd_mul_left _ _)
 
 /-- Scaled partial Taylor sum `N! · ∑_{j=0}^N (1 / j!)` satisfying `S_0 = 1`, `S_{N+1} = (N+1) S_N + 1`. -/
 def taylorScaledSum : Nat → Nat
@@ -287,8 +283,10 @@ def appHeaderBytes : ByteArray := "SPLIFF-APP".toUTF8.push 1
 def appPrefix10Bytes : ByteArray := "SPLIFF-APP".toUTF8
 def splitPrefixBytes : ByteArray := "SPLIFF-PREFIX".toUTF8.push 1
 
-/-- Executable `SPLIFF-APP\x01` / `SPLIFF-PREFIX\x01` statement framing & trailer verifier
-matching `crates/spliff-verify/src/relation.rs::check_app_statement`. -/
+/-- After the dense public bits, `SPLIFF-APP\x01` carries a u32 UTF-8 byte count,
+the relation name, a u64 payload length, the opaque payload and one u64 row
+count per table. Integers are little-endian. The linked split format uses
+`SPLIFF-PREFIX\x01` followed by two digests. -/
 def verifyStatementTrailer (s : Spliff.Srel.SrelBundle) (activeRows : Array Nat)
     (stmt : ByteArray) : Bool :=
   decide (activeRows.size = s.tables.size) &&
@@ -331,13 +329,44 @@ def verifyStatementTrailer (s : Spliff.Srel.SrelBundle) (activeRows : Array Nat)
           let offCounts := offPayloadLen + 8 + payloadLen
           countsMatch stmt activeRows offCounts
 
-/-- **Prefix-Truncation Framing Defense (`prefix_truncation_statement_rejected`, `P0-3`)**:
-For any non-split-chain `SPLIFF-APP\x01`-trailered statement `stmt = pre ++ encodeRowsLe64 trueRows`
-whose true row counts fit in `u64` (`trueRows[i]! < 2^{64}`), ANY altered row-count vector
-`forgedRows` (`forgedRows.size = s.tables.size`, `∃ i < s.tables.size, forgedRows[i]! ≠ trueRows[i]!`,
-`0 < totalPublicBits s forgedRows`, `(totalPublicBits s forgedRows + 7) / 8 < stmt.size`) is
-**unconditionally rejected** (`verifyStatementTrailer s forgedRows stmt = false`) — even if
-truncating `activeRows` shifts `pubBytes` so public bits mimic an `"SPLIFF-APP\x01"` header! -/
+/-- Generated keys are expanded before hashing, just as in `recursion::key::decode`. -/
+def vkDigest (s : Srel.SrelBundle) : Option ByteArray :=
+  (Srel.encodeSrel s).map SinterVerifier.Blake3.hash
+
+/-- The three-party verifier excludes both link sumchecks and uniform columns. -/
+private def coUnlinked (s : Srel.SrelBundle) : Bool :=
+  s.shoutRoms.isEmpty && s.twistMemories.isEmpty &&
+    s.tables.all (fun t => t.onehotChunks.isEmpty) &&
+    match s.hotwire with
+    | none => true
+    | some hw => hw.regions.isEmpty && hw.virtualReads.isEmpty && hw.bindings.isEmpty
+
+/-- Check the application binding shared by direct and folded standalone receipts.
+The table summaries supply the row counts. The selected verifier must still
+check the body, transcript and relation equations. -/
+def checkStandaloneBinding (s : Srel.SrelBundle) (stmt proof : ByteArray)
+    (required : Option String) : Bool :=
+  if proof.size < 76 || !masksTranscript proof then false
+  else
+    let tag := (proof.get! 72).toNat
+    let mode := (proof.get! 73).toNat
+    let n := read16 proof 74
+    if n == 0 || n != s.tables.size || 76 + 48 * n > proof.size ||
+        !matchesProfile required tag mode n proof.size || (tag == 5 && !coUnlinked s) then false
+    else
+      match parseTablesV2 proof n 0 76 (Array.emptyWithCapacity n) with
+      | none => false
+      | some tables =>
+        tables.all (fun t => t.activeRows != 0) &&
+        verifyStatementTrailer s (tables.map fun t => t.activeRows.toNat) stmt &&
+        ByteArray.beq (proof.extract 40 72) (SinterVerifier.Blake3.hash stmt) &&
+        match vkDigest s with
+        | some digest => ByteArray.beq (proof.extract 8 40) digest
+        | none => false
+
+/-- For a non-split statement with a nonempty trailer and positive
+public bit count, the trailing u64 values determine the row counts
+even when a change in the counts moves the proposed header. -/
 theorem prefix_truncation_statement_rejected
     (s : Spliff.Srel.SrelBundle) (trueRows forgedRows : Array Nat) (pre : ByteArray)
     (htSz : trueRows.size = s.tables.size)
@@ -392,6 +421,163 @@ def tablePubBitOffset (s : Spliff.Srel.SrelBundle) (activeRows : Array Nat) (tId
   (List.range tIdx).foldl
     (fun acc j => acc + (activeRows.getD j 0) * (s.tables.getD j { name := "" }).publicTies) 0
 
+open Spliff.PaperProofs SinterVerifier
+
+-- Follow FastHidingPcs in sharing the ring algebra in UnifiedProtocol.
+local macro:max "uprot% " n:ident : term =>
+  pure (Lean.mkIdentFrom n (Lean.mkPrivateNameCore `Spliff.UnifiedProtocol
+    (`Spliff.UnifiedProtocol ++ n.getId)))
+
+/-! ## Transcript equality for `ZkStructuralZeroSkip` and `ZkConstantTime` -/
+
+namespace ZeroSkip
+open Slot
+
+/-- A layout gap, zero ring or zero bit-plane can omit any subset of
+its zero coordinates. Indices remain absolute, including after a gap.
+This applies to the actual input of each contraction. In particular a
+biased digit encoding of the integer zero need not be a zero ring. -/
+structure Plan {I A : Type} (x : I → A) (zero : A) where
+  keep : I → Bool
+  omitted : ∀ i, keep i = false → x i = zero
+
+/-- The four operations available to the shared prover. A B4 key row
+is flattened at one output coefficient, including negacyclic signs.
+Reduction of the integer dot product works for either CRT prime.
+A OneHotPlan segment may be empty in a given column, even when a
+different segment of that column contains the selected bit. -/
+structure Arithmetic where
+  pm60 : ∀ {n}, (Fin n → R60) → ∀ x : Fin n → R60, Plan x (zeroRq P60 64) → R60
+  b4 : ∀ {n}, (Fin n → Int) → ∀ x : Fin n → Int, Plan x 0 → Int
+  selector : ∀ {n}, (Fin n → Int) → Option (Fin n) → Int
+  eval : ∀ (x : Nat → E4), Plan x 0 → List E4 → E4
+
+def dense : Arithmetic where
+  pm60 a x _ := dotR60 a x
+  b4 a x _ := finSum fun i => a i * x i
+  selector {n} a pos := ((List.finRange n).map fun i => a i * (if pos = some i then 1 else 0)).sum
+  eval x _ r := mle x r
+
+def sparse : Arithmetic where
+  pm60 {n} a x p k := ((List.finRange n).filter p.keep).foldr
+    (fun i acc => mulRq P60 64 (a i) (x i) k + acc) 0
+  b4 a x p := finSum fun i => if p.keep i then a i * x i else 0
+  selector a pos := (pos.map a).getD 0
+  eval x p r := total (2^r.length) fun i => if p.keep i then eqBasis r i * x i else 0
+
+private theorem pm60_filter {n : Nat} (a x : Fin n → R60) (p : Plan x (zeroRq P60 64))
+    (k : Fin 64) (l : List (Fin n)) :
+    let step := fun i acc => mulRq P60 64 (a i) (x i) k + acc
+    (l.filter p.keep).foldr step 0 = l.foldr step 0 := by
+  intro step
+  induction l with
+  | nil => rfl
+  | cons i l ih =>
+    cases h : p.keep i with
+    | true => rw [List.filter_cons_of_pos h, List.foldr_cons, ih, List.foldr_cons]
+    | false =>
+      rw [List.filter_cons_of_neg (by simp [h]), ih, List.foldr_cons]
+      unfold step
+      rw [p.omitted i h, uprot% mulRq_zero_right]
+      unfold zeroRq
+      grind only
+
+/-- Equality as functions allows the witness, masks and plan at *each*
+invocation to depend on the entire preceding Fiat-Shamir history. -/
+theorem arithmetic_eq : sparse = dense := by
+  unfold sparse dense
+  congr 1
+  · funext n a x p k
+    exact pm60_filter a x p k _
+  · funext n a x p
+    apply congrArg finSum
+    funext i
+    cases h : p.keep i
+    · simp [p.omitted i h]
+    · rfl
+  · funext n a pos
+    cases pos with
+    | none =>
+      simp
+      generalize List.finRange n = l
+      induction l with
+      | nil => rfl
+      | cons i l ih => simp [← ih]
+    | some i =>
+      exact (uprot% gather a (fun j => if some i = some j then 1 else 0) i
+        ⟨by simp, fun j hj => by simp [Ne.symm hj]⟩).symm
+  · funext x p r
+    rw [mle_eq_total_eqBasis]
+    apply total_congr
+    intro i _
+    cases h : p.keep i
+    · simp [p.omitted i h, Semiring.mul_zero]
+    · rfl
+
+/-- The two CRT residues of every B4 image coefficient. The two
+flattened key matrices may be different. -/
+def b4Image {n : Nat} (run : Arithmetic)
+    (a b : Fin B4_RANK → Fin 256 → Fin n → Int) (x : Fin n → Int) (p : Plan x 0)
+    (j : Fin B4_RANK) (k : Fin 256) : Int × Int :=
+  (run.b4 (a j k) x p % 2013265921, run.b4 (b j k) x p % 2130706433)
+
+/-- Canonical Rust limb order for `Transcript::absorb_e4`. -/
+def limbs (v : E4) : Words :=
+  #[v.a.a.val.toUInt64, v.b.a.val.toUInt64, v.a.b.val.toUInt64, v.b.b.val.toUInt64]
+
+structure History where
+  transcript : TranscriptV2
+  evaluations : List (List E4)
+  challenges : List E4
+
+/-- A round supplies its transmitted grid (excluding the reconstructed
+value at one). The challenge is drawn *after* absorbing the whole grid.
+The draw function may implement any deterministic XOF rejection sampler. -/
+def replay (arith : Arithmetic) (draw : ByteArray → E4)
+    (start : Arithmetic → TranscriptV2)
+    (rounds : List (Arithmetic → History → ByteArray × List E4)) : History :=
+  rounds.foldl (fun h round =>
+    let (tag, grid) := round arith h
+    let tr := grid.foldl (fun t z => t.absorbE4 (limbs z)) h.transcript
+    let (seed, tr') := tr.squeezeDigest tag
+    ⟨tr', h.evaluations ++ [grid], h.challenges ++ [draw seed]⟩)
+    ⟨start arith, [], []⟩
+
+end ZeroSkip
+
+open ZeroSkip in
+/-- Couple the executions on identical inputs and randomness. Only
+the arithmetic implementation varies. The initial commitments, grid
+generator, receipt encoder and verifier are shared deterministic code.
+Equality holds for every byte observer, including acceptance, with no
+loss in test probability. This statement excludes execution traces,
+timing and the correctness of external Rust implementations. -/
+theorem zero_skip_byte_invariance
+    (draw : ByteArray → Slot.E4) (start : Arithmetic → TranscriptV2)
+    (rounds : List (Arithmetic → History → ByteArray × List Slot.E4))
+    (encode : Arithmetic → History → ByteArray) (verify : ByteArray → Bool) :
+    let skipped := replay sparse draw start rounds
+    let full := replay dense draw start rounds
+    (∀ {n} (a : Fin 12 → Fin n → R60) x p, (fun j => sparse.pm60 (a j) x p) =
+      (fun j => dotR60 (a j) x)) ∧
+    (∀ {n} (a b : Fin B4_RANK → Fin 256 → Fin n → Int) x p,
+      b4Image sparse a b x p = b4Image dense a b x p) ∧
+    (@Arithmetic.selector sparse) = (@Arithmetic.selector dense) ∧ sparse.eval = dense.eval ∧
+    skipped.evaluations = full.evaluations ∧
+    skipped.challenges = full.challenges ∧ skipped.transcript = full.transcript ∧
+    encode sparse skipped = encode dense full ∧
+    verify (encode sparse skipped) = verify (encode dense full) := by
+  rw [arithmetic_eq]
+  exact ⟨fun _ _ _ => rfl, fun _ _ _ _ => rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+open ZeroSkip in
+/-- Every byte test accepts exactly the same random tapes. Repetitions
+allow arbitrary finite multiplicities, including conditional samples. -/
+theorem zero_skip_test_tapes {Tape : Type} (coins : List Tape)
+    (produce : Tape → Arithmetic → ByteArray) (test : ByteArray → Bool) :
+    coins.filter (fun tape => test (produce tape sparse)) =
+      coins.filter (fun tape => test (produce tape dense)) := by
+  rw [arithmetic_eq]
 
 /-! ## Direct mode
 
@@ -399,13 +585,6 @@ Rewinding the last random oracle draw supplies a second response for the
 same nonce. This challenge is interactive. Replaying a deterministic
 digest would give the same mod-four labels.
 -/
-
-open Spliff.PaperProofs SinterVerifier
-
--- Follow FastHidingPcs in sharing the ring algebra in UnifiedProtocol.
-local macro:max "uprot% " n:ident : term =>
-  pure (Lean.mkIdentFrom n (Lean.mkPrivateNameCore `Spliff.UnifiedProtocol
-    (`Spliff.UnifiedProtocol ++ n.getId)))
 
 namespace Direct
 
@@ -438,7 +617,7 @@ theorem receipt_sound {key rhs : Words} {linear : Array Words} {proof : ByteArra
       (∀ t, tieTrace p t = Fin.ofNat P60 8 * target rhs t) ∧
       ∃ final tr, SumcheckV2Accepts p.sumcheckRounds (p.sumcheckRounds.size - 1)
         0 0 (start p).2 final tr := by
-  obtain ⟨p, hp, _, lo, hi, col, _, _, _, _, _, _, _, _, _, _, _, _, ht, rest⟩ :=
+  obtain ⟨p, hp, _, lo, hi, col, _, _, _, _, _directTables, _, _, _, _, _, _, _, _, _, _, ht, rest⟩ :=
     sinterVerifySplf60V2_sound ok
   cases hstart : (beginTranscriptV2 p).drawSlot8 "rows".toUTF8 with
   | mk gamma tr =>
@@ -511,7 +690,6 @@ theorem receipt_fork_ties {key rhs : Words} {linear : Array Words} {proof : Byte
   rw [clear_ties hc hd ne fork t, repr, ht]
 
 end Direct
-
 
 /-! ## The direct row challenge
 
@@ -662,7 +840,6 @@ theorem row_challenge_sound (n : Nat) (rows : Nat → Values) (S : List E)
 
 end Direct
 
-
 /-! ## One active row of a table
 
 All wire references are local to this row. We use the codec's own integer
@@ -698,7 +875,7 @@ def chunkSum (w : Wires) (c : OneHotChunkSpec) :=
 def Layout (t : TableSpec) (w : Wires) : Prop :=
   t.publicTies + 2 ≤ t.numWires ∧
   (∀ c ∈ t.onehotChunks.toList,
-    c.logWidth ≤ 16 ∧ c.baseWire + 2^c.logWidth.toNat ≤ t.numWires) ∧
+    c.logWidth ≤ 29 ∧ c.baseWire + 2^c.logWidth.toNat ≤ t.numWires) ∧
   ∀ g ∈ t.constraints.toList,
     TermsInBounds (decode t w) g.terms.toList (g.kind == .weighted) ∧
     match g.kind with
@@ -796,8 +973,40 @@ theorem valid_satisfies (layout : Layout t w) (v : Valid t pub w) :
       rw [read_form v _ _ ha,read_form v _ _ hb]
       exact gate
 
-end Table
+-- Match BilinearProduct::is_literal in spliff-core/src/srel.rs.
+def literal : List (Wire × Int8) → Bool
+  | [] => true
+  | [(_, k)] => k == 1
+  | [(i, k), (_, l)] => i == 1 && k == 1 && l == -1
+  | _ => false
 
+def factorChecks (w : Wires) (ts : List (Wire × Int8)) :=
+  if literal ts then [] else [form w false ts]
+
+theorem factor_bit {ts : List (Wire × Int8)}
+    (physical : ∀ i, i < t.numWires → Bit (w i)) (one : w 1 = 1)
+    (bounds : TermsInBounds (decode t w) ts false)
+    (check : form w false ts ∈ factorChecks w ts → Bit (form w false ts)) :
+    Bit (form w false ts) := by
+  by_cases lit : literal ts
+  · have wire (i k) (h : (i,k) ∈ ts) : Bit (w i) :=
+      physical i (by simpa [decode] using (bounds (i,k) h).2)
+    match ts with
+    | [] => exact .inl rfl
+    | [(i,k)] =>
+      simp only [literal, beq_iff_eq] at lit
+      subst k
+      have h := wire i _ (.head _)
+      simpa [form] using h
+    | [(i,k),(j,l)] =>
+      simp only [literal, Bool.and_eq_true, beq_iff_eq] at lit
+      obtain ⟨⟨rfl,rfl⟩,rfl⟩ := lit
+      rcases wire j _ (.tail _ (.head _)) with h | h <;>
+        simp [form,one,h,Bit]
+    | _ :: _ :: _ :: _ => contradiction
+  · exact check (by simp [factorChecks,lit])
+
+end Table
 
 namespace Direct
 open Table Slot Srel
@@ -821,25 +1030,25 @@ def gateRows (w : Wires) (g : SparseRow) : List Values :=
   | .bilinearProduct a b =>
     let u := form w false a.toList
     let v := form w false b.toList
-    [affineBit u, affineBit v, productRow u v z]
+    (factorChecks w a.toList).map affineBit ++
+      (factorChecks w b.toList).map affineBit ++ [productRow u v z]
 
-/-- Bilinear inputs here include both idempotence checks. For literal
-inputs these follow from the wire checks. One-hot sums require explicit
-linear rows, since the unlinked Rust template does not insert them. -/
+/-- Exact row order for the unlinked template in RelationKey::bind. -/
 def rowsOf (t : TableSpec) (pub : Nat → Bool) (w : Wires) : List Values :=
   [equalRow (w 0) 0, equalRow (w 1) 1] ++
   (List.range (t.numWires - 2)).map (fun i => bitRow (w (2+i))) ++
   (List.range t.publicTies).map (fun i => equalRow (w (2+i)) (pub i).toNat) ++
-  t.constraints.toList.flatMap (gateRows w) ++
-  t.onehotChunks.toList.map (fun c => equalRow (chunkSum w c) 1)
+  t.constraints.toList.flatMap (gateRows w)
 
 abbrev Small (a : Int) := a.natAbs ≤ P60 / 2
 
-/-- Bounds only on coordinates and linear forms. Quadratic bit defects
-need no integer magnitude assumption. -/
+/-- Integer headroom and coverage. The unlinked compiler emits no row
+for a chunk descriptor alone. Each chunk needs a matching linear gate
+whose form is the chunk sum minus the constant wire on every input. -/
 structure Headroom (t : TableSpec) (w : Wires) : Prop where
   wires : ∀ i, i < t.numWires → Small (w i)
-  chunks : ∀ c ∈ t.onehotChunks.toList, Small (chunkSum w c)
+  coverage : ∀ c ∈ t.onehotChunks.toList, ∃ g ∈ t.constraints.toList,
+    (g.kind = .linear ∨ g.kind = .weighted) ∧ ∀ x, output x g = chunkSum x c - x 1
   gates : ∀ g ∈ t.constraints.toList, Small (output w g) ∧
     match g.kind with
     | .bilinearProduct a b => Small (form w false a.toList) ∧ Small (form w false b.toList)
@@ -892,15 +1101,15 @@ theorem rows_sound {t : TableSpec} {w : Wires} {pub : Nat → Bool}
   simp only [rowsOf, List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
     List.mem_map, List.mem_range, List.mem_flatMap] at rows
   have zero := equal_ok (room.wires 0 (by omega)) (y := 0) (.inl rfl)
-    (rows _ (.inl (.inl (.inl (.inl (.inl rfl))))))
+    (rows _ (.inl (.inl (.inl (.inl rfl)))))
   have one := equal_ok (room.wires 1 (by omega)) (y := 1) (.inr rfl)
-    (rows _ (.inl (.inl (.inl (.inl (.inr rfl))))))
+    (rows _ (.inl (.inl (.inl (.inr rfl)))))
   have bits (i) (hi : i < t.numWires) : Bit (w i) := by
     match i with
     | 0 => exact .inl zero
     | 1 => exact .inr one
     | j+2 =>
-      have h := rows _ (.inl (.inl (.inl (.inr ⟨j,by omega,rfl⟩))))
+      have h := rows _ (.inl (.inl (.inr ⟨j,by omega,rfl⟩)))
       rw [Nat.add_comm 2] at h
       apply bit_ok (room.wires _ hi)
       simp only [defect,bitRow] at h
@@ -908,11 +1117,16 @@ theorem rows_sound {t : TableSpec} {w : Wires} {pub : Nat → Bool}
   refine ⟨bits,zero,one,?_,?_,?_⟩
   · intro i hi
     exact equal_ok (room.wires _ (by omega)) (by cases pub i <;> decide)
-      (rows _ (.inl (.inl (.inr ⟨i,hi,rfl⟩))))
+      (rows _ (.inl (.inr ⟨i,hi,rfl⟩)))
   · intro c hc
-    exact equal_ok (room.chunks c hc) (.inr rfl) (rows _ (.inr ⟨c,hc,rfl⟩))
+    obtain ⟨g,hg,kind,formEq⟩ := room.coverage c hc
+    have h := rows (equalRow (output w g) 0) (.inr ⟨g,hg,by
+      rcases kind with e | e <;> simp [gateRows,e,output]⟩)
+    have eq := equal_ok (room.gates g hg).1 (.inl rfl) h
+    rw [formEq, one] at eq
+    omega
   · intro g hg
-    have h (r) (hr : r ∈ gateRows w g) := rows r (.inl (.inr ⟨g,hg,hr⟩))
+    have h (r) (hr : r ∈ gateRows w g) := rows r (.inr ⟨g,hg,hr⟩)
     have extra := (layout.2.2 g hg).2
     obtain ⟨hz,hb⟩ := room.gates g hg
     unfold Gate
@@ -922,9 +1136,13 @@ theorem rows_sound {t : TableSpec} {w : Wires} {pub : Nat → Bool}
     · exact product_ok (bits _ extra.1) (bits _ extra.2) hz (h _ (.head _))
     · exact affine_ok hz (h _ (.head _))
     · exact equal_ok hz (.inl rfl) (h _ (.head _))
-    · have a := affine_ok hb.1 (h _ (.head _))
-      have b := affine_ok hb.2 (h _ (.tail _ (.head _)))
-      exact ⟨a,b,product_ok a b hz (h _ (.tail _ (.tail _ (.head _))))⟩
+    · have a := factor_bit bits one extra.1 fun mem =>
+        affine_ok hb.1 (h _ (List.mem_append_left _ (List.mem_append_left _
+          (List.mem_map_of_mem mem))))
+      have b := factor_bit bits one extra.2 fun mem =>
+        affine_ok hb.2 (h _ (List.mem_append_left _ (List.mem_append_right _
+          (List.mem_map_of_mem mem))))
+      exact ⟨a,b,product_ok a b hz (h _ (List.mem_append_right _ (.head _)))⟩
 
 /-- The same column must be opened on every rewind. Coverage allows a
 single padded sumcheck over many tables and active rows. -/
@@ -943,7 +1161,6 @@ theorem table_sound {t : TableSpec} {pub : Nat → Bool} {w : Wires}
 
 end Direct
 
-
 /-! ## Positive-cone extraction from opened folds
 
 A panel locates one table in a common padded wire space. A basis fork
@@ -961,12 +1178,14 @@ structure Panel (K : Nat) where
   table : TableSpec
   base : Nat
   publicBits : Fin K → Nat → Bool
+  active : Nat
+  complements : Bool
+  bounds : 0 < active ∧ active ≤ K ∧ (active < K → complements)
 
 def localWires {K : Nat} (p : Panel K) (x : Wires) : Wires := fun i => x (p.base+i)
 
-/-- The product row contributes the output and the virtual XOR. Both
-input wires are already in the physical part. Literal bilinear inputs
-are included redundantly in the expanded form here. -/
+/-- Use the same literal pruning and row order as cone_forms and
+transpose_v_spec in the folded verifier. -/
 def virtual (w : Wires) (g : SparseRow) : List Int :=
   let z := output w g
   match g.kind with
@@ -976,13 +1195,25 @@ def virtual (w : Wires) (g : SparseRow) : List Int :=
   | .bilinearProduct a b =>
     let u := form w false a.toList
     let v := form w false b.toList
-    [u,v,z,u+v-2*z]
+    let zCheck := if Table.literal a.toList || Table.literal b.toList || Table.literal g.terms.toList
+      then [] else [z]
+    factorChecks w a.toList ++ factorChecks w b.toList ++ zCheck ++ [u+v-2*z]
 
-def cone (t : TableSpec) (w : Wires) :=
-  (List.range t.numWires).map w ++ t.constraints.toList.flatMap (virtual w)
+/-- Rust inserts the complements in every panel of a partially filled table. -/
+def physicalRows (w : Wires) (extra : Bool) (i : Nat) :=
+  if extra then [w i, w 1 - w i] else [w i]
+
+def cone (t : TableSpec) (w : Wires) (extra : Bool) :=
+  (List.range t.numWires).flatMap (physicalRows w extra) ++
+    t.constraints.toList.flatMap (virtual w)
 
 def V {K : Nat} (panels : List (Panel K)) (x : Wires) :=
-  panels.flatMap fun p => cone p.table (localWires p x)
+  panels.flatMap fun p => cone p.table (localWires p x) p.complements
+
+private theorem physical_bit {t : TableSpec} {w : Wires} {extra : Bool}
+    (bits : ∀ x ∈ cone t w extra, Bit x) (i : Nat) (hi : i < t.numWires) : Bit (w i) :=
+  bits _ (List.mem_append_left _ (List.mem_flatMap.mpr
+    ⟨i,List.mem_range.mpr hi, by cases extra <;> exact .head _⟩))
 
 /-- V8 at a basis column, with the sum of each chunk tied to wire one. -/
 structure Ports (t : TableSpec) (pub : Nat → Bool) (w : Wires) : Prop where
@@ -993,11 +1224,11 @@ structure Ports (t : TableSpec) (pub : Nat → Bool) (w : Wires) : Prop where
   linear : ∀ g ∈ t.constraints.toList,
     g.kind = .linear ∨ g.kind = .weighted → output w g = 0
 
-theorem cone_sound {t : TableSpec} {pub : Nat → Bool} {w : Wires}
-    (layout : Layout t w) (ports : Ports t pub w) (bits : ∀ x ∈ cone t w, Bit x) :
+theorem cone_sound {extra : Bool} {t : TableSpec} {pub : Nat → Bool} {w : Wires}
+    (layout : Layout t w) (ports : Ports t pub w) (bits : ∀ x ∈ cone t w extra, Bit x) :
     Satisfies t pub (decode t w) := by
   have physical (i) (hi : i < t.numWires) : Bit (w i) :=
-    bits _ (List.mem_append_left _ (List.mem_map.mpr ⟨i,List.mem_range.mpr hi,rfl⟩))
+    physical_bit bits i hi
   apply valid_satisfies layout
   refine ⟨physical,ports.zero,ports.one,ports.inputs,?_,?_⟩
   · intro c hc
@@ -1017,19 +1248,43 @@ theorem cone_sound {t : TableSpec} {pub : Nat → Bool} {w : Wires}
         (physical _ shape.1) (physical _ shape.2)).mp xor).1
     · exact vb _ (.head _)
     · exact ports.linear g hg (.inr e)
-    · have a := vb _ (.head _)
-      have b := vb _ (.tail _ (.head _))
-      have xor := (boolDefect_eq_zero_iff _).mpr (vb _ (.tail _ (.tail _ (.tail _ (.head _)))))
+    · have a := factor_bit physical ports.one shape.1 fun mem =>
+        vb _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ mem)))
+      have b := factor_bit physical ports.one shape.2 fun mem =>
+        vb _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ mem)))
+      have xor := (boolDefect_eq_zero_iff _).mpr (vb _ (List.mem_append_right _ (.head _)))
       exact ⟨a,b,((topological_and_one_row_iff _ _ _ a b).mp xor).1⟩
+
+/-- Prefix of the standalone folded transcript through the stage-one digest.
+The terminal transcript separately binds the complete table summaries. -/
+def stageOne (columns : Nat) (wide : Bool) (tag : Nat) (vk stmt : ByteArray)
+    (tables : Array TableSummaryV2) (uc : SinterVerifier.Words) :
+    Option (ByteArray × TranscriptV2) := do
+  guard (1 ≤ tag && tag ≤ 4 && vk.size == 32 && stmt.size == 32)
+  guard (!tables.isEmpty && uc.size == FastHidingPcs.PCS_RANK_FAST * 64)
+  guard (uc.all fun v => v.toNat < 2^32)
+  let domain ← match columns, wide with
+    | 3, false => some "folded/hiding/v4"
+    | 3, true => some "folded/hiding/v4/k1024"
+    | 5, false => some "folded/b4/hiding/v2"
+    | _, _ => none
+  let tr := (TranscriptV2.new beginDomain vk).absorbBytes domain.toUTF8
+    (ByteArray.mk #[tag.toUInt8, columns.toUInt8])
+  let tr := (tr.absorbBytes "statement".toUTF8 stmt).absorbU64 tables.size.toUInt64
+  let tr := tables.foldl (fun acc t =>
+    (acc.absorbU64 t.tableIdx.toUInt64).absorbU64 t.activeRows) tr
+  let (digest, tr) := (tr.absorbRings "folded/u-c".toUTF8 uc).squeezeDigest "folded/stage1".toUTF8
+  guard (tables.all fun t => ByteArray.beq t.stage1Digest digest)
+  return (digest, tr)
 
 /-- The 768 independent rows of the three-axis tensor. Each factor
 is the difference of two bits drawn by the verifier. -/
 structure TensorBin1 where
   logM : Nat
   limit : logM ≤ 38
-  draws : Fin 3 → Fin 768 → Nat → Bool × Bool
+  draws : Fin 3 → Fin BIN1_R → Nat → Bool × Bool
 
-def TensorBin1.entry (j : TensorBin1) (r : Fin 768) (i : Nat) : Int :=
+def TensorBin1.entry (j : TensorBin1) (r : Fin BIN1_R) (i : Nat) : Int :=
   let n3 := 2^(j.logM / 3)
   let n2 := 2^((j.logM - j.logM / 3) / 2)
   let factor := fun a k =>
@@ -1040,7 +1295,7 @@ def TensorBin1.entry (j : TensorBin1) (r : Fin 768) (i : Nat) : Int :=
 /-- Z at the K selector challenges, before decoding its signs to bits. -/
 structure Openings (K : Nat) where
   C : Fin K → Wires
-  Y : Fin K → Fin 768 → Int
+  Y : Fin K → Fin BIN1_R → Int
   G : Fin K → Fin K → Int
   Z : Fin K → Wires
 
@@ -1053,11 +1308,13 @@ structure BasisChecks (panels : List (Panel K)) (j : TensorBin1) (o : Openings K
   v5 : ∀ a r, ip (2^j.logM) (j.entry r) (o.Z a) = o.Y a r
   v6 : ∀ a, o.G a a = (V panels (o.Z a)).sum
   v7 : ∀ a b, listDot (V panels (o.Z a)) (V panels (o.Z b)) = o.G a b
-  v8 : ∀ p ∈ panels, ∀ a, Ports p.table (p.publicBits a) (localWires p (o.Z a))
+  v8 : ∀ p ∈ panels, ∀ a : Fin K, let w := localWires p (o.Z a)
+    if a.val < p.active then Ports p.table (p.publicBits a) w else w 1 = 0
 
 def TablesValid (panels : List (Panel K)) (W : Fin K → Wires) : Prop :=
-  ∀ p ∈ panels, ∀ a, Satisfies p.table (p.publicBits a)
-    (decode p.table (localWires p (W a)))
+  ∀ p ∈ panels, ∀ a : Fin K, let w := localWires p (W a)
+    if a.val < p.active then Satisfies p.table (p.publicBits a) (decode p.table w)
+    else ∀ i, i < p.table.numWires → w i = 0
 
 private theorem self_dot (l : List Int) : listDot l l = sqNorm l := by
   induction l <;> simp [listDot, sqNorm, *]
@@ -1072,9 +1329,26 @@ theorem basis_extraction (checks : BasisChecks panels j o) :
   have diag : sqNorm col = col.sum :=
     (self_dot col).symm.trans ((checks.v7 a a).trans (checks.v6 a))
   have all := (shared_gram_diagonal_iff [col]).mp (by simpa using diag) col (.head _)
-  apply cone_sound (checks.layout p hp a) (checks.v8 p hp a)
-  intro x hx
-  exact all x (List.mem_flatMap.mpr ⟨p,hp,hx⟩)
+  let w := localWires p (o.Z a)
+  have bits (x) (hx : x ∈ cone p.table w p.complements) :=
+    all x (List.mem_flatMap.mpr ⟨p,hp,hx⟩)
+  have ports := checks.v8 p hp a
+  dsimp only at ports ⊢
+  split
+  · rename_i active
+    rw [ite_eq_left active] at ports
+    exact cone_sound (checks.layout p hp a) ports bits
+  · rename_i padded
+    rw [ite_eq_right padded] at ports
+    have extra := p.bounds.2.2 (by omega)
+    intro i hi
+    have b := physical_bit bits i hi
+    have c := bits (w 1 - w i) (List.mem_append_left _ (List.mem_flatMap.mpr
+      ⟨i,List.mem_range.mpr hi,by rw [extra]; exact .tail _ (.head _)⟩))
+    change w 1 = 0 at ports
+    change w i = 0
+    unfold Bit at b c
+    omega
 
 /-- Standalone B4 residuals for one signed key row and one fold. The
 bounds and both congruences are checked before recombining the limbs. -/
@@ -1106,7 +1380,6 @@ theorem b4_opening {M : Nat} {lo hi z : Fin M → Int} {C α : Fin K → Int}
     h.res0 h.res1
 
 end Folded
-
 
 /-! ## Consistency of a further response with the selector openings -/
 
@@ -1170,8 +1443,47 @@ private theorem mix_ip {K : Nat} (W : Fin K → Vec) (α : Fin K → Int)
 variable {K : Nat} {o : Openings K} {j : TensorBin1} {panels : List (Panel K)}
   {id : DeployedKeyId} {key : Key} {n b : Nat}
 
-/-- Integer V4 equations after CRT reconstruction. The first equality
-uses the K selector forks, the second a further opening of the same C. -/
+-- A B4 opening supplies both short residual checks. The two layout
+-- equalities identify the split products with the corresponding CRT rows.
+def SplitRow (n K : Nat) (lhs rhs prime : Int) : Prop :=
+  ∃ (lo hi z : Fin n → Int) (C α : Fin K → Int) (q0 q1 carry : Int),
+    SplitCheck lo hi z C α q0 q1 carry prime ∧
+    lhs % prime = ((finSum fun i => lo i * z i) +
+      32768 * (finSum fun i => hi i * z i)) % prime ∧
+    rhs % prime = (finSum fun a => C a * α a) % prime
+
+def CheckedRow (id : DeployedKeyId) (n K : Nat) (lhs rhs : Int) :=
+  if id = .stage1B4Rank6 then
+    SplitRow n K lhs rhs 2013265921 ∧ SplitRow n K lhs rhs 2130706433
+  else lhs % (P60 : Int) = rhs % (P60 : Int)
+
+theorem checked_row_eq {x y : Int} (h : CheckedRow id n K x y) :
+    x % (keyModulus id : Int) = y % (keyModulus id : Int) := by
+  have residue (p) (hp : SplitRow n K x y p) : x % p = y % p := by
+    obtain ⟨_,_,_,_,_,_,_,_,check,left,right⟩ := hp
+    exact left.trans ((b4_opening check).2.trans right.symm)
+  cases id <;> try exact h
+  simp only [CheckedRow, ↓reduceIte] at h
+  have h0 := residue _ h.1
+  have h1 := residue _ h.2
+  apply Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
+  apply Int.emod_eq_zero_of_dvd
+  obtain ⟨u,hu⟩ := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp h0)
+  obtain ⟨v,hv⟩ := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp h1)
+  refine ⟨913159918 * v + (-862828269) * u,?_⟩
+  have bez : (2013265921:Int) * 913159918 + 2130706433 * (-862828269) = 1 := by decide +kernel
+  change x-y = (2013265921 * 2130706433 : Int) * _
+  rw [Int.mul_add]
+  calc
+    x - y = (2013265921 * 913159918 + 2130706433 * (-862828269)) * (x-y) := by
+      rw [bez, Int.one_mul]
+    _ = _ := by
+      rw [Int.add_mul]
+      congr 1
+      · rw [hv]; ac_rfl
+      · rw [hu]; ac_rfl
+
+/-- V4 on K selector forks and one further opening of the same C. -/
 structure FoldCheck (id : DeployedKeyId) (key : Key) (n b : Nat)
     (o : Openings K) (α : Fin K → Int) (z : Vec) : Prop where
   kind : id = .pcsUniversal12 ∨ id = .stage1B4Rank6
@@ -1179,8 +1491,8 @@ structure FoldCheck (id : DeployedKeyId) (key : Key) (n b : Nat)
   dimension : key.rows = keyDim id
   infBudget : 2*b ≤ betaInfExtracted id
   sqBudget : n*(2*b)*(2*b) ≤ betaExtractedSq id
-  selector : ∀ a r, r < key.rows → key.apply n (o.Z a) r = o.C a r % (key.q : Int)
-  response : ∀ r, r < key.rows → key.apply n z r = mix o.C α r % (key.q : Int)
+  selector : ∀ a r, r < key.rows → CheckedRow id n K (ip n (key.A r) (o.Z a)) (o.C a r)
+  response : ∀ r, r < key.rows → CheckedRow id n K (ip n (key.A r) z) (mix o.C α r)
   shortZ : Small n b z
   shortMix : Small n b (mix o.Z α)
 
@@ -1199,9 +1511,9 @@ private theorem mix_mod {K : Nat} (x y α : Fin K → Int) (q : Int)
 theorem fold_consistency {α : Fin K → Int} {z : Vec} (h : FoldCheck id key n b o α z) :
     (∀ i, i < n → z i = mix o.Z α i) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
   have eq (r) (hr : r < key.rows) : key.apply n z r = key.apply n (mix o.Z α) r := by
-    rw [h.response r hr, Key.apply, mix_ip]
+    rw [Key.apply, Key.apply, h.modulus, checked_row_eq (h.response r hr), mix_ip]
     exact (mix_mod (fun a => ip n (key.A r) (o.Z a)) (fun a => o.C a r)
-      α _ (fun a => h.selector a r hr)).symm
+      α _ (fun a => checked_row_eq (h.selector a r hr))).symm
   exact opening_consistency h.modulus h.dimension h.infBudget h.sqBudget h.shortZ h.shortMix eq
 
 theorem opened_folds_sound {α : Fin K → Int} {z : Vec}
@@ -1215,7 +1527,6 @@ theorem opened_folds_sound {α : Fin K → Int} {z : Vec}
   exact (fold_consistency extra).imp_left fun same => ⟨tables,gram,proj,same⟩
 
 end Folded
-
 
 namespace Radix
 open FastHidingPcs
@@ -1291,17 +1602,31 @@ abbrev Collision (A : Matrix) (tag width B : Nat)
   FastPcsMsisCollision 12 2048 (profileRank tag) width A term
     (betaInfExtracted .pcsUniversal12) (leafBudget B)
 
-/-- Parameter checks for the two alternatives of the existing extraction
-theorem. Width includes the full non-identity part of the terminal. -/
+/-- Both folded schedules use Rice k = 26. The 256 rings include the
+244 leaf columns and twelve low root remainders, followed by the bank. -/
+def foldedTerminalSq (tag : Nat) :=
+  (8 * profileMaxOp tag)^2 *
+    (2 * (LEAF_MAX_RINGS_FAST + bankWidth tag 0 + profileRank tag) * 64 * 2^(2 * 26))
+
+theorem folded_terminal_parameters (tag : Nat) (lo : 1 ≤ tag) (hi : tag ≤ 4) :
+    receiptRiceK tag 3 = 26 ∧ receiptRiceK tag 5 = 26 ∧
+    LEAF_MAX_RINGS_FAST + bankWidth tag 0 =
+      (if tag == 1 then 292 else if tag == 2 then 294 else 334) ∧
+    4 * foldedTerminalSq tag < P60^2 := by
+  have : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
+  rcases this with rfl | rfl | rfl | rfl <;> decide +kernel
+
+/-- Width includes the full non-identity part of the folded terminal. -/
 theorem collision_budgets (lo : 1 ≤ tag) (hi : tag ≤ 4)
-    (widthOk : width ≤ 256 + profileSecretRings tag)
-    (bOk : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * profileRiceK tag)) :
-    leafBudget B ≤ betaExtractedSq (terminalKey tag) ∧
+    (widthOk : width ≤ LEAF_MAX_RINGS_FAST + bankWidth tag 0)
+    (bOk : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * 26)) :
+    leafBudget B ≤ foldedTerminalSq tag ∧
     2048 * (64 * (66048 * 66048)) = betaExtractedSq .pcsUniversal12 := by
   refine ⟨?_,by decide +kernel⟩
   have casesTag : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases casesTag with rfl | rfl | rfl | rfl <;>
-    simp [leafBudget, terminalKey, betaExtractedSq, profileRank, profileRiceK, profileSecretRings]
+    simp [leafBudget, foldedTerminalSq, profileRank, profileMaxOp, LEAF_MAX_RINGS_FAST,
+      bankWidth, profileSecretRings]
       at widthOk bOk ⊢ <;> omega
 
 /-- Align any number of separately opened views with the extracted root.
@@ -1321,33 +1646,112 @@ theorem extract_root (chain : Chain m tag width data B depth A term root)
   intro h
   exact c (bind j (v j) (hv.1 j) (hv.2 j) ⟨i,k,h⟩)
 
-/-- The range test and the stage-one checks can use distinct rewinds.
-They must refer to the same batch of roots. The map to (C,Y,G,Z) is a
-layout parameter. This theorem does not verify the Rust segment offsets. -/
-theorem opened_root_sound {K n b : Nat} {id : DeployedKeyId} {key : Key}
-    {panels : List (Folded.Panel K)} {j : Folded.TensorBin1} {α : Fin K → Int} {z : Vec}
-    (chain : Chain m tag width data B depth A term root)
-    {T : Roots m} (ht : chain.rootBlocks = some T)
-    (readout : Blocks m → Folded.Openings K)
-    {rng gram fold : Blocks m} (hr : Opens A T rng) (hg : Opens A T gram) (hf : Opens A T fold)
-    (sign : SignCheck rng) (checks : Folded.BasisChecks panels j (readout gram))
-    (v4 : Folded.FoldCheck id key n b (readout fold) α z) :
-    (∃ w, Opens A T w ∧ Ranged w ∧ Folded.TablesValid panels (readout w).Z ∧
-      ∀ i, i < n → z i = Folded.mix (readout w).Z α i) ∨
-    Nonempty (Collision A tag width B term) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
-  obtain ⟨w,hw,bind | col⟩ := extract_root chain ht
-  · rw [bind rng hr] at sign
-    rw [bind gram hg] at checks
-    rw [bind fold hf] at v4
-    rcases Folded.opened_folds_sound checks v4 with good | col
-    · refine .inl ⟨w,hw,?_,good.1,good.2.2.2⟩
-      intro a i k
-      exact narrow_range _ (fun _ _ => hw.1 a i _) (sign a i k)
-    · exact .inr (.inr col)
+/-- Logical coefficient in layers.rs. A ring takes 512 consecutive
+small digits, with the plane index varying fastest. -/
+def logical (w : Blocks m) (ring k : Nat) : Int :=
+  if h : ring / 256 < m then
+    narrow w ⟨ring/256,h⟩ ⟨8*(ring%256) + k%64/8, by omega⟩ ⟨k%8,by omega⟩
+  else 0
+
+/-- The layout supplies the aligned offsets for one stage-one key block
+and one response index. The Z segments map padded tensor coordinates
+to a physical panel and word. G uses a shared lower triangle. -/
+structure Segments (K : Nat) where
+  b4 : Bool
+  cBase : Nat
+  cStride : Nat
+  yBase : Nat
+  gBase : Nat
+  gStride : Nat
+  zWord : Nat → Option (Nat × Nat)
+  response : Fin foldedTau
+
+variable {K : Nat}
+
+def Segments.id (s : Segments K) :=
+  if s.b4 then DeployedKeyId.stage1B4Rank6 else DeployedKeyId.pcsUniversal12
+
+def word60 (d : Nat → Int) : Int :=
+  (d 0 + 16384) + 32768 * ((d 1 + 16384) + 32768 * ((d 2 + 16384) + 32768 * (d 3 + 16384)))
+
+def joinB4 (x y : Int) := x + 2013265921 * (((y-x)*913159918) % 2130706433)
+
+theorem joinB4_residues (x y : Int) :
+    joinB4 x y % 2013265921 = x % 2013265921 ∧
+    joinB4 x y % 2130706433 = y % 2130706433 := by
+  unfold joinB4
+  omega
+
+def Segments.image (s : Segments K) (w : Blocks m) (a : Fin K) (r : Nat) :=
+  let d := fun i => logical w (s.cBase + i*s.cStride + a.val) (r%64)
+  if s.b4 then
+    let limb := fun p =>
+      let base := 3 * ((2*(r/256)+p)*4 + r%256/64)
+      d base + 2048*(d (base+1) + 2048*d (base+2))
+    joinB4 (limb 0) (limb 1)
+  else word60 (fun i => d (4*(r/64)+i))
+
+def Segments.projection (s : Segments K) (w : Blocks m) (a : Fin K) (r : Fin BIN1_R) :=
+  let idx := s.yBase + a.val*16 + r.val/64
+  logical w idx r.val + 1024 * logical w (idx + 16*K) r.val
+
+def Segments.gram (s : Segments K) (w : Blocks m) (a b : Fin K) :=
+  let i := max a.val b.val
+  let index := i*(i+1)/2 + min a.val b.val
+  word60 (fun d => logical w (s.gBase + d*s.gStride + index/64) index)
+
+def Segments.z (s : Segments K) (w : Blocks m) (i : Nat) :=
+  match s.zWord (i/64) with
+  | none => 0
+  | some (base,stride) =>
+    let d := fun n => logical w (base + n*stride) i
+    zResponse s.b4 K s.response.val d
+
+/-- Each selector gets a separate W0 since Z is committed after Alpha.
+The extra response is indexed by none. C, Y and G precede this draw. -/
+abbrev Rewinds (K m : Nat) := Option (Fin K) → Blocks m
+
+def Segments.common (s : Segments K) (v : Rewinds K m) : Prop :=
+  ∀ a, s.image (v (some a)) = s.image (v none) ∧
+    s.projection (v (some a)) = s.projection (v none) ∧
+    s.gram (v (some a)) = s.gram (v none)
+
+def Segments.readout (s : Segments K) (v : Rewinds K m) : Folded.Openings K :=
+  ⟨s.image (v none),s.projection (v none),s.gram (v none),fun a => s.z (v (some a))⟩
+
+/-- Conditional on checked offsets, common earlier commitments and
+unprojected integer relations. Each range, Gram and fold view must open
+the corresponding root. The roots may change with the Alpha challenge. -/
+theorem opened_root_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K)}
+    {j : Folded.TensorBin1} {α : Fin K → Int} (s : Segments K)
+    {terminal : Option (Fin K) → Fin (profileRank tag) → R60}
+    (chain : ∀ a, Chain m tag width data B depth A term (terminal a))
+    {T : Option (Fin K) → Roots m} (ht : ∀ a, (chain a).rootBlocks = some (T a))
+    {rng gram fold : Rewinds K m}
+    (hr : ∀ a, Opens A (T a) (rng a)) (hg : ∀ a, Opens A (T a) (gram a))
+    (hf : ∀ a, Opens A (T a) (fold a)) (sign : ∀ a, SignCheck (rng a))
+    (common : s.common gram) (checks : Folded.BasisChecks panels j (s.readout gram))
+    (v4 : Folded.FoldCheck s.id key n b (s.readout fold) α (s.z (fold none))) :
+    ((∀ a, Opens A (T a) (rng a) ∧ Ranged (rng a)) ∧ s.common rng ∧
+      Folded.TablesValid panels (s.readout rng).Z ∧
+      ∀ i, i < n → s.z (rng none) i = Folded.mix (s.readout rng).Z α i) ∨
+    Nonempty (Collision A tag width B term) ∨ Nonempty (WholeSystemMsisCollision s.id key n) := by
+  by_cases col : Nonempty (Collision A tag width B term)
   · exact .inr (.inl col)
+  have agree (v : Rewinds K m) (hv : ∀ a, Opens A (T a) (v a)) : v = rng := by
+    funext a
+    obtain ⟨w,_,bind⟩ := extract_root (chain a) (ht a)
+    have same := bind.resolve_right col
+    exact (same _ (hv a)).trans (same _ (hr a)).symm
+  rw [agree gram hg] at checks common
+  rw [agree fold hf] at v4
+  rcases Folded.opened_folds_sound checks v4 with good | alt
+  · refine .inl ⟨fun a => ⟨hr a,?_⟩,common,good.1,good.2.2.2⟩
+    intro u i k
+    exact narrow_range _ (fun _ _ => (hr a).1 u i _) (sign a u i k)
+  · exact .inr (.inr alt)
 
 end Radix
-
 
 /-! ## An inhabited two-gate example
 
@@ -1433,7 +1837,7 @@ theorem direct (x y : Bool) : Satisfies table pub (decode table (wires x y)) := 
     (by decide +kernel) (fun x' _ => all_row_draws x y x')
     (layout x y) (room x y) (cover x y)
 
-def panel : Folded.Panel 4 := ⟨table,0,fun _ => pub⟩
+def panel : Folded.Panel 4 := ⟨table,0,(fun _ => pub),4,false,by decide⟩
 
 def column (a : Fin 4) := wires (a.val.testBit 0) (a.val.testBit 1)
 
@@ -1464,9 +1868,47 @@ theorem basis (j : Folded.TensorBin1) (C : Fin 4 → Wires) :
   · intros; rfl
   · intro p hp a
     obtain rfl := List.mem_singleton.mp hp
+    dsimp only
+    rw [ite_eq_left (show a.val < panel.active from a.isLt)]
     change Folded.Ports table pub (Folded.localWires panel (column a))
     rw [local_eq]
     refine ⟨rfl,rfl,?_,?_,?_⟩ <;> simp [table]
+
+abbrev Entries := Nat → Nat → Fin 64 → F
+def matrix (entries : Entries) := PM.RingKey.flat ⟨1,12,entries⟩
+def images (entries : Entries) (a : Fin 4) := (matrix entries).apply 64 (column a)
+
+/-- Commit the four columns with one common rank-12 key. An additional
+opening can use any signed challenge within the protocol cap. -/
+theorem response (j : Folded.TensorBin1) (e : Entries) (α : Fin 4 → Int)
+    (cap : ∀ a, (α a).natAbs ≤ 127) :
+    Folded.FoldCheck .pcsUniversal12 (matrix e) 64 508 (openings j (images e)) α
+      (Folded.mix column α) := by
+  have short : Spliff.Small 64 508 (Folded.mix column α) := by
+    intro i _
+    have bound (a : Fin 4) : (column a i * α a).natAbs ≤ 127 := by
+      have bit : Bit (column a i) := by
+        unfold column
+        match i with
+        | 0 | 1 | 2 | 3 | 4 | _+5 =>
+          cases a.val.testBit 0 <;> cases a.val.testBit 1 <;> simp [wires,Bit]
+      rcases bit with h | h <;> simp [h,cap a]
+    have b0 := bound ⟨0,by decide⟩
+    have b1 := bound ⟨1,by decide⟩
+    have b2 := bound ⟨2,by decide⟩
+    have b3 := bound ⟨3,by decide⟩
+    simp only [Folded.mix,finSum]
+    omega
+  refine ⟨.inl rfl,rfl,rfl,by decide +kernel,by decide +kernel,?_,?_,short,short⟩
+  · intro a r _
+    simp only [Folded.CheckedRow, reduceCtorEq, ↓reduceIte]
+    simp only [openings, images, Key.apply, show (matrix e).q = P60 from rfl, Int.emod_emod]
+  · intro r _
+    simp only [Folded.CheckedRow, reduceCtorEq, ↓reduceIte]
+    rw [Folded.mix_ip]
+    apply Folded.mix_mod
+    intro a
+    simp only [openings, images, Key.apply, show (matrix e).q = P60 from rfl, Int.emod_emod]
 
 end Honest
 
@@ -1478,11 +1920,14 @@ theorem whole_system_honest_prover_inhabited :
     (∀ x y γ, Direct.Forks 4 (Direct.weighted (Honest.rows x y) γ) 0 0) ∧
     (∀ x y, Table.Satisfies Honest.table Honest.pub
       (Table.decode Honest.table (Honest.wires x y))) ∧
-    ∀ j C, Folded.BasisChecks [Honest.panel] j (Honest.openings j C) ∧
-      Folded.TablesValid [Honest.panel] Honest.column :=
-  ⟨rfl,Honest.all_row_draws,Honest.direct,fun j C =>
-    ⟨Honest.basis j C,(Folded.basis_extraction (Honest.basis j C)).1⟩⟩
-
+    ∀ j e, Folded.BasisChecks [Honest.panel] j (Honest.openings j (Honest.images e)) ∧
+      Folded.TablesValid [Honest.panel] Honest.column ∧
+      ∀ α : Fin 4 → Int, (∀ a, (α a).natAbs ≤ 127) →
+        Folded.FoldCheck .pcsUniversal12 (Honest.matrix e) 64 508
+          (Honest.openings j (Honest.images e)) α (Folded.mix Honest.column α) :=
+  ⟨rfl,Honest.all_row_draws,Honest.direct,fun j e =>
+    let basis := Honest.basis j (Honest.images e)
+    ⟨basis,(Folded.basis_extraction basis).1,Honest.response j e⟩⟩
 
 /-! ## Direct receipt and common-opening consistency
 
@@ -1539,6 +1984,36 @@ def Fork.vector (f : Fork linear proof) (err : Vec) : Vec := fun i =>
 def Fork.active (f : Fork linear proof) :=
   f.p.tables.map fun t => t.activeRows.toNat
 
+/-- The standalone header parser and the direct body parser refer to the
+same tables. This also ties the digests to the caller's statement and key. -/
+theorem receipt_binding (f : Fork linear proof) (s : SrelBundle) (stmt : ByteArray)
+    {required : Option String} (ok : checkStandaloneBinding s stmt proof required) :
+    f.active.size = s.tables.size ∧ verifyStatementTrailer s f.active stmt ∧
+    ByteArray.beq f.p.statementDigest (SinterVerifier.Blake3.hash stmt) ∧
+    ∃ digest, vkDigest s = some digest ∧ ByteArray.beq f.p.vkDigest digest := by
+  have step {α β : Type} {x : Option α} {k : α → Option β} {y : β} :
+      (x >>= k) = some y ↔ ∃ a, x = some a ∧ k a = some y := by
+    cases x <;> simp [bind, Option.bind]
+  have parsed := f.parsed
+  simp only [parseSplf60V2,step] at parsed
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,tables,ht,_,_,_,_,_,_,_,_,_,_,_,_,_,_,hp⟩ := parsed
+  dsimp only [Pure.pure] at hp
+  injection hp with hp
+  unfold checkStandaloneBinding at ok
+  split at ok
+  · contradiction
+  dsimp only at ok
+  split at ok
+  · contradiction
+  rw [ht] at ok
+  cases hd : vkDigest s <;> rw [hd] at ok <;>
+    simp only [Bool.and_eq_true, Bool.false_eq_true, and_false] at ok
+  obtain ⟨⟨⟨_,trailer⟩,stmtOk⟩,vkOk⟩ := ok
+  have size := (Bool.and_eq_true_iff.mp trailer).1
+  unfold Fork.active
+  rw [← hp]
+  exact ⟨of_decide_eq_true size,trailer,stmtOk,_,rfl,vkOk⟩
+
 def wireOffset (s : SrelBundle) (active : Array Nat) (i : Nat) :=
   (List.range i).foldl (fun n j =>
     n + active.getD j 0 * (s.tables.getD j {name := ""}).numWires) 0
@@ -1574,8 +2049,7 @@ alone supplies neither the rewinds nor the shortness of a cleared response. -/
 theorem receipt_tables_or_collision {key rhs : Words}
     (f : Fork linear proof) (ok : sinterVerifySplf60V2 key linear rhs proof == true)
     (s : SrelBundle) (stmt : ByteArray)
-    (tables : f.active.size = s.tables.size)
-    (framing : verifyStatementTrailer s f.active stmt)
+    {required : Option String} (binding : checkStandaloneBinding s stmt proof required)
     (err : Vec) (b : Nat) (S : List E) (nd : S.Nodup) (nz : ∀ x ∈ S, x ≠ 0)
     (padA padB : E)
     (view : E → Vec) :
@@ -1603,6 +2077,7 @@ theorem receipt_tables_or_collision {key rhs : Words}
       ValidTables s f.active stmt (truncate (width linear*64) (f.vector err))) ∨
     Nonempty (WholeSystemMsisCollision id M n) := by
   intro conditions id n M
+  obtain ⟨tables,framing,_⟩ := receipt_binding f s stmt binding
   obtain ⟨inf,sqB,hx,views,len,long,shape⟩ := conditions
   obtain ⟨p,_,_,parsed,_,lo,hi,_⟩ := receipt_sound ok
   rw [f.parsed] at parsed
@@ -1611,8 +2086,10 @@ theorem receipt_tables_or_collision {key rhs : Words}
   have hdim : M.rows = keyDim id := by
     change 64 * profileRank f.p.profileTag = keyRank (terminalKey f.p.profileTag) * _
     rw [params.1,Nat.mul_comm]
-    unfold id terminalKey keyRingDeg
-    split <;> first | rfl | split <;> rfl
+    unfold id terminalKey
+    split
+    · rfl
+    · split <;> rfl
   by_cases col : Nonempty (WholeSystemMsisCollision id M n)
   · exact .inr col
   have ties := receipt_fork_ties ok f.parsed f.decoded (coeffRows linear) (coeffTies f.p)
@@ -1631,6 +2108,7 @@ theorem receipt_tables_or_collision {key rhs : Words}
       split
       · exact (same i (by unfold n; omega)).symm
       · rfl
+    dsimp only at sc
     rw [agree] at sc
     exact sc
   intro i r hr

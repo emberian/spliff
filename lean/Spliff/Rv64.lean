@@ -323,6 +323,44 @@ theorem rv64im_agrees (x y z : Nat) (hx : x < 2 ^ 64) (hy : y < 2 ^ 64) (hz : z 
   rw [Nat.div_eq_of_lt lt, Nat.mod_eq_of_lt lt]
   rfl
 
+/-- Wrapping after MUL and ADD gives the same low word as truncating
+once after the final XOR. -/
+theorem rvReference_uint64 (x y z : UInt64) :
+    rvReference x.toNat y.toNat z.toNat = ((x*y + z) ^^^ y).toNat := by
+  rw [rvReference,Nat.xor_mod_two_pow,Nat.mod_eq_of_lt y.toNat_lt,UInt64.toNat_xor,
+    UInt64.toNat_add,UInt64.toNat_mul,Nat.mod_add_mod]
+
+/-- The three-instruction block accepts a proposed result on exactly
+the 64 output wires, with no assumptions on the operand values. -/
+def RvAccepts (x y z result : UInt64) : Prop :=
+  let pub := unpack #[x.toNat,y.toNat,z.toNat] 64
+  ∃ w, evalCone (ConeDesc.ofMachine rvKey (rvRun pub).2) pub result.toNat.testBit w = true
+
+theorem rv64im_uint64_iff (x y z result : UInt64) :
+    RvAccepts x y z result ↔ result = ((x*y + z) ^^^ y) := by
+  let pub := unpack #[x.toNat,y.toNat,z.toNat] 64
+  let expected := (x*y + z) ^^^ y
+  have agree : Agrees (rvRun pub) pub #[expected.toNat] 64 := by
+    unfold expected
+    rw [← rvReference_uint64]
+    exact rv64im_agrees _ _ _ x.toNat_lt y.toNat_lt z.toNat_lt
+  have iff' (w : Vec) := kat_iff_pinned (rvProgram_certified pub)
+    (show 192 ≤ 4416 by decide) rvKey agree w result.toNat.testBit
+  have read (i : Nat) (hi : i < 64) : unpack #[expected.toNat] 64 i = expected.toNat.testBit i := by
+    rw [unpack,Nat.div_eq_of_lt hi,Nat.mod_eq_of_lt hi]
+    rfl
+  constructor
+  · rintro ⟨w,h⟩
+    apply UInt64.toBitVec_inj.mp
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have eq := ((iff' w).mp h).2 i hi
+    rw [read i hi] at eq
+    exact eq
+  · rintro rfl
+    exact ⟨witnessOfDag (rvRun pub).2.dag pub, (iff' _).mpr
+      ⟨fun _ _ => rfl,fun i hi => (read i hi).symm⟩⟩
+
 /-- The vector checked by the emitter before it writes any bytes. -/
 theorem rvReference_vector :
     rvReference 0xffffffffffffffff 0x123456789abcdef 0x7777777777777777 = 0x7777776864606467 := by

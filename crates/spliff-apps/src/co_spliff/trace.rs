@@ -61,6 +61,17 @@ impl Plan {
     }
 
     fn gate(&mut self, a: usize, b: usize, and: bool) -> usize {
+        // Fold only public node identities. In particular, padding the
+        // popcount tree with zero wires must cost no shared products.
+        if a == b {
+            return if and { a } else { ZERO };
+        }
+        if a == ZERO || b == ZERO {
+            return if and { ZERO } else { a.max(b) };
+        }
+        if and && (a == ONE || b == ONE) {
+            return a.max(b);
+        }
         let d = self.depth[a].max(self.depth[b]) + usize::from(and);
         let out = self.depth.len();
         self.depth.push(d);
@@ -82,6 +93,12 @@ impl Plan {
     }
 
     fn majority(&mut self, a: usize, b: usize, c: usize) -> usize {
+        if a == b || a == c {
+            return a;
+        }
+        if b == c {
+            return b;
+        }
         let x = self.xor(a, b);
         let y = self.xor(a, c);
         let t = self.gate(x, y, true);
@@ -89,6 +106,19 @@ impl Plan {
     }
 
     pub(super) fn adder(&mut self, a: usize, b: usize, c: usize) -> (usize, usize) {
+        // Two copies of a bit contribute just that bit to the carry.
+        if a == b {
+            return (c, a);
+        }
+        if a == c {
+            return (b, a);
+        }
+        if b == c {
+            return (a, b);
+        }
+        if c == ZERO {
+            return (self.xor(a, b), self.and(a, b));
+        }
         let ab = self.xor(a, b);
         let ac = self.xor(a, c);
         let carry = self.and(ab, ac);
@@ -144,6 +174,23 @@ impl Plan {
         plan.outputs = w;
         Ok(plan)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn padded_and_repeated_popcount_inputs_need_no_products() -> Result<()> {
+    let mut t = crate::table("padded-count", 1);
+    let mut builder = crate::Builder::new(&mut t);
+    let twice = builder.popcount(&[2, 2]);
+    let mut inputs = [0; 16];
+    inputs[0] = 2;
+    let padded = builder.popcount(&inputs);
+    let plan = Plan::compile(&t)?;
+    assert_eq!(plan.and_gates(), 0);
+    let nodes = |r: std::ops::Range<u32>| &plan.outputs[r.start as usize..r.end as usize];
+    assert_eq!(nodes(twice), &[0, 2, 0, 0]);
+    assert_eq!(nodes(padded), &[2, 0, 0, 0, 0]);
+    Ok(())
 }
 
 pub(super) fn bit(bytes: &[u8], i: usize) -> u8 {
@@ -315,15 +362,16 @@ pub(super) fn run(
         Circuit { state, nodes }
     });
     for layer in &plan.layers {
+        let parallel = (layer.products.len() + layer.local.len()) * rows.div_ceil(64) >= 4096;
         let messages = if layer.products.is_empty() {
             Default::default()
         } else {
-            channel.exchange(parties.each_mut().map(|p| p.products(layer, rows)))
+            channel.exchange(map_parties(parties.each_mut(), parallel, |p| p.products(layer, rows)))
         };
-        for (p, mut msg) in parties.iter_mut().zip(messages) {
-            p.finish_layer(layer, rows, &msg);
-            msg.zeroize();
-        }
+        let messages = Zeroizing::new(messages);
+        map_parties(parties.each_mut(), parallel, |p| {
+            p.finish_layer(layer, rows, &messages[p.state.id])
+        });
     }
     parties.map(|p| p.nodes)
 }

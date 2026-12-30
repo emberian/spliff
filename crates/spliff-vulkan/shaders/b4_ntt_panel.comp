@@ -8,14 +8,6 @@ layout(local_size_x=32) in;
 layout(std430,binding=0) readonly buffer Arena { uint a[]; };
 layout(std430,binding=0) writeonly buffer Evaluations { uvec2 values[]; };
 layout(std430,binding=1) readonly buffer Trace { uint w32[]; };
-uint wordAt(uint col,uint word) {
-    if(p.pitch==0) return a[p.w+col*p.words+word];
-    uint stride=p.words/p.pack;
-    uint panel=p.group*p.pack+word/stride;
-    uint at=word%stride;
-    if(panel>=p.panels || at>=p.pitch) return 0;
-    return w32[p.w+(panel*p.columns+col)*p.pitch+at];
-}
 uvec2 tw(uint i) { return uvec2(a[p.twiddles+i],a[p.twiddles+1536+i]); }
 uvec4 power(uint i) {
     uint o=p.powers+4*i;
@@ -25,6 +17,11 @@ uvec4 power(uint i) {
 void main() {
     uint col=gl_WorkGroupID.x, ring=gl_WorkGroupID.y, lane=gl_SubgroupInvocationID;
     uint r=p.first+ring;
+    // GEMM reads all 16 columns. Public tail padding needs no transform.
+    if(col>=p.cols) {
+        for(uint j=0;j<8;j++) values[plane(ring,col,32*j+lane)]=uvec2(0);
+        return;
+    }
     uint begin=0, end=0;
     bool dense=true;
     if(p.spans!=0) {
@@ -32,14 +29,31 @@ void main() {
         begin=a[span]; end=a[span+1]; dense=a[span+2]!=0;
     }
     uvec2 x[8];
+    uint bits=0;
     if(dense) {
-        uint bits=0;
+        // Stacked panels start on ring boundaries. Compute the address
+        // once, clipping the last ring of an unpadded host column.
+        uint src=p.w+col*p.words+r*8, count=8;
+        if(p.pitch!=0) {
+            uint stride=p.words/p.pack;
+            uint localPanel=(r*8)/stride;
+            uint panel=p.group*p.pack+localPanel;
+            uint offset=r*8-localPanel*stride;
+            src=p.w+(panel*p.columns+col)*p.pitch+offset;
+            count=panel<p.panels ? min(8u,p.pitch-offset) : 0u;
+        }
+        uint occupied=0;
         for(uint i=0;i<8;i++) {
-            uint word=r*8+i;
-            uint w=wordAt(col,word);
-            if(p.spans!=0) w&=~a[p.mask+word];
+            uint w=p.pitch==0 ? a[src+i] : (i<count ? w32[src+i] : 0u);
+            if(p.spans!=0) w&=~a[p.mask+r*8+i];
+            occupied|=w;
             bits|=((w>>lane)&1)<<i;
         }
+        // The whole wave reads the same eight words. A masked zero
+        // still needs the selector contributions and a fresh output.
+        dense=p.skip==0u || occupied!=0u;
+    }
+    if(dense) {
         // Two register lookups combine the first three binary stages.
         for(uint j=0;j<8;j++) {
             uvec2 t=tw(32*j+lane);

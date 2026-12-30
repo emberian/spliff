@@ -4,10 +4,15 @@
 //! The public BLAKE3 keys separate commitments, nullifiers and tree nodes.
 use super::*;
 use crate::hashes::blake3_keyed_block;
+use rayon::prelude::*;
+use std::sync::LazyLock;
 
-const NOTE: &str = "spliff/note/commitment/v2";
-const NF: &str = "spliff/note/nullifier/v2";
-const NODE: &str = "spliff/note/parent/v2";
+static NOTE: LazyLock<[u8; 32]> =
+    LazyLock::new(|| blake3::derive_key("spliff/note/commitment/v2", &[]));
+static NF: LazyLock<[u8; 32]> =
+    LazyLock::new(|| blake3::derive_key("spliff/note/nullifier/v2", &[]));
+static NODE: LazyLock<[u8; 32]> =
+    LazyLock::new(|| blake3::derive_key("spliff/note/parent/v2", &[]));
 const DIGEST: u32 = 256;
 const PUBLIC: u32 = 4 * DIGEST;
 const WIDTH: u32 = DIGEST + 64;
@@ -27,8 +32,8 @@ pub struct ShieldedTransfer {
     pub change: Note,
 }
 
-fn image(domain: &str, block: &[u8; 64]) -> [u8; 32] {
-    *blake3::keyed_hash(&blake3::derive_key(domain, &[]), block).as_bytes()
+fn image(key: &[u8; 32], block: &[u8; 64]) -> [u8; 32] {
+    *blake3::keyed_hash(key, block).as_bytes()
 }
 
 impl Note {
@@ -40,11 +45,11 @@ impl Note {
     }
 
     pub fn commitment(&self) -> [u8; 32] {
-        image(NOTE, &self.block())
+        image(&NOTE, &self.block())
     }
 
     pub fn nullifier(&self) -> [u8; 32] {
-        image(NF, &self.block())
+        image(&NF, &self.block())
     }
 }
 
@@ -84,7 +89,7 @@ fn relation(depth: u32) -> TableSpec {
     for i in 0..4 {
         let base = NOTES + if i == 3 { 0 } else { WIDTH * i };
         let words = std::array::from_fn(|j| if j < 10 { base + 32 * j as u32 } else { 0 });
-        let key = blake3::derive_key(if i == 3 { NF } else { NOTE }, &[]);
+        let key = if i == 3 { &NF } else { &NOTE };
         let out = if depth != 0 && i == 0 {
             child = t.num_wires;
             t.num_wires += DIGEST;
@@ -92,7 +97,7 @@ fn relation(depth: u32) -> TableSpec {
         } else {
             2 + i * DIGEST
         };
-        t = blake3_keyed_block(t, &key, words, out);
+        t = blake3_keyed_block(t, key, words, out);
     }
 
     for level in 0..depth {
@@ -124,7 +129,7 @@ fn relation(depth: u32) -> TableSpec {
             out
         };
         let words = std::array::from_fn(|j| left + 32 * j as u32);
-        t = blake3_keyed_block(t, &blake3::derive_key(NODE, &[]), words, child);
+        t = blake3_keyed_block(t, &NODE, words, child);
     }
     t
 }
@@ -143,55 +148,52 @@ pub fn shielded_transfers_with_paths<const D: usize>(
     if !(1..=65536).contains(&rows.len()) || D > 8 {
         return Err("expected 1..=65536 shielded transfers and depth 0..=8".into());
     }
-    let mut public = Vec::with_capacity(rows.len() * 128);
-    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut public = vec![0; rows.len() * 128];
     let width = (3 * WIDTH + 1 + D as u32 * LEVEL) as usize;
     let words = width.div_ceil(64);
     let mut openings = Zeroizing::new(vec![0; rows.len() * words]);
-    for ((transfer, path), data) in rows.iter().zip(openings.chunks_exact_mut(words)) {
-        if transfer.payment.value.checked_add(transfer.change.value) != Some(transfer.spent.value) {
-            return Err("expected a balanced u64 note split".into());
-        }
-        let nf = transfer.spent.nullifier();
-        if !seen.insert(nf) {
-            return Err("repeated spent-note nullifier".into());
-        }
-        let mut anchor = transfer.spent.commitment();
-        let mut r = Row { data, pos: 0 };
-        for note in transfer.notes() {
-            r.bytes(&note.blinding);
-            r.put(note.value, 64);
-        }
-        r.put(u64::from((transfer.spent.value as u32) < transfer.payment.value as u32), 1);
-        for &(sibling, right) in path {
-            let mut pair = Zeroizing::new([anchor, sibling]);
-            let mask = 0u8.wrapping_sub(u8::from(right));
-            for i in 0..32 {
-                let diff = (anchor[i] ^ sibling[i]) & mask;
-                pair[0][i] ^= diff;
-                pair[1][i] ^= diff;
+    rows.par_iter()
+        .zip_eq(openings.par_chunks_exact_mut(words))
+        .zip_eq(public.par_chunks_exact_mut(128))
+        .with_min_len(32)
+        .try_for_each(|(((transfer, path), data), out)| -> Result<()> {
+            let total = transfer.payment.value.checked_add(transfer.change.value);
+            if total != Some(transfer.spent.value) {
+                return Err("expected a balanced u64 note split".into());
             }
-            r.bytes(pair.as_flattened());
-            r.put(u64::from(right), 1);
-            anchor = image(NODE, pair.as_flattened().try_into().unwrap());
-        }
-        assert_eq!(r.pos, width);
-        public.extend(anchor);
-        public.extend(transfer.payment.commitment());
-        public.extend(transfer.change.commitment());
-        public.extend(nf);
+            let spent = transfer.spent.block();
+            let mut anchor = image(&NOTE, &spent);
+            let mut r = Row { data, pos: 0 };
+            for note in transfer.notes() {
+                r.bytes(&note.blinding);
+                r.put(note.value, 64);
+            }
+            r.put(u64::from((transfer.spent.value as u32) < transfer.payment.value as u32), 1);
+            for &(sibling, right) in path {
+                let mut pair = Zeroizing::new([anchor, sibling]);
+                let mask = 0u8.wrapping_sub(u8::from(right));
+                for i in 0..32 {
+                    let diff = (anchor[i] ^ sibling[i]) & mask;
+                    pair[0][i] ^= diff;
+                    pair[1][i] ^= diff;
+                }
+                r.bytes(pair.as_flattened());
+                r.put(u64::from(right), 1);
+                anchor = image(&NODE, pair.as_flattened().try_into().unwrap());
+            }
+            assert_eq!(r.pos, width);
+            out[..32].copy_from_slice(&anchor);
+            out[32..64].copy_from_slice(&transfer.payment.commitment());
+            out[64..96].copy_from_slice(&transfer.change.commitment());
+            out[96..].copy_from_slice(&image(&NF, &spent));
+            Ok(())
+        })?;
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    if public.chunks_exact(128).any(|row| !seen.insert(&row[96..])) {
+        return Err("repeated spent-note nullifier".into());
     }
     let mut w = Witness::new("shielded-transfer", &[]);
-    w.output_table(
-        relation(D as u32),
-        rows.len(),
-        Some(public),
-        1,
-        move |i, r| {
-            r.data.copy_from_slice(&openings[i * words..][..words]);
-            r.pos = width;
-        },
-    );
+    w.prepacked_table(relation(D as u32), rows.len(), public, openings);
     Ok(w)
 }
 

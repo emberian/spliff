@@ -25,27 +25,24 @@ impl Gates {
     fn not(&mut self, a: u32) -> u32 {
         let dst = self.wire();
         self.t.forward_schedule.push(Not { dst, a });
-        linear(&mut self.t, [(a, 1), (dst, 1), (1, -1)]);
+        linear(&mut self.t, [(1, 1), (a, -1), (dst, -1)]);
         dst
     }
-    fn xor(&mut self, a: u32, b: u32) -> u32 {
-        if a == 0 {
-            return b;
+    fn half(&mut self, a: u32, b: u32) -> (u32, u32) {
+        match (a, b) {
+            (0, x) | (x, 0) => return (x, 0),
+            _ if a == b => return (0, a),
+            (1, x) | (x, 1) => return (self.not(x), x),
+            _ => {}
         }
-        if b == 0 {
-            return a;
-        }
-        if a == 1 {
-            return self.not(b);
-        }
-        if b == 1 {
-            return self.not(a);
-        }
-        let c = self.and(a, b);
+        let carry = self.and(a, b);
         let dst = self.wire();
         self.t.forward_schedule.push(Xor { dst, a, b });
-        linear(&mut self.t, [(a, 1), (b, 1), (c, -2), (dst, -1)]);
-        dst
+        linear(&mut self.t, [(a, 1), (b, 1), (carry, -2), (dst, -1)]);
+        (dst, carry)
+    }
+    fn xor(&mut self, a: u32, b: u32) -> u32 {
+        self.half(a, b).0
     }
     fn full(&mut self, a: u32, b: u32, c: u32) -> (u32, u32) {
         if b == 0 && c == 0 {
@@ -58,11 +55,16 @@ impl Gates {
             return (c, 0);
         }
         if self.fast {
-            let p = self.xor(a, b);
-            let s = self.xor(p, c);
-            let x = self.and(a, b);
-            let y = self.and(p, c);
-            return (s, self.xor(x, y));
+            let (p, x) = self.half(a, b);
+            let (s, y) = self.half(p, c);
+            // The two half adders cannot both produce a carry.
+            if x == 0 || y == 0 {
+                return (s, x + y);
+            }
+            let dst = self.wire();
+            self.t.forward_schedule.push(Xor { dst, a: x, b: y });
+            linear(&mut self.t, [(x, 1), (y, 1), (dst, -1)]);
+            return (s, dst);
         }
         let s = self.wire();
         let carry = self.wire();
@@ -352,8 +354,13 @@ pub(super) fn build(h: Hash, fast: bool, public: bool) -> TableSpec {
     let mode = if fast { "fastbool" } else { "integer" };
     let ties = if public { output } else { 0 };
     let keep_output = !public || h == Hash::Keccak;
+    let name = if h == Hash::Simon128 && public && !fast {
+        h.name().to_owned()
+    } else {
+        format!("{}-{mode}", h.name())
+    };
     let t = public_table(
-        &format!("{}-{mode}", h.name()),
+        &name,
         ties,
         input + if keep_output { output } else { 0 },
     );

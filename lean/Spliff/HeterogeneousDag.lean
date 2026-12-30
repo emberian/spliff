@@ -319,13 +319,20 @@ def WireTies (g : Graph V) (x : Public V) (W : Tables V) :=
     c.cone.evalWire (x e.src e.srcCol) (column c (W e.src) e.srcCol)
       (c.cone.outputs.getD e.outBit 0) = boolToInt (x e.dst e.dstCol e.inBit)
 
+/-- On accepted columns, a tie between public ports is equivalent to
+a tie from the evaluated source wire to the destination input. -/
+theorem edges_iff_wireTies {g : Graph V} {x y : Public V} {W : Tables V}
+    (h : Satisfies g x y W) : Edges g x y ↔ WireTies g x W := by
+  unfold Edges WireTies
+  refine forall_congr' fun e => forall_congr' fun he => ?_
+  obtain ⟨hs,_,ho,_⟩ := g.ports e he
+  dsimp only
+  rw [evalCone_output (h _ _ hs) ho]
+  omega
+
 theorem wires_of_public {g : Graph V} {x y : Public V} {W : Tables V}
-    (h : Satisfies g x y W) (he : Edges g x y) : WireTies g x W := by
-  intro e mem
-  obtain ⟨hs,_,ho,_⟩ := g.ports e mem
-  have sat := h _ _ hs
-  simp only [evalCone,Bool.and_eq_true,List.all_eq_true,List.mem_range,decide_eq_true_eq] at sat
-  exact (sat.2 _ ho).trans (Int.eq_of_sub_eq_zero (he e mem))
+    (h : Satisfies g x y W) (he : Edges g x y) : WireTies g x W :=
+  (edges_iff_wireTies h).mp he
 
 def commit (k : Key) (W : Tables V) : Tables V :=
   fun i j => k.apply H_blk (W i j)
@@ -462,6 +469,114 @@ theorem knowledge_soundness {g : Graph V} {k : Key} {x y : Public V} {T G : Tabl
     rw [eq]
     exact ((leaf_iff ..).mp (acc.gramLeaves i)).2 j hj
   exact ⟨sat,wires_of_public sat acc.edges,acc.edges⟩
+
+/-! The wide application in `zkml_and_contracts/dag.rs`. Here `x` and `y`
+denote logical ports, including private hints. Only the 136 source bits
+and the 1 and 64 sink bits enter the public statement per execution.
+The fixture draws the source under `spliff/heterogeneous-dag/wide/v1`
+and the constant operands under `spliff/heterogeneous-dag/constants/v1`.
+The XOF and physical CONE1 lowering are outside this wiring model. -/
+namespace Wide
+
+structure Copy where
+  src : Fin 7
+  dst : Fin 7
+  offset : Nat
+  width : Nat
+
+def copies : List Copy :=
+  [⟨0,1,0,64⟩, ⟨1,2,0,64⟩, ⟨2,3,0,4⟩, ⟨3,4,0,129⟩,
+   ⟨3,5,0,128⟩, ⟨5,6,0,128⟩, ⟨1,6,128,64⟩]
+
+def inputs : List Nat := [136,73,196,257,384,128,192]
+def outputs : List Nat := [64,64,4,129,1,128,64]
+
+/-- Constant ranges (node, first input, width), split into pins of at most 64 bits.
+The two 63-bit fee operands are tied locally to bits 1 through 63. -/
+def pins : List (Fin 7 × Nat × Nat) :=
+  [(1,64,9), (2,127,1), (2,191,5), (3,4,253), (4,129,255)]
+
+theorem layout :
+    copies.length = 7 ∧ (pins.map (fun p => (p.2.2 + 63) / 64)).sum = 11 ∧
+    copies.all (fun c => decide (c.src.val < c.dst.val ∧
+      c.width ≤ outputs.getD c.src.val 0 ∧
+      c.offset + c.width ≤ inputs.getD c.dst.val 0)) = true ∧
+    pins.all (fun p => decide (p.2.1 + p.2.2 ≤ inputs.getD p.1.val 0)) = true := by
+  decide
+
+/-- Unit row stride. A singleton uses Copy or Pin. The only allowed batch
+exceeding the u16 count field uses two consecutive half batches. -/
+def runs (n : Nat) : List (Nat × Nat) :=
+  if n = 0 then [] else if n ≤ 65535 then [(0,n)] else [(0,32768), (32768,32768)]
+
+theorem runs_iff {n r : Nat} (hn : n ≤ 65536) :
+    (∃ p ∈ runs n, p.1 ≤ r ∧ r < p.1 + p.2) ↔ r < n := by
+  unfold runs
+  split
+  · simp_all
+  · split <;> simp <;> omega
+
+/-- The constant XOF is read least significant bit first. Each draw starts
+on a byte boundary, so the 1, 253 and 255 bit draws start at bits 0, 8
+and 264. The input index is relative to the start of the node's bank. -/
+def constantBit (coin : Nat → Bool) (i : Fin 7) (j : Nat) : Bool :=
+  match i.val with
+  | 1 => decide (j = 64 ∨ j = 70)
+  | 2 => if j = 192 then coin 0 else decide (j = 193 ∨ j = 194)
+  | 3 => if j = 63 ∨ j = 127 then false else coin (8 + (j - 4))
+  | 4 => if j < 380 then coin (264 + (j - 129)) else false
+  | _ => false
+
+def Pinned (coin : Nat → Bool) (x : Public 7) (r : Nat) : Prop :=
+  ∀ p ∈ pins, ∀ b < p.2.2,
+    x p.1 r (p.2.1 + b) = constantBit coin p.1 (p.2.1 + b)
+
+/-- Additional equalities in the three local tables, separate from Hotwire. -/
+def LocalChecks (x y : Public 7) (r : Nat) : Prop :=
+  (∀ b < 63, x 2 r (1+b) = x 2 r (64+b) ∧ x 2 r (1+b) = x 2 r (128+b)) ∧
+  y 2 r 3 = true ∧ y 3 r 128 = true ∧ y 4 r 0 = true
+
+def Copy.edge (c : Copy) (r b : Nat) : Edge 7 :=
+  ⟨c.src,c.dst,r,r,b,c.offset + b⟩
+
+/-- A compact description of the expanded graph. No cross-row state is carried. -/
+def Expands (g : Graph 7) (n : Nat) : Prop :=
+  ∀ e, e ∈ g.edges ↔ ∃ c ∈ copies, ∃ r < n, ∃ b < c.width, e = c.edge r b
+
+def Wired (n : Nat) (x y : Public 7) : Prop :=
+  ∀ c ∈ copies, ∀ p ∈ runs n, ∀ r, p.1 ≤ r → r < p.1 + p.2 → ∀ b < c.width,
+    boolToInt (y c.src r b) - boolToInt (x c.dst r (c.offset + b)) = 0
+
+theorem wired_iff_edges {g : Graph 7} {n : Nat} (hn : n ≤ 65536)
+    (layout : Expands g n) (x y : Public 7) : Wired n x y ↔ Edges g x y := by
+  constructor
+  · intro h e he
+    obtain ⟨c,hc,r,hr,b,hb,rfl⟩ := (layout e).mp he
+    obtain ⟨p,hp,lo,hi⟩ := (runs_iff hn).mpr hr
+    exact h c hc p hp r lo hi b hb
+  · intro h c hc p hp r lo hi b hb
+    have hr := (runs_iff hn).mp ⟨p,hp,lo,hi⟩
+    exact h (c.edge r b) ((layout _).mpr ⟨c,hc,r,hr,b,hb,rfl⟩)
+
+/-- Once the cone equations hold, expanding the strided copies and pins
+checks the same wires and fixed operands on each independent row. -/
+theorem wide_checks_iff {g : Graph 7} {n : Nat} {x y : Public 7} {W : Tables 7}
+    (hn : n ≤ 65536) (layout : Expands g n) (sat : Satisfies g x y W)
+    (coin : Nat → Bool) :
+    (Wired n x y ∧ (∀ p ∈ runs n, ∀ r, p.1 ≤ r → r < p.1 + p.2 → Pinned coin x r) ∧
+      ∀ r < n, LocalChecks x y r) ↔
+    (WireTies g x W ∧ ∀ r < n, Pinned coin x r ∧ LocalChecks x y r) := by
+  rw [wired_iff_edges hn layout, edges_iff_wireTies sat]
+  constructor
+  · rintro ⟨h, pinsOk, localOk⟩
+    refine ⟨h, fun r hr => ?_⟩
+    obtain ⟨p,hp,lo,hi⟩ := (runs_iff hn).mpr hr
+    exact ⟨pinsOk p hp r lo hi, localOk r hr⟩
+  · rintro ⟨h, ok⟩
+    exact ⟨h, fun p hp r lo hi => (ok r ((runs_iff hn).mp ⟨p,hp,lo,hi⟩)).1,
+      fun r hr => (ok r hr).2⟩
+
+end Wide
 
 /-! A nonempty two-node integration case. The second descriptor uses an
 affine complement, two blocks and two columns. Its first input is wired

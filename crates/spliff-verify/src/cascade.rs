@@ -2,7 +2,7 @@
 //! column. A digest supplied with a receipt cannot serve as this image.
 //! This checks a folded opening, not execution of the upstream trace.
 use crate::{
-    sumcheck::{Rows, Targets, DIGITS, LIMBS},
+    sumcheck::{set_tie_mask, Rows, Targets},
     terminal, VerifierKey,
 };
 use alloc::vec::Vec;
@@ -32,7 +32,11 @@ impl FoldBinding {
         p: &SpliffProof,
     ) -> Option<(Rows, Targets)> {
         let stride = key.len() / PM60_RANK;
-        if self.image.len() != PM60_RANK || stride < LEAF || !p.sumcheck_rounds.is_empty() {
+        if self.image.len() != PM60_RANK
+            || stride < LEAF
+            || key.len() != PM60_RANK * stride
+            || !p.sumcheck_rounds.is_empty()
+        {
             return None;
         }
         tr.absorb_rings(b"split-path", &[self.path]);
@@ -66,11 +70,7 @@ impl FoldBinding {
             for r in &mut row[..LEAF] {
                 *r = inner60(&[rot], core::slice::from_ref(r));
             }
-            for (j, d) in DIGITS.into_iter().enumerate() {
-                let slot = &mut row[LEAF + index * LIMBS + j];
-                slot[0] = d;
-                transform_ring60(slot, false);
-            }
+            set_tie_mask(&mut row[LEAF..], index);
         }
         Some((rows, targets))
     }
@@ -126,13 +126,17 @@ impl FoldBinding {
         }
         let mut tables = Vec::with_capacity(count.into());
         for table_idx in 0..count {
-            tables.push(TableFoldSummary {
+            let table = TableFoldSummary {
                 table_idx,
                 active_rows: u64::from_le_bytes(take(&mut b)?),
                 num_panels: u32::from_le_bytes(take(&mut b)?),
                 pack_rows: u16::from_le_bytes(take(&mut b)?),
                 stage1_digest: take(&mut b)?,
-            });
+            };
+            if table.active_rows == 0 || table.num_panels == 0 || table.pack_rows == 0 {
+                return None;
+            }
+            tables.push(table);
         }
         let mut path = [0; PM60_D];
         let mut image = alloc::vec![[0;PM60_D];PM60_RANK];

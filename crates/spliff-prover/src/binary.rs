@@ -233,9 +233,25 @@ impl FoldTable {
     // mask for wire 8*i+j. No carry crosses a byte boundary.
     #[inline]
     pub(crate) fn packed(&self, dst: &mut [Row], mut x: [u64; 8]) {
+        let mut live = x.iter().fold(0u64, |mask, word| mask | word);
+        if live == 0 {
+            return;
+        }
         swap::<4>(&mut x, 0x0f0f_0f0f_0f0f_0f0f);
         swap::<2>(&mut x, 0x3333_3333_3333_3333);
         swap::<1>(&mut x, 0x5555_5555_5555_5555);
+        // Sparse columns need only the transposed bytes of live wires.
+        if live.count_ones() <= 16 {
+            while live != 0 {
+                let i = live.trailing_zeros() as usize;
+                if i >= dst.len() {
+                    break;
+                }
+                self.add(&mut dst[i], (x[i % 8] >> (i & !7)) as u8);
+                live &= live - 1;
+            }
+            return;
+        }
         for (i, group) in dst.chunks_mut(8).enumerate() {
             for (row, &masks) in group.iter_mut().zip(&x) {
                 self.add(row, (masks >> (8 * i)) as u8);

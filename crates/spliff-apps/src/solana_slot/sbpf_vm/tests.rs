@@ -140,8 +140,8 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
             false,
         );
     }
-    // Keep both the old and new value of a read equal. The local
-    // delta matrix accepts it. Only the Twist read distinguishes it.
+    // Changing both values preserves the zero increment of a read.
+    // Twist still binds the old value to the preceding writes.
     let id = index(&w, "sbpf_registers");
     reject(
         &w,
@@ -290,7 +290,7 @@ fn repeated_instructions_match_fresh_synthesis() -> Result<()> {
 }
 
 #[test]
-fn sbpf_vm_byte_carry_comparisons() -> Result<()> {
+fn sbpf_vm_limb_carry_comparisons() -> Result<()> {
     for (x, y) in [
         (0, 0),
         (255, 256),

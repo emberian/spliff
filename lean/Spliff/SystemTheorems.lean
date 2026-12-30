@@ -7,47 +7,21 @@ import Spliff.OuterCascade
 import PositiveConeGram.GameExtractor
 
 /-!
-# `Spliff.SystemTheorems` — Whole-System End-to-End Guarantees
+# CONE1 verification lemmas and v0.3.0 receipt layout
 
-The v0.3.0 header and matrix dimensions are recorded in `Spliff.V03` below.
-The following five results concern the earlier executable
-`CONE1` binary descriptor interface (`decodeCone`, `evalCone`), shared-block `Bin_1` folding,
-`Fp3`-mixed leaf sumcheck, `Fp3` LogUp + Evaluation-Row state machines, Libra + MLWE +
-rejection-sampling zero-knowledge simulation, global integer optimization certificates, and
-grief-repellent accountable `(t, N)` blind delegation (`0 sorry`, `0` custom axioms, `0 opaque`,
-`0` existential `∃ z, Collision` disjuncts):
+The `Spliff.System` results concern the earlier CONE1 and Fp3 model.
+The first soundness theorem separates parsing, leaf counting and
+two-stage extraction. The composed theorem uses a joint acceptance
+threshold with an additional binary outer fold. Both state alternatives
+in `Prop`, including collision cases.
 
-1. **`spliff_succinct_end_to_end_knowledge_soundness`**:
-   Executable `CONE1` byte verifier `verifySuccinctSpliff` parsing `coneBytes : ByteArray` via
-   `decodeCone`, enforcing `(V1)–(V6)` + `(V8)` + `Fp3`-mixed leaf sumcheck `(V7)` across `K`
-   instances of distinct public I/O `(pubIn a, pubOut a)`; whenever an interactive prover's joint
-   acceptance count exceeds `K / 2^R + K / |S|^τ + ε_Gram(|S|, τ) + (2 / |S_mix| + 2m / |S_sc|)`,
-   black-box extraction constructs **either** an explicit Boolean witness `W* ∈ {0, 1}^{M × K}`
-   satisfying `evalCone cone (pubIn a) (pubOut a) (W* a) = true` for every `a < K`, **or** an
-   explicit, named short Module-SIS collision vector (`z_uniq` or `z_cons`) built directly from
-   accepted prover transcripts!
-2. **`spliff_honest_completeness_and_liveness`**:
-   For every valid Boolean witness `W` satisfying `evalCone cone (pubIn a) (pubOut a) (W a) = true`
-   for all `a < K`, `verifySuccinctSpliff` returns `true` on every valid randomness tape passing
-   the `Bin_1` projection threshold, with unconditional `> 40/41` single-salt pass rate and
-   `< (1/41)^T` geometric retry decay (`< 2^{-128}` at `T = 24`).
-3. **`spliff_zero_knowledge_simulator_hiding`**:
-   Libra and terminal bijections, homomorphic commitment folding and a box abort bound,
-   for the earlier `Fp3` box-rejection design (not the PM60 prover).
-4. **`spliff_logup_eval_rows_state_machine_soundness`**:
-   Multi-table VM transition soundness composing `Gates.memCheck_cone_no_teleport_iff` sorted
-   address-monotonic scans, `Bus.evalRowFold_col_sound` `Fp3` Evaluation-Row authentication, and
-   `Bus.logUp_zero_count_le` `Fp3` LogUp fractional-sum conservation to guarantee exact end-to-end
-   state-machine transition from public pre-state to public post-state with untouched-address frame
-   preservation and rollback conservation.
-5. **`spliff_domain_system_guarantees`**:
-   Composes Theorem 1 with:
-   - `certified_opt_global_optimality` (accepted KKT / Chvátal–Gomory cone certificate excludes
-     every strictly better feasible integer allocation), and
-   - `accountable_t_of_N_blind_delegation` (general `1 ≤ t ≤ N` threshold additive secret sharing
-     with `(t - 1)`-collusion `OnePreimage` input-privacy bijection + deterministic grief-repellent
-     in-band `verifyCustodianShare` that **never accuses an honest custodian** and **always
-     localizes a corrupt custodian** whenever aggregate `(V4)` or `(V5)` fails!).
+Completeness assumes passing projections. The separate non-vacuity
+result gives existence of a passing draw under numerical hypotheses.
+Other results concern a box-masking model, state scans, two counting
+bounds, auction and cutting-plane certificates, and additive shares.
+
+`Spliff.V03` at the end models the current column tags and dimensions.
+The CONE1 results do not identify that model with an implemented verifier.
 -/
 
 namespace Spliff.System
@@ -128,10 +102,7 @@ theorem eval_coneWireLinExpr (d : ConeDesc) (pubIn : Nat → Bool) (w : Vec) (id
       · simp only [hk, ↓reduceIte, h k]
   exact hops d.ops (2 + d.inputs + d.n) _ _ hbase id
 
-/-- Linear part `L` and per-column affine constant `c_col a` of a `ConeDesc` when primary constants
-    `pubIn a` vary per column ONLY when `d.inputs = 0` (witness-input mode, e.g. SHA-256 where all
-    768 public input bits enter via `d.ties = 768`!), OR with shared `pubIn` across the batch and
-    arbitrary per-column `pubInTies a` + `pubOut a` ports checked via `(V8)`! -/
+/-- Row coefficients for the supplied shared primary input, zero beyond the row list. -/
 def coneLinearOp (d : ConeDesc) (pubShared : Nat → Bool) : Mat :=
   fun r i =>
     if r < d.rows.length then
@@ -186,8 +157,8 @@ private theorem ip_indicator_unit (n idx : Nat) (hidx : idx < n) (w : Vec) :
     · simp only [hm, ↓reduceIte, Int.zero_mul, Int.add_zero]
       exact ihm (by omega)
 
-/-- Exact equivalence between `evalCone` and `(coneLinearOp, coneConstVec, conePubMatrix, conePubTarget)`
-    over **every** integer vector `w : Vec` (`ℤ^{d.n}`)! -/
+/-- For a descriptor with matching row count and consistent input ties,
+`evalCone` is equivalent to binary affine rows and the stated port equations. -/
 theorem evalCone_iff_linear_and_ports (d : ConeDesc) (pubShared : Nat → Bool)
     (pubInTie pubOut : Nat → Nat → Bool) (a : Nat) (w : Vec)
     (hRowsEq : d.rows.length = d.n) (hTiesLe : d.ties ≤ d.n)
@@ -262,11 +233,8 @@ theorem evalCone_iff_linear_and_ports (d : ConeDesc) (pubShared : Nat → Bool)
       have he := hOutEval j hj
       omega
 
-/-- Computable witness-input-only check on `ConeDesc`: returns `true` iff no row, output, or
-    intermediate linear operation reads primary constant wire IDs `2 .. 2 + d.inputs - 1`.
-    Holds unconditionally whenever `d.inputs = 0` AND holds for witness-tied descriptors
-    (such as `sha256.cone`, `simon128.cone`, and `rv64im.cone`) where all `d.ties` public input
-    bits enter as witness slots `0 .. d.ties - 1` checked per-column via `(V8)`! -/
+/-- Check that the rows, outputs and linear operation inputs avoid
+primary constant wire IDs in `[2, 2 + d.inputs)`. -/
 def witnessInputOnly (d : ConeDesc) : Bool :=
   d.rows.all (fun id => decide (id < 2 ∨ 2 + d.inputs ≤ id)) &&
   d.outputs.all (fun id => decide (id < 2 ∨ 2 + d.inputs ≤ id)) &&
@@ -322,8 +290,7 @@ theorem evalWire_indep_of_witnessInputOnly (d : ConeDesc) (hWio : witnessInputOn
       · exact hq
   exact hStep d.ops (2 + d.inputs + d.n) _ _ (by omega) hOps hBase
 
-/-- Zero-padded linear operator and port matrix allowing `d.n ≤ M_pad` (e.g. `2^m = M_pad`
-    for non-power-of-two circuits like `sha256.cone` `n = 27,648 ≤ 32,768 = 2^{15}`). -/
+/-- Set coefficients outside the first `d.n` positions to zero. -/
 def paddedConeLinearOp (d : ConeDesc) (pubShared : Nat → Bool) : Mat :=
   fun r i => if i < d.n then coneLinearOp d pubShared r i else 0
 
@@ -342,12 +309,8 @@ private theorem ip_pad_zero_tail (n M_pad : Nat) (hle : n ≤ M_pad) (u w : Vec)
   have heq : M_pad = n + (M_pad - n) := by omega
   rw [heq]; exact haux (M_pad - n)
 
-/-- Padded & per-column distinct `pubInTie a` soundness bridge:
-    whenever `d.n ≤ M_pad`, `d.rows.length = d.n`, `d.ties ≤ d.n`, and EITHER
-    `d.witnessInputOnly = true` (which holds whenever `d.inputs = 0` or no op reads `[2, 2 + d.inputs)`)
-    OR `∀ j < d.ties, pubInTie a j = pubShared j`, satisfaction of the `M_pad`-padded linear cone
-    rows and `(V8)` public ports implies `evalCone d (pubInTie a) (pubOut a) w = true` AND
-    exact per-column `pubInTie a` agreement! -/
+/-- Padded binary affine rows and matching ports imply tie agreement.
+The two evaluation conclusions require the corresponding input-mode premises. -/
 theorem evalCone_padded_per_col_of_ports (d : ConeDesc) (M_pad : Nat)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool) (a : Nat) (w : Vec)
     (hPad : d.n ≤ M_pad) (hRowsEq : d.rows.length = d.n) (hTiesLe : d.ties ≤ d.n)
@@ -430,12 +393,10 @@ theorem evalCone_padded_per_col_of_ports (d : ConeDesc) (M_pad : Nat)
     exact (evalCone_iff_linear_and_ports d pubShared pubInTie pubOut a w
       hRowsEq hTiesLe hAg).mpr ⟨hUnpadRows, hUnpadPorts⟩
 
-/-! ## 2. Executable Succinct `CONE1` Verifier & Theorem 1 (End-to-End Knowledge Soundness) -/
+/-! ## 2. Executable `CONE1` verifier, leaf bound and two-stage extraction -/
 
-/-- Executable succinct `CONE1` byte verifier checking:
-    1. Lossless `CONE1` binary parsing `decodeCone coneBytes = some cone` (`n = p.M`, `ties ≤ n`, `2^m = n`),
-    2. Stage-1/2 `(V1)–(V6)` + `(V8)` public-port checks via `checkPerColPublicIoGramBool`, and
-    3. `Fp3`-mixed quadratic leaf sumcheck `PerColInstance.verifyFp3` closing `(V7)` in `O(m)` field steps! -/
+/-- Decode the descriptor and check dimensions, the public Gram
+conditions and the Fp3 leaf verifier using the supplied folded witness. -/
 def verifySuccinctSpliff
     (p : GramParams) (m : Nat) (coneBytes : ByteArray)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool)
@@ -457,9 +418,9 @@ def verifySuccinctSpliff
         α := Alpha, Z := W', G := Gaff }
     leafInst.verifyFp3 lam mu P_sc rs
 
-/-- Non-vacuous whole-system extraction outcome (ZERO existential `∃ z, Collision` disjuncts!):
-    every witness and every short Module-SIS collision vector is an **explicit named vector term**
-    constructed strictly from black-box transcripts of `(P_round2, P_round3)`! -/
+/-- A proposition with three alternatives, each indexed by rewind
+data. The witness case asserts commitment agreement and `evalCone` for
+each column with shared inputs. -/
 inductive SystemSoundnessOutcome
     (p : GramParams) (coneBytes : ByteArray)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool)
@@ -1718,6 +1679,9 @@ theorem stage12_per_col_bin1_extraction
             rw [Int.mul_emod, (hClr0 a ha).2.2.1 k hk, ← Int.mul_emod]
           rw [hsm, ← Int.sub_emod, Int.sub_self, Int.zero_emod]
 
+/-- Malformed descriptors reject. Separately, bounded non-wrapping
+instances with a bad port or residual satisfy the leaf count bound, and
+sufficient two-stage acceptance with shared ties gives a `SystemSoundnessOutcome`. -/
 theorem spliff_succinct_end_to_end_knowledge_soundness
     (p : GramParams) (m : Nat) (coneBytes : ByteArray)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool)
@@ -1729,11 +1693,11 @@ theorem spliff_succinct_end_to_end_knowledge_soundness
     (hAlph : ValidChallengeAlphabet p S)
     (hndM : S_mix.Nodup) (hposM : 0 < S_mix.length)
     (hndS : S_sc.Nodup) (hposS : 0 < S_sc.length) :
-    -- (A) Malformed `CONE1` bytes are rejected with probability 1:
+    -- (A) A failed decode gives rejection for every transcript.
     (decodeCone coneBytes = none →
       ∀ J (Y : Nat → Vec) (Gaff Alpha : Mat) (W' : Nat → Vec) lam mu P_sc rs,
         verifySuccinctSpliff p m coneBytes pubShared pubInTie pubOut A J C Y Gaff Alpha W' lam mu P_sc rs = false) ∧
-    -- (B) Leaf `Fp3`-sumcheck closure bound whenever `(V7)` fails (`E ≠ 0` over `ℤ`, `2 * bound < Fp.p`):
+    -- (B) Leaf bound given no wrap and either a failed port/Gram check or a nonzero residual.
     (∀ (cone : ConeDesc) (_hDec : decodeCone coneBytes = some cone)
        (_J Alpha : Mat) (W' : Nat → Vec) (Gaff : Mat) (bV bG bAlpha : Nat)
        (P_sc : (Nat → Fp3) → (Nat → Fp3) → Strategy Fp3),
@@ -1751,7 +1715,7 @@ theorem spliff_succinct_end_to_end_knowledge_soundness
        Frac.ofDiv (d.countJointLeafAcceptFp3 S_mix S_sc P_sc)
          (S_mix.length ^ (2 * d.τ) * S_sc.length ^ d.m) ≤
          Frac.ofDiv 2 S_mix.length + Frac.ofDiv (2 * d.m) S_sc.length) ∧
-    -- (C) End-to-end two-stage `Bin_1` + `INT8` extraction of `evalCone = true` or explicit short MSIS vector:
+    -- (C) Above the two-stage acceptance threshold, obtain a witness or a collision.
     (∀ (cone : ConeDesc),
        decodeCone coneBytes = some cone →
        cone.n = p.M →
@@ -1796,20 +1760,12 @@ theorem spliff_succinct_end_to_end_knowledge_soundness
       · have hp0 := hPorts p_idx hp
         rwa [← hM] at hp0
 
-/-! ## 3. Theorem 2 — Whole-System Honest Completeness & Salted Projection Liveness -/
+/-! ## 3. Honest acceptance and existence of a passing projection -/
 
-/-- **THEOREM 2 — Whole-System Honest Completeness & Bounded-Retry Liveness
-    (`spliff_honest_completeness_and_liveness`)**:
-    For every well-formed `CONE1` descriptor `cone` (`WfConeCodec cone`, `cone.n = p.M`, `2^m = cone.n`)
-    and every `K`-instance Boolean witness `W` satisfying `evalCone cone pubShared (pubOut a) (W a) = true`:
-    1. **Executable `verifySuccinctSpliff = true` Completeness**: On every valid `INT8` challenge
-       `Alpha`, field mixers `lam, mu`, sumcheck challenges `rs` (`rs.length = m`), and projection
-       `J` passing `(V1)`, the honest prover transcript passes `verifySuccinctSpliff = true`!
-    2. **Unconditional `> 40 / 41` `Bin_1` Projection Existence & Salted Geometric Liveness**:
-       Whenever `2 * M ≤ q - 1`, `R * M < 2 * B_proj^2`, and
-       `8 * K * R * M^2 < (2 * B_proj^2 - R * M)^2` (certified on `Profile B3/B4`),
-       strictly fewer than `4^{R * M}` `Bin_1` matrices fail `(V1)` across all `K` columns, and
-       across `T` independent salted trials `F^T / Ω_J^T ≤ epsFail^T` (`(1/41)^{24} < 2^{-128}`)! -/
+/-- For valid binary witnesses with matching ties, bounded folds and
+passing projections, the honest strategy accepts. Additional size and
+moment inequalities imply that some projection passes. The independent
+arithmetic fact `(1/41)^24 < 2⁻¹²⁸` supplies no per-draw failure bound. -/
 theorem spliff_honest_completeness_and_liveness
     (p : GramParams) (m : Nat) (cone : ConeDesc)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool)
@@ -1841,7 +1797,7 @@ theorem spliff_honest_completeness_and_liveness
        let P_sc := honest m (d.tableFp3 lam) (d.tableFp3 mu)
        verifySuccinctSpliff p m coneBytes pubShared pubInTie pubOut
          A J (honestCommit p A W) (honestProj p J W) Gaff Alpha W' lam mu P_sc rs = true) ∧
-    -- (2) Unconditional `Bin_1` non-vacuity (`countBin1AnyColFail < 4^{R M}`) + geometric retry decay:
+    -- (2) Conditional non-vacuity and a separate numerical inequality.
     (2 * (p.M : Int) ≤ (p.q : Int) - 1 →
      0 < p.bProj →
      (p.nProj : Int) * (p.M : Int) < 2 * (p.bProj * p.bProj) →
@@ -1984,12 +1940,10 @@ theorem spliff_honest_completeness_and_liveness
       hq3 hOdd h2M hBa hb0 hMb0 hbProjPos hBinW hEnergy0).2 hGap hCheb
     exact ⟨hNonVac.1, by decide +kernel⟩
 
-/-! ## 4. Theorem 3 — Whole-System Zero-Knowledge Simulator Hiding (`Sim_ZK`) -/
+/-! ## 4. Fp3 box-mask simulator identities -/
 
-/-- Explicit witness-free whole-system simulator bundle `Sim_ZK(cone, pub)`:
-    generates simulated commitment residues `u_pad`, simulated `d`-round Libra sumcheck transcript
-    `simLibraSumcheck d mask rs`, simulated terminal evaluations `(0 + η_L, 0 + η_R)`, and
-    simulated rejection-accepted tail response `Z_sim` with **zero access to any witness `W`**! -/
+/-- Fields of the box simulator. `runSimZK` takes its pad, masks, nonces
+and box response as inputs. -/
 structure SimZKOutput (q : Int) (nRows d : Nat) where
   uCommit : Fin nRows → Residue q
   sumcheck : SumcheckTranscript d
@@ -2006,12 +1960,11 @@ def runSimZK {q : Int} (nRows d : Nat)
     termEvalR := maskTerminalEval 0 etaR
     zTail := simulateZ R_box }
 
-/-- The simulator of the earlier `Fp3` box-rejection design: Libra and terminal
-    bijections with a box-masked response. This is not the PM60 prover. The shift
+/-- The earlier `Fp3` box-rejection design uses Libra and terminal
+    bijections with a box-masked response. The shift
     bound is coordinatewise. The width and scalar checks provide neither a matrix
-    rank proof nor a Gaussian tail estimate. No distinguishing advantage is
-    bounded here: `ZK.concrete_zk_simulator_mlwe_reduction` does that for the
-    concrete box view. -/
+    rank proof nor a Gaussian tail estimate. See `ZK.concrete_zk_simulator_mlwe_reduction`
+    for distinguishing advantage in the concrete box model. -/
 theorem spliff_zero_knowledge_simulator_hiding
     {q : Int} (hq : 0 < q) (nRows M M_blind d : Nat)
     (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
@@ -2059,11 +2012,10 @@ theorem spliff_zero_knowledge_simulator_hiding
       ⟨rfl, hLibEq m, hTLEq etaL, hTREq etaR, fun _ _ _ _ => rfl⟩⟩,
     hAbort⟩
 
-/-! ## 5. Theorem 4 — Multi-Table State-Machine Soundness via `MemCheck` + `Fp3` LogUp + Evaluation Rows -/
+/-! ## 5. State scans and Fp3 counting bounds -/
 
-/-- One row of an address-sorted memory / state-delta table (`addr`, `preVal`, `postVal`, `reverted`,
-    `touched`), where `reverted = true` rolls `effPost` back to `preVal` and `touched = false`
-    leaves `postVal = preVal`. -/
+/-- A state row records an address, values and flags. The scan
+hypotheses separately require preservation on untouched rows. -/
 structure SortedStateDeltaRow where
   addr     : Int
   preVal   : Int
@@ -2075,12 +2027,8 @@ structure SortedStateDeltaRow where
 def SortedStateDeltaRow.effPost (row : SortedStateDeltaRow) : Int :=
   if row.reverted then row.preVal else row.postVal
 
-/-- Positive-cone per-step invariant on consecutive rows `(r0, r1)` of a sorted state scan:
-    1. `memCheck_cone_no_teleport_iff` with `s = 0` (`uBits` of width `W`) enforces strict
-       address monotonicity `r1.addr ≥ r0.addr + 1` (so every address appears at most once —
-       zero duplicate/aliased state rows!),
-    2. Untouched rows (`touched = false`) preserve `postVal = preVal` identically, and
-    3. Reverted rows (`reverted = true`) roll `effPost` back to `preVal` (`effPost - preVal = 0`)! -/
+/-- A pairwise address-gap condition with a width-`W` bit decomposition
+and preservation hypotheses for untouched rows. -/
 def ValidStateScanStep (W : Nat) (r0 r1 : SortedStateDeltaRow) (uBits : List Int) : Prop :=
   uBits.length = W ∧
   boolDefect 0 + sumBoolDefect uBits + sumBoolDefect (uBits.map (fun b => 0 + b)) = 0 ∧
@@ -2088,31 +2036,16 @@ def ValidStateScanStep (W : Nat) (r0 r1 : SortedStateDeltaRow) (uBits : List Int
   (r0.touched = false → r0.postVal = r0.preVal) ∧
   (r1.touched = false → r1.postVal = r1.preVal)
 
-/-- Lookup-backed state transition table lookup: look up `(preMap addr, postMap addr)` from a
-    sorted non-aliasing delta scan `rows : List SortedStateDeltaRow` (defaulting untouched addresses
-    not in `rows` to `initState addr`). -/
+/-- Return the first matching effective value, or the initial value
+when the address is absent. -/
 def postStateOfScan (initState : Int → Int) : List SortedStateDeltaRow → Int → Int
   | [], addr => initState addr
   | r :: rs, addr => if addr = r.addr then r.effPost else postStateOfScan initState rs addr
 
-/-- **THEOREM 4 — Multi-Table VM State-Machine Soundness (`spliff_logup_eval_rows_state_machine_soundness`)**:
-    Composes our three cross-table pillars into a whole-system VM state-transition guarantee:
-    1. **`MemCheck` No-Teleport & Strict Address Uniqueness**: Every positive-cone step
-       `ValidStateScanStep W r0 r1 uBits` forces `r0.addr + 1 ≤ r1.addr` and `r1.addr - r0.addr - 1 < 2^W`
-       (no backward jumps, no address aliasing, no `2^W` wraparound!).
-    2. **Untouched-Address Frame Preservation & Rollback Conservation**:
-       - For every address `addr` not touched in `rows` (either absent from `rows` or having
-         `row.touched = false`), `postStateOfScan initState rows addr = initState addr`!
-       - For every reverted row `row ∈ rows` (`row.reverted = true`, `row.preVal = initState row.addr`)
-         in a strictly address-sorted scan, `postStateOfScan initState rows row.addr = initState row.addr`
-         AND total balance/value `∑_{row ∈ rows} row.effPost` equals `∑_{row ∈ rows} row.preVal` when all
-         rows revert!
-    3. **`Fp3` Evaluation-Row + LogUp Fractional-Sum Bus Soundness**:
-       - If any lane `a < K` cheats on its `Fp3` Evaluation-Row claim `Y_E a ≠ evalRowFp3 M E (W a)`,
-         at most `|S_alpha|^{K - 1}` column challenges `α_col ∈ S_alpha^K` accept (`evalRowFold_col_sound`);
-       - If any cross-table LogUp bus `pairs : List (Fp3 × Fp3)` (`(pairs.map Prod.fst).Nodup`) has a
-         nonzero net multiplicity `m₀ ≠ 0` (an emitted read without a matching write/ROM entry!),
-         at most `pairs.length - 1` pole-free challenges `z ∈ S_bus` accept (`logUp_zero_count_le`)! -/
+/-- A valid step gives a positive bounded address gap. Under the
+stated row conditions, untouched or reverted matches preserve the initial
+value. The other two conjuncts separately bound evaluation-row and LogUp
+zero counts over duplicate-free challenge lists. -/
 theorem spliff_logup_eval_rows_state_machine_soundness
     (W M K : Nat) (initState : Int → Int)
     (E : Nat → Fp3) (Y_E : Nat → Fp3) (W_mat : Mat)
@@ -2167,15 +2100,10 @@ theorem spliff_logup_eval_rows_state_machine_soundness
   · intro pairs hDist hUnbal
     exact logUp_zero_count_le pairs hDist hUnbal S_bus hndB
 
-/-! ## 6. Theorem 5 — Whole-System Domain Guarantees (Certified Global Integer Optimization
-    & Grief-Repellent Accountable `(t, N)` Blind Delegation) -/
+/-! ## 6. Additive shares and optimization certificates -/
 
-/-- General `(t, N)` threshold additive secret sharing (`1 ≤ t ≤ N`):
-    given `t - 1` random mask shares `m_0, …, m_{t - 2} ∈ ℤ_q` and witness value `w`,
-    the `t`-th active share is `(w - ∑_{u < t - 1} m_u) mod q` (and custodian indices `u ≥ t`
-    outside the active `t`-committee hold `0`), so **any `t - 1` colluding active custodians**
-    observe an exact `OnePreimage` bijection on `(Fin (t - 1) → Residue q)` (`0` statistical
-    leakage of `w`!) while all `t` active shares sum to `w mod q`! -/
+/-- For `t ≥ 1` the first `t - 1` shares are masks, the last active
+share is the residual modulo `q` and later indices return zero. -/
 def activeShareOf {q : Int} (hq : 0 < q) (t : Nat) (w : Int)
     (masks : Fin (t - 1) → Residue q) (u : Nat) : Int :=
   if hu : u < t - 1 then
@@ -2197,8 +2125,7 @@ def colludingSubsetView {q : Int} (hq : 0 < q) (t : Nat) (_ht : 1 ≤ t) (w : In
       residue hq (w - sumR (t - 1) (fun k =>
         if hk : k < t - 1 then (masks ⟨k, hk⟩).val else 0))
 
-/-- Inverse recovery of `masks` from `colludingSubsetView`, proving `OnePreimage` for **every**
-    `(t - 1)`-collusion set `omitIdx : Fin t` across general `1 ≤ t ≤ N`! -/
+/-- Recover a mask tuple from the view for a fixed secret and omitted active index. -/
 def invertColludingSubsetView {q : Int} (hq : 0 < q) (t : Nat) (_ht : 1 ≤ t) (w : Int)
     (omitIdx : Fin t) (view : Fin (t - 1) → Residue q) : Fin (t - 1) → Residue q :=
   if _hLast : omitIdx.val = t - 1 then
@@ -2269,12 +2196,8 @@ theorem activeShareOf_sum_mod {q : Int} (hq : 0 < q) (t : Nat) (ht : 1 ≤ t) (w
     have halg : S_m + (w - S_m) % q = w + q * (-quot) := by dsimp only [quot]; grind only
     rw [halg, Int.add_mul_emod_self_left]
 
-/-- **General `(t, N)` `(t - 1)`-Collusion Input-Privacy Bijection Theorem**:
-    For **every** threshold `1 ≤ t ≤ N`, witness value `w : Int`, and omitted active custodian
-    `omitIdx : Fin t` (representing any `t - 1` colluding custodians),
-    all `t` active shares reconstruct `w mod q` for every mask assignment AND
-    `colludingSubsetView hq t ht w omitIdx` has an **exact two-sided inverse**
-    (`OnePreimage`), proving `0` statistical leakage of `w` to any `t - 1` custodians! -/
+/-- All `t` active shares reconstruct the residue. For fixed `w`,
+omitting any one active index gives a bijection from mask tuples to views. -/
 theorem threshold_t_of_N_input_privacy_bijection
     {q : Int} (hq : 0 < q) (t N : Nat) (ht : 1 ≤ t) (_htN : t ≤ N)
     (w : Int) (omitIdx : Fin t) :
@@ -2430,9 +2353,7 @@ theorem threshold_t_of_N_input_privacy_bijection
     have hz' : fwd z = y := hz
     rw [← hz', h_inv_fwd z]
 
-/-- Deterministic in-band custodian share verifier `verifyCustodianShare`:
-    checks whether custodian `u < N`'s folded witness share `Z_share u` opens custodian `u`'s
-    pre-committed share commitment `C_share u` (`(V4_u)`) and share projection `Y_share u` (`(V5_u)`)! -/
+/-- Check the two folded congruences at the supplied index. -/
 def verifyCustodianShare (p : GramParams) (A J : Mat)
     (C_share Y_share : Nat → Nat → Vec) (Alpha : Mat)
     (Z_share : Nat → Nat → Vec) (u : Nat) : Bool :=
@@ -2443,21 +2364,9 @@ def verifyCustodianShare (p : GramParams) (A J : Mat)
     decide (ip p.M (J r) (Z_share u j) % (p.q : Int) =
       sumR p.K (fun a => Y_share u a r * Alpha a j) % (p.q : Int))))
 
-/-- **Grief-Repellent Accountable `(t, N)` Blind Delegation Theorem
-    (`accountable_t_of_N_blind_delegation`)**:
-    For general `1 ≤ t ≤ N` custodians:
-    1. **Threshold `(t - 1)`-Collusion Input Privacy**: Any `t - 1` colluding custodians observe an
-       exact `OnePreimage` uniform bijection independent of `w`!
-    2. **Zero False Slashing (Grief-Repellence)**: An honest custodian `u` who computes
-       `Z_share u = honestFold p (W_share u) Alpha` from its committed share `W_share u`
-       **ALWAYS passes `verifyCustodianShare ... u = true`** regardless of how arbitrarily the
-       other `N - 1` custodians cheat or equivocate!
-    3. **Guaranteed Fault Localization**: Whenever the aggregated response
-       `Z_agg j i := ∑_{u < N} Z_share u j i` fails aggregate `(V4)` against
-       `C_agg a k := ∑_{u < N} C_share u a k` OR fails aggregate `(V5)` against
-       `Y_agg a r := ∑_{u < N} Y_share u a r`, `(List.range N).find? (fun u => !verifyCustodianShare ... u)`
-       **deterministically returns `some u_bad`** with `u_bad < N` and
-       `verifyCustodianShare ... u_bad = false`! -/
+/-- Omitting any active share gives the stated bijection. Shares
+consistent with an honest commitment, projection and fold pass the test.
+If either aggregate equation fails, `find?` returns a failing index below `N`. -/
 theorem accountable_t_of_N_blind_delegation
     (p : GramParams) (t N : Nat) (ht : 1 ≤ t) (htN : t ≤ N) (hq : 0 < p.q)
     (A J : Mat) (Alpha : Mat)
@@ -2465,7 +2374,7 @@ theorem accountable_t_of_N_blind_delegation
     -- (1) General `(t - 1)`-collusion input privacy bijection for every `w` and `omitIdx : Fin t`:
     (∀ (w : Int) (omitIdx : Fin t),
        OnePreimage (colludingSubsetView (q := (p.q : Int)) (by omega) t ht w omitIdx)) ∧
-    -- (2) Grief-repellence: honest custodian `u` can NEVER be accused (`verifyCustodianShare = true`):
+    -- (2) A share matching all three honest maps passes verification.
     (∀ (u : Nat) (W_u : Nat → Vec),
        (∀ a, a < p.K → ∀ k, k < nSis p → C_share u a k = honestCommit p A W_u a k) →
        (∀ a, a < p.K → ∀ r, r < p.nProj → Y_share u a r = honestProj p J W_u a r) →
@@ -2609,20 +2518,8 @@ theorem accountable_t_of_N_blind_delegation
         have hnone := List.find?_eq_none.mp hf u0 (List.mem_range.mpr hu0)
         rw [hfalse0] at hnone; simp at hnone
 
-/-- **THEOREM 5 — Whole-System Domain Guarantees (`spliff_domain_system_guarantees`)**:
-    Packages certified global integer optimization (KKT double-auction welfare optimality +
-    Chvátal–Gomory integer cutting-plane validity) together with accountable `(t, N)` blind
-    delegation (`(t - 1)`-collusion input privacy + grief-repellent fault localization):
-    1. **`certified_opt_global_optimality`**:
-       - Any allocation `x` with an accepted KKT clearing-price certificate `A_auc.Certified x`
-         is globally welfare-optimal (`∀ y, A_auc.Feasible y → A_auc.welfare y ≤ A_auc.welfare x`),
-         and any strictly suboptimal fill (`A_auc.welfare x < A_auc.welfare y`) is unconditionally
-         rejected (`¬ A_auc.Certified x`);
-       - Any nonnegative integer vector `x` satisfying `A_lp x ≤ b_lp` and Chvátal–Gomory Euclidean
-         division witnesses (`D_cg > 0`) satisfies the rounded integer cut `⟨q_cg, x⟩ ≤ qrhs`!
-    2. **`accountable_t_of_N_blind_delegation`**:
-       General `1 ≤ t ≤ N` threshold privacy (`OnePreimage` on any `t - 1` colluding custodians) +
-       zero false accusations on honest custodians + guaranteed corrupt-custodian localization! -/
+/-- Combine auction optimality, validity of a cutting-plane inequality
+under the stated Euclidean divisions, and the additive share results. -/
 theorem spliff_domain_system_guarantees
     (A_auc : Auction) (x_auc : Vec)
     {m_lp n_lp : Nat} {A_lp : Mat} {u_lp b_lp q_cg rem_cg : Vec}
@@ -2663,8 +2560,8 @@ theorem spliff_domain_system_guarantees
       chvatal_gomory_cut_valid_over_Z hD_cg hRows hx hu hCols hRhs,
     accountable_t_of_N_blind_delegation p t N ht htN hq A_sis J_proj Alpha C_share Y_share Z_share⟩
 
-/-- Explicit elimination theorem for `SystemSoundnessOutcome`, projecting every constructor field
-    into an explicit Boolean witness satisfying `evalCone` or a named short Module-SIS collision. -/
+/-- Eliminate the outcome into the corresponding commitment and
+evaluation or collision propositions. -/
 theorem SystemSoundnessOutcome.elim_sound
     {p : GramParams} {coneBytes : ByteArray}
     {pubShared : Nat → Bool} {pubInTie pubOut : Nat → Nat → Bool}
@@ -2710,14 +2607,8 @@ theorem SystemSoundnessOutcome.elim_sound
   | validWitness cone hDec hM J0 M0 fam0 hJ0 hConeSat =>
     exact Or.inr (Or.inr ⟨cone, J0, M0, fam0, hDec, hM, hJ0, hConeSat⟩)
 
-/-- **Concrete Kernel-Certified Whole-System Instantiation
-    (`profileB4_kap8_K1024_succinct_system_soundness`)**:
-    Historical Fp3 example. The deployed B4 layout uses rank 6, τ = 18 and
-    768 tensor rows (see `ConfidenceTheorems.deployedB4GramParams`).
-    Instantiates `spliff_succinct_end_to_end_knowledge_soundness` at `κ = 8`
-    (`n_SIS = 2,048`) high-arity compression profile `profileB4_strict_kap8_K1024` (`M = 2^{20},
-    K = 1,024, τ = 19, R = 256`), `int8ChallengeAlphabet` (`|S| = 255`), and explicit non-empty
-    `Fp3` challenge domain `[0, 1]`, discharging every profile and alphabet premise by kernel decision! -/
+/-- Historical rank-eight CONE1 example under a two-stage acceptance
+threshold. The v0.3.0 B4 parameters use rank six, 18 rounds and 768 tensor rows. -/
 theorem profileB4_kap8_K1024_succinct_system_soundness
     (coneBytes : ByteArray) (cone : ConeDesc)
     (pubShared : Nat → Bool) (pubInTie pubOut : Nat → Nat → Bool)
@@ -2753,8 +2644,7 @@ theorem profileB4_kap8_K1024_succinct_system_soundness
     pubShared pubInTie pubOut int8ChallengeAlphabet [0, 1] [0, 1] A C P_round2 P_round3
     hS hA hDom hPos hDom hPos).2.2 cone hDec hM hRows hTies hTieAg hHeavy
 
-/-! ## 7. True Composed Wire-Succinct End-to-End Knowledge Soundness (Zero `W'` on the Wire,
-    Distinct Per-Column `pubInTie a`, Padded `cone.n ≤ p.M`, Single Composed Error Bound) -/
+/-! ## 7. Joint acceptance for a padded descriptor and a binary outer fold -/
 
 /-- Computable enumeration of `{0, 1}^k` matching `sumOverVec bitAlphabet k` (single `let`-bound
     self-call so `0` `algo.duplicate`). -/
@@ -2891,19 +2781,9 @@ private theorem find_some_of_listSumNat_pos {α : Type} (P : α → Bool) :
       exact ⟨x0, by simp [List.find?, hx, hf], .tail _ hm, hp⟩
     · exact ⟨x, by simp [List.find?, hx], .head _, hx⟩
 
-/-- **Genuinely Wire-Succinct Composed SPLIFF Verifier (`verifyComposedSuccinctSpliff`)**:
-    Does **NOT** receive `W'` (`p.M × p.tau`) on the wire!
-    1. Parses `coneBytes : ByteArray` via `decodeCone`, supporting any `cone.n ≤ p.M = 2^m` (zero-padded
-       tail rows) AND distinct per-column `pubInTie a` whenever `witnessInputOnly cone = true`
-       (which holds whenever `cone.inputs = 0` as well as for `sha256.cone`, `simon128.cone`,
-       `rv64im.cone`)!
-    2. Checks `(V1)` `Bin_1` projection radii, `(V2)` Gram symmetry & entry bounds `bG`, `Alpha`
-       bounds, `cone`-derived `V'` entry bound `bV`, and `2 * residualEntryBound < Spliff.p`.
-    3. Verifies the `m`-round `Fp3` leaf sumcheck `(V7)` in `O(m + K^2 + τ)` field operations
-       directly against `Gaff`, `Alpha`, and the `3 × τ` scalar transpose claims `postL`.
-    4. Authenticates the pre-sumcheck `OuterCascade` `Q36` commitment `T_outer`, `(V3)` shortness,
-       `(V4)` `A mod p.q`, `(V5)` `J mod p.q`, `(V6)` linear cone tie, `(V8)` per-column public I/O
-       ports, and `postL` transpose evaluations via the `{0, 1}`-mixed outer opening `Z_outer`! -/
+/-- The composed CONE1 verifier takes outer responses and post-leaf
+rows in place of a full folded witness. It checks the input mode, shape,
+bounds, Fp3 sumcheck and mixed equations. Challenges are supplied as inputs. -/
 def verifyComposedSuccinctSpliff
     (p : GramParams) (m kappaOut bG bV bOuter : Nat)
     (A_out : OuterCascade.ModuleKey)
@@ -2971,9 +2851,9 @@ def verifyComposedSuccinctSpliff
         decide (ip p.M (transposeApply (2 ^ m) L (weights rs k)) (Z_outer u) =
           sumR p.tau (fun j => postL k j * c_outer j u))))
 
-/-- Computable black-box outer witness extractor at a fixed `(J, Alpha, lam, mu, rs)` prefix:
-    searches `allBitMats p.tau kappaOut` for a non-isolated accepting binary outer matrix `M_out0`,
-    and recovers each column `W'_ext j` (`j < p.tau`) from its `±1` row fork! -/
+/-- Search the finite outer challenge space at a fixed prefix.
+Return `none` when the search fails, otherwise form columns from signed
+reply differences, defaulting to zero for missing forks. -/
 def extractOuterWitnessAtLeaf
     (p : GramParams) (kappaOut : Nat)
     (accOut : (Nat → Vec) → Bool)
@@ -3070,8 +2950,9 @@ private def extractStage2Loop
       extractStage2Loop p m kappaOut bG bV bOuter A_out coneBytes
         pubShared pubInTie pubOut A C P_leafSc P_postL P_outerOpen J Alpha Y Gaff T_outer rest
 
-/-- Computable black-box Stage-2 folded witness synthesized solely from `P_outerOpen` transcripts
-    at the first `c_outer`-non-isolated leaf triple `(lam, mu, rs)`! -/
+/-- Use the first successful outer extraction among the enumerated
+leaf challenges. The search uses the full verifier and prover messages
+and returns zero if no candidate is found. -/
 def extractStage2FromSuccinctProver
     (p : GramParams) (m kappaOut bG bV bOuter : Nat)
     (A_out : OuterCascade.ModuleKey)
@@ -3123,9 +3004,9 @@ def countComposedSuccinctAccept
               (matOfCols M_out) (P_outerOpen J Alpha lf mf rs (matOfCols M_out))
           then 1 else 0))).sum))
 
-/-- Non-vacuous composed end-to-end extraction outcome (ZERO existential `∃ z, Collision` disjuncts!):
-    every witness and every Module-SIS collision vector (`Q36` `OuterCascade` or `p.q` `B4`/`B3`) is
-    an **explicit named vector term** constructed strictly from black-box transcripts of `P`! -/
+/-- Possible conclusions for the composed model. The outer case
+asserts a collision on a difference of two columns. The inner cases
+refer to rewind families. The witness evaluation depends on input mode. -/
 inductive ComposedSystemOutcome
     (p : GramParams) (m kappaOut bG bV bOuter : Nat)
     (A_out : OuterCascade.ModuleKey)
@@ -3323,24 +3204,11 @@ private theorem frac_add_reassoc_lt {a b c d x : Frac}
   rw [hnum, hden]
   exact h
 
-/-- **TRUE COMPOSED WIRE-SUCCINCT END-TO-END KNOWLEDGE SOUNDNESS
-    (`spliff_true_composed_succinct_knowledge_soundness`)**:
-    Closes Seam 1 at the `seL4` bar:
-    1. **Zero unfolded `W'` (`p.M × p.tau`) on the verifier wire**: `verifyComposedSuccinctSpliff`
-       parses `coneBytes`, checks header/Gram equations, runs the `m`-round `Fp3` leaf sumcheck
-       against `postL`, and authenticates `T_outer`, `(V3)–(V6)`, `(V8)`, and `postL` via `Z_outer`.
-    2. **Padded `cone.n ≤ p.M = 2^m` & Distinct Per-Column `pubInTie a`**: supports arbitrary
-       non-power-of-two circuits (`cone.n ≤ p.M`) AND distinct per-column `pubInTie a` across all
-       `a < p.K` whenever `witnessInputOnly cone = true` (which holds automatically whenever
-       `cone.inputs = 0` and for `sha256.cone`, `simon128.cone`, `rv64im.cone`)!
-    3. **Single Composed Probabilistic Inequality**: whenever ANY interactive prover strategy
-       `(P_round2, P_outerCom, P_leafSc, P_postL, P_outerOpen)` achieves joint acceptance fraction
-       over `(J, α, lam, mu, rs, c_outer)` strictly exceeding
-       `K / 2^R + romPerQueryGramErrorExact K |S| τ + (2 / |S_mix| + 2m / |S_sc|) + τ / 2^{κ_out}`,
-       computable black-box extraction yields `ComposedSystemOutcome`:
-       **either** an explicit Boolean witness matrix `W*` opening `C` and satisfying
-       `evalCone cone (pubInTie a) (pubOut a) (W* a) = true` + `pubInTie` agreement for all `a < K`,
-       **or** an explicit named short Module-SIS collision vector (`Q36` `OuterCascade` or `p.q` `B4`/`B3`)! -/
+/-- Under the strict profile, alphabet and outer safety hypotheses,
+a joint acceptance fraction exceeding the sum of projection, Gram, leaf
+and outer terms implies `ComposedSystemOutcome`. The witness case checks
+commitment openings, tie agreement and the two conditional evaluation
+statements. This result gives no bound on extraction time. -/
 theorem spliff_true_composed_succinct_knowledge_soundness
     (p : GramParams) (m kappaOut bG bV bOuter : Nat)
     (A_out : OuterCascade.ModuleKey)
@@ -4775,8 +4643,9 @@ def ReceiptLayout (r : Receipt) : Prop :=
   masksHeader (r.columns + 1) = true ∧
   (r.tag = 5 ↔ r = .coSpliff)
 
-/-- Every modeled receipt round-trips the wire mode. No byte decodes
-to a retired two-column mode. -/
+/-- Modeled receipts round-trip through `decodeColumns` and pass the
+masking header test. The decoder also admits the replay sentinel zero.
+The last conjuncts fix matrix and packing dimensions. -/
 theorem spliff_v03_receipt_layout :
     (∀ r, ReceiptLayout r) ∧
     (∀ b c, decodeColumns b = some c → c = 0 ∨ c ∈ [1, 3, 5]) ∧

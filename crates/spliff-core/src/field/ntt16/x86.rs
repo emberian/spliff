@@ -78,7 +78,7 @@ pub(super) unsafe fn avx2(dst: &mut Pointwise, row: &[Spectrum], input: &[Spectr
         for (i, out) in dst.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let mut sums = [[_mm256_setzero_si256(); 3]; 2];
             for (a, b) in xs.iter().zip(ys) {
-                for (j, [lo, mid, hi]) in sums.iter_mut().enumerate() {
+                for (j, [lo, delta, hi]) in sums.iter_mut().enumerate() {
                     // SAFETY: 8*i + 4*j + 4 <= 128, unaligned loads.
                     let load = |s: &Spectrum| unsafe {
                         _mm256_loadu_si256(s.as_ptr().add(i * 8 + j * 4).cast())
@@ -87,17 +87,24 @@ pub(super) unsafe fn avx2(dst: &mut Pointwise, row: &[Spectrum], input: &[Spectr
                     let (u, v) = (_mm256_srli_epi64::<30>(x), _mm256_srli_epi64::<30>(y));
                     let (x, y) = (_mm256_and_si256(x, mask), _mm256_and_si256(y, mask));
                     *lo = _mm256_add_epi64(*lo, _mm256_mul_epu32(x, y));
-                    *mid = _mm256_add_epi64(*mid, _mm256_mul_epu32(u, y));
-                    *mid = _mm256_add_epi64(*mid, _mm256_mul_epu32(x, v));
+                    // Each difference of two 30-bit digits fits a signed dword.
+                    let d = _mm256_mul_epi32(_mm256_sub_epi32(x, u), _mm256_sub_epi32(y, v));
+                    *delta = _mm256_add_epi64(*delta, d);
                     *hi = _mm256_add_epi64(*hi, _mm256_mul_epu32(u, v));
                 }
             }
-            for (part, digits) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+            for (part, [lo, delta, hi]) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+                // Recover the mixed sum modulo 2^64. Carry in radix 2^60
+                // before extracting lanes so each scalar addition is one u128.
+                let mid = _mm256_sub_epi64(_mm256_add_epi64(lo, hi), delta);
+                let lo = _mm256_add_epi64(lo, _mm256_slli_epi64::<30>(_mm256_and_si256(mid, mask)));
+                let hi = _mm256_add_epi64(hi, _mm256_srli_epi64::<30>(mid));
+                let hi = _mm256_add_epi64(hi, _mm256_srli_epi64::<60>(lo));
+                let lo = _mm256_and_si256(lo, _mm256_set1_epi64x((1 << 60) - 1));
                 // SAFETY: the vectors have four u64 lanes each.
-                let [lo, mid, hi] =
-                    digits.map(|v| unsafe { core::mem::transmute::<_, [u64; 4]>(v) });
+                let [lo, hi] = [lo, hi].map(|v| unsafe { core::mem::transmute::<_, [u64; 4]>(v) });
                 for j in 0..4 {
-                    part[j] += lo[j] as u128 + ((mid[j] as u128) << 30) + ((hi[j] as u128) << 60);
+                    part[j] += u128::from(lo[j]) | (u128::from(hi[j]) << 60);
                 }
             }
         }
@@ -105,7 +112,7 @@ pub(super) unsafe fn avx2(dst: &mut Pointwise, row: &[Spectrum], input: &[Spectr
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn normalize(v: &mut [u64]) {
+pub(super) unsafe fn normalize<const DIV8: bool>(v: &mut [u64]) {
     let mask = _mm256_set1_epi64x((1 << 60) - 1);
     let p = _mm256_set1_epi64x(super::P60 as i64);
     for group in v.as_chunks_mut::<4>().0 {
@@ -113,8 +120,17 @@ pub(super) unsafe fn normalize(v: &mut [u64]) {
         unsafe {
             let ptr = group.as_mut_ptr().cast();
             let a = _mm256_loadu_si256(ptr);
-            let top = _mm256_mul_epu32(_mm256_srli_epi64::<60>(a), _mm256_set1_epi64x(399));
-            let r = _mm256_add_epi64(_mm256_and_si256(a, mask), top);
+            let small = _mm256_set1_epi64x(399);
+            let r = if DIV8 {
+                // Add kP for k = -a mod 8 before the exact division.
+                let neg = _mm256_sub_epi64(_mm256_setzero_si256(), a);
+                let k = _mm256_and_si256(neg, _mm256_set1_epi64x(7));
+                let t = _mm256_add_epi64(a, _mm256_slli_epi64::<60>(k));
+                _mm256_srli_epi64::<3>(_mm256_sub_epi64(t, _mm256_mul_epu32(k, small)))
+            } else {
+                let top = _mm256_mul_epu32(_mm256_srli_epi64::<60>(a), small);
+                _mm256_add_epi64(_mm256_and_si256(a, mask), top)
+            };
             let less = _mm256_cmpgt_epi64(p, r);
             _mm256_storeu_si256(ptr, _mm256_sub_epi64(r, _mm256_andnot_si256(less, p)));
         }

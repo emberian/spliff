@@ -18,8 +18,10 @@ except ModuleNotFoundError as error:
 
 n, depth = map(int, sys.argv[2:])
 size = n * depth
-pitch = 2 * size + 4 * n * n
+pitch = 2 * size + np.dtype(np.int32).itemsize * n * n
 with open(sys.argv[1], "r+b", buffering=0) as f:
+    if os.fstat(f.fileno()).st_size != 2 * pitch:
+        raise RuntimeError("XDNA tile layout mismatch")
     shared = mmap.mmap(f.fileno(), 2 * pitch)
 
 
@@ -40,9 +42,23 @@ y = iron.zeros((n, depth), dtype=np.int8, device="npu")
 z = iron.zeros((n, n), dtype=np.int32, device="npu")
 if "hrx" not in str(type(z)).lower():
     raise RuntimeError("expected HRX NPU tensors")
+# Exercise both signs, cancellation, and the column-major B view before
+# accepting any witness data. The next submission overwrites both inputs.
+with x.overwrite() as dst:
+    dst.fill(0)
+    dst[0, :] = -1
+    dst[1, ::2] = 1
+    dst[1, 1::2] = -1
+with y.overwrite() as dst:
+    dst.fill(0)
+    dst[2, :] = 1
+    dst[3, ::2] = 1
 gemm(x, y, z)
-if np.any(z.numpy()):
-    raise RuntimeError("XDNA zero tile failed")
+expected = np.zeros((n, n), dtype=np.int32)
+expected[0, 2:4] = (-depth, -depth // 2)
+expected[1, 3] = depth // 2
+if not np.array_equal(z.numpy().reshape(n, n), expected):
+    raise RuntimeError("XDNA signed dot product mismatch")
 os.write(ack, b"R")
 while token := os.read(0, 1):
     if token == b"S":

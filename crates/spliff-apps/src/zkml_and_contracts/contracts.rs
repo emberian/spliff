@@ -1,6 +1,6 @@
 use super::*;
-use alloy_primitives::U256;
 use rayon::prelude::*;
+use ruint::aliases::U256;
 
 pub(super) use crate::public_table;
 
@@ -51,36 +51,33 @@ fn transfer_table(w: &mut Witness, asset: Asset, rows: Vec<Transfer>) -> Result<
         false,
     );
     let bits = rows.len().checked_mul(5 * width as usize).ok_or("transfer batch size")?;
-    let mut public = Vec::with_capacity(bits / 8);
-    for record in &rows {
-        let Transfer {
-            debit,
-            credit,
-            amount,
-        } = *record;
-        let after = debit.checked_sub(amount).ok_or("insufficient funds")?;
-        let received = credit.checked_add(amount).ok_or("credit overflow")?;
-        for v in [after, amount, debit, credit, received] {
-            if v.bit_len() > width as usize {
-                return Err("SPL amount exceeds u64".into());
+    let mut public = vec![0; bits / 8];
+    // Both byte-carry vectors fit in one word. Compute them from the
+    // checked public operands and keep only that word for later batches.
+    let mut carries = Zeroizing::new(vec![0u64; rows.len()]);
+    let bytes = n as usize;
+    rows.par_iter()
+        .zip_eq(public.par_chunks_exact_mut(5 * bytes))
+        .zip_eq(carries.par_iter_mut())
+        .with_min_len(256)
+        .try_for_each(|((&record, out), carry)| -> Result<()> {
+            let Transfer { debit, credit, amount } = record;
+            let after = debit.checked_sub(amount).ok_or("insufficient funds")?;
+            let received = credit.checked_add(amount).ok_or("credit overflow")?;
+            let values = [after, amount, debit, credit, received];
+            for (dest, v) in out.chunks_exact_mut(bytes).zip(values) {
+                if v.bit_len() > width as usize {
+                    return Err("SPL amount exceeds u64".into());
+                }
+                dest.copy_from_slice(&v.to_le_bytes::<32>()[..bytes]);
             }
-            public.extend(&v.to_le_bytes::<32>()[..n as usize]);
-        }
-    }
-    w.output_table(t, rows.len(), Some(public), 1, move |i, r| {
-        let Transfer {
-            debit,
-            credit,
-            amount,
-        } = rows[i];
-        for x in [debit - amount, credit] {
-            byte_carries(
-                r,
-                &x.to_le_bytes::<32>()[..n as usize],
-                &amount.to_le_bytes::<32>()[..n as usize],
-            );
-        }
-    });
+            let mut r = Row { data: std::slice::from_mut(carry), pos: 0 };
+            let amount = &out[bytes..2 * bytes];
+            byte_carries(&mut r, &out[..bytes], amount);
+            byte_carries(&mut r, &out[3 * bytes..4 * bytes], amount);
+            Ok(())
+        })?;
+    w.prepacked_table(t, rows.len(), public, carries);
     Ok(())
 }
 

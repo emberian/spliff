@@ -1,17 +1,19 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 // Public tensor axes. Materialize one panel's support, sign mask and
 // negative-population bias once, shared across all column tiles.
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(push_constant) uniform Params {
-    uint l1,l2,l3,s2,b3,base,words,rows,support,neg;
+    uint l1,l2,l3,s2,b3,base,words,rows,support,neg,outerBase;
 } p;
-shared uint sums[128];
+shared uint sums[4];
 int entry(uint at,uint index) {
     return bitfieldExtract(int(a[at+index/4]),int(index%4)*8,8);
 }
 int signAt(uint r,uint mid) {
-    return entry(0,(r<<p.l1)+(mid>>p.l2)) *
+    return entry(0,(r<<p.l1)+p.outerBase+(mid>>p.l2)) *
         entry(p.s2,(r<<p.l2)+(mid&((1u<<p.l2)-1)));
 }
 void main() {
@@ -37,11 +39,8 @@ void main() {
         a[p.neg+r*p.words+w]=neg;
         total+=bitCount(neg);
     }
-    sums[lane]=total;
+    for(uint step=16;step>0;step>>=1) total+=subgroupShuffleXor(total,step);
+    if(gl_SubgroupInvocationID==0) sums[gl_SubgroupID]=total;
     barrier();
-    for(uint step=64;step>0;step>>=1) {
-        if(lane<step) sums[lane]+=sums[lane+step];
-        barrier();
-    }
-    if(lane==0) a[p.neg+p.rows*p.words+r]=sums[0];
+    if(lane==0) a[p.neg+p.rows*p.words+r]=sums[0]+sums[1]+sums[2]+sums[3];
 }

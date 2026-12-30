@@ -48,12 +48,17 @@ fn compact_hash_kats() {
             .compact(hash, &row, &[1; 32], Some(&mut out))
             .unwrap();
         assert_eq!(out, answer, "{hash:?}");
+        // A single row exercises the short native ring list, including
+        // contributions beyond the descriptor's two constant wires.
+        verify_folded_b4(&got);
         let key = spliff_core::b4::BlockKey::new(got.folded_z.len().div_ceil(256));
         spliff_prover::bridge::Bridge::checked(&key, &got).unwrap();
         assert!(got.folded_z[hash.dimensions().0..].iter().all(|&x| x == 0));
         assert!(engine.compact_stage1(hash, &row[1..], &[1; 32]).is_err());
         assert!(engine.compact(hash, &[], &[1; 32], Some(&mut out)).is_err());
-        assert!(engine.compact(hash, &row, &[1; 32], Some(&mut [0; 51])).is_err());
+        assert!(engine
+            .compact(hash, &row, &[1; 32], Some(&mut [0; 51]))
+            .is_err());
     }
 }
 
@@ -93,8 +98,7 @@ fn emitted_tables_match_scalar() {
         let mut bundle = SrelBundle::decode(&bytes).unwrap();
         let t = &mut bundle.tables[0];
         let kind = crate::plan::compiled(t);
-        eprintln!("{} compiled profile {kind}", path.display());
-        assert_eq!(kind, profile);
+        assert_eq!(kind, profile, "{}", path.display());
         // Both weighted writers must survive a full eight-panel launch
         // and a short panel. Preserve the optional historical smoke test.
         let pack = spliff_core::b4::layout(t.num_wires as usize).unwrap().0;

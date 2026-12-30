@@ -3,7 +3,7 @@ use crate::driver::{
 };
 use crate::plan::*;
 use crate::Source;
-use spliff_cpu::composite::Fragment;
+use spliff_cpu::composite::Batch;
 const FRAGMENT_WORDS: usize = 8;
 use spliff_core::{field::B4_RANK, B4Ring};
 
@@ -14,7 +14,6 @@ pub struct KernelTimes {
     pub b4_ms: f64,
     pub fold_ms: f64,
     pub digest_ms: f64,
-    pub sumcheck_ms: f64,
     /// Packed W stores, including warp and ring padding.
     pub panel_store_bytes: u64,
     /// Logical B4 input, eight words per active ring and live column.
@@ -32,7 +31,8 @@ struct Queue {
     ready: Event,
     trace: [Event; 2],
     time: Vec<[Event; 5]>,
-    pending: usize,
+    // Some(0) is a trace without replay panels.
+    pending: Option<usize>,
 }
 impl Queue {
     fn new(d: &mut Driver) -> Result<Self> {
@@ -45,20 +45,26 @@ impl Queue {
             time: (0..64)
                 .map(|_| Ok([d.event()?, d.event()?, d.event()?, d.event()?, d.event()?]))
                 .collect::<Result<_>>()?,
-            pending: 0,
+            pending: None,
         })
     }
+    fn reclaim(&mut self, d: &Driver, t: &mut KernelTimes) -> Result<()> {
+        if let Some(n) = self.pending {
+            // Wait only through this queue's last consumer, leaving
+            // the other queue and later Gram computations in flight.
+            d.sync_event(if n == 0 { self.trace[1] } else { self.time[n - 1][4] })?;
+        }
+        self.collect(d, t)
+    }
     fn collect(&mut self, d: &Driver, t: &mut KernelTimes) -> Result<()> {
-        if self.pending > 0 {
-            d.sync(self.transfer)?;
+        if let Some(n) = self.pending.take() {
             t.trace_ms += d.elapsed(self.trace[0], self.trace[1])?;
-            for &[a, b, c, e, f] in &self.time[..self.pending] {
+            for &[a, b, c, e, f] in &self.time[..n] {
                 t.gram_bin1_ms += d.elapsed(a, b)?;
                 t.b4_ms += d.elapsed(b, c)?;
                 t.digest_ms += d.elapsed(c, e)?;
                 t.fold_ms += d.elapsed(e, f)?;
             }
-            self.pending = 0;
         }
         Ok(())
     }
@@ -364,40 +370,71 @@ impl Session {
         Ok(())
     }
 
-    fn setup_copy(&self, base: DevicePtr, words: &[u32]) -> Result<()> {
+    fn setup_copy(&mut self, base: DevicePtr, words: &[u32]) -> Result<()> {
+        self.stage_copy(base, words)?;
+        self.d.sync(self.compute)
+    }
+
+    // The next operation on this page must be a compute-stream readback
+    // or a wait. Reclaim the previous table's input before writing it.
+    fn stage_copy(&mut self, base: DevicePtr, words: &[u32]) -> Result<()> {
+        self.stage_parts(base, [words])
+    }
+
+    // The final page of the tree key can carry the basis in the same DMA.
+    fn stage_parts<const N: usize>(
+        &mut self,
+        mut base: DevicePtr,
+        parts: [&[u32]; N],
+    ) -> Result<()> {
+        self.queues[0].reclaim(&self.d, &mut self.times)?;
         let h = self.queues[0].host;
-        for (idx, chunk) in words.chunks(INPUT_WORDS).enumerate() {
-            unsafe {
-                h.copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
-                self.d.upload(
-                    self.compute,
-                    base + 4 * (idx * INPUT_WORDS) as u64,
-                    h,
-                    chunk.len(),
-                )?;
+        let mut used = 0;
+        for mut src in parts {
+            while !src.is_empty() {
+                if used == INPUT_WORDS {
+                    unsafe { self.d.upload(self.compute, base, h, used)? };
+                    self.d.sync(self.compute)?;
+                    base += 4 * used as u64;
+                    used = 0;
+                }
+                let n = src.len().min(INPUT_WORDS - used);
+                // SAFETY: the queue owns the entire page and the previous
+                // upload has finished before any part is overwritten.
+                unsafe { h.add(used).copy_from_nonoverlapping(src.as_ptr(), n) };
+                used += n;
+                src = &src[n..];
             }
-            self.d.sync(self.compute)?;
+        }
+        if used != 0 {
+            unsafe { self.d.upload(self.compute, base, h, used)? };
         }
         Ok(())
     }
 
-    fn upload_u64s(&mut self, base: DevicePtr, words: &[u64]) -> Result<()> {
+    fn stage_u64s<const N: usize>(&mut self, base: DevicePtr, parts: [&[u64]; N]) -> Result<()> {
         // SAFETY: the driver requires a little-endian host. u64 has
         // sufficient alignment for u32 and contains no padding.
-        let raw = unsafe {
+        let raw = parts.map(|words| unsafe {
             std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2)
-        };
-        self.setup_copy(base, raw)?;
-        self.times.upload_bytes += std::mem::size_of_val(words) as u64;
+        });
+        self.stage_parts(base, raw)?;
+        self.times.upload_bytes += parts.iter().map(|s| 8 * s.len() as u64).sum::<u64>();
         Ok(())
     }
 
-    fn upload_digits(&mut self, base: DevicePtr, digits: &[i16]) -> Result<()> {
+    // Use the other pinned page so a twiddle or key upload can still
+    // be in flight. Both pages are reusable after the next readback.
+    fn stage_digits(&mut self, base: DevicePtr, digits: &[i16]) -> Result<()> {
         if !digits.len().is_multiple_of(2) {
             return Err("unpaired CUDA digits".into());
         }
-        let h = self.queues[0].host;
+        self.queues[1].reclaim(&self.d, &mut self.times)?;
+        let h = self.queues[1].host;
         for (i, chunk) in digits.chunks(2 * INPUT_WORDS).enumerate() {
+            if i != 0 {
+                self.d.sync(self.compute)?;
+            }
             // SAFETY: each chunk fits in the pinned queue and contains
             // whole u32s. Copy as i16 so the source need not be u32-aligned.
             unsafe {
@@ -410,7 +447,6 @@ impl Session {
                     chunk.len() / 2,
                 )?;
             }
-            self.d.sync(self.compute)?;
             self.times.upload_bytes += std::mem::size_of_val(chunk) as u64;
         }
         Ok(())
@@ -484,7 +520,7 @@ impl Session {
         } else {
             self.setup_copy(self.program, &p.data)?;
             self.setup_copy(self.projection, j)?;
-            self.setup_copy(
+            self.stage_copy(
                 self.seed,
                 &std::array::from_fn::<_, 8, _>(|i| {
                     u32::from_le_bytes(seed[i * 4..i * 4 + 4].try_into().unwrap())
@@ -510,7 +546,7 @@ impl Session {
     ) -> Result<()> {
         let id = (idx / p.batch) & 1;
         let q = &mut self.queues[id];
-        q.collect(&self.d, &mut self.times)?;
+        q.reclaim(&self.d, &mut self.times)?;
         let stride = rows.div_ceil(32);
         let count = match source {
             Source::Table(spec, stream) => {
@@ -628,8 +664,7 @@ impl Session {
         }
         self.d.record(end, self.compute)?;
         if !matches!(p.work, Work::Replay(_)) {
-            self.d.sync(self.compute)?;
-            self.times.trace_ms += self.d.elapsed(begin, end)?;
+            self.queues[id].pending = Some(0);
             return Ok(());
         }
         let full = (rows / (p.pack * p.columns)) as usize;
@@ -699,9 +734,7 @@ impl Session {
             }
             j += chunk;
         }
-        let q = &mut self.queues[id];
-        self.d.wait(q.transfer, q.time[batch - 1][4])?;
-        q.pending = batch;
+        self.queues[id].pending = Some(batch);
         Ok(())
     }
 
@@ -811,7 +844,8 @@ impl Session {
             self.z,
             p.words,
             padded,
-            beta
+            beta,
+            u32::from(p.work.sparse())
         );
         self.d.record(f, self.compute)?;
         Ok(())
@@ -844,7 +878,7 @@ impl Session {
         let meta = self.program + u64::from(p.hot_offset) * 4;
         let dense = if p.hot_count != 0 {
             let hot = self.hot.as_ref().unwrap();
-            let n = (p.words * padded).max(p.hot_count * cols);
+            let n = (p.words * padded).max((p.hot_count + 31 * p.hot_wide) * cols);
             launch!(
                 self,
                 hot.prepare,
@@ -856,26 +890,17 @@ impl Session {
                 hot.indices,
                 p.words,
                 cols,
-                p.hot_count
+                p.hot_count,
+                p.hot_wide
             );
             hot.dense
         } else {
             w
         };
-        self.commit_dense_with_key(dense, rings, cols, commitments, partial, key)
+        self.commit_dense_with_key(dense, rings, cols, commitments, partial, key, p.work.sparse())
     }
 
-    fn commit_dense(
-        &self,
-        dense: DevicePtr,
-        rings: u32,
-        cols: u32,
-        commitments: DevicePtr,
-        partial: DevicePtr,
-    ) -> Result<()> {
-        self.commit_dense_with_key(dense, rings, cols, commitments, partial, self.key)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn commit_dense_with_key(
         &self,
         dense: DevicePtr,
@@ -884,6 +909,7 @@ impl Session {
         commitments: DevicePtr,
         partial: DevicePtr,
         key: DevicePtr,
+        sparse: bool,
     ) -> Result<()> {
         let split = partial != 0;
         if let Some(imma) = &self.imma {
@@ -934,7 +960,8 @@ impl Session {
                 commitments,
                 partial,
                 rings,
-                cols
+                cols,
+                u32::from(sparse)
             );
         }
         Ok(())
@@ -1131,53 +1158,70 @@ impl Session {
         self.d
             .clear(self.compute, self.subtrees, batch * FRAGMENT_WORDS * 4)
     }
-    pub fn fragments(&mut self, n: usize) -> Result<Vec<Fragment>> {
-        let data = self.read(self.subtrees, FRAGMENT_WORDS * n)?;
-        Ok(data
-            .chunks_exact(8)
-            .map(|words| std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]))
-            .collect())
-    }
 
     pub fn packed(&mut self, p: &Plan, rows: u32) -> Result<&[u32]> {
         let cols = rows.div_ceil(p.pack) as usize;
         self.read(self.projection, cols * p.words as usize)
     }
-    pub fn digest(&mut self) -> Result<[u8; 32]> {
-        let mut digest = [0; 32];
-        for (b, w) in digest.chunks_exact_mut(4).zip(self.read(self.subtrees, 8)?) {
-            b.copy_from_slice(&w.to_le_bytes());
+    pub fn finish_panels(&mut self, p: &Plan, n: usize, trace_start: f64) -> Result<Batch> {
+        let [invalid, z, cm, digests] = self.read_many([
+            (self.invalid, 1),
+            (self.z, (p.pack * p.wires) as usize),
+            (self.cm, CM_WORDS),
+            (self.subtrees, FRAGMENT_WORDS * n),
+        ])?;
+        if invalid[0] != 0 {
+            self.complete();
+            return Err("invalid affine row or selector".into());
         }
-        Ok(digest)
+        Ok(Batch {
+            z: z.iter().map(|&x| x as i32).collect(),
+            cm: cm
+                .chunks_exact(512)
+                .map(|w| B4Ring {
+                    p1: w[..256].try_into().unwrap(),
+                    p2: w[256..].try_into().unwrap(),
+                })
+                .collect(),
+            fragments: digests
+                .chunks_exact(FRAGMENT_WORDS)
+                .map(|words| std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]))
+                .collect(),
+            trace_ms: self.times.trace_ms - trace_start,
+        })
     }
 
-    pub fn drain(&mut self) -> Result<()> {
+    fn read(&mut self, ptr: DevicePtr, n: usize) -> Result<&[u32]> {
+        Ok(self.read_many([(ptr, n)])?[0])
+    }
+
+    /// Queue disjoint slices of one pinned page and wait once. Every input
+    /// transfer precedes its compute-stream wait, hence also these downloads.
+    fn read_many<const N: usize>(&mut self, spans: [(DevicePtr, usize); N]) -> Result<[&[u32]; N]> {
+        if spans.iter().fold(0usize, |s, &(_, n)| s.saturating_add(n)) > INPUT_WORDS {
+            return Err("CUDA readback exceeds pinned staging capacity".into());
+        }
+        let h = self.queues[0].host;
+        let mut offset = 0;
+        for (ptr, n) in spans {
+            if n != 0 {
+                unsafe { self.d.download(self.compute, h.add(offset), ptr, n)? };
+                offset += n;
+            }
+        }
         self.d.sync(self.compute)?;
         for q in &mut self.queues {
             q.collect(&self.d, &mut self.times)?;
         }
-        if self.read(self.invalid, 1)?[0] != 0 {
-            self.complete();
-            return Err("invalid affine row or selector".into());
-        }
-        Ok(())
-    }
-
-    /// Borrow the synchronized staging page until the next session operation.
-    /// This avoids leaving a second copy of every stripe on the Rust heap.
-    fn read(&mut self, ptr: DevicePtr, n: usize) -> Result<&[u32]> {
-        if n > INPUT_WORDS {
-            return Err("CUDA readback exceeds pinned staging capacity".into());
-        }
-        let h = self.queues[0].host;
-        unsafe {
-            self.d.download(self.compute, h, ptr, n)?;
-        }
-        self.d.sync(self.compute)?;
-        self.times.download_bytes += 4 * n as u64;
-        // SAFETY: the transfer initialized n words and the exclusive
-        // session borrow prevents enqueuing another transfer on this page.
-        Ok(unsafe { std::slice::from_raw_parts(h, n) })
+        self.times.download_bytes += 4 * offset as u64;
+        // SAFETY: the stream initialized this prefix. The exclusive session
+        // borrow prevents any subsequent DMA until the slices expire.
+        let mut data = unsafe { std::slice::from_raw_parts(h, offset) };
+        Ok(spans.map(|(_, n)| {
+            let (part, rest) = data.split_at(n);
+            data = rest;
+            part
+        }))
     }
 
     #[cfg(test)]
@@ -1195,23 +1239,6 @@ impl Session {
             return Err("compact check output not captured".into());
         }
         Ok(self.last_check[..n].to_vec())
-    }
-    pub fn commitments(&mut self) -> Result<Vec<B4Ring>> {
-        let words = self.read(self.cm, CM_WORDS)?;
-        Ok(words
-            .chunks_exact(512)
-            .map(|w| B4Ring {
-                p1: w[..256].try_into().unwrap(),
-                p2: w[256..].try_into().unwrap(),
-            })
-            .collect())
-    }
-    pub fn folded(&mut self, p: &Plan) -> Result<Vec<i32>> {
-        Ok(self
-            .read(self.z, (p.pack * p.wires) as usize)?
-            .iter()
-            .map(|&x| x as i32)
-            .collect())
     }
 }
 

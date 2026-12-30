@@ -250,10 +250,29 @@ impl<'a> From<&'a Vec<Ring60>> for Matrix<'a> {
     }
 }
 
+// Native callers also use this path for witnesses and masks.
+#[cfg(not(target_family = "wasm"))]
+type Input = zeroize::Zeroizing<Vec<ntt16::Spectrum>>;
+#[cfg(target_family = "wasm")]
+type Input = Vec<ntt16::Spectrum>;
+
+enum Products<'a> {
+    Prepared(&'a Spectra, Input),
+    Slots(&'a [Ring60], usize, &'a [Ring60]),
+}
+
+impl Products<'_> {
+    fn row(&self, i: usize) -> Ring60 {
+        match *self {
+            Self::Prepared(k, ref input) => k.product(i, input),
+            Self::Slots(key, stride, z) => inner60(&key[i * stride..i * stride + z.len()], z),
+        }
+    }
+}
+
 impl<'a> Matrix<'a> {
-    // Transform z once. The returned closure shares the transformed
-    // input across all rank rows, including Rayon workers on verification.
-    fn products(self, z: &'a [Ring60], rank: usize) -> Option<impl Fn(usize) -> Ring60 + 'a> {
+    // The terminal and the factored PCS leaf share one transform of z.
+    fn products(self, z: &'a [Ring60], rank: usize) -> Option<Products<'a>> {
         let stride = self.slots.len() / PM60_RANK;
         if stride == 0
             || self.slots.len() != stride * PM60_RANK
@@ -262,21 +281,14 @@ impl<'a> Matrix<'a> {
         {
             return None;
         }
-        let prepared = self.prepared.filter(|_| !z.is_empty()).map(|cell| {
+        if let Some(cell) = self.prepared.filter(|_| !z.is_empty()) {
             let k = cell.get_or_init(|| Spectra::new(stride));
             k.prepare(self.slots, stride, z.len());
             let input: Vec<_> = z.iter().map(ntt16::forward).collect();
-            // Native callers also use this path for witnesses and masks.
-            #[cfg(not(target_family = "wasm"))]
-            let input = zeroize::Zeroizing::new(input);
-            (k, input)
-        });
-        Some(move |i| {
-            if let Some((k, input)) = &prepared {
-                return k.product(i, input);
-            }
-            inner60(&self.slots[i * stride..i * stride + z.len()], z)
-        })
+            Some(Products::Prepared(k, input.into()))
+        } else {
+            Some(Products::Slots(self.slots, stride, z))
+        }
     }
 
     fn map(self, secret: &[Ring60], rank: usize) -> Option<Vec<Ring60>> {
@@ -287,7 +299,7 @@ impl<'a> Matrix<'a> {
                 .iter()
                 .enumerate()
                 .map(|(i, e)| {
-                    let mut y = product(i);
+                    let mut y = product.row(i);
                     for (a, &b) in y.iter_mut().zip(e) {
                         *a = add60(*a, b);
                     }
@@ -305,13 +317,13 @@ pub fn hint_base<'a>(
     root: &[Ring60],
     c: &Ring60,
 ) -> Option<Vec<Ring60>> {
-    recover_rows(key.into(), z, root, c)
+    let products = key.into().products(z, root.len())?;
+    Some(recover_rows(&products, z.len(), root, c))
 }
 
-fn recover_rows(key: Matrix<'_>, z: &[Ring60], root: &[Ring60], c: &Ring60) -> Option<Vec<Ring60>> {
-    let product = key.products(z, root.len())?;
+fn recover_rows(products: &Products<'_>, _width: usize, root: &[Ring60], c: &Ring60) -> Vec<Ring60> {
     let recover = |(i, t): (usize, &Ring60)| {
-        let mut v = subtract_product(product(i), c, t);
+        let mut v = subtract_product(products.row(i), c, t);
         transform_ring60(&mut v, true);
         v
     };
@@ -319,17 +331,16 @@ fn recover_rows(key: Matrix<'_>, z: &[Ring60], root: &[Ring60], c: &Ring60) -> O
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     {
         use rayon::prelude::*;
-        if z.len() >= 128 && rayon::current_num_threads() > 1 {
-            return Some(
-                root.par_iter()
-                    .enumerate()
-                    .with_min_len(3)
-                    .map(recover)
-                    .collect(),
-            );
+        if _width >= 128 && rayon::current_num_threads() > 1 {
+            return root
+                .par_iter()
+                .enumerate()
+                .with_min_len(3)
+                .map(recover)
+                .collect();
         }
     }
-    Some(root.iter().enumerate().map(recover).collect())
+    root.iter().enumerate().map(recover).collect()
 }
 
 pub fn check_constants(ties: &TieRings, rhs: Targets) -> Option<()> {
@@ -368,7 +379,7 @@ pub(crate) fn verify_direct<'a>(
 
 /// Share one product of the inner matrix and the leaf across all ties.
 pub(crate) struct LeafAExtra<'a> {
-    pub pcs_key: &'a crate::pcs::PcsKey,
+    pub vk: &'a crate::VerifierKey,
     pub adj_v: [[Ring60; crate::pcs::PCS_RANK]; spliff_core::wire::TIES],
     pub s_leaf: usize,
 }
@@ -426,7 +437,8 @@ pub(crate) fn verify_and_summarize<'a>(
     let (z, norm) = spliff_core::codec::rice_unpack_with_norm(bytes, count, k, 12i64 << k, bound)?;
     let v: Vec<_> = z.chunks_exact(PM60_D).map(slots60).collect();
     let c = slots60(&lift.map(i64::from));
-    let mut high = recover_rows(key, &v, root, &c)?;
+    let products = key.products(&v, rank)?;
+    let mut high = recover_rows(&products, width, root, &c);
     let base = summary.as_ref().map(|_| high.clone());
     let norm_sq = norm + use_hint(&mut high, hint, k + 2)?;
     if norm_sq > bound {
@@ -434,8 +446,19 @@ pub(crate) fn verify_and_summarize<'a>(
     }
     // Compute the factored leaf contribution once for all three ties.
     let extra_y: Option<[Ring60; crate::pcs::PCS_RANK]> = extra.map(|ex| {
+        let prepared = match &products {
+            Products::Prepared(_, input) => {
+                let (key, stride) = ex.vk.leaf_spectra();
+                Some((key, stride, &input[..ex.s_leaf]))
+            }
+            Products::Slots(..) => None,
+        };
         let compute_row = |k_row: usize| -> Ring60 {
-            let row = &ex.pcs_key.inner[k_row * crate::pcs::PCS_BLOCK..];
+            if let Some((key, stride, input)) = prepared {
+                let offset = k_row * stride;
+                return ntt16::dot(core::iter::once((&key[offset..offset + ex.s_leaf], input)));
+            }
+            let row = &ex.vk.pcs_key().inner[k_row * crate::pcs::PCS_BLOCK..];
             inner60(&row[..ex.s_leaf], &v[..ex.s_leaf])
         };
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -551,7 +574,7 @@ mod tests {
             assert!(key.prepared.get().is_some());
             for (i, row) in key.chunks_exact(stride).take(rank).enumerate() {
                 assert_eq!(
-                    products(i),
+                    products.row(i),
                     inner60(&row[..cols], &v),
                     "case {case}, row {i}"
                 );

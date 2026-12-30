@@ -46,7 +46,12 @@ fn discover() -> CpuTopology {
 
 #[cfg(target_os = "linux")]
 fn discover() -> CpuTopology {
-    linux::rank(&crate::affinity::allowed(), |cpu, name| {
+    for_mask(&crate::affinity::allowed())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn for_mask(mask: &[usize]) -> CpuTopology {
+    linux::rank(mask, |cpu, name| {
         std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{name}")).ok()
     })
 }
@@ -87,12 +92,18 @@ mod linux {
             let secondary =
                 group("topology/thread_siblings_list").map_or(seen, |primary| cpu != primary);
             let capacity = number("cpu_capacity").unwrap_or(0);
-            let freq = number("cpufreq/cpuinfo_max_freq").unwrap_or(0);
+            // Base clocks can separate Intel P/E cores even when turbo
+            // limits overlap. AMD exposes a per-core maximum on Zen 5/5c.
+            let base = number("cpufreq/base_frequency").unwrap_or(0);
+            let freq = number("cpufreq/amd_pstate_max_freq")
+                .or_else(|| number("cpufreq/cpuinfo_max_freq"))
+                .unwrap_or(0);
             let l3 = group("cache/index3/shared_cpu_list");
             let l2 = group("cache/index2/shared_cpu_list");
             cpus.push((
                 secondary,
                 Reverse(capacity),
+                Reverse(base),
                 Reverse(freq),
                 package,
                 l3,
@@ -100,23 +111,48 @@ mod linux {
                 cpu,
             ));
         }
+        // Ignore incomplete base clock data. Otherwise a single missing
+        // sysfs file would turn a homogeneous CPU into a hybrid.
+        if cpus.iter().any(|c| c.2 == Reverse(0)) {
+            for c in &mut cpus {
+                c.2 = Reverse(0);
+            }
+        }
         cpus.sort_unstable();
         let physical = cpus.partition_point(|c| !c.0);
         let primary = &cpus[..physical];
-        // Some hybrid CPUs report identical capacities but distinct
-        // maximum clocks. Prefer capacity when it distinguishes classes.
         let performance = primary.first().map_or(0, |best| {
             let by_capacity = primary.partition_point(|c| c.1 == best.1);
             if by_capacity < physical {
                 by_capacity
-            } else {
+            } else if primary.last().unwrap().2 != best.2 {
                 primary.partition_point(|c| c.2 == best.2)
+            } else {
+                primary.partition_point(|c| c.3 == best.3)
             }
         });
         CpuTopology {
-            order: cpus.into_iter().map(|c| c.6).collect(),
+            order: cpus.into_iter().map(|c| c.7).collect(),
             physical,
             performance,
+        }
+    }
+
+    #[test]
+    fn hybrid_clocks_keep_physical_cores_ahead_of_smt() {
+        let mask = [0, 1, 2, 3, 4, 5];
+        for field in ["cpufreq/base_frequency", "cpufreq/amd_pstate_max_freq"] {
+            let topology = rank(&mask, |cpu, name| {
+                Some(match name {
+                    "topology/thread_siblings_list" => format!("{},{}", cpu % 3, cpu % 3 + 3),
+                    "cpufreq/cpuinfo_max_freq" => "5000000".into(),
+                    path if path == field && cpu % 3 == 0 => "2500000".into(),
+                    path if path == field => "3300000".into(),
+                    _ => return None,
+                })
+            });
+            assert_eq!(topology.order, [1, 2, 0, 4, 5, 3]);
+            assert_eq!((topology.physical, topology.performance), (3, 2));
         }
     }
 

@@ -1,13 +1,16 @@
 #version 460
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #include "field.glsl"
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(std430,binding=1) readonly buffer Cache { uint retained[]; };
 layout(push_constant) uniform Params { uint digits,basis,dst,rings,mode; } p;
 #include "forward.glsl"
-shared uint nonzero;
+layout(std430,binding=0) writeonly buffer Output { u64vec4 freq[]; };
 // Tree mode (p.rings == 0) evaluates one 64-digit ring at all 128 frequency
 // points via the 3-stage negacyclic split followed by eight 16-point NTTs.
 // W0 mode (p.rings != 0) contracts retained digits with the 64 x 4 E4 weights.
@@ -33,31 +36,18 @@ void main() {
         a[p.dst+2u*index+1u]=limbs.y;
         return;
     }
-    uint tid=gl_LocalInvocationID.x;
-    uint ring=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
-    uint out_idx=ring*128u+tid;
-    uint pair=tid<64u ? a[p.digits+ring*32u+(tid>>1)] : 0u;
-    if(p.mode!=0u) {
-        // One vote per packed pair, including all subgroups in the decision.
-        if(tid==0u) nonzero=0u;
-        barrier();
-        if((tid&1u)==0u && pair!=0u) atomicOr(nonzero,1u);
-        barrier();
-        if(nonzero==0u) {
-            a[p.dst+2u*out_idx]=0u;
-            a[p.dst+2u*out_idx+1u]=0u;
-            return;
-        }
+    // Four independent waves, one ring each. No workgroup barriers.
+    uint lane=gl_SubgroupInvocationID;
+    uint ring=4u*(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)+gl_SubgroupID;
+    uint src=p.digits+ring*32u+(lane>>1);
+    uint lo=a[src], hi=a[src+16u];
+    uint dst=p.dst/8u+ring*32u+lane;
+    if(p.mode!=0u && subgroupAll((lo|hi)==0u)) {
+        freq[dst]=u64vec4(0ul);
+        return;
     }
-    if(tid<64u) {
-        int64_t digit=int64_t(bitfieldExtract(int(pair),int(16u*(tid&1u)),16));
-        sh[tid]=signed60(digit);
-    }
-    forwardSpectrum(tid,false);
-    uvec2 limbs=unpackUint2x32(sh[tid]);
-    a[p.dst+2u*out_idx]=limbs.x;
-    a[p.dst+2u*out_idx+1u]=limbs.y;
-    sh[tid]=0ul;
-    memoryBarrierShared();
-    barrier();
+    int shift=int(16u*(lane&1u));
+    uint64_t x=signed60(int64_t(bitfieldExtract(int(lo),shift,16)));
+    uint64_t y=signed60(int64_t(bitfieldExtract(int(hi),shift,16)));
+    freq[dst]=forwardSpectrum(x,y,false);
 }

@@ -4,10 +4,11 @@
 //! steps. For an exact Gaussian start and exact tests, a step accepts with
 //! probability 1/(M M') whatever the secret and the label, and the accepted
 //! (lift, response) has the simulator's law. An abort restarts with a fresh
-//! mask and nonce. `M - 1` is about 2^-12.2 for CompactZk and 5/2^20 for the
-//! other profiles, so those restart about once in 3,000 proofs.
+//! mask and nonce. The ideal law in `Spliff.ZK` is separate from the
+//! finite-precision implementation here. CompactZk uses lift variance 16.
+//! The other single-prover profiles use variance 36 and M - 1 = 5/2^20.
 //!
-//! Finite precision, per attempt, against that ideal chain:
+//! Finite-precision bounds per attempt against the ideal chain
 //! * each response coordinate of the start: below 2^-110 (`sample_fixed`);
 //! * each lift coordinate of the start: 128-bit tail thresholds;
 //! * each step: the two acceptance thresholds and the move thresholds are

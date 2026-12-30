@@ -27,7 +27,7 @@ type Poly = [i64; 256];
 type State = [u64; 25];
 
 // Encode an integer scalar as signed base-128 digits. All callers
-// have |scalar| < 2^35, including the shifted quotient weights.
+// have |scalar| < 2^38, including the shifted quotient weights.
 fn weight(terms: &mut Vec<(u32, i8, u8)>, wire: u32, mut k: i64) {
     let mut shift = 0;
     while k != 0 {
@@ -237,11 +237,15 @@ const BLOCK: u32 = 2 + RATE;
 const XOR: u32 = BLOCK + RATE;
 fn absorb() -> TableSpec {
     let mut t = table("shake256_absorb", 2 * RATE);
-    t.num_wires += RATE;
+    t.num_wires += 2 * RATE;
     for j in 0..RATE {
         let (a, b, dst) = (2 + j, BLOCK + j, XOR + j);
-        let carry = and_wire(&mut t, a, b);
-        t.forward_schedule.push(BitSliceOp::Xor { dst, a, b });
+        let carry = dst + RATE;
+        t.forward_schedule.push(BitSliceOp::SkipAdd {
+            dst_lo: dst,
+            dst_hi: carry,
+            inputs: [a, a, b, b, 0, 0, 0],
+        });
         linear(&mut t, [(a, 1), (b, 1), (carry, -2), (dst, -1)]);
     }
     t
@@ -260,8 +264,8 @@ fn challenge(
     let bits = n.next_power_of_two().ilog2() as u8;
     let mut t = public_table("challenge", SEED - 2, SLACK + 7 - SEED + 2 * bits as u32);
     let clock = pointer(&mut t, SLACK + 7, bits);
-    for i in 0..256 {
-        linear(&mut t, [(SEED + i, 1), (DIGEST + i, -1)]);
+    for i in (0..256).step_by(32) {
+        equation(&mut t, &[(SEED + i, 32, 1), (DIGEST + i, 32, -1)], 0);
     }
     // A bitmap of weight <=80 has a unique canonical HintBitPack.
     let mut terms = vec![(SLACK, 7, 1)];
@@ -281,10 +285,13 @@ fn challenge(
         let rec = &r[i];
         row.bytes(&rec.seed);
         row.bytes(&rec.digest);
-        for h in rec.hints {
-            row.put(h as u64, 1);
+        let mut weight = 0;
+        for chunk in rec.hints.chunks_exact(64) {
+            let word = chunk.iter().rev().fold(0u64, |w, &h| (w << 1) | u64::from(h));
+            weight += u64::from(word.count_ones());
+            row.put(word, 64);
         }
-        row.put(80 - rec.hints.iter().filter(|&&v| v).count() as u64, 7);
+        row.put(80 - weight, 7);
         row.pointer(i as u64, bits);
     });
     (id, clock)

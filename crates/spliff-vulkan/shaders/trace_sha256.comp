@@ -51,7 +51,8 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
         plus(na,l^m^n); plus(na,majority); plus(ne,s.w);
         word(w,na.x); bits(w,na.y,3); word(w,ne.x); bits(w,ne.y,3);
         uint z=a.y,y=d.z;
-        uint next=a.x+c.y+(ror(z,7)^ror(z,18)^(z>>3))+(ror(y,17)^ror(y,19)^(y>>10));
+        // Only W[16..63] will be consumed by a later round.
+        uint next=i<48 ? a.x+c.y+(ror(z,7)^ror(z,18)^(z>>3))+(ror(y,17)^ror(y,19)^(y>>10)) : 0;
         advance(a,b,c,d,next);
         s=uvec4(na.x,s.xyz); t=uvec4(ne.x,t.xyz);
     }

@@ -57,11 +57,11 @@ fn rep3_statistical_budget_for_root_and_mask_images() {
         // Crediting 14 error rings, as the two-column budget did.
         assert!(source(14) >= capacity);
         assert!(source(RANK) >= capacity + 1024);
-        // A rejected attempt shows the exact mask image. One honest
-        // party's Gaussian has at least 30 bits a coordinate, and each of
-        // the two honest rejection bits costs at most two.
-        let masks = coefficients * (FREE_RINGS + RANK) * 30 - 4;
-        assert!(masks >= capacity + 1024);
+        // Tag5.budgets charges all mask ties, four outcome bits and
+        // conditioning on a rejection of probability at least 2^-128.
+        let disclosure = TIES * PM60_D * 60 + 4 + 128;
+        let masks = coefficients * (FREE_RINGS + RANK) * 30;
+        assert!(masks >= capacity + 1024 + disclosure);
     }
     // max D_sigma = 1 / (sigma sqrt(2 pi)) up to 2^-100: 30 bits.
     let sigma = (1u64 << LOG_SIGMA) as f64;

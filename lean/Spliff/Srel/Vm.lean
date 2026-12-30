@@ -1,9 +1,8 @@
 import Spliff.Srel.Codec
 
-/-! The v0.3 RV64IM bundle is guest-specific. Use the SHA-256 guest at
-    7,000 retirements (the Rust answer test). Its trace uses RAM and
-    byte operations. Auxiliary records share the retiring cycle and do
-    not advance the architectural PC. -/
+/-! The RV64IM bundle fixes the SHA-256 guest's first 7,000 retirements.
+    This prefix uses RAM, direct logic and immediate shifts. Only register
+    shifts use the byte ROM in the general Rust VM. -/
 namespace Spliff.Srel.Vm
 open Build
 set_option autoImplicit false
@@ -42,6 +41,27 @@ private theorem reassemble (xs : List Nat) (h : ∀ x ∈ xs, x < 2^128) :
     simp only [window, List.map_cons, List.sum_cons] at ht ⊢
     omega
 
+private theorem window_sum (a₀ a₁ b₀ b₁ b₂ : Nat)
+    (ha₀ : a₀ < 2^32) (ha₁ : a₁ < 2^32)
+    (hb₀ : b₀ < 2^24) (hb₁ : b₁ < 2^24) (hb₂ : b₂ < 2^16) :
+    let xs := [a₀*b₀, 2^24*(a₀*b₁), 2^48*(a₀*b₂),
+               2^32*(a₁*b₀), 2^56*(a₁*b₁), 2^80*(a₁*b₂)]
+    window xs 0 + 2^32 * window xs 1 + 2^64 * window xs 2 + 2^96 * window xs 3 =
+      (a₀ + 2^32*a₁) * (b₀ + 2^24*b₁ + 2^48*b₂) := by
+  intro xs
+  have hs := reassemble xs (by
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₀
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₁
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₂
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₀
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₁
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₂
+    simp [xs]
+    omega)
+  rw [hs]
+  simp only [xs, List.sum_cons, List.sum_nil]
+  grind only
+
 /-- The four integer equations used in rv64im/multiply.rs. The last
     window has no outgoing carry, so the equality includes the high half. -/
 theorem six_products (a₀ a₁ b₀ b₁ b₂ p₀ p₁ p₂ p₃ c₀ c₁ c₂ : Nat)
@@ -56,18 +76,144 @@ theorem six_products (a₀ a₁ b₀ b₁ b₂ p₀ p₁ p₂ p₃ c₀ c₁ c�
     p₀ + 2^32*p₁ + 2^64*p₂ + 2^96*p₃ =
       (a₀ + 2^32*a₁) * (b₀ + 2^24*b₁ + 2^48*b₂) := by
   intro xs h₀ h₁ h₂ h₃
-  have hs := reassemble xs (by
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₀
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₁
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₂
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₀
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₁
-    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₂
-    simp [xs]
-    omega)
-  apply Eq.trans (b := xs.sum) (by omega)
-  simp only [xs, List.sum_cons, List.sum_nil]
-  grind only
+  have hs : window xs 0 + 2^32*window xs 1 + 2^64*window xs 2 + 2^96*window xs 3 = _ :=
+    window_sum _ _ _ _ _ ha₀ ha₁ hb₀ hb₁ hb₂
+  omega
+
+/-- A Product link and the width of its output slice. The two narrow
+tiles at offsets 48 and 80 have 48 rather than 56 output bits. -/
+def Tile (n a b z : Nat) : Prop :=
+  z < 2^(32+n) ∧ a*b % (2^60-399) = z % (2^60-399)
+
+private theorem tile_iff {n a b : Nat} (ha : a < 2^32) (hb : b < 2^n)
+    (hn : 32+n ≤ 59) (z : Nat) : Tile n a b z ↔ z = a*b := by
+  constructor
+  · exact fun h => (product_exact _ _ _ _ _ ha hb h.1 hn h.2).symm
+  · rintro rfl
+    exact ⟨by rw [Nat.pow_add]; exact Nat.mul_lt_mul_of_lt_of_lt ha hb,rfl⟩
+
+/-- Three 3-bit carries. No carry may leave the most significant window. -/
+def Windows (xs : List Nat) (lo hi : UInt64) : Prop :=
+  ∃ c₀ c₁ c₂ : Fin 8,
+    window xs 0 = lo.toNat % 2^32 + 2^32*c₀.val ∧
+    window xs 1 + c₀.val = lo.toNat / 2^32 + 2^32*c₁.val ∧
+    window xs 2 + c₁.val = hi.toNat % 2^32 + 2^32*c₂.val ∧
+    window xs 3 + c₂.val = hi.toNat / 2^32
+
+private theorem windows_iff (a b c d e f : Nat) (lo hi : UInt64) :
+    let xs := [a,b,c,d,e,f]
+    Windows xs lo hi ↔ lo.toNat + 2^64 * hi.toNat =
+      window xs 0 + 2^32*window xs 1 + 2^64*window xs 2 + 2^96*window xs 3 := by
+  intro xs
+  have := lo.toNat_lt
+  have := hi.toNat_lt
+  constructor
+  · rintro ⟨c₀,c₁,c₂,h₀,h₁,h₂,h₃⟩
+    omega
+  · intro h
+    let c₀ := (window xs 0 + 0) / 2^32
+    let c₁ := (window xs 1 + c₀) / 2^32
+    let c₂ := (window xs 2 + c₁) / 2^32
+    have h₀ : c₀ ≤ 5 := carry_bound a b c d e f 0 0 (by decide)
+    have h₁ : c₁ ≤ 5 := carry_bound a b c d e f 1 c₀ h₀
+    have h₂ : c₂ ≤ 5 := carry_bound a b c d e f 2 c₁ h₁
+    refine ⟨⟨c₀,by omega⟩,⟨c₁,by omega⟩,⟨c₂,by omega⟩,?_⟩
+    dsimp only [c₂,c₁,c₀]
+    omega
+
+/-- The general RV64IM multiplier in multiply.rs. Split the first
+operand at 32 and the second at 24 and 48 before the six field links. -/
+def ProductRows (x y lo hi : UInt64) : Prop :=
+  let a₀ := x.toNat % 2^32
+  let a₁ := x.toNat / 2^32
+  let b₀ := y.toNat % 2^24
+  let b₁ := y.toNat / 2^24 % 2^24
+  let b₂ := y.toNat / 2^48
+  ∃ p q r s t u,
+    Tile 24 a₀ b₀ p ∧ Tile 24 a₀ b₁ q ∧ Tile 16 a₀ b₂ r ∧
+    Tile 24 a₁ b₀ s ∧ Tile 24 a₁ b₁ t ∧ Tile 16 a₁ b₂ u ∧
+    Windows [p,2^24*q,2^48*r,2^32*s,2^56*t,2^80*u] lo hi
+
+theorem productRows_iff (x y lo hi : UInt64) :
+    ProductRows x y lo hi ↔ lo = x*y ∧ hi.toNat = x.toNat*y.toNat / 2^64 := by
+  have := x.toNat_lt
+  have := y.toNat_lt
+  have ha₀ : x.toNat % 2^32 < 2^32 := by omega
+  have ha₁ : x.toNat / 2^32 < 2^32 := by omega
+  have hb₀ : y.toNat % 2^24 < 2^24 := by omega
+  have hb₁ : y.toNat / 2^24 % 2^24 < 2^24 := by omega
+  have hb₂ : y.toNat / 2^48 < 2^16 := by omega
+  simp only [ProductRows,tile_iff ha₀ hb₀ (by decide),tile_iff ha₀ hb₁ (by decide),
+    tile_iff ha₀ hb₂ (by decide),tile_iff ha₁ hb₀ (by decide),tile_iff ha₁ hb₁ (by decide),
+    tile_iff ha₁ hb₂ (by decide),exists_and_left,exists_eq_left]
+  simp only [windows_iff,window_sum _ _ _ _ _ ha₀ ha₁ hb₀ hb₁ hb₂]
+  rw [show x.toNat % 2^32 + 2^32*(x.toNat / 2^32) = x.toNat by omega,
+    show y.toNat % 2^24 + 2^24*(y.toNat / 2^24 % 2^24) + 2^48*(y.toNat / 2^48) = y.toNat by omega,
+    ← UInt64.toNat_inj,UInt64.toNat_mul]
+  have := lo.toNat_lt
+  omega
+
+theorem mul_iff (x y lo : UInt64) :
+    (∃ hi, ProductRows x y lo hi) ↔ lo = x*y := by
+  have h := Nat.mul_lt_mul_of_lt_of_lt x.toNat_lt y.toNat_lt
+  have lt : x.toNat*y.toNat / 2^64 < 2^64 := (Nat.div_lt_iff_lt_mul (by decide)).mpr h
+  constructor
+  · rintro ⟨hi,ok⟩
+    exact ((productRows_iff ..).mp ok).1
+  · intro eq
+    exact ⟨UInt64.ofNatLT _ lt,(productRows_iff ..).mpr ⟨eq,rfl⟩⟩
+
+/-- The two dividend rows in `multiply::exact_sum`. Only the middle
+    carry is allocated. The high limb has no outgoing carry. -/
+def ExactSum (lo r x : UInt64) : Prop :=
+  ∃ mid : Bool,
+    lo.toNat % 2^32 + r.toNat % 2^32 = x.toNat % 2^32 + 2^32 * mid.toNat ∧
+    lo.toNat / 2^32 + r.toNat / 2^32 + mid.toNat = x.toNat / 2^32
+
+theorem exactSum_iff (lo r x : UInt64) :
+    ExactSum lo r x ↔ lo.toNat + r.toNat = x.toNat := by
+  constructor
+  · rintro ⟨mid, low, high⟩
+    omega
+  · intro h
+    by_cases carry : lo.toNat % 2^32 + r.toNat % 2^32 < 2^32
+    · exact ⟨false, by simp only [Bool.toNat_false]; omega⟩
+    · exact ⟨true, by simp only [Bool.toNat_true]; omega⟩
+
+/-- The unsigned magnitude check shared by DIV, DIVU, REM and REMU
+    after operand extension and before sign correction. The top half of
+    the six-link product is zero. A zero divisor forces all quotient bits. -/
+def DivisionRows (x b q r : UInt64) : Prop :=
+  (∃ lo, ProductRows q b lo 0 ∧ ExactSum lo r x) ∧
+  (if b.toNat = 0 then q.toNat = 2^64 - 1 else r.toNat < b.toNat)
+
+theorem divisionRows_iff (x b q r : UInt64) :
+    DivisionRows x b q r ↔
+      q.toNat = (if b.toNat = 0 then 2^64 - 1 else x.toNat / b.toNat) ∧
+      r.toNat = x.toNat % b.toNat := by
+  have hx := x.toNat_lt
+  have sum : (∃ lo, ProductRows q b lo 0 ∧ ExactSum lo r x) ↔
+      q.toNat * b.toNat + r.toNat = x.toNat := by
+    simp only [productRows_iff, exactSum_iff, and_assoc, exists_eq_left,
+      UInt64.toNat_mul, show (0 : UInt64).toNat = 0 by rfl]
+    omega
+  unfold DivisionRows
+  rw [sum]
+  by_cases hb : b.toNat = 0
+  · simp [hb, eq_comm, and_comm]
+  simp only [hb, ↓reduceIte]
+  have pos := Nat.pos_of_ne_zero hb
+  have decomp := Nat.mod_add_div x.toNat b.toNat
+  constructor
+  · rintro ⟨eq, lt⟩
+    have hq : x.toNat / b.toNat = q.toNat := by
+      rw [← eq, Nat.add_comm, Nat.mul_comm, Nat.add_mul_div_left _ _ pos,
+        Nat.div_eq_of_lt lt, Nat.zero_add]
+    rw [hq, Nat.mul_comm] at decomp
+    exact ⟨hq.symm, by omega⟩
+  · rintro ⟨hq, hr⟩
+    rw [hq, hr, Nat.mul_comm, Nat.add_comm]
+    exact ⟨decomp, Nat.mod_lt _ pos⟩
 
 end Mul
 
@@ -137,24 +283,14 @@ private def program (code : ByteArray) (width : Nat) : Array (Array Int64) := Id
     for k in [:5] do cols := cols.modify k (·.set! i values[k]!)
   return cols
 
-/-- The first limb packs AND, XOR, left and right. The second holds
-    arithmetic right and the two bytes carried into neighboring lanes. -/
+/-- Register shifts use one 32-bit ROM limb for left, right, arithmetic
+    right and left spill, then one byte for the right spill. -/
 def bytePair (j : Nat) : Array Int64 :=
   let x := j%256
-  let y := j/256
-  let s := y%8
+  let s := j/256%8
   let a := ((x.toUInt8.toInt8 >>> s.toInt8).toUInt8).toNat
-  #[((x &&& y) + (x ^^^ y)*256 + (x <<< s)%256*65536 + (x >>> s)*16777216).toInt64,
-    (a + (x <<< s)/256*256 + ((x*256 >>> s)%256)*65536).toInt64]
-
-private def byteColumns : Array (Array Int64) := Id.run do
-  let mut lo := #[]
-  let mut hi := #[]
-  for i in [:65536] do
-    let v := bytePair i
-    lo := lo.push v[0]!
-    hi := hi.push v[1]!
-  return #[lo,hi]
+  #[((x <<< s)%256 + (x >>> s)*256 + a*65536 + (x <<< s)/256*16777216).toInt64,
+    ((x*256 >>> s)%256).toInt64]
 
 private abbrev Word := Array Wire
 private abbrev Terms := Array (Wire × Int8)
@@ -164,7 +300,7 @@ private def lit (x : Nat) (n := 64) : Word := (Array.range n).map fun i => (x.te
 private def sext (x : Word) : Word := x ++ Array.replicate (64-x.size) x.back!
 private def row (xs : Terms) (kind := RowKind.linear) : Gen Unit :=
   modify fun t => {t with constraints := t.constraints.push ⟨xs,kind⟩}
-private def term (w : Wire) (k : Int8) (s := 0) := (w + (s <<< 24),k)
+private def term (w : Wire) (k : Int8) (s := 0) := Weighted.packTerm w k s
 private def op (o : BitSliceOp) : Gen Unit :=
   modify fun t => {t with forwardSchedule := t.forwardSchedule.push o}
 private def alloc (n := 1) : Gen Wire := do
@@ -215,20 +351,17 @@ private def anyBit (x : Word) : Gen Wire := do
     a := d
   return a
 
-private def merge (a b : Wire) : Gen Wire := do
-  if a == 0 || b == 0 then return a+b
-  let d ← alloc
-  op (.xor d a b)
-  row #[(a,1),(b,1),(d,-1)]
-  return d
+private def countBitsOf (xs : Word) : Gen Word := do
+  let n := popcountWidth xs.size
+  let d ← alloc n
+  op (.popCount d xs)
+  row ((xs.map (·,1)) ++ ((Array.range n).map fun i => (d+i,-(2^i : Nat).toInt8)))
+  return wires d n
 
-private def select (c : Wire) (x y : Word) : Gen Word := do
-  let nc ← inv c
-  let mut z := #[]
-  for a in x, b in y do
-    if a == b then z := z.push a
-    else z := z.push (← merge (← prod c a) (← prod nc b))
-  return z
+private def nonzero64 (xs : Word) : Gen Wire := do
+  let lo ← countBitsOf (xs.extract 0 31)
+  let hi ← countBitsOf (xs.extract 31 62)
+  anyBit (← countBitsOf (lo ++ hi ++ xs.extract 62 64))
 
 private def limb (x y z : Word) (cin : Option Wire) (cout : Wire) (start : Nat) : Gen Unit := do
   let mut eq := #[term cout (-1) 32]
@@ -242,47 +375,47 @@ private def update (x delta z carry : Wire) : Gen Unit := do
   limb (wires x) (wires delta) (wires z) none carry 0
   limb (wires x) (wires delta) (wires z) (some carry) (carry+1) 32
 
-private def add (x y : Word) (cin := 0) : Gen (Word × Wire) := do
+private def add (x y : Word) (cin := 0) (sub := false) : Gen (Word × Wire) := do
   let scratch := (← get).numHints+2
   let mut carry := cin
   let mut z := #[]
   for j in [:2] do
     let d ← alloc 33
     let mut eq := #[term carry 1,term (d+32) (-1) 32]
+    if sub then eq := eq ++ #[term 1 1 32,term 1 (-1)]
     for i in [:32] do
       let a := x[32*j+i]!
       let b := y[32*j+i]!
       let next := if i == 31 then d+32 else scratch
-      op (.skipAdd (d+i) next #v[a,a,b,b,carry,carry,0])
-      eq := eq ++ #[term a 1 i,term b 1 i,term (d+i) (-1) i]
+      if sub then op (.not (scratch+1) b)
+      op (.skipAdd (d+i) next (fullInputs a (if sub then scratch+1 else b) carry 0))
+      eq := eq ++ #[term a 1 i,term b (if sub then -1 else 1) i,term (d+i) (-1) i]
       carry := next
       z := z.push (d+i)
     row eq .weighted
   return (z,carry)
 
 -- In this image the PC has nine bits and the clock has thirteen.
--- The first 136 hints are the original packed retirement stream.
+-- The current PC, cycle and successor occupy 18 + 26 + 18 hints.
 private def ip := chunks 2 9
-private def rd := chunks 20 5
-private def cycles := chunks 94 13
-private def successor := chunks 120 9
-private def packet := 138
+private def cycles := chunks 20 13
+private def successor := chunks 46 9
+private def packet := 64
 private def size := 279
 private def write := packet + size
 
 private def retire : TableSpec :=
-  let t := {startTable "retire" (write+136-2) 0 with
-    onehotChunks := ip ++ rd ++ cycles ++ successor}
+  let t := {startTable "retire" (write+70-2) 0 with
+    onehotChunks := ip ++ cycles ++ successor}
   (do
     digit ip (packet+248)
-    digit rd (write+1)
     digit cycles (packet+266)
     digit successor (packet+257)
     row #[(packet+44,1),(packet+114,1)]
     row #[(write,1),(1,-1)]
     let enabled ← anyBit (wires (write+1) 5)
-    for i in [:64] do row #[(write+70+i,1)] (.product (packet+184+i) enabled)
-    update (write+6) 30 (write+70) (write+134) : Gen Unit).run t |>.2
+    for i in [:64] do
+      row #[(write+6+i,1)] (.product (packet+184+i) enabled) : Gen Unit).run t |>.2
 
 private def registers : TableSpec :=
   let t := {startTable "registers" 144 0 with onehotChunks := chunks 136 5}
@@ -290,8 +423,8 @@ private def registers : TableSpec :=
     digit t.onehotChunks 3
     let read ← inv 2
     for i in [:64] do
-      let saved ← prod read (8+i)
-      row #[(saved,1)] (.product read (72+i)) : Gen Unit).run t |>.2
+      let saved ← prod read (72+i)
+      row #[(saved,1)] (.product read (8+i)) : Gen Unit).run t |>.2
 
 private def ram : TableSpec :=
   let t := {startTable "ram" 309 0 with onehotChunks := chunks 2 19}
@@ -300,17 +433,12 @@ private def ram : TableSpec :=
     digit t.onehotChunks 234
     same (wires 253 45) (lit 0 45) : Gen Unit).run t |>.2
 
-private def bytes : TableSpec :=
-  let t := {startTable "byte_ops" 106 0 with onehotChunks := chunks 2 16}
-  (digit t.onehotChunks 34).run t |>.2
-
-private def lanes (name : String) (id width old : Nat)
+private def lanes (name : String) (id width old new : Nat)
     (ptr : Array OneHotChunkSpec) : Array TwistMemSpec :=
   #[0,32].map fun j =>
     let delta := (Array.range 32).flatMap fun k =>
-      let bit := old+j+k
       let v := (2^k : Nat).toInt64
-      #[(bit+64,v),(bit,-v)]
+      #[(new+j+k,v),(old+j+k,-v)]
     ⟨if j == 0 then name else name ++ "_hi",width.toUInt8,2,id,ptr,delta⟩
 
 -- This emitter is for the fixed SHA image. Only generate kernels for
@@ -329,10 +457,9 @@ private def advance (opcode : Nat) : Gen Unit := do
     return
   let mut take := 0
   if opcode == 0xe3 then
-    let neg ← y.mapM inv
-    let (diff,ge) ← add x neg 1
+    let (diff,ge) ← add x y 1 true
     let _ ← inv ge
-    take ← anyBit diff
+    take ← nonzero64 diff
   let mut eq := #[term 1 1 2,term take (-1) 2]
   for i in [:9] do
     eq := eq ++ #[term (250+i) 1 (i+2),term (259+i) (-1) (i+2)]
@@ -356,57 +483,60 @@ private def memoryResult (opcode offset : Nat) : Gen Word := do
   else same new old
   return sext (old.extract start (start+width))
 
-private def isByte (opcode : Nat) := [0x93,0x233,0x29b,0x333,0x3b3].contains opcode
+def immediateShift (opcode : Nat) := opcode == 0x93 || opcode == 0x29b
 
-private def byteResult (opcode : Nat) : Gen Word := do
-  let byte := fun j k => extra + 74*j + 8*k
-  let left := opcode == 0x93
-  let shift := left || opcode == 0x29b
-  for j in [:8] do
-    same (wires (byte j 0) 8) (wires (52+8*j) 8)
-    same (wires (byte j 1) 8) (if shift then wires 14 3 ++ lit 0 5 else wires (122+8*j) 8)
-    for i in [:2] do
-      let k := 2*j+i
-      row #[(byte j 9+i,1),(if k < 13 then 268+k else 0,-1)]
-  let n := if opcode == 0x29b then 32 else 64
-  let mut z : Word := #[]
-  for i in [:64] do
-    let j := i/8
-    let b := i%8
-    if i ≥ n then z := z.push 0
-    else if opcode == 0x233 then z := z.push (byte j 3+b)
-    else if opcode == 0x3b3 then z := z.push (byte j 2+b)
-    else if opcode == 0x333 then z := z.push (← merge (byte j 2+b) (byte j 3+b))
-    else if left then z := z.push (← merge (byte j 4+b) (if j == 0 then 0 else byte (j-1) 7+b))
-    else z := z.push (← merge (byte j 5+b) (if j == 3 then 0 else byte (j+1) 8+b))
-  if shift then
-    for k in [3:n.log2] do
-      let moved := (Array.range 64).map fun i =>
-        if left then if i < 2^k then 0 else z[i-2^k]!
-        else if i+2^k ≥ n then 0 else z[i+2^k]!
-      z ← select imm[k]! moved z
-  return z
+private def shiftResult (opcode amount : Nat) : Gen Word := do
+  same (wires 14 6) (lit amount 6)
+  return (Array.range 64).map fun i =>
+    if opcode == 0x93 then (if i < amount then 0 else x[i-amount]!)
+    else if i+amount < 32 then x[i+amount]! else 0
+
+private def logicResult (opcode : Nat) : Gen Word := do
+  let out := wires 186
+  for a in x, b in y, r in out do
+    if opcode == 0x3b3 then row #[(r,1)] (.product a b)
+    else if opcode == 0x333 then row #[(a,1),(b,1),(r,-1)] (.product a b)
+    else
+      let p ← alloc
+      op (.and p a b)
+      row #[(a,1),(b,1),(p,-2),(r,-1)]
+  return out
+
+-- Iterate in the same (tag, offset) order as the Rust BTreeMap.
+def kernelKeys : Array (Nat × Nat) := Id.run do
+  let mut keys := #[]
+  for opcode in [0x13,0x17,0x1b,0x33,0x37,0x67,0x93,0xe3,0x103,0x123,0x183,0x1a3,
+                 0x233,0x29b,0x333,0x3b3] do
+    let offsets := if immediateShift opcode then Array.range (if opcode == 0x93 then 64 else 32)
+      else if opcode == 0x103 || opcode == 0x123 then #[0,4] else #[0]
+    for offset in offsets do keys := keys.push (opcode,offset)
+  return keys
+
+def kernelName (opcode offset : Nat) : String :=
+  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
+  s!"isa_{hex (opcode/256)}{hex (opcode/16)}{hex opcode}_{offset}"
 
 private def kernel (opcode offset : Nat) : TableSpec :=
   let mem := opcode%128 == 3 || opcode%128 == 0x23
-  let len := if mem then 205 else if isByte opcode then 592 else 0
-  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
-  let name := s!"isa_{hex (opcode/256)}{hex (opcode/16)}{hex opcode}_{offset}"
+  let len := if mem then 205 else 0
+  let temps := if opcode == 0xe3 then 2 else 1
   (do
-    let scratch ← alloc
+    let scratch ← alloc temps
     same (wires 2 12) (lit opcode 12)
     advance opcode
     let mut out := lit 0
     if mem then out ← memoryResult opcode offset
-    else if isByte opcode then out ← byteResult opcode
+    else if immediateShift opcode then out ← shiftResult opcode offset
+    else if [0x233,0x333,0x3b3].contains opcode then out ← logicResult opcode
     else if opcode == 0x37 then out := imm
     else if opcode == 0x17 || opcode == 0x67 then
       out := (← add (pc 250) (if opcode == 0x17 then imm else lit 4)).1
     else if opcode != 0xe3 then out := (← add x (if opcode == 0x33 then y else imm)).1
     if opcode == 0x1b || opcode == 0x29b then out := sext (out.extract 0 32)
     same (wires 186) out
-    op (.xor scratch 0 0)
-    row #[(scratch,1)] : Gen Unit).run (startTable name (size+len) 0) |>.2
+    for i in [:temps] do
+      op (.xor (scratch+i) 0 0)
+      row #[(scratch+i,1)] : Gen Unit).run (startTable (kernelName opcode offset) (size+len) 0) |>.2
 
 -- The image digest is pinned independently of the witness.
 private def exitTable : TableSpec :=
@@ -434,7 +564,6 @@ private def route (cols : Array (Array Int64)) : Array (Nat × Nat × Nat × Nat
       for i in [119:172] do path := path.push (i,j%2*4)
     for i in [172:203] do path := path.push (i,0)
   let mut mem := 0
-  let mut pair := 0
   let mut rows := #[]
   for (pcIdx,lo) in path, cycle in [:7000] do
     let opcode := cols[0]![pcIdx]!.toInt.toNat
@@ -442,10 +571,9 @@ private def route (cols : Array (Array Int64)) : Array (Nat × Nat × Nat × Nat
       let lane := (cols[4]![pcIdx]!.toInt.toNat+lo)%8
       rows := rows.push (opcode,lane,cycle,mem)
       mem := mem+1
-    else if isByte opcode then
-      rows := rows.push (opcode,0,cycle,pair)
-      pair := pair+1
-    else rows := rows.push (opcode,0,cycle,0)
+    else
+      let offset := if immediateShift opcode then cols[4]![pcIdx]!.toInt.toNat%64 else 0
+      rows := rows.push (opcode,offset,cycle,0)
   return rows
 
 def rv64im (code : ByteArray) : Option SrelBundle := do
@@ -453,16 +581,16 @@ def rv64im (code : ByteArray) : Option SrelBundle := do
   let cols := program code 9
   let rows := route cols
   let count := rows.size
-  let mut tables := #[retire,registers,ram,bytes]
+  let mut tables := #[retire,registers,ram]
   let mut bindings : Array WireLink := #[
     .pin ⟨0,0,packet+248⟩ 9 0,
     .rom 0 0 packet 12,.rom 0 1 (write+1) 5,.rom 0 2 (packet+45) 5,
     .rom 0 3 (packet+115) 5,.rom 0 4 (packet+12) 32]
   for i in [:count] do
-    for (k,w,n) in [(0,packet+44,70),(1,packet+114,70),(2,write,134)] do
+    for (k,w,n) in [(0,packet+44,70),(1,packet+114,70),(2,write,70)] do
       bindings := bindings.push (.copy ⟨0,i,w⟩ ⟨1,3*i+k,2⟩ n)
   for i in [:32] do bindings := bindings.push (.pin ⟨1,3*count+i,2⟩ 6 (2*i).toUInt64)
-  bindings := bindings ++ #[.memory 0 8 32,.memory 1 40 32,.memory 2 (packet+266) 13]
+  bindings := bindings ++ #[.memory 0 72 32,.memory 1 104 32,.memory 2 (packet+266) 13]
   let first := code.size/8
   let last := first + (rows.filter fun r => r.1%128 == 3 || r.1%128 == 0x23).size
   for i in [:last+4] do
@@ -473,37 +601,32 @@ def rv64im (code : ByteArray) : Option SrelBundle := do
         for j in [:8] do v := v + (code[8*i+j]!.toNat <<< (8*j))
       bindings := bindings ++ #[.pin ⟨2,i,234⟩ 64 address.toUInt64,
         .pin ⟨2,i,40⟩ 64 v.toUInt64,.pin ⟨2,i,298⟩ 13 0]
-  bindings := bindings ++ #[.memory 3 106 32,.memory 4 138 32,.rom 1 0 50 32,.rom 1 1 82 24]
+  bindings := bindings ++ #[.memory 3 106 32,.memory 4 138 32]
   let mut bound := 0
-  for opcode in [0x13,0x17,0x1b,0x33,0x37,0x67,0x93,0xe3,0x103,0x123,0x183,0x1a3,
-                 0x233,0x29b,0x333,0x3b3] do
-    for lane in [0,4] do
-      let id := tables.size
-      let mut rowIdx := 0
-      for (tagId,k,cycle,aux) in rows do
-        if tagId != opcode || k != lane then continue
-        bindings := bindings.push (.copy ⟨0,cycle,packet⟩ ⟨id,rowIdx,2⟩ size)
-        if opcode%128 == 3 || opcode%128 == 0x23 then
-          bindings := bindings.push (.copy ⟨id,rowIdx,extra⟩ ⟨2,first+aux,106⟩ 205)
-        else if isByte opcode then
-          for j in [:8] do
-            bindings := bindings.push (.copy ⟨id,rowIdx,extra+74*j⟩ ⟨3,8*aux+j,34⟩ 74)
-        rowIdx := rowIdx+1
-      if rowIdx > 0 then tables := tables.push (kernel opcode lane)
-      bound := bound + rowIdx
+  for (opcode,lane) in kernelKeys do
+    let id := tables.size
+    let mut rowIdx := 0
+    for (tagId,k,cycle,aux) in rows do
+      if tagId != opcode || k != lane then continue
+      bindings := bindings.push (.copy ⟨0,cycle,packet⟩ ⟨id,rowIdx,2⟩ size)
+      if opcode%128 == 3 || opcode%128 == 0x23 then
+        bindings := bindings.push (.copy ⟨id,rowIdx,extra⟩ ⟨2,first+aux,106⟩ 205)
+      rowIdx := rowIdx+1
+    if rowIdx > 0 then tables := tables.push (kernel opcode lane)
+    bound := bound + rowIdx
   guard (bound == count && count == 7000)
   let out := tables.size
   bindings := bindings.push (.copy ⟨0,count-1,packet+257⟩ ⟨out,0,2626⟩ 9)
   for i in [:32] do
-    bindings := bindings.push (.copy ⟨1,3*count+i,8⟩ ⟨out,0,322+64*i⟩ 64)
+    bindings := bindings.push (.copy ⟨1,3*count+i,72⟩ ⟨out,0,322+64*i⟩ 64)
   for i in [:4] do
     bindings := bindings.push (.copy ⟨2,last+i,106⟩ ⟨out,0,2370+64*i⟩ 64)
   let clock : TwistMemSpec := ⟨"retirement_index",1,1,0,#[⟨0,1⟩],#[(1,1)]⟩
-  let region : Region := ⟨0,cycles,wires 2 18,wires 120 18⟩
+  let region : Region := ⟨0,cycles,wires 2 18,wires 46 18⟩
   return {
     name := "rv64im/sha256", tables := tables.push exitTable
-    shoutRoms := #[⟨"decoded_program",9,cols,0,ip,0⟩,⟨"byte_pair",16,byteColumns,3,chunks 2 16,1⟩]
-    twistMemories := lanes "registers" 1 5 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 106 (chunks 2 19)
+    shoutRoms := #[⟨"decoded_program",9,cols,0,ip,0⟩]
+    twistMemories := lanes "registers" 1 5 72 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 106 170 (chunks 2 19)
     hotwire := some ⟨#[region],#[],bindings⟩ }
 
 /-- Build the canonical local smoke hint vector for a VM table. -/
@@ -549,12 +672,12 @@ theorem vm_or_forward_iff_matrix (a b d : Bool) :
       d = (a || b) ∧ (a.toNat : Int) + (b.toNat : Int) - (d.toNat : Int) = (a.toNat : Int) * (b.toNat : Int) := by
   cases a <;> cases b <;> cases d <;> decide
 
-/-- Exact forward-to-matrix equivalence for `Vm.merge` on disjoint bits (`!(a && b)`). -/
+/-- The shifted byte and its spill have disjoint support. -/
 theorem vm_disjoint_xor_forward_iff_matrix (a b d : Bool) (hdisj : (a && b) = false) :
     d = (a ^^ b) ↔ (a.toNat : Int) + (b.toNat : Int) - (d.toNat : Int) = 0 := by
   cases a <;> cases b <;> cases d <;> simp_all
 
-/-- Exact forward-to-matrix equivalence for `Vm.select` (`c ? a : b` via `inv`, `prod`, `merge`). -/
+/-- Disjoint products express a conditional selection. -/
 theorem vm_select_forward_iff_matrix (c a b d : Bool) :
     let nc := !c
     let p1 := c && a
@@ -564,13 +687,27 @@ theorem vm_select_forward_iff_matrix (c a b d : Bool) :
       d = (if c then a else b) ∧ (p1.toNat : Int) + (p0.toNat : Int) - (d.toNat : Int) = 0) := by
   cases c <;> cases a <;> cases b <;> cases d <;> decide
 
+/-- The register shifter evaluates its selection with a temporary XOR
+    and checks the second product directly against the result. -/
+theorem vm_mux_iff (c a b d : Bool) :
+    d = majority a b (c ^^ b) ↔
+      d = (if c then a else b) ∧
+      ((c && a).toNat : Int) + b.toNat - d.toNat = (c && b).toNat := by
+  decide +revert +kernel
+
+/-- The result and the single carry uniquely encode XOR. -/
+theorem vm_xor_iff (a b r p : Bool) :
+    (a.toNat : Int) + b.toNat - 2*p.toNat - r.toNat = 0 ↔
+      r = (a ^^ b) ∧ p = (a && b) := by
+  decide +revert +kernel
+
 /-- Exact bit-sliced `skipAdd` ripple-carry forward schedule executed by `Vm.add` on `k` bits. -/
 def rippleAdd (a b : Nat → Bool) : Nat → Bool → (Nat → Bool) × Bool
   | 0, cin => (fun _ => false, cin)
   | k + 1, cin =>
     let (zPrev, cPrev) := rippleAdd a b k cin
     let (sumBit, nextCarry) :=
-      skip majority (fun p q r => p ^^ q ^^ r) #v[a k, a k, b k, b k, cPrev, cPrev, false]
+      skip majority (fun p q r => p ^^ q ^^ r) (fullInputs (a k) (b k) cPrev false)
     (fun i => if i = k then sumBit else zPrev i, nextCarry)
 
 /-- Unsigned integer value of the low `k` Boolean bits `∑_{i < k} 2^i * x(i)`. -/
@@ -584,11 +721,6 @@ private theorem bitsVal_lt (x : Nat → Bool) : ∀ k, bitsVal x k < 2^k
     have ih := bitsVal_lt x k
     rw [bitsVal, Nat.pow_succ]
     cases x k <;> simp <;> omega
-
-private theorem skipAdd_full_step (a b c : Bool) :
-    let (s, co) := skip majority (fun p q r => p ^^ q ^^ r) #v[a, a, b, b, c, c, false]
-    s.toNat + 2 * co.toNat = a.toNat + b.toNat + c.toNat := by
-  cases a <;> cases b <;> cases c <;> decide
 
 private theorem bitsVal_congr (f g : Nat → Bool) :
     ∀ k, (∀ i, i < k → f i = g i) → bitsVal f k = bitsVal g k
@@ -612,8 +744,9 @@ private theorem rippleAdd_sound (a b : Nat → Bool) :
       fun s => bitsVal_congr _ _ k (fun i hi => by simp [show i ≠ k by omega])
     simp only [bitsVal, ↓reduceIte, hbv]
     rw [Nat.pow_succ]
-    cases ha : a k <;> cases hb : b k <;> cases hc : cPrev <;>
-      simp [hc, skip, majority] at ih ⊢ <;> omega
+    have step := congrArg (2^k * ·) (skip_full (a k) (b k) cPrev)
+    simp only [skip, Nat.mul_add, ← Nat.mul_assoc] at step ⊢
+    omega
 
 private theorem bitsVal_inj (f g : Nat → Bool) :
     ∀ k, bitsVal f k = bitsVal g k → ∀ i, i < k → f i = g i
@@ -682,6 +815,141 @@ theorem vm_add64_forward_iff_matrix (a b z : Nat → Bool) (cin cmid cout : Bool
   rw [vm_add32_forward_iff_matrix a b z cin cmid,
     vm_add32_forward_iff_matrix (fun i => a (32 + i)) (fun i => b (32 + i))
       (fun i => z (32 + i)) cmid cout]
+
+private theorem bitsVal_testBit (x k : Nat) :
+    bitsVal x.testBit k = x % 2^k := by
+  induction k with
+  | zero => simp [bitsVal, Nat.mod_one]
+  | succ k ih => rw [bitsVal, ih, Nat.toNat_testBit, Nat.mod_pow_succ]
+
+/-- One of the serial adders used by the weighted hash schedule. -/
+def ripple32 (x y : BitVec 32) : BitVec 32 × Bool :=
+  let r := rippleAdd x.toNat.testBit y.toNat.testBit 32 false
+  (BitVec.ofNat 32 (bitsVal r.1 32),r.2)
+
+theorem ripple32_spec (x y : BitVec 32) :
+    (ripple32 x y).1.toNat + 2^32*(ripple32 x y).2.toNat = x.toNat + y.toNat := by
+  have h := rippleAdd_sound x.toNat.testBit y.toNat.testBit 32 false
+  simp only [bitsVal_testBit,Nat.mod_eq_of_lt x.isLt,Nat.mod_eq_of_lt y.isLt,
+    Bool.toNat_false,Nat.zero_add] at h
+  simp only [ripple32,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (bitsVal_lt _ _)]
+  exact h
+
+/-- Two weighted rows, one committed carry at bit 32 and one at bit 64.
+The first carry is both the low limb output and the high limb input. -/
+def AddRows (x y z : UInt64) (cin : Bool) : Prop :=
+  ∃ mid top : Bool,
+    (cin.toNat : Int) + ↑(x.toNat % 2^32 : Nat) + ↑(y.toNat % 2^32 : Nat) -
+      ↑(z.toNat % 2^32 : Nat) - 2^32 * mid.toNat = 0 ∧
+    (mid.toNat : Int) + ↑(x.toNat / 2^32 : Nat) + ↑(y.toNat / 2^32 : Nat) -
+      ↑(z.toNat / 2^32 : Nat) - 2^32 * top.toNat = 0
+
+/-- Includes carry-in, so the same result applies to complemented subtraction. -/
+theorem addRows_iff (x y z : UInt64) (cin : Bool) :
+    AddRows x y z cin ↔ z = x + y + cin.toNat.toUInt64 := by
+  have hx := x.toNat_lt
+  have hy := y.toNat_lt
+  have hz := z.toNat_lt
+  have hc := cin.toNat_le
+  rw [← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_add,
+    show cin.toNat.toUInt64.toNat = cin.toNat by cases cin <;> rfl, Nat.mod_add_mod]
+  constructor
+  · rintro ⟨mid,top,lo,hi⟩
+    omega
+  · intro h
+    have bit (n : Nat) (hn : n ≤ 1) : ∃ b : Bool, b.toNat = n := by
+      rcases (show n = 0 ∨ n = 1 by omega) with rfl|rfl
+      · exact ⟨false,rfl⟩
+      · exact ⟨true,rfl⟩
+    obtain ⟨mid, hm⟩ := bit ((x.toNat % 2^32 + y.toNat % 2^32 + cin.toNat) / 2^32) (by omega)
+    obtain ⟨top, ht⟩ := bit ((x.toNat + y.toNat + cin.toNat) / 2^64) (by omega)
+    exact ⟨mid,top,by omega⟩
+
+/-- The same two SkipAdd chains as the emitted kernel, including the
+scratch carry at every intermediate bit. Only the output word is public. -/
+def AddSchedule (x y z : UInt64) (cin : Bool) : Prop :=
+  let limb := fun (v : UInt64) (j i : Nat) => v.toNat.testBit (j+i)
+  ∃ mid top : Bool,
+    ((∀ i, i < 32 → limb z 0 i = (rippleAdd (limb x 0) (limb y 0) 32 cin).1 i) ∧
+      mid = (rippleAdd (limb x 0) (limb y 0) 32 cin).2) ∧
+    ((∀ i, i < 32 → limb z 32 i = (rippleAdd (limb x 32) (limb y 32) 32 mid).1 i) ∧
+      top = (rippleAdd (limb x 32) (limb y 32) 32 mid).2)
+
+theorem addSchedule_iff (x y z : UInt64) (cin : Bool) :
+    AddSchedule x y z cin ↔ AddRows x y z cin := by
+  have high (v : UInt64) :
+      bitsVal (fun i => v.toNat.testBit (32+i)) 32 = v.toNat / 2^32 := by
+    simp only [← Nat.testBit_shiftRight, bitsVal_testBit, Nat.shiftRight_eq_div_pow]
+    exact Nat.mod_eq_of_lt (by have := v.toNat_lt; omega)
+  simp only [AddSchedule, AddRows, Nat.zero_add, vm_add32_forward_iff_matrix,
+    bitsVal_testBit, high]
+
+/-- The subtraction variant of arithmetic uses the constant 2^32-1 in
+each row. The complemented input exists only in the forward scratch plane. -/
+def SubRows (x y z : UInt64) : Prop :=
+  ∃ mid top : Bool,
+    (1 : Int) + 2^32 - 1 + ↑(x.toNat % 2^32 : Nat) - ↑(y.toNat % 2^32 : Nat) -
+      ↑(z.toNat % 2^32 : Nat) - 2^32 * mid.toNat = 0 ∧
+    (mid.toNat : Int) + 2^32 - 1 + ↑(x.toNat / 2^32 : Nat) - ↑(y.toNat / 2^32 : Nat) -
+      ↑(z.toNat / 2^32 : Nat) - 2^32 * top.toNat = 0
+
+theorem subRows_iff (x y z : UInt64) : SubRows x y z ↔ z = x - y := by
+  rw [UInt64.sub_eq_add_neg, UInt64.neg_eq_not_add, ← UInt64.add_assoc]
+  change SubRows x y z ↔ z = x + ~~~y + true.toNat.toUInt64
+  rw [← addRows_iff]
+  unfold SubRows AddRows
+  refine exists_congr fun mid => exists_congr fun top => ?_
+  rw [UInt64.toNat_not]
+  have := y.toNat_lt
+  rw [show UInt64.size = 2^64 by rfl, show true.toNat = 1 by rfl]
+  omega
+
+/-- The three equations of logicResult in the AND, OR and XOR kernels. -/
+inductive Logic where
+  | and | or | xor
+
+def Logic.eval (op : Logic) (x y : UInt64) : UInt64 :=
+  match op with
+  | .and => x &&& y
+  | .or => x ||| y
+  | .xor => x ^^^ y
+
+def Logic.row (op : Logic) (a b r : Bool) : Prop :=
+  let x : Int := a.toNat
+  let y : Int := b.toNat
+  let z : Int := r.toNat
+  match op with
+  | .and => z = x*y
+  | .or => x + y - z = x*y
+  | .xor => ∃ p : Bool, x + y - 2*p.toNat - z = 0
+
+def LogicRows (op : Logic) (x y z : UInt64) : Prop :=
+  ∀ i, i < 64 → op.row (x.toBitVec.getLsbD i) (y.toBitVec.getLsbD i) (z.toBitVec.getLsbD i)
+
+theorem logicRows_iff (op : Logic) (x y z : UInt64) :
+    LogicRows op x y z ↔ z = op.eval x y := by
+  have lane (a b r : Bool) : op.row a b r ↔ r =
+      match op with
+      | .and => a && b
+      | .or => a || b
+      | .xor => a ^^ b := by
+    cases op <;> simp only [Logic.row] <;> decide +revert +kernel
+  have ext (v : UInt64) : (∀ i, i < 64 → z.toBitVec.getLsbD i = v.toBitVec.getLsbD i) ↔
+      z = v := ⟨fun h => UInt64.toBitVec_inj.mp (BitVec.eq_of_getLsbD_eq h), by rintro rfl i _; rfl⟩
+  rw [← ext]
+  simp only [LogicRows,lane]
+  cases op <;> simp [Logic.eval]
+
+/-- One MUL, one ADD and one XOR. The high product is still constrained
+by the multiplier even though only the low result is consumed. -/
+def MulAddXorRows (x y z result : UInt64) : Prop :=
+  ∃ p s, (∃ hi, Mul.ProductRows x y p hi) ∧ AddRows p z s false ∧ LogicRows .xor s y result
+
+theorem mulAddXorRows_iff (x y z result : UInt64) :
+    MulAddXorRows x y z result ↔ result = ((x*y + z) ^^^ y) := by
+  simp only [MulAddXorRows,Mul.mul_iff,addRows_iff,logicRows_iff,
+    exists_and_left,exists_eq_left,Logic.eval,show false.toNat.toUInt64 = 0 by rfl,
+    UInt64.add_zero]
 
 /-- Sum of one-hot indicator bits with `v.testBit bitPos = true` over `[0, n)`. -/
 def digitBitSum (w : Array Bool) (baseWire bitPos : Nat) : Nat → Int

@@ -1,118 +1,83 @@
 #version 460
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "field.glsl"
-layout(local_size_x=128) in;
+#include "forward.glsl"
+layout(local_size_x=32) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
+layout(std430,binding=0) buffer Spectra { u64vec4 freq[]; };
 layout(std430,binding=1) readonly buffer Trace { uint64_t w[]; };
 layout(push_constant) uniform Params {
     uint base,pitch,wr,k,np,pack,first,sb,cols,spec,dst,mode;
 } p;
-#include "forward.glsl"
-// Two-pass frequency-domain PM60 commitment shared across all 12 ranks:
-// Bit 0 selects forward spectrum (0) or dot and inverse (1).
-// Bit 1 enables witness-dependent zero skips.
+
+void inversePair(inout uint64_t x,inout uint64_t y,uint i) {
+    uint64_t d=sub60(x,y);
+    x=add60(x,y);
+    y=i==0u?d:mul60(d,INV[i]);
+}
+void inverseSpectrum(u64vec4 v,uint dst) {
+    uint lane=gl_SubgroupInvocationID;
+    uint64_t x=v.x,y=v.y,z=v.z,w=v.w;
+    uint i=2*(lane&3u);
+    inversePair(x,y,i);
+    inversePair(z,w,i+1);
+    exchange(x,y,1u);
+    exchange(z,w,1u);
+    i=lane&2u;
+    inversePair(x,z,i);
+    inversePair(y,w,i+1);
+    exchange(x,z,2u);
+    exchange(y,w,2u);
+    inversePair(x,y,0u);
+    inversePair(z,w,1u);
+
+    // Fold the last cyclic butterfly with X^8 = twist and divide by 16.
+    // The coefficient of X^15 in a product of two octets is zero.
+    uint64_t fold=FOLD[lane>>2];
+    x=add60(div8_60(x),mul60(sub60(x,z),fold));
+    y=add60(div8_60(y),(lane&3u)==3u?0ul:mul60(sub60(y,w),fold));
+    exchange(x,y,4u);
+    inversePair(x,y,4+(lane>>3));
+    exchange(x,y,8u);
+    inversePair(x,y,2+(lane>>4));
+    exchange(x,y,16u);
+    inversePair(x,y,1u);
+    a[dst+lane]=div8_60(x);
+    a[dst+lane+32]=div8_60(y);
+}
 void main() {
-    uint tid=gl_LocalInvocationID.x;
+    uint lane=gl_SubgroupInvocationID;
     bool skip=(p.mode&2u)!=0u;
     if((p.mode&1u)==0u) {
         uint c=gl_WorkGroupID.x, r=gl_WorkGroupID.y;
         uint u=p.first+r;
-        // The entire group reads one word, so either every invocation
-        // executes the transform barriers or all write a fresh zero spectrum.
         uint j=512u*p.sb+c, panel=(u/p.k)*p.pack+j/p.wr;
         uint64_t bits=panel<p.np
             ? w[p.base/2u+(panel*p.k+u%p.k)*(p.pitch/2u)+j%p.wr]
             : 0ul;
-        uint dst=p.spec/2u+(r*p.cols+c)*128u+tid;
-        if(skip && bits==0ul) {
-            a[dst]=0ul;
-            return;
-        }
-        if(tid<64u) sh[tid]=(bits>>tid)&1ul;
-        forwardSpectrum(tid,true);
-        a[dst]=sh[tid];
-        sh[tid]=0ul;
-        memoryBarrierShared();
-        barrier();
+        uint dst=p.spec/8u+(r*p.cols+c)*32u+lane;
+        // Every lane sees the same word. Always overwrite a reused stripe.
+        if(skip && bits==0ul) freq[dst]=u64vec4(0ul);
+        else freq[dst]=forwardSpectrum((bits>>lane)&1ul,(bits>>(lane+32))&1ul,true);
         return;
     }
-    // Mode 1: pointwise frequency dot for (row r, rank) followed by inverse NTT + ring fold.
     uint r=gl_WorkGroupID.x, rank=gl_WorkGroupID.y;
-    uint spec_row=p.spec/2u+r*p.cols*128u+tid;
-    uint key_row=rank*512u*128u+tid;
-    uint64_t sum=0ul;
-    for(uint chunk=0u;chunk<p.cols;chunk+=64u) {
-        Wide acc=Wide(0ul,0ul);
-        uint end=min(chunk+64u,p.cols);
+    uint src=p.spec/8u+r*p.cols*32u+lane, key=rank*512u*32u+lane;
+    u64vec4 sum=u64vec4(0ul);
+    for(uint chunk=0u;chunk<p.cols;chunk+=DOT_CHUNK) {
+        Wide s0=Wide(0ul,0ul),s1=s0,s2=s0,s3=s0;
+        uint end=min(chunk+DOT_CHUNK,p.cols);
         for(uint c=chunk;c<end;c++) {
-            uint64_t x=a[spec_row+c*128u];
-            if(!skip || x!=0ul) mac(acc,x,a[key_row+c*128u]);
+            u64vec4 x=freq[src+c*32u];
+            if(skip && all(equal(x,u64vec4(0ul)))) continue;
+            u64vec4 k=freq[key+c*32u];
+            mac(s0,x.x,k.x); mac(s1,x.y,k.y);
+            mac(s2,x.z,k.z); mac(s3,x.w,k.w);
         }
-        sum=add60(sum,finish60(acc));
+        sum+=u64vec4(finish60(s0),finish60(s1),finish60(s2),finish60(s3));
     }
-    sh[tid]=sum;
-    barrier();
-    // Inverse 16-point NTT: stage N = 1.
-    if(tid<64u) {
-        uint slot=tid>>3, i=tid&7u;
-        uint base=(slot<<4)+(i<<1);
-        uint64_t x=sh[base], y=sh[base+1u];
-        uint64_t d=sub60(x,y);
-        sh[base]=add60(x,y);
-        sh[base+1u]=i==0u?d:mul60(d,INV[i]);
-    }
-    barrier();
-    // Inverse 16-point NTT: stage N = 2.
-    if(tid<64u) {
-        uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
-        uint base=(slot<<4)+(i<<2)+j;
-        uint64_t x=sh[base], y=sh[base+2u];
-        uint64_t d=sub60(x,y);
-        sh[base]=add60(x,y);
-        sh[base+2u]=i==0u?d:mul60(d,INV[i]);
-    }
-    barrier();
-    // Inverse 16-point NTT: stage N = 4.
-    if(tid<64u) {
-        uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
-        uint base=(slot<<4)+(i<<3)+j;
-        uint64_t x=sh[base], y=sh[base+4u];
-        uint64_t d=sub60(x,y);
-        sh[base]=add60(x,y);
-        sh[base+4u]=i==0u?d:mul60(d,INV[i]);
-    }
-    barrier();
-    // Fused final butterfly, X^8 = twist fold, and /16 scaling -> 64 slot coeffs.
-    uint64_t slot_val=0ul;
-    if(tid<64u) {
-        uint slot=tid>>3, j=tid&7u;
-        uint64_t x=sh[(slot<<4)+j];
-        uint64_t y=sh[(slot<<4)+j+8u];
-        uint64_t lo=div8_60(x);
-        uint64_t hi=j==7u?0ul:mul60(sub60(x,y),FOLD[slot]);
-        slot_val=add60(lo,hi);
-    }
-    barrier();
-    if(tid<64u) sh[tid]=slot_val;
-    barrier();
-    // Inverse negacyclic ring split: stages N = 8, 16, 32.
-    for(uint step=0u;step<3u;step++) {
-        uint n=8u<<step;
-        uint blocks=32u/n;
-        if(tid<32u) {
-            uint i=tid/n, j=tid&(n-1u);
-            uint base=i*(2u*n)+j;
-            uint64_t x=sh[base], y=sh[base+n];
-            sh[base]=add60(x,y);
-            sh[base+n]=mul60(sub60(x,y),INV[blocks+i]);
-        }
-        barrier();
-    }
-    if(tid<64u) {
-        a[p.dst/2u+(rank*gl_NumWorkGroups.x+r)*64u+tid]=div8_60(sh[tid]);
-    }
-    sh[tid]=0ul;
-    memoryBarrierShared();
-    barrier();
+    inverseSpectrum(min(sum,sum-u64vec4(P)),p.dst/2u+(rank*gl_NumWorkGroups.x+r)*64u);
 }

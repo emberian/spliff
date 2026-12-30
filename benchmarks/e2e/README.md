@@ -216,8 +216,7 @@ initialization alone earns zero completed panels.
 ## Build the drivers
 
 Use an exported source tree with no Git metadata. Run from its root with
-Cargo.lock, crates, srel, apps/solana-slot/epoch-1117.bin,
-apps/evm-block/inputs, apps/evm-block/proofs/*.pub, benchmarks and
+Cargo.lock, crates, srel, apps/solana-slot/epoch-1117.bin, benchmarks and
 scripts/bench_wasm_verify.mjs present. The preparation script adds two
 examples and timing probes to this scratch tree. Run it once per fresh
 export. Leave SPLIFF_SREL_DIR unset.
@@ -277,9 +276,15 @@ Its 344,620 bytes exceed the 49,152-byte size target.
 
 ## Proving commands
 
-`e2e CASE N ROUNDS ENGINE...` prints one JSON object per proof. With five
-rounds it discards round zero from analysis and rotates starting order by
-one each round. With one round it runs a single proof. Use one process per
+`e2e CASE N ROUNDS ENGINE... [--privacy MODE]` prints one JSON object per
+proof. The default `structural` policy permits witness-dependent timing
+and cache accesses. Pass `--privacy constant-time` to use dense execution.
+The driver records the policy and checks transcript masking with
+`verify_hiding` before timing ordinary verification. For comparisons, use
+the same policy for both runs.
+
+With five rounds, exclude round zero from analysis. The driver rotates the
+starting order each round. With one round it runs a single proof. Use one process per
 workload. The Linux examples below assume exclusive access to the devices.
 Set `SPLIFF_XDNA2_PYTHON` to a Python interpreter with NumPy, IRON and HRX
 for the three-device configuration.

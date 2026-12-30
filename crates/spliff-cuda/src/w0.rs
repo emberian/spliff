@@ -1,5 +1,7 @@
 //! Proof-local buffers for first-level digit stripes. The tree and W0
 //! kernels read precisely the same signed shorts, with no second upload.
+//! Z follows the verifier's segment lengths. For K <= 128 there is one
+//! signed digit per challenge, with no high plane to cache or contract.
 use super::*;
 use spliff_core::E4;
 use spliff_prover::stage1::{W0Projection, W0Source};
@@ -31,7 +33,7 @@ impl W0Contraction for Pending<'_> {
         let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
         let _ctx = gpu.d.bind().map_err(failure)?;
         gpu.touch(self.privacy);
-        let result = self.cache.contract(&mut gpu, weights);
+        let result = self.cache.contract(&mut gpu, weights, self.privacy);
         // Keep the lock through cleanup and surface a failed wipe to the caller.
         let own = self.cache.release(&mut gpu);
         let scratch = gpu.scrub();
@@ -121,7 +123,12 @@ impl Cache {
         Ok(ptr)
     }
 
-    pub fn contract(&self, gpu: &mut Session, weights: &[E4; 64]) -> Result<W0Projection> {
+    pub fn contract(
+        &self,
+        gpu: &mut Session,
+        weights: &[E4; 64],
+        privacy: PrivacyMode,
+    ) -> Result<W0Projection> {
         for source in &self.sources {
             if let Some(d) = source {
                 if d.written != d.padded {
@@ -130,14 +137,12 @@ impl Cache {
             }
         }
         let kernel = gpu.d.function(c"splf_contract_w0")?;
-        let mut limbs = Vec::with_capacity(512);
-        for i in 0..4 {
-            for w in weights {
-                limbs.extend([w.0[i] as u32, (w.0[i] >> 32) as u32]);
-            }
-        }
+        let sparse = u32::from(privacy == PrivacyMode::ZkStructuralZeroSkip);
+        let limbs: [u32; 512] = std::array::from_fn(|i| {
+            (weights[i / 2 % 64].0[i / 128] >> (32 * (i % 2))) as u32
+        });
         gpu.begin()?;
-        gpu.setup_copy(gpu.program, &limbs)?;
+        gpu.stage_copy(gpu.program, &limbs)?;
         gpu.times.upload_bytes += (4 * limbs.len()) as u64;
         let mut result = W0Projection::default();
         for (source, out) in self.sources.iter().zip([&mut result.c, &mut result.z]) {
@@ -149,7 +154,7 @@ impl Cache {
             for first in (0..d.len).step_by(BATCH) {
                 let n = BATCH.min(d.len - first) as u32;
                 let ptr = d.ptr + (first * RING) as u64;
-                launch!(gpu,@kernel,[n.div_ceil(8),1,1],256,ptr,gpu.program,gpu.ring,n);
+                launch!(gpu,@kernel,[n.div_ceil(8),1,1],256,ptr,gpu.program,gpu.ring,n,sparse);
                 let words = gpu.read(gpu.ring, n as usize * 8)?;
                 out.extend(words.chunks_exact(8).map(|v| {
                     E4(std::array::from_fn(|i| {
@@ -212,7 +217,14 @@ fn signed_w0_contraction() {
             gpu.setup_copy(ptr, &words).unwrap();
         }
     }
-    let result = cache.contract(&mut gpu, &weights).unwrap();
+    let result = cache
+        .contract(&mut gpu, &weights, PrivacyMode::ZkStructuralZeroSkip)
+        .unwrap();
+    let dense = cache
+        .contract(&mut gpu, &weights, PrivacyMode::ZkConstantTime)
+        .unwrap();
+    assert_eq!(result.c, dense.c);
+    assert_eq!(result.z, dense.z);
     cache.release(&mut gpu).unwrap();
     for (values, n) in [result.c, result.z].into_iter().zip(lengths) {
         assert_eq!(values.len(), n);

@@ -5,16 +5,72 @@ type Word = [u32; 64];
 fn constant(v: u64) -> Word {
     from_fn(|i| (v >> i) as u32 & 1)
 }
+// One partial sum and up to four serial carries. Their final values are
+// cleared after the schedule, so only limb results enter the matrix.
+const SCRATCH: u32 = 2 + 768;
+const TEMPS: u32 = 5;
+
 fn add(t: &mut TableSpec, args: &[Word]) -> Word {
-    let mut acc = args[0];
-    for w in &args[1..] {
-        let mut carry = 0;
-        for i in 0..64 {
-            (acc[i], carry) = full(t, acc[i], w[i], carry);
+    let n = args.len() - 1;
+    assert!((1..=4).contains(&n));
+    let mut out = [0; 64];
+    let mut carry = [0; 4];
+    let mut previous = None;
+    for start in [0, 32] {
+        let mut terms = Vec::with_capacity(32 * (args.len() + 1) + 8);
+        if let Some(base) = previous {
+            terms.extend((0..4).map(|i| (base + i, 1, i as u8)));
         }
+        for i in 0..32 {
+            let j = start + i;
+            let dst = t.num_wires;
+            t.num_wires += 1;
+            out[j] = dst;
+            let mut a = args[0][j];
+            for (k, w) in args[1..].iter().enumerate() {
+                let b = w[j];
+                let c = carry[k];
+                let lo = if k + 1 == n { dst } else { SCRATCH };
+                let hi = SCRATCH + 1 + k as u32;
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo: lo,
+                    dst_hi: hi,
+                    inputs: [a, a, b, b, c, c, 0],
+                });
+                a = lo;
+                carry[k] = hi;
+            }
+            terms.extend(args.iter().map(|w| (w[j], 1, i as u8)));
+            terms.push((dst, -1, i as u8));
+        }
+        // The high limb needs the sum of the individual carries. The
+        // weighted equation fixes all four PopCount digits, including zeros.
+        let dst = t.num_wires;
+        t.num_wires += 4;
+        t.forward_schedule.push(BitSliceOp::PopCount {
+            dst,
+            inputs: carry[..n].to_vec(),
+        });
+        terms.extend((0..4).map(|i| (dst + i, -1, 32 + i as u8)));
+        t.constraints.push(SparseRow::weighted(terms));
+        previous = Some(dst);
     }
-    acc
+    out
 }
+
+fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
+    let dst = t.num_wires;
+    t.num_wires += 1;
+    t.forward_schedule.push(BitSliceOp::Maj3 { dst, a, b, c });
+    t.constraints.push(SparseRow::affine_bit(vec![
+        (a, 1),
+        (b, 1),
+        (c, 1),
+        (dst, -2),
+    ]));
+    dst
+}
+
 fn sigma(t: &mut TableSpec, x: Word, a: usize, b: usize, c: usize, shift: bool) -> Word {
     from_fn(|i| {
         full(
@@ -35,6 +91,7 @@ fn sigma(t: &mut TableSpec, x: Word, a: usize, b: usize, c: usize, shift: bool) 
 // then the signed root. The leader key is fixed by the slot schedule.
 pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
     let mut t = public_table(768);
+    t.num_wires += TEMPS;
     let mut m: Vec<Word> = (0..12)
         .map(|j| {
             from_fn(|i| {
@@ -59,25 +116,28 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
         let [a, b, c, d, e, f, g, h] = state;
         let ch = from_fn(|i| {
             let ef = and(&mut t, e[i], f[i]);
-            let eg = and(&mut t, e[i], g[i]);
-            // ef + (g - eg) is a bit because the terms are disjoint.
             let dst = t.num_wires;
-            t.num_wires += 2;
+            t.num_wires += 1;
             t.forward_schedule.push(BitSliceOp::Xor {
-                dst: dst + 1,
-                a: g[i],
-                b: eg,
+                dst: SCRATCH,
+                a: e[i],
+                b: g[i],
             });
-            t.forward_schedule.push(BitSliceOp::Xor {
+            t.forward_schedule.push(BitSliceOp::Maj3 {
                 dst,
-                a: ef,
-                b: dst + 1,
+                a: f[i],
+                b: g[i],
+                c: SCRATCH,
             });
-            linear(&mut t, [(dst + 1, 1), (g[i], -1), (eg, 1)]);
-            linear(&mut t, [(dst, 1), (ef, -1), (dst + 1, -1)]);
+            // Choose = g + e*f - e*g.
+            t.constraints.push(SparseRow::product(
+                vec![(ef, 1), (g[i], 1), (dst, -1)],
+                e[i],
+                g[i],
+            ));
             dst
         });
-        let maj = from_fn(|i| full(&mut t, a[i], b[i], c[i]).1);
+        let maj = from_fn(|i| majority(&mut t, a[i], b[i], c[i]));
         let s1 = sigma(&mut t, e, 14, 18, 41, false);
         let s0 = sigma(&mut t, a, 28, 34, 39, false);
         let common = add(&mut t, &[h, s1, ch, constant(k), w]);
@@ -92,9 +152,8 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
             g,
         ];
     }
-    // Preserve a contiguous digest for a single cross-row copy. These
-    // planes are equalities, not an independent digest witness.
-    let mut digest = Vec::new();
+    // Preserve a contiguous digest for a single cross-row copy.
+    let mut digest = Vec::with_capacity(512);
     for i in 0..8 {
         let out = add(&mut t, &[init[i], state[i]]);
         for byte in out.chunks_exact(8).rev() {
@@ -104,14 +163,25 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
     let bound = (Nat::from(1u8) << 256usize) - l;
     let mut carry = 0;
     for i in 0..256 {
-        carry = full(&mut t, 258 + i, bound.bit(i as u64) as u32, carry).1;
+        carry = majority(&mut t, 258 + i, bound.bit(i as u64) as u32, carry);
     }
     linear(&mut t, [(carry, 1)]);
-    for a in digest {
-        let dst = t.num_wires;
-        t.num_wires += 1;
-        t.forward_schedule.push(BitSliceOp::Xor { dst, a, b: 0 });
-        linear(&mut t, [(dst, 1), (a, -1)]);
+    for dst in SCRATCH..SCRATCH + TEMPS {
+        t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
+    }
+    linear(&mut t, (SCRATCH..SCRATCH + TEMPS).map(|w| (w, 1)));
+    for limb in digest.chunks_exact(32) {
+        let base = t.num_wires;
+        t.num_wires += 32;
+        for (i, &a) in limb.iter().enumerate() {
+            let dst = base + i as u32;
+            t.forward_schedule.push(BitSliceOp::Xor { dst, a, b: 0 });
+        }
+        t.constraints.push(SparseRow::weighted(
+            limb.iter().enumerate().flat_map(|(i, &a)| {
+                [(a, 1, i as u8), (base + i as u32, -1, i as u8)]
+            }),
+        ));
     }
     t
 }
@@ -190,18 +260,15 @@ impl Xmd {
                         "votor_xmd_xor",
                         || {
                             let mut t = table("", 512);
+                            t.num_wires += 512;
                             for j in 0..256 {
-                                let dst = t.num_wires;
-                                t.num_wires += 1;
-                                t.forward_schedule.push(BitSliceOp::Xor {
-                                    dst,
-                                    a: 2 + j,
-                                    b: 258 + j,
+                                let (a, b, dst, p) = (2 + j, 258 + j, 514 + j, 770 + j);
+                                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                                    dst_lo: dst,
+                                    dst_hi: p,
+                                    inputs: [a, a, b, b, 0, 0, 0],
                                 });
-                            }
-                            for j in 0..256 {
-                                let ab = and(&mut t, 2 + j, 258 + j);
-                                linear(&mut t, [(2 + j, 1), (258 + j, 1), (ab, -2), (514 + j, -1)]);
+                                linear(&mut t, [(a, 1), (b, 1), (p, -2), (dst, -1)]);
                             }
                             t
                         },

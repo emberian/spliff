@@ -14,6 +14,7 @@
 #define TABLE constant
 #endif
 
+#ifndef __METAL_VERSION__
 struct Writer {
     GLOBAL U *buf;
     U col, stride, i=0, shift=0;
@@ -32,6 +33,8 @@ struct Writer {
         while (i<stride) bits(0);
     }
 };
+#endif
+
 struct Trace {
     Writer w,v;
     D U sum(L x,U n) {

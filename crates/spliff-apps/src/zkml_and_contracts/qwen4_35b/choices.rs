@@ -117,11 +117,10 @@ fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>, key_only: bool) -> Re
     let mut trees = Trees::new(key_only);
     let mut roots = Vec::new();
     let mut spans = Vec::new();
-    let placeholder = key_only.then(|| vec![0; VOCAB * 4]);
     for (keys, _) in &rows {
-        if let Some(data) = &placeholder {
+        if key_only {
             roots.extend([0; 32]);
-            spans.push(trees.hash(data));
+            spans.push(trees.hash_shape(VOCAB * 4));
         } else {
             let data = Zeroizing::new(
                 keys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),

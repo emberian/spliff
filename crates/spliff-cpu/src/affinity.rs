@@ -85,16 +85,14 @@ fn place(index: usize) {
         return;
     }
     let order = &CpuTopology::get().order;
-    let eligible = || {
-        order
-            .iter()
-            .copied()
-            .filter(|cpu| mask.binary_search(cpu).is_ok())
-    };
-    let Some(rank) = index.checked_rem(eligible().count()) else {
-        return;
-    };
-    let cpu = eligible().nth(rank).unwrap();
+    let cpu =
+        if order.len() == mask.len() && order.iter().all(|cpu| mask.binary_search(cpu).is_ok()) {
+            order[index % order.len()]
+        } else {
+            // A sibling can be the only allowed thread of a fast core.
+            // Recompute primary representatives for this pool's mask.
+            crate::topology::for_mask(&mask).order[index % mask.len()]
+        };
     let bits = usize::BITS as usize;
     let mut one = vec![0usize; cpu / bits + 1];
     one[cpu / bits] = 1 << (cpu % bits);

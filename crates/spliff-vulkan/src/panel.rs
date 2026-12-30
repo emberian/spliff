@@ -34,6 +34,11 @@ fn affine_descriptor(terms: &[u32]) -> u32 {
     }
 }
 
+// fold_int8 uses unsigned byte dots and removes 128 per set bit.
+pub(super) fn biased_alpha(values: [i8; 4]) -> u32 {
+    u32::from_le_bytes(values.map(|x| x as u8)) ^ 0x8080_8080
+}
+
 fn shoup_pair(a: u32, b: u32) -> [u32; 4] {
     [a, b, shoup(a, B4_P1)[1], shoup(b, B4_P2)[1]]
 }
@@ -122,9 +127,9 @@ pub struct Plan {
     public_words: u32,
     pub batch_size: usize,
     gram: [u32; 15],
-    commit: [u32; 18],
+    commit: [u32; 19],
     pub(super) stripe: u32,
-    fold: [u32; 11],
+    fold: [u32; 12],
     output: Range<u32>,
     dynamic: u32,
     ring_step: u32,
@@ -375,10 +380,10 @@ impl Plan {
             ],
             commit: [
                 packed, words, ntt, tw, a, images, mask, spans, powers, selectors, k, 0, rings, 0,
-                0, 0, 0, 0,
+                0, 0, 0, 0, 0,
             ],
             stripe,
-            fold: [planes, k, dynamic, 0, z, m, images, image, weights, 0, 0],
+            fold: [planes, k, dynamic, 0, z, m, images, image, weights, 0, 0, 0],
             output,
             dynamic,
             ring_step: words * k,
@@ -387,9 +392,10 @@ impl Plan {
         })
     }
 
-    pub(super) fn commit_columns(gpu: &Gpu, mut p: [u32; 18], cols: u32, stripe: u32) {
+    pub(super) fn commit_columns(gpu: &Gpu, mut p: [u32; 19], cols: u32, stripe: u32) {
         let rings = p[12];
         p[13] = cols;
+        p[18] = gpu.zero_skip();
         for first in (0..rings).step_by(stripe as usize) {
             p[11] = first;
             p[12] = (rings - first).min(stripe);
@@ -451,6 +457,7 @@ impl Plan {
         gpu.clear(self.trace[15]..self.scratch + self.cv_words * count);
         gpu.barrier();
         self.trace[4] = batch_rows;
+        self.trace[5] = gpu.zero_skip();
         let groups = if self.producer == device::TRACE_WINDOW {
             k / 32 * self.trace[3]
         } else {
@@ -524,8 +531,8 @@ impl Plan {
         let base = self.trace[9];
         for slot in 0..count {
             let packed = base + slot * self.ring_step;
-            self.pack(gpu, slot, packed, true);
             let mut gram = self.gram;
+            self.pack(gpu, slot, packed, gram[9] != 0);
             if gram[9] == 0 {
                 gram[1] = packed;
                 gram[9] = gram[8];
@@ -640,9 +647,7 @@ impl Plan {
                 }
             };
             for c in alpha.chunks_exact(4) {
-                weights.push(u32::from_le_bytes([
-                    c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8,
-                ]));
+                weights.push(biased_alpha([c[0], c[1], c[2], c[3]]));
             }
             for &x in alpha.iter() {
                 let w = i64::from(x) * i64::from(beta);
@@ -664,6 +669,7 @@ impl Plan {
             fold[6] += slot * k * IMAGE;
             fold[8] += slot * (k / 4 + 4 * k);
             fold[9] = rows.div_ceil(self.trace[3]);
+            fold[11] = gpu.zero_skip();
             gpu.dispatch(
                 device::FOLD_INT8,
                 &fold,

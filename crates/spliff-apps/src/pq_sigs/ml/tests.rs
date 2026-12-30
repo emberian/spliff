@@ -16,6 +16,17 @@ fn holds(rows: &Rows, link: WireLink) -> bool {
             .all(|(i, &b)| b == (v >> i & 1 != 0)),
         WireLink::CopyStride(..) | WireLink::PinStride(..) => (0..link.repetitions())
             .all(|i| holds(rows, link.instance(i).unwrap())),
+        WireLink::Product {
+            table,
+            a,
+            b,
+            out,
+            a_bits,
+            b_bits,
+        } => rows[table as usize].iter().all(|row| {
+            field(row, a, a_bits.into()) * field(row, b, b_bits.into())
+                == field(row, out, (a_bits + b_bits).into())
+        }),
         _ => panic!("unexpected virtual link"),
     }
 }
@@ -271,6 +282,29 @@ fn mixed_keys_and_non_power_of_two_batches() -> Result<()> {
         .position(|t| t.name == "ntt_product_mixed")
         .unwrap();
     check_stage1(&w, product);
+    let t = &w.srel.tables[product];
+    assert_eq!((t.num_wires, t.constraints.len()), (501, 1));
+    let mut products = 0;
+    for &link in &w.srel.hotwire.as_ref().unwrap().bindings {
+        if let WireLink::Product {
+            table,
+            out,
+            a_bits,
+            b_bits,
+            ..
+        } = link
+        {
+            assert_eq!((table as usize, a_bits, b_bits), (product, 23, 23));
+            for bit in [out, out + 22, out + 23, out + 45] {
+                rows[product][1024][bit as usize] ^= true;
+                assert!(!holds(&rows, link));
+                assert!(!t.check_assignment(&rows[product][1024]));
+                rows[product][1024][bit as usize] ^= true;
+            }
+            products += 1;
+        }
+    }
+    assert_eq!(products, 5);
     rows[product][1024][2] ^= true;
     assert!(w
         .srel

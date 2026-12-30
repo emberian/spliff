@@ -10,6 +10,11 @@ pub type Spectrum = [u64; 2 * PM60_D];
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub type Spectrum = [core::arch::wasm32::v128; PM60_D];
 pub const MAX_COLUMNS: usize = 256;
+// One lazy carry plus a full block of products must fit without wrapping.
+const _: () = {
+    let p = P60 as u128;
+    assert!(MAX_COLUMNS as u128 <= (u128::MAX - 2 * p) / ((p - 1) * (p - 1)));
+};
 type Points = [u64; 2 * PM60_D];
 
 // Splitting X^(2N) - w² into X^N ± w uses the same bit-reversed
@@ -39,47 +44,42 @@ fn stage<const N: usize, const INVERSE: bool>(a: &mut [u64; 16]) {
     }
 }
 
-// Both outputs have a multiple of eight lanes. A single fold is
-// enough for every u64, including the lazy sums in the inverse.
+// The outer inverse needs division by eight and has inputs below 8P.
+// All other calls need one fold, valid for every u64.
 #[inline]
-fn normalize<const N: usize>(values: &mut [u64; N]) {
+pub(super) fn normalize<const DIV8: bool, const N: usize>(values: &mut [u64; N]) {
     const {
         assert!(N % 8 == 0);
     }
     #[cfg(target_arch = "x86_64")]
     if super::x86::avx2() {
         // SAFETY: AVX2 available and N is a multiple of four.
-        return unsafe { x86::normalize(values) };
+        return unsafe { x86::normalize::<DIV8>(values) };
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        use core::arch::aarch64::*;
-        // SAFETY: NEON is enabled and every chunk contains a full pair.
-        unsafe {
-            let mask = vdupq_n_u64((1 << 60) - 1);
-            let p = vdupq_n_u64(P60);
-            for pair in values.as_chunks_mut::<2>().0 {
-                let x = vld1q_u64(pair.as_ptr());
-                let high = vmovn_u64(vshrq_n_u64::<60>(x));
-                let y = vmlal_n_u32(vandq_u64(x, mask), high, 399);
-                vst1q_u64(
-                    pair.as_mut_ptr(),
-                    vsubq_u64(y, vandq_u64(p, vcgeq_u64(y, p))),
-                );
-            }
-        }
-    }
+    super::neon::normalize::<DIV8>(values);
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for v in values {
-        *v = super::reduce_lazy(*v);
+        *v = if DIV8 {
+            super::canon60(div8_lazy(*v))
+        } else {
+            super::reduce_lazy(*v)
+        };
     }
 }
 
 #[inline(always)]
 fn forward_slot(x: &mut [u64; 16]) {
-    // The first butterfly with eight implicit zeros just duplicates a.
-    x.copy_within(..8, 8);
-    stage::<4, false>(x);
+    // The implicit zero half duplicates the input. Feed both copies
+    // directly to the width-four butterflies with roots 1 and ZETA16^4.
+    for j in 0..4 {
+        let (a, b) = (x[j], x[j + 4]);
+        let t = FWD[1].mul_lazy(b);
+        x[j] = a + b;
+        x[j + 4] = a + P60 - b;
+        x[j + 8] = a + t;
+        x[j + 12] = a + 2 * P60 - t;
+    }
     stage::<2, false>(x);
     stage::<1, false>(x);
 }
@@ -122,7 +122,7 @@ pub fn forward_binary(word: u64) -> Spectrum {
         forward_slot(lo);
         forward_slot(hi);
     }
-    normalize(&mut out);
+    normalize::<false, _>(&mut out);
     out
 }
 
@@ -133,7 +133,7 @@ pub fn forward(a: &Ring60) -> Spectrum {
         x[..8].copy_from_slice(slot);
         forward_slot(x);
     }
-    normalize(&mut out);
+    normalize::<false, _>(&mut out);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let out = crate::wasm::pack_spectrum(&out);
     out
@@ -175,7 +175,7 @@ fn inverse(mut f: Points) -> Ring60 {
             slot[j] = lo + hi;
         }
     }
-    normalize(&mut out);
+    normalize::<false, _>(&mut out);
     out
 }
 
@@ -187,13 +187,11 @@ pub fn dot<'a>(blocks: impl Iterator<Item = (&'a [Spectrum], &'a [Spectrum])>) -
     use crate::wasm::Pointwise;
     let mut acc = Pointwise::new();
     let mut n = 0;
-    let mut carry = None;
     for (mut row, mut input) in blocks {
         assert_eq!(row.len(), input.len());
         while !row.is_empty() {
             if n == MAX_COLUMNS {
-                carry = Some(merge(acc.reduce(), carry));
-                acc = Pointwise::new();
+                acc.fold();
                 n = 0;
             }
             let take = row.len().min(MAX_COLUMNS - n);
@@ -203,7 +201,10 @@ pub fn dot<'a>(blocks: impl Iterator<Item = (&'a [Spectrum], &'a [Spectrum])>) -
             input = &input[take..];
         }
     }
-    inverse(merge(acc.reduce(), carry))
+    if n == 0 {
+        return [0; PM60_D];
+    }
+    inverse(acc.reduce())
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -247,18 +248,16 @@ impl Pointwise {
         }
     }
 
+    // Even a lazy residue below 2P fits beside 256 more products.
+    fn fold(&mut self) {
+        for v in &mut self.0 {
+            *v = u128::from(super::fold128(*v));
+        }
+    }
+
     fn reduce(&self) -> Points {
         self.0.map(super::red128_p60)
     }
-}
-
-fn merge(mut f: Points, carry: Option<Points>) -> Points {
-    if let Some(prev) = carry {
-        for (v, x) in f.iter_mut().zip(prev) {
-            *v = super::add60(*v, x);
-        }
-    }
-    f
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -1,8 +1,10 @@
+import Spliff.Srel.Codec
+
 /-!
 # `PositiveConeGram.Gates` — Positive-Cone Integer Arithmetization & Topological Cone Pruning
 
 Mechanizes the positive-cone gate, multi-operand carry, 2D `√N_lut` lookup, and `MemCheck`
-address-monotonicity gadgets over `ℤ` (`Init`/`Std` only, zero Mathlib, zero `sorry`):
+address-monotonicity gadgets over `ℤ` using Lean’s standard library:
 
 1. **Boolean Defect (`boolDefect`)**:
    `boolDefect a = a * (a - 1) ≥ 0`, `(boolDefect a) % 2 = 0`, and
@@ -112,6 +114,45 @@ theorem boolDefect_ge_two_of_non_bool (a : Int) (h0 : a ≠ 0) (h1 : a ≠ 1) : 
     intro hz
     rcases (boolDefect_eq_zero_iff a).mp hz with rfl | rfl <;> contradiction
   omega
+
+/-- Sum of positive-cone boolean defects `∑ x_i (x_i - 1)`. -/
+def sumBoolDefect : List Int → Int
+  | [] => 0
+  | x :: xs => boolDefect x + sumBoolDefect xs
+
+theorem sumBoolDefect_nonneg : ∀ w : List Int, 0 ≤ sumBoolDefect w
+  | [] => Int.le_refl 0
+  | x :: xs => Int.add_nonneg (boolDefect_nonneg x) (sumBoolDefect_nonneg xs)
+
+theorem sumBoolDefect_even : ∀ w : List Int, sumBoolDefect w % 2 = 0
+  | [] => rfl
+  | x :: xs => by
+    simp only [sumBoolDefect]
+    rw [Int.add_emod, boolDefect_even x, sumBoolDefect_even xs]
+    decide
+
+theorem sumBoolDefect_eq_zero_iff : ∀ w : List Int,
+    sumBoolDefect w = 0 ↔ ∀ x ∈ w, x = 0 ∨ x = 1
+  | [] => by simp [sumBoolDefect]
+  | x :: xs => by
+    simp only [sumBoolDefect, List.mem_cons]
+    have hx := boolDefect_nonneg x
+    have hxs := sumBoolDefect_nonneg xs
+    constructor
+    · intro h a ha
+      rcases ha with rfl | hmem
+      · exact (boolDefect_eq_zero_iff a).mp (by omega)
+      · exact (sumBoolDefect_eq_zero_iff xs).mp (by omega) a hmem
+    · intro hall
+      have h1 := (boolDefect_eq_zero_iff x).mpr (hall x (Or.inl rfl))
+      have h2 := (sumBoolDefect_eq_zero_iff xs).mpr (fun a ha => hall a (Or.inr ha))
+      omega
+
+/-- Convert a whole cone into interval bounds before doing linear arithmetic. -/
+theorem sumBoolDefect_eq_zero_iff_bounds (xs : List Int) :
+    sumBoolDefect xs = 0 ↔ ∀ x ∈ xs, 0 ≤ x ∧ x ≤ 1 := by
+  rw [sumBoolDefect_eq_zero_iff]
+  exact ⟨fun h x hx => by have := h x hx; omega, fun h x hx => by have := h x hx; omega⟩
 
 /-- On Boolean inputs `x, y ∈ {0, 1}`, `xorInt x y` equals standard Boolean disequilibrium. -/
 theorem xorInt_eq_ite_of_bits (x y : Int) (hx : x = 0 ∨ x = 1) (hy : y = 0 ∨ y = 1) :
@@ -247,7 +288,7 @@ theorem topological_full_adder_one_row_iff (x y cin cout : Int)
        (x + y + cin - 2 * cout = xor3Int x y cin)) := by
   rw [boolDefect_eq_zero_iff]
   unfold majInt xor3Int
-  rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rcases hcin with rfl | rfl <;> omega
+  omega
 
 /-- Full 4-term Full-Adder cone over all `(x, y, cin, cout) ∈ ℤ⁴` (dropping `boolDefect cout`). -/
 theorem full_adder_cone4_eq_zero_iff (x y cin cout : Int) :
@@ -295,21 +336,11 @@ theorem multi_operand_carry_cone_iff (S c1 c2 : Int) (_hS : 0 ≤ S ∧ S ≤ 7)
        S = (S % 2) + 2 * c1 + 4 * c2 ∧
        c1 = (S / 2) % 2 ∧
        c2 = S / 4) := by
-  have hn1 := boolDefect_nonneg c1
-  have hn2 := boolDefect_nonneg c2
-  have hn3 := boolDefect_nonneg (S - 2 * c1 - 4 * c2)
-  constructor
-  · intro h
-    have hc1 := (boolDefect_eq_zero_iff c1).mp (by omega)
-    have hc2 := (boolDefect_eq_zero_iff c2).mp (by omega)
-    have hr := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2)).mp (by omega)
-    refine ⟨hc1, hc2, hr, ?_, ?_, ?_⟩ <;>
-      (rcases hc1 with rfl | rfl <;> rcases hc2 with rfl | rfl <;> rcases hr with hr0 | hr1 <;> omega)
-  · rintro ⟨hc1, hc2, hr, _, _, _⟩
-    have h1 := (boolDefect_eq_zero_iff c1).mpr hc1
-    have h2 := (boolDefect_eq_zero_iff c2).mpr hc2
-    have h3 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2)).mpr hr
-    omega
+  have rows := sumBoolDefect_eq_zero_iff_bounds [c1, c2, S - 2*c1 - 4*c2]
+  simp only [sumBoolDefect, Int.add_zero, ← Int.add_assoc, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
+  rw [rows]
+  omega
 
 /-- Completeness of the multi-operand carry cone for every sum `S ∈ [0..7]`. -/
 theorem multi_operand_carry_cone_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 7) :
@@ -336,19 +367,12 @@ theorem five_input_skip_adder_two_row_iff (s l h : Int) (hs : 0 ≤ s ∧ s ≤ 
        u = s % 2 ∧
        l = (s / 2) % 2 ∧
        h = s / 4) := by
+  have rows := sumBoolDefect_eq_zero_iff_bounds [s - 2*l - 4*h, l]
+  simp only [sumBoolDefect, Int.add_zero, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
   dsimp only
-  have hnu := boolDefect_nonneg (s - 2 * l - 4 * h)
-  have hnl := boolDefect_nonneg l
-  constructor
-  · intro hsum
-    have hu := (boolDefect_eq_zero_iff (s - 2 * l - 4 * h)).mp (by omega)
-    have hl := (boolDefect_eq_zero_iff l).mp (by omega)
-    refine ⟨hl, ?_, hu, ?_, ?_, ?_, ?_⟩ <;>
-      (rcases hl with rfl | rfl <;> rcases hu with hu0 | hu1 <;> omega)
-  · rintro ⟨hl, _, hu, _, _, _, _⟩
-    have hu0 := (boolDefect_eq_zero_iff (s - 2 * l - 4 * h)).mpr hu
-    have hl0 := (boolDefect_eq_zero_iff l).mpr hl
-    omega
+  rw [rows]
+  omega
 
 /-- Completeness of the 2-row 5-input skip-adder for every `s ∈ [0..7]`. -/
 theorem five_input_skip_adder_two_row_complete (s : Int) (hs : 0 ≤ s ∧ s ≤ 7) :
@@ -378,26 +402,12 @@ theorem fifteen_input_popcount_cone_iff (S c1 c2 c3 : Int) (_hS : 0 ≤ S ∧ S 
        c1 = (S / 2) % 2 ∧
        c2 = (S / 4) % 2 ∧
        c3 = S / 8) := by
+  have rows := sumBoolDefect_eq_zero_iff_bounds [c1, c2, c3, S - 2*c1 - 4*c2 - 8*c3]
+  simp only [sumBoolDefect, Int.add_zero, ← Int.add_assoc, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
   dsimp only
-  have hn1 := boolDefect_nonneg c1
-  have hn2 := boolDefect_nonneg c2
-  have hn3 := boolDefect_nonneg c3
-  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3)
-  constructor
-  · intro hsum
-    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
-    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
-    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
-    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mp (by omega)
-    refine ⟨h1, h2, h3, hu, ?_, ?_, ?_, ?_, ?_⟩ <;>
-      (rcases h1 with rfl | rfl <;> rcases h2 with rfl | rfl <;>
-        rcases h3 with rfl | rfl <;> rcases hu with hu0 | hu1 <;> omega)
-  · rintro ⟨h1, h2, h3, hu, _, _, _, _, _⟩
-    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
-    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
-    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
-    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mpr hu
-    omega
+  rw [rows]
+  omega
 
 /-- **3-Row 15-Input Zero-AND Popcount Compressor (Zero `boolDefect c3` Row!)**:
 When `0 ≤ S ≤ 15` and `u := S - 2*c1 - 4*c2 - 8*c3`, ONLY **three** positive-cone rows
@@ -415,23 +425,12 @@ theorem fifteen_input_popcount_three_row_iff (S c1 c2 c3 : Int) (hS : 0 ≤ S �
        c1 = (S / 2) % 2 ∧
        c2 = (S / 4) % 2 ∧
        c3 = S / 8) := by
+  have rows := sumBoolDefect_eq_zero_iff_bounds [c1, c2, S - 2*c1 - 4*c2 - 8*c3]
+  simp only [sumBoolDefect, Int.add_zero, ← Int.add_assoc, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
   dsimp only
-  have hn1 := boolDefect_nonneg c1
-  have hn2 := boolDefect_nonneg c2
-  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3)
-  constructor
-  · intro hsum
-    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
-    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
-    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mp (by omega)
-    refine ⟨h1, h2, ?_, hu, ?_, ?_, ?_, ?_, ?_⟩ <;>
-      (rcases h1 with rfl | rfl <;> rcases h2 with rfl | rfl <;>
-        rcases hu with hu0 | hu1 <;> omega)
-  · rintro ⟨h1, h2, _, hu, _, _, _, _, _⟩
-    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
-    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
-    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mpr hu
-    omega
+  rw [rows]
+  omega
 
 /-- Completeness of the 15-input zero-AND popcount compressor for every `S ∈ [0..15]`. -/
 theorem fifteen_input_popcount_cone_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 15) :
@@ -465,34 +464,12 @@ theorem thirtyone_input_popcount_cone_iff (S c1 c2 c3 c4 : Int) (_hS : 0 ≤ S �
        c2 = (S / 4) % 2 ∧
        c3 = (S / 8) % 2 ∧
        c4 = S / 16) := by
+  have rows := sumBoolDefect_eq_zero_iff_bounds [c1, c2, c3, c4, S - 2*c1 - 4*c2 - 8*c3 - 16*c4]
+  simp only [sumBoolDefect, Int.add_zero, ← Int.add_assoc, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
   dsimp only
-  have hn1 := boolDefect_nonneg c1
-  have hn2 := boolDefect_nonneg c2
-  have hn3 := boolDefect_nonneg c3
-  have hn4 := boolDefect_nonneg c4
-  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)
-  constructor
-  · intro hsum
-    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
-    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
-    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
-    have h4 := (boolDefect_eq_zero_iff c4).mp (by omega)
-    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mp (by omega)
-    have hb1 : 0 ≤ c1 ∧ c1 ≤ 1 := by rcases h1 with rfl | rfl <;> omega
-    have hb2 : 0 ≤ c2 ∧ c2 ≤ 1 := by rcases h2 with rfl | rfl <;> omega
-    have hb3 : 0 ≤ c3 ∧ c3 ≤ 1 := by rcases h3 with rfl | rfl <;> omega
-    have hb4 : 0 ≤ c4 ∧ c4 ≤ 1 := by rcases h4 with rfl | rfl <;> omega
-    have hbu : 0 ≤ S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ∧
-        S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ≤ 1 := by
-      rcases hu with hu0 | hu1 <;> omega
-    refine ⟨h1, h2, h3, h4, hu, by omega, by omega, by omega, by omega, by omega, by omega⟩
-  · rintro ⟨h1, h2, h3, h4, hu, _, _, _, _, _, _⟩
-    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
-    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
-    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
-    have h40 := (boolDefect_eq_zero_iff c4).mpr h4
-    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mpr hu
-    omega
+  rw [rows]
+  omega
 
 /-- **4-Row 31-Input Zero-AND Popcount Compressor (Zero `boolDefect c4` Row!)**:
 When `0 ≤ S ≤ 31` and `u := S - 2*c1 - 4*c2 - 8*c3 - 16*c4`, ONLY **four** positive-cone rows
@@ -513,31 +490,12 @@ theorem thirtyone_input_popcount_four_row_iff (S c1 c2 c3 c4 : Int) (hS : 0 ≤ 
        c2 = (S / 4) % 2 ∧
        c3 = (S / 8) % 2 ∧
        c4 = S / 16) := by
+  have rows := sumBoolDefect_eq_zero_iff_bounds [c1, c2, c3, S - 2*c1 - 4*c2 - 8*c3 - 16*c4]
+  simp only [sumBoolDefect, Int.add_zero, ← Int.add_assoc, List.forall_mem_cons,
+    List.not_mem_nil, false_implies, implies_true, and_true] at rows
   dsimp only
-  have hn1 := boolDefect_nonneg c1
-  have hn2 := boolDefect_nonneg c2
-  have hn3 := boolDefect_nonneg c3
-  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)
-  constructor
-  · intro hsum
-    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
-    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
-    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
-    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mp (by omega)
-    have hb1 : 0 ≤ c1 ∧ c1 ≤ 1 := by rcases h1 with rfl | rfl <;> omega
-    have hb2 : 0 ≤ c2 ∧ c2 ≤ 1 := by rcases h2 with rfl | rfl <;> omega
-    have hb3 : 0 ≤ c3 ∧ c3 ≤ 1 := by rcases h3 with rfl | rfl <;> omega
-    have hbu : 0 ≤ S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ∧
-        S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ≤ 1 := by
-      rcases hu with hu0 | hu1 <;> omega
-    have h4 : c4 = 0 ∨ c4 = 1 := by omega
-    refine ⟨h1, h2, h3, h4, hu, by omega, by omega, by omega, by omega, by omega, by omega⟩
-  · rintro ⟨h1, h2, h3, _, hu, _, _, _, _, _, _⟩
-    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
-    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
-    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
-    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mpr hu
-    omega
+  rw [rows]
+  omega
 
 /-- Completeness of the 31-input zero-AND popcount compressor for every `S ∈ [0..31]`. -/
 theorem thirtyone_input_popcount_cone_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 31) :
@@ -583,11 +541,6 @@ theorem popcount31_zero_and_iff (S c0 c1 c2 c3 c4 : Int) (hs : 0 ≤ S ∧ S ≤
 
 /-! ## 5. 2D `√N_lut` Positive-Cone Lookup (`Williams–Xi` Lemma 3.3) -/
 
-/-- Sum of positive-cone boolean defects `∑ x_i (x_i - 1)`. -/
-def sumBoolDefect : List Int → Int
-  | [] => 0
-  | x :: xs => boolDefect x + sumBoolDefect xs
-
 /-- Exact squared Euclidean norm `∑ x_i^2` over `ℤ`. -/
 def sqNorm : List Int → Int
   | [] => 0
@@ -616,42 +569,11 @@ theorem sqNorm_nonneg : ∀ w : List Int, 0 ≤ sqNorm w
   | [] => Int.le_refl 0
   | x :: xs => Int.add_nonneg (mul_self_nonneg x) (sqNorm_nonneg xs)
 
-theorem sumBoolDefect_nonneg : ∀ w : List Int, 0 ≤ sumBoolDefect w
-  | [] => Int.le_refl 0
-  | x :: xs => Int.add_nonneg (boolDefect_nonneg x) (sumBoolDefect_nonneg xs)
-
-theorem sumBoolDefect_even : ∀ w : List Int, sumBoolDefect w % 2 = 0
-  | [] => rfl
-  | x :: xs => by
-    simp only [sumBoolDefect]
-    rw [Int.add_emod, boolDefect_even x, sumBoolDefect_even xs]
-    decide
-
-theorem sumBoolDefect_eq_zero_iff : ∀ w : List Int,
-    sumBoolDefect w = 0 ↔ ∀ x ∈ w, x = 0 ∨ x = 1
-  | [] => by simp [sumBoolDefect]
-  | x :: xs => by
-    simp only [sumBoolDefect, List.mem_cons]
-    have hx := boolDefect_nonneg x
-    have hxs := sumBoolDefect_nonneg xs
-    constructor
-    · intro h a ha
-      rcases ha with rfl | hmem
-      · exact (boolDefect_eq_zero_iff a).mp (by omega)
-      · exact (sumBoolDefect_eq_zero_iff xs).mp (by omega) a hmem
-    · intro hall
-      have h1 := (boolDefect_eq_zero_iff x).mpr (hall x (Or.inl rfl))
-      have h2 := (sumBoolDefect_eq_zero_iff xs).mpr (fun a ha => hall a (Or.inr ha))
-      omega
-
-private theorem list_sum_cons_eq (x : Int) (xs : List Int) : (x :: xs).sum = x + xs.sum := by
-  simp
-
 theorem sumBoolDefect_eq_sqNorm_sub_sum : ∀ w : List Int,
     sumBoolDefect w = sqNorm w - w.sum
   | [] => rfl
   | x :: xs => by
-    rw [sumBoolDefect, sqNorm, list_sum_cons_eq, sumBoolDefect_eq_sqNorm_sub_sum xs]
+    rw [sumBoolDefect, sqNorm, List.sum_cons, sumBoolDefect_eq_sqNorm_sub_sum xs]
     unfold boolDefect
     rw [Int.mul_sub, Int.mul_one]
     omega
@@ -660,7 +582,7 @@ private theorem sum_nonneg_of_bits : ∀ xs : List Int,
     (∀ y ∈ xs, y = 0 ∨ y = 1) → 0 ≤ xs.sum
   | [], _ => Int.le_refl 0
   | x :: xs, h => by
-    rw [list_sum_cons_eq]
+    rw [List.sum_cons]
     have hx := h x (List.Mem.head xs)
     have hxs := sum_nonneg_of_bits xs (fun y hy => h y (List.Mem.tail x hy))
     rcases hx with rfl | rfl <;> omega
@@ -669,7 +591,7 @@ private theorem sum_eq_zero_iff_all_zero_of_bits : ∀ xs : List Int,
     (∀ y ∈ xs, y = 0 ∨ y = 1) → (xs.sum = 0 ↔ ∀ y ∈ xs, y = 0)
   | [], _ => by simp
   | x :: xs, h => by
-    rw [list_sum_cons_eq]
+    rw [List.sum_cons]
     have hx := h x (List.Mem.head xs)
     have htail : ∀ y ∈ xs, y = 0 ∨ y = 1 := fun y hy => h y (List.Mem.tail x hy)
     have hnn := sum_nonneg_of_bits xs htail
@@ -686,11 +608,11 @@ private theorem sum_eq_zero_iff_all_zero_of_bits : ∀ xs : List Int,
         (sum_eq_zero_iff_all_zero_of_bits xs htail).mpr (fun y hy => hall y (List.Mem.tail x hy))
       omega
 
-private theorem bits_and_sum_one_iff_isOneHot : ∀ w : List Int,
+theorem bits_and_sum_one_iff_isOneHot : ∀ w : List Int,
     ((∀ x ∈ w, x = 0 ∨ x = 1) ∧ w.sum = 1) ↔ IsOneHot w
   | [] => by simp [IsOneHot]
   | x :: xs => by
-    rw [list_sum_cons_eq]
+    rw [List.sum_cons]
     simp only [IsOneHot, List.mem_cons]
     constructor
     · rintro ⟨hbits, hsum⟩
@@ -710,12 +632,12 @@ private theorem bits_and_sum_one_iff_isOneHot : ∀ w : List Int,
         rcases hy with rfl | hmem
         · exact Or.inr rfl
         · exact Or.inl (hall0 y hmem)
-      ·obtain ⟨htail_bits, htail_sum⟩ := (bits_and_sum_one_iff_isOneHot xs).mpr htail_oh
-       refine ⟨?_, by omega⟩
-       intro y hy
-       rcases hy with rfl | hmem
-       · exact Or.inl rfl
-       · exact htail_bits y hmem
+      · obtain ⟨htail_bits, htail_sum⟩ := (bits_and_sum_one_iff_isOneHot xs).mpr htail_oh
+        refine ⟨?_, by omega⟩
+        intro y hy
+        rcases hy with rfl | hmem
+        · exact Or.inl rfl
+        · exact htail_bits y hmem
 
 /-- `0 ≤ psi w` for every `w : List Int`. -/
 theorem psi_nonneg (w : List Int) : 0 ≤ psi w := by
@@ -886,7 +808,7 @@ def ValidTableRead (H : Nat) (table : Fin H → Fin H → Bool) (r c : List Int)
   ∀ (a b : Fin H) (o : Bool),
     r.getD (rowIdx a.val o) 0 = 1 → c.getD b.val 0 = 1 → o = table a b
 
-private theorem finSum_nonneg : ∀ {n : Nat} (_f : Fin n → Int),
+theorem finSum_nonneg : ∀ {n : Nat} (_f : Fin n → Int),
     (∀ i : Fin n, 0 ≤ _f i) → 0 ≤ finSum _f
   | 0, _, _ => Int.le_refl 0
   | n + 1, _, h =>
@@ -932,7 +854,7 @@ private theorem finSum_const : ∀ (n : Nat) (c : Int),
     simp only [finSum, finSum_const n c, Int.natCast_add, Int.add_mul]
     omega
 
-private theorem finSum_eq_zero_iff_of_nonneg : ∀ {n : Nat} (f : Fin n → Int),
+theorem finSum_eq_zero_iff_of_nonneg : ∀ {n : Nat} (f : Fin n → Int),
     (∀ i : Fin n, 0 ≤ f i) → (finSum f = 0 ↔ ∀ i : Fin n, f i = 0)
   | 0, _, _ => by
     simp only [finSum, true_iff]
@@ -1507,6 +1429,471 @@ theorem memCheck_cone_no_teleport_iff (W : Nat) (a0 a1 s : Int) (uBits : List In
       rcases List.mem_map.mp hy with ⟨b, hb, rfl⟩
       exact (boolDefect_eq_zero_iff (s + b)).mp (hvirt b hb)
     exact ⟨by omega, hlin⟩
+
+/-! ## SREL schedule outputs and sparse rows
+
+Work at the inputs read by one instruction. Physical inputs are bits and proposed
+outputs are arbitrary integers. Wire allocation and scheduling are separate checks.
+-/
+
+namespace Srel
+open Spliff.Srel
+
+/-- Embed a physical bit into the integer row. -/
+def bit (b : Bool) : Int := b.toNat
+
+theorem bit_cases (b : Bool) : bit b = 0 ∨ bit b = 1 := by
+  cases b <;> decide
+
+/-- One doubled residual is an exact integer equality pin. -/
+theorem linear_iff (d : Int) : boolDefect (2*d) = 0 ↔ d = 0 := by
+  rw [boolDefect_eq_zero_iff]
+  omega
+
+theorem hint_iff (h : Bool) (z : Int) :
+    boolDefect (2 * (z - bit h)) = 0 ↔ z = bit h := by
+  rw [linear_iff, Int.sub_eq_zero]
+
+theorem and_iff (x y : Int) (hx : x = 0 ∨ x = 1) (hy : y = 0 ∨ y = 1) (z : Int) :
+    boolDefect (x + y - 2*z) = 0 ↔ z = x*y := by
+  constructor
+  · exact fun h => ((topological_and_one_row_iff x y z hx hy).mp h).1
+  · rintro rfl
+    rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> decide
+
+theorem and_bit_iff (a b : Bool) (z : Int) :
+    boolDefect (bit a + bit b - 2*z) = 0 ↔ z = bit (a && b) := by
+  rw [and_iff _ _ (bit_cases a) (bit_cases b)]
+  cases a <;> cases b <;> rfl
+
+theorem xor_iff (a b : Bool) (z : Int) :
+    (∃ c : Int, boolDefect (bit a + bit b - 2*c) = 0 ∧ z = bit a + bit b - 2*c) ↔
+      z = bit (a ^^ b) := by
+  simp only [and_iff _ _ (bit_cases a) (bit_cases b), exists_eq_left]
+  cases a <;> cases b <;> rfl
+
+theorem not_iff (a : Bool) (z : Int) :
+    boolDefect (2 * (bit a + z - 1)) = 0 ↔ z = bit (!a) := by
+  rw [linear_iff]
+  cases a <;> simp [bit] <;> omega
+
+theorem maj3_iff (a b c : Bool) (z : Int) :
+    boolDefect (bit a + bit b + bit c - 2*z) = 0 ↔ z = bit (majority a b c) := by
+  have hm : bit (majority a b c) = majInt (bit a) (bit b) (bit c) := by
+    cases a <;> cases b <;> cases c <;> decide
+  rw [hm, boolDefect_eq_zero_iff, majInt]
+  omega
+
+/-- The two committed SkipAdd outputs are bits 1 and 2. The unit bit is virtual. -/
+theorem skipAdd_iff (s lo hi : Int) (hs : 0 ≤ s ∧ s ≤ 7) :
+    boolDefect (s - 2*lo - 4*hi) + boolDefect lo = 0 ↔
+      lo = s / 2 % 2 ∧ hi = s / 4 := by
+  have rows := five_input_skip_adder_two_row_iff s lo hi hs
+  dsimp only at rows
+  rw [rows]
+  omega
+
+theorem sum_bits_bounds (xs : List Int) (hx : ∀ x ∈ xs, x = 0 ∨ x = 1) :
+    0 ≤ xs.sum ∧ xs.sum ≤ (xs.length : Int) := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.forall_mem_cons] at hx
+    have := ih hx.2
+    rw [List.sum_cons, List.length_cons]
+    omega
+
+/-- A five-input instruction pads its last two planes with zero. -/
+theorem skipAdd5_7_iff (xs : List Int) (lo hi : Int)
+    (arity : xs.length = 5 ∨ xs.length = 7) (hx : ∀ x ∈ xs, x = 0 ∨ x = 1) :
+    boolDefect (xs.sum - 2*lo - 4*hi) + boolDefect lo = 0 ↔
+      lo = xs.sum / 2 % 2 ∧ hi = xs.sum / 4 := by
+  have := sum_bits_bounds xs hx
+  exact skipAdd_iff _ _ _ (by omega)
+
+/-- The seven-plane evaluator writes exactly the two integer solutions.
+Set the last two arguments to false for the five-input schedule. -/
+theorem skip_forward_iff (a b c d e f g : Bool) (lo hi : Int) :
+    let s := bit a + bit b + bit c + bit d + bit e + bit f + bit g
+    let outputs := skip majority (fun p q r => p ^^ q ^^ r) #v[a,b,c,d,e,f,g]
+    boolDefect (s - 2*lo - 4*hi) + boolDefect lo = 0 ↔
+      lo = bit outputs.1 ∧ hi = bit outputs.2 := by
+  let n := a.toNat + b.toNat + c.toNat + d.toNat + e.toNat + f.toNat + g.toNat
+  have small (x : Bool) : x.toNat ≤ 1 := by cases x <;> decide
+  have hn : n ≤ 7 := Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add
+    (Nat.add_le_add (Nat.add_le_add (small a) (small b)) (small c)) (small d)) (small e))
+      (small f)) (small g)
+  have read (m : Nat) (hm : m ≤ 1) : bit (m == 1) = (m : Int) := by
+    rcases (show m = 0 ∨ m = 1 by omega) with rfl | rfl <;> rfl
+  have eq : bit a + bit b + bit c + bit d + bit e + bit f + bit g = (n : Int) := by
+    simp only [n, bit, Int.natCast_add]
+  have schedule := skip_correct a b c d e f g
+  dsimp only at schedule ⊢
+  rw [eq, skipAdd_iff _ _ _ (by omega), schedule]
+  change _ ↔ lo = bit (n / 2 % 2 == 1) ∧ hi = bit (n / 4 == 1)
+  rw [read _ (by omega), read _ (by omega)]
+  omega
+
+/-- Reading off the low bit and halving proves uniqueness at every width. -/
+theorem binary_row_iff (width n : Nat) (hn : n < 2^width) (out : List Int) :
+    (out.length = width ∧ sumBoolDefect out = 0 ∧ (n : Int) - bitsToInt out = 0) ↔
+      out = (countBits width n).map bit := by
+  induction width generalizing n out with
+  | zero =>
+    have : n = 0 := by simpa using hn
+    cases out <;> simp [bitsToInt, sumBoolDefect, countBits, this]
+  | succ width ih =>
+    rw [Nat.pow_succ] at hn
+    cases out with
+    | nil => simp [countBits]
+    | cons b bs =>
+      have low : bit (n % 2 == 1) = (n : Int) % 2 := by
+        unfold bit
+        by_cases h : n % 2 = 1
+        · rw [h, show (1 == (1 : Nat)) = true from rfl]; change (1 : Int) = _; omega
+        · rw [show (n % 2 == 1) = false from beq_eq_false_iff_ne.mpr h]; change (0 : Int) = _; omega
+      have tail := ih (n / 2) (by omega) bs
+      simp only [List.length_cons, Nat.succ.injEq, countBits, List.map_cons, List.cons.injEq,
+        low, ← tail, sumBoolDefect_eq_zero_iff, List.forall_mem_cons, bitsToInt]
+      constructor
+      · rintro ⟨len, ⟨hb, hbs⟩, value⟩
+        exact ⟨by omega, len, hbs, by omega⟩
+      · rintro ⟨hb, len, hbs, value⟩
+        exact ⟨len, ⟨by omega, hbs⟩, by omega⟩
+
+/-- All valid arities of PopCount, with the actual four/five-bit width and LSB-first order.
+There is only one linear equation in addition to the physical bit checks. -/
+theorem popCount_zero_and_iff (xs out : List Int) (arity : 1 ≤ xs.length ∧ xs.length ≤ 31)
+    (hx : ∀ x ∈ xs, x = 0 ∨ x = 1) :
+    (out.length = popcountWidth xs.length ∧ sumBoolDefect out = 0 ∧ xs.sum - bitsToInt out = 0) ↔
+      out = (countBits (popcountWidth xs.length) xs.sum.toNat).map bit := by
+  obtain ⟨h0, hlen⟩ := sum_bits_bounds xs hx
+  have h : xs.sum.toNat < 2 ^ popcountWidth xs.length := by
+    unfold popcountWidth
+    split <;> omega
+  simpa only [Int.toNat_of_nonneg h0] using binary_row_iff _ _ h out
+
+theorem popcountForward_iff (xs : List Bool) (out : List Int)
+    (arity : 1 ≤ xs.length ∧ xs.length ≤ 31) :
+    (out.length = popcountWidth xs.length ∧ sumBoolDefect out = 0 ∧
+      (xs.map bit).sum - bitsToInt out = 0) ↔ out = (popcountForward xs).map bit := by
+  have hsum : (xs.map bit).sum = ((xs.map Bool.toNat).sum : Int) := by
+    clear arity
+    induction xs with
+    | nil => rfl
+    | cons b bs ih => simp only [List.map_cons, List.sum_cons, ih, bit, Int.natCast_add]
+  have hb : ∀ x ∈ xs.map bit, x = 0 ∨ x = 1 := by
+    intro x hx
+    obtain ⟨b, _, rfl⟩ := List.mem_map.mp hx
+    exact bit_cases b
+  simpa only [List.length_map, hsum, Int.toNat_natCast, popcountForward] using
+    popCount_zero_and_iff (xs.map bit) out (by simpa using arity) hb
+
+/-! The following statements use the executable checker and packed terms of the codec.
+They retain all reference checks, including checks on terms with coefficient zero. -/
+
+abbrev Terms := Array (Wire × Int8)
+
+theorem linear_row_iff (w : Array Bool) (ts : Terms) :
+    checkRow w ⟨ts,.linear⟩ = true ↔ TermsInBounds w ts.toList false ∧
+      boolDefect (2 * evalTermsInt w ts.toList false) = 0 := by
+  rw [checkRow_iff_rowSatisfied, linear_iff]
+  rfl
+
+theorem affineBit_iff (w : Array Bool) (ts : Terms) :
+    checkRow w ⟨ts,.affineBit⟩ = true ↔ TermsInBounds w ts.toList false ∧
+      boolDefect (evalTermsInt w ts.toList false) = 0 := by
+  rw [checkRow_iff_rowSatisfied, boolDefect_eq_zero_iff]
+  rfl
+
+theorem product_iff (w : Array Bool) (ts : Terms) (a b : Wire) :
+    checkRow w ⟨ts,.product a b⟩ = true ↔ TermsInBounds w ts.toList false ∧
+      a < w.size ∧ b < w.size ∧
+      boolDefect (bit w[a]! + bit w[b]! - 2 * evalTermsInt w ts.toList false) = 0 := by
+  rw [checkRow_iff_rowSatisfied, and_iff _ _ (bit_cases _) (bit_cases _)]
+  rfl
+
+/-- Signed shift of one packed Rust term before cancellation. -/
+def shiftedTerm (w : Array Bool) (t : Wire × Int8) : Int :=
+  (t.2.toInt * bit w[t.1 % 2^24]!) <<< (t.1 >>> 24)
+
+theorem weighted_iff (w : Array Bool) (ts : Terms) :
+    checkRow w ⟨ts,.weighted⟩ = true ↔
+      (∀ t ∈ ts.toList, t.1 >>> 24 ≤ 45 ∧ t.1 % 2^24 < w.size) ∧
+      (ts.toList.map (shiftedTerm w)).sum = 0 := by
+  have he (xs : List (Wire × Int8)) :
+      evalTermsInt w xs true = (xs.map (shiftedTerm w)).sum := by
+    induction xs with
+    | nil => rfl
+    | cons t xs ih =>
+      simp only [evalTermsInt, List.map_cons, List.sum_cons, shiftedTerm, Int.shiftLeft_eq,
+        ih, ↓reduceIte]
+      cases w[t.1 % 2^24]! <;> simp [bit]
+  rw [checkRow_iff_rowSatisfied]
+  change TermsInBounds w ts.toList true ∧ evalTermsInt w ts.toList true = 0 ↔ _
+  rw [he]
+  rfl
+
+/-- The syntax test from Rust's BilinearProduct.is_literal. -/
+def literal : List (Wire × Int8) → Bool
+  | [] => true
+  | [(_, k)] => k == 1
+  | [(i,k), (_,l)] => i == 1 && k == 1 && l == -1
+  | _ => false
+
+private theorem literal_bit (w : Array Bool) (hone : w[1]! = true)
+    (xs : List (Wire × Int8)) (h : literal xs) :
+    evalTermsInt w xs false = 0 ∨ evalTermsInt w xs false = 1 := by
+  match xs with
+  | [] => exact Or.inl rfl
+  | [(i,k)] =>
+    simp [literal] at h
+    subst k
+    cases hv : w[i]! <;> simp [evalTermsInt, hv] <;> decide
+  | [(i,k), (j,l)] =>
+    simp [literal] at h
+    obtain ⟨⟨rfl,rfl⟩,rfl⟩ := h
+    cases hv : w[j]! <;> simp [evalTermsInt, hv, hone] <;> decide
+  | _ :: _ :: _ :: _ => contradiction
+
+/-- Literal factors use their upstream bit checks. Both nonliteral factors are checked
+even if their product happens to vanish. -/
+theorem bilinearProduct_iff (w : Array Bool) (hone : w[1]! = true) (out lhs rhs : Terms) :
+    let u := evalTermsInt w lhs.toList false
+    let v := evalTermsInt w rhs.toList false
+    let z := evalTermsInt w out.toList false
+    let a := literal lhs.toList
+    let b := literal rhs.toList
+    let c := literal out.toList
+    checkRow w ⟨out,.bilinearProduct lhs rhs⟩ = true ↔
+      TermsInBounds w out.toList false ∧ TermsInBounds w lhs.toList false ∧
+      TermsInBounds w rhs.toList false ∧
+      (if a then 0 else boolDefect u) + (if b then 0 else boolDefect v) +
+        (if a || b || c then 0 else boolDefect z) + boolDefect (u + v - 2*z) = 0 := by
+  dsimp only
+  rw [checkRow_iff_rowSatisfied, bilinear_product_cone_forms_iff _ _ _ _ _ _
+    (literal_bit w hone _) (literal_bit w hone _) (literal_bit w hone _)]
+  rfl
+
+end Srel
+
+/-! ## Integer headroom and machine accumulation -/
+
+namespace Srel
+
+/-- The outer modulus used by the Rust field and row headroom checks. -/
+abbrev p60 : Nat := 2^60 - 399
+
+def weight (t : Nat × Int8) : Int := t.2.toInt * (2 : Int)^(t.1 >>> 24)
+
+/-- The asymmetric endpoints of an i8 coefficient survive the largest legal shift. -/
+theorem weight_bounds (t : Nat × Int8) (h : t.1 >>> 24 ≤ 45) :
+    -(2^52) ≤ weight t ∧ weight t ≤ 127 * 2^45 := by
+  have hpow : (2 : Int) ^ (t.1 >>> 24) ≤ 2^45 := by
+    exact_mod_cast Nat.pow_le_pow_right (show 0 < 2 by decide) h
+  have hn : 0 ≤ (2 : Int) ^ (t.1 >>> 24) := Int.pow_nonneg (by decide)
+  have hlo := Int.mul_le_mul_of_nonneg_right (Int8.le_toInt t.2) hn
+  have hcoeff : t.2.toInt ≤ 127 := by have := Int8.toInt_lt t.2; omega
+  have hhi := Int.mul_le_mul_of_nonneg_right hcoeff hn
+  unfold weight
+  omega
+
+private theorem shiftedTerm_eq (w : Array Bool) (t : Nat × Int8) :
+    shiftedTerm w t = if w[t.1 % 2^24]! then weight t else 0 := by
+  rw [shiftedTerm, Int.shiftLeft_eq]
+  cases w[t.1 % 2^24]! <;> simp [bit, weight]
+
+/-- A full u16 row and every shorter partial sum fit in i128 before cancellation. -/
+theorem weighted_sum_bounds (w : Array Bool) (xs : List (Nat × Int8))
+    (hs : ∀ t ∈ xs, t.1 >>> 24 ≤ 45) :
+    -((xs.length : Int) * 2^52) ≤ (xs.map (shiftedTerm w)).sum ∧
+    (xs.map (shiftedTerm w)).sum ≤ (xs.length : Int) * (127 * 2^45) := by
+  induction xs with
+  | nil => simp
+  | cons t ts ih =>
+    rw [List.forall_mem_cons] at hs
+    have := weight_bounds t hs.1
+    have := ih hs.2
+    rw [List.map_cons, List.sum_cons, shiftedTerm_eq, List.length_cons]
+    split <;> omega
+
+theorem weighted_fits_i128 (w : Array Bool) (xs : List (Nat × Int8))
+    (hs : ∀ t ∈ xs, t.1 >>> 24 ≤ 45) (hlen : xs.length < 2^16) :
+    -(2^127) ≤ (xs.map (shiftedTerm w)).sum ∧ (xs.map (shiftedTerm w)).sum < 2^127 := by
+  have := weighted_sum_bounds w xs hs
+  omega
+
+/-- For direct binary wires the two sides are charged separately. -/
+theorem weighted_direct_headroom (w : Array Bool) (xs : List (Nat × Int8))
+    (hp : (xs.map fun t => (weight t).toNat).sum < p60 / 2)
+    (hn : (xs.map fun t => (-weight t).toNat).sum < p60 / 2) :
+    (xs.map (shiftedTerm w)).sum.natAbs < p60 / 2 := by
+  have sides (ts : List (Nat × Int8)) :
+      -((ts.map fun t => (-weight t).toNat).sum : Int) ≤ (ts.map (shiftedTerm w)).sum ∧
+      (ts.map (shiftedTerm w)).sum ≤ ((ts.map fun t => (weight t).toNat).sum : Int) := by
+    induction ts with
+    | nil => simp
+    | cons t ts ih =>
+      simp only [List.map_cons, List.sum_cons, shiftedTerm_eq]
+      split <;> omega
+  have := sides xs
+  omega
+
+/-- For a signed fold all terms charge the same L1 budget, including when k = 1. -/
+theorem folded_headroom (xs : List (Nat × Int8)) (coeff : Nat × Int8 → Int)
+    (v : Nat × Int8 → Int) (k : Nat) (hv : ∀ t ∈ xs, (v t).natAbs ≤ 127*k)
+    (budget : (xs.map fun t => (coeff t).natAbs).sum * (127*k) < p60 / 2) :
+    (xs.map fun t => coeff t * v t).sum.natAbs < p60 / 2 := by
+  refine Nat.lt_of_le_of_lt ?_ budget
+  clear budget
+  induction xs with
+  | nil => simp
+  | cons t ts ih =>
+    rw [List.forall_mem_cons] at hv
+    simp only [List.map_cons, List.sum_cons, Nat.add_mul]
+    refine Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add ?_ (ih hv.2))
+    rw [Int.natAbs_mul]
+    exact Nat.mul_le_mul_left _ hv.1
+
+end Srel
+
+namespace Defect
+open Srel (p60)
+
+/-- The negative endpoint is extremal on the symmetric integer interval. -/
+theorem boolDefect_le {x : Int} {B : Nat} (hx : x.natAbs ≤ B) :
+    boolDefect x ≤ (B : Int) * (B + 1) := by
+  unfold boolDefect
+  by_cases h : 1 ≤ x
+  · exact Int.mul_le_mul (by omega) (by omega) (by omega) (by omega)
+  · rw [← Int.neg_mul_neg]
+    exact Int.mul_le_mul (by omega) (by omega) (by omega) (by omega)
+
+theorem sum_le (xs : List Int) (B : Nat) (hx : ∀ x ∈ xs, x.natAbs ≤ B) :
+    sumBoolDefect xs ≤ (xs.length : Int) * ((B : Int) * (B + 1)) := by
+  induction xs with
+  | nil => simp [sumBoolDefect]
+  | cons x xs ih =>
+    rw [List.forall_mem_cons] at hx
+    rw [sumBoolDefect, List.length_cons, Int.natCast_add, Int.add_mul, Int.add_comm]
+    exact Int.add_le_add (ih hx.2) (by simpa using boolDefect_le hx.1)
+
+theorem worst_case (n B : Nat) :
+    sumBoolDefect (List.replicate n (-(B : Int))) = (n : Int) * ((B : Int) * (B + 1)) := by
+  induction n with
+  | zero => simp [sumBoolDefect]
+  | succ n ih =>
+    rw [List.replicate_succ, sumBoolDefect, ih, boolDefect, Int.natCast_add]
+    grind
+
+/-- Necessary and sufficient worst-case budget for any strict cap. -/
+theorem uniform_cap_iff (n B cap : Nat) :
+    (∀ xs : List Int, xs.length = n → (∀ x ∈ xs, x.natAbs ≤ B) →
+      sumBoolDefect xs < (cap : Int)) ↔ n * (B * (B+1)) < cap := by
+  constructor
+  · intro h
+    have bound := h (List.replicate n (-(B : Int))) List.length_replicate (by
+      intro x hx
+      rw [(List.mem_replicate.mp hx).2]
+      simp)
+    rw [worst_case] at bound
+    apply Int.ofNat_lt.mp
+    simpa only [Int.natCast_mul, Int.natCast_add, Int.natCast_one] using bound
+  · intro h xs len hx
+    have bound := sum_le xs B hx
+    rw [len] at bound
+    apply Int.lt_of_le_of_lt bound
+    simpa only [Int.natCast_mul, Int.natCast_add, Int.natCast_one] using Int.ofNat_lt.mpr h
+
+/-- Machine addition, with the exact nonnegative defect of each input converted to u64. -/
+def accumulate (xs : List Int) (init : UInt64 := 0) : UInt64 :=
+  xs.foldl (fun acc x => acc + UInt64.ofNat (boolDefect x).toNat) init
+
+theorem accumulate_mod (xs : List Int) (init : UInt64) :
+    (accumulate xs init).toNat = (init.toNat + (sumBoolDefect xs).toNat) % 2^64 := by
+  induction xs generalizing init with
+  | nil =>
+    simp [accumulate, sumBoolDefect]
+  | cons x xs ih =>
+    change (accumulate xs (init + UInt64.ofNat (boolDefect x).toNat)).toNat = _
+    rw [ih, UInt64.toNat_add, UInt64.toNat_ofNat', Nat.add_mod_mod, Nat.mod_add_mod,
+      Nat.add_assoc, sumBoolDefect, Int.toNat_add (boolDefect_nonneg x) (sumBoolDefect_nonneg xs)]
+
+/-- With arbitrary starting word, equality with the integer sum is exact up to the first wrap. -/
+theorem accumulate_exact_iff (xs : List Int) (init : UInt64) :
+    ((accumulate xs init).toNat : Int) = (init.toNat : Int) + sumBoolDefect xs ↔
+      (init.toNat : Int) + sumBoolDefect xs < 2^64 := by
+  have := sumBoolDefect_nonneg xs
+  constructor
+  · intro h
+    have := UInt64.toNat_lt (accumulate xs init)
+    omega
+  · intro h
+    rw [accumulate_mod, Nat.mod_eq_of_lt (by omega)]
+    omega
+
+/-- Evenness excludes the odd residue P60, so the first possible positive zero is 2 P60. -/
+theorem mod_p60_zero_iff (xs : List Int) (h : sumBoolDefect xs < 2 * (p60 : Int)) :
+    sumBoolDefect xs % (p60 : Int) = 0 ↔ ∀ x ∈ xs, x = 0 ∨ x = 1 := by
+  rw [← sumBoolDefect_eq_zero_iff]
+  constructor
+  · intro hm
+    obtain ⟨k, hk⟩ := Int.dvd_of_emod_eq_zero hm
+    have nn := sumBoolDefect_nonneg xs
+    have choices : k = 0 ∨ k = 1 := by
+      clear hm
+      unfold p60 at *
+      omega
+    rcases choices with rfl | rfl
+    · simpa using hk
+    · have even := sumBoolDefect_even xs
+      rw [hk, Int.mul_one] at even
+      exact False.elim ((by decide : (p60 : Int) % 2 ≠ 0) even)
+  · intro hz
+    rw [hz, Int.zero_emod]
+
+/-- For every prefix we retain the strict Rust guard, exact machine value and bit test. -/
+theorem accumulate_prefix (xs : List Int) (h : sumBoolDefect xs < ((p60 / 2 : Nat) : Int))
+    (k : Nat) :
+    (accumulate (xs.take k)).toNat < p60 / 2 ∧
+    ((accumulate (xs.take k)).toNat : Int) = sumBoolDefect (xs.take k) ∧
+    ((accumulate (xs.take k)).toNat % p60 = 0 ↔ ∀ x ∈ xs.take k, x = 0 ∨ x = 1) := by
+  have mono : sumBoolDefect (xs.take k) ≤ sumBoolDefect xs := by
+    clear h
+    induction xs generalizing k with
+    | nil => simp
+    | cons x xs ih =>
+      cases k with
+      | zero => exact sumBoolDefect_nonneg _
+      | succ k => exact Int.add_le_add_left (ih k) _
+  have nn := sumBoolDefect_nonneg (xs.take k)
+  have eq := (accumulate_exact_iff (xs.take k) 0).mpr (by unfold p60 at h; simp; omega)
+  simp only [UInt64.toNat_zero, Int.natCast_zero, Int.zero_add] at eq
+  have small : (accumulate (xs.take k)).toNat < p60 / 2 := by
+    unfold p60 at h ⊢
+    omega
+  refine ⟨small, eq, ?_⟩
+  rw [Nat.mod_eq_of_lt (Nat.lt_trans small (by decide)), ← sumBoolDefect_eq_zero_iff]
+  omega
+
+/-- The exact length and magnitude budget for strict headroom at every prefix. -/
+theorem uniform_prefix_iff (n B : Nat) :
+    (∀ xs : List Int, xs.length = n → (∀ x ∈ xs, x.natAbs ≤ B) → ∀ k,
+      (accumulate (xs.take k)).toNat < p60 / 2 ∧
+      ((accumulate (xs.take k)).toNat : Int) = sumBoolDefect (xs.take k)) ↔
+      n * (B * (B+1)) < p60 / 2 := by
+  rw [← uniform_cap_iff]
+  constructor
+  · intro safe xs len hx
+    have full := safe xs len hx xs.length
+    rw [List.take_length] at full
+    rw [← full.2]
+    exact Int.ofNat_lt.mpr full.1
+  · intro bound xs len hx k
+    obtain ⟨guard, eq, _⟩ := accumulate_prefix xs (bound xs len hx) k
+    exact ⟨guard, eq⟩
+
+end Defect
 
 end PositiveConeGram.Gates
 

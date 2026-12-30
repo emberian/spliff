@@ -176,9 +176,9 @@ impl Projections<'_> {
         let v1 = Self::axis(a, &t.s1, &r[t.l3 + t.l2..]);
         let v2 = Self::axis(b, &t.s2, &r[t.l3..t.l3 + t.l2]);
         let v3 = Self::axis(c, &t.b3, &r[..t.l3]);
-        Some((0..R).fold(E4::ZERO, |sum, k| {
-            sum.add(eta[k].mul(v1[k].mul(v2[k]).mul(v3[k])))
-        }))
+        Some(E4::sum_products(
+            (0..R).map(|k| (eta[k], v1[k].mul(v2[k]).mul(v3[k]))),
+        ))
     }
 }
 

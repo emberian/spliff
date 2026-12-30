@@ -2,6 +2,52 @@ use super::*;
 use spliff_core::{field::B4_RANK, srel::SparseRow, B4Ring, BitSliceOp::*};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// Pin the deployed arithmetic checked by the Lean bridge at compile time.
+const _: () = {
+    use spliff_core::{b4::ROOTS, field::P60};
+    use spliff_verify::{
+        folded::{G_DIGITS, G_OFFSET, G_POWERS},
+        tensor_bin1::R,
+    };
+    assert!(B4_RANK == 6 && spliff_core::B4_N == 256);
+    assert!(b4::P[0] == 2_013_265_921 && b4::P[1] == 2_130_706_433);
+    assert!(ROOTS[0] == 949_217_896 && ROOTS[1] == 665_670_555);
+    assert!(P60 == (1 << 60) - 399 && G_DIGITS == 4);
+    assert!(G_POWERS[0] == 1 && G_POWERS[1] == 1 << 15);
+    assert!(G_POWERS[2] == 1 << 30 && G_POWERS[3] == 1 << 45);
+    assert!(G_OFFSET == 16384 * (1 + (1 << 15) + (1 << 30) + (1 << 45)));
+    assert!(panel::PROJECTIONS == 256 && R == 768);
+};
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) fn check_tensor_projection(project: impl FnOnce(usize, &[u32], &[u32]) -> Vec<i32>) {
+    use spliff_verify::tensor_bin1::{TensorBin1, R};
+    let t = TensorBin1::new(&mut spliff_core::Transcript::cascade(), 9).unwrap();
+    let mut j = vec![0u32; 2 * R * 16];
+    for r in 0..R {
+        for i in 0..512 {
+            let sign = t.s1[8 * r + i / 64] * t.s2[8 * r + i / 8 % 8] * t.b3[8 * r + i % 8];
+            if sign != 0 {
+                let row = r + usize::from(sign < 0) * R;
+                j[row * 16 + i / 32] |= 1 << (i % 32);
+            }
+        }
+    }
+    let cols = [[0; 8], [u64::MAX; 8], [0x8080_fedc_2345_6701; 8]];
+    let w: Vec<_> = cols
+        .iter()
+        .flatten()
+        .flat_map(|&x| [x as u32, (x >> 32) as u32])
+        .collect();
+    let y = project(16, &j, &w);
+    assert_eq!(y.len(), R * cols.len());
+    for (c, bits) in cols.iter().enumerate() {
+        for (r, expected) in t.apply_bits(bits, 512).into_iter().enumerate() {
+            assert_eq!(y[r * cols.len() + c], expected, "row {r} column {c}");
+        }
+    }
+}
+
 struct Inputs(usize, AtomicUsize);
 impl TableInputStream for Inputs {
     fn total_rows(&self) -> u64 {
@@ -202,6 +248,12 @@ fn stacked_columns_match_dense_across_key_tiles() {
         .unwrap();
     let engine = CpuEngine::new();
     assert_eq!(engine.packed_b4(&fl, &words, mode).unwrap(), expected);
+    assert_eq!(
+        engine
+            .packed_b4(&fl, &words, PrivacyMode::default())
+            .unwrap(),
+        expected
+    );
     fl.p_cnt[0] = usize::MAX / 2 + 1;
     assert!(engine.packed_b4(&fl, &[], mode).is_err());
 }
@@ -339,6 +391,91 @@ fn b4_all_quarter_patterns_and_lane_tails() {
             let got = plan.commit(isa, &w[..n * 24], 24, &[2, 0]);
             assert!(got == reference[..n * B4_RANK], "{isa:?} columns={n}");
         }
+    }
+}
+
+#[test]
+fn every_monomial_and_padding_match_the_dense_transform() {
+    let plan = b4::Plan::for_rank(&panel::key(1), 1);
+    let mut w = vec![0; 257 * 8];
+    for bit in 0..256 {
+        w[bit * 8 + bit / 32] = 1 << (bit % 32);
+    }
+    let expected = plan.commit_with_privacy(Isa::Scalar, &w, 8, &[0], PrivacyMode::ZkConstantTime);
+    for isa in isas() {
+        assert!(plan.commit(isa, &w, 8, &[0]) == expected, "{isa:?}");
+    }
+}
+
+#[test]
+fn compact_panel_matches_dense_with_virtual_rows_and_partial_selectors() {
+    let mut t = spec();
+    t.num_wires = 1025;
+    t.onehot_chunks.push(spliff_core::OneHotChunkSpec {
+        base_wire: 255,
+        log_width: 9,
+    });
+    t.forward_schedule.extend([
+        Not { dst: 255, a: 3 },
+        And {
+            dst: 766,
+            a: 3,
+            b: 1,
+        },
+        Not { dst: 1024, a: 1 },
+    ]);
+    let input = Inputs(197, AtomicUsize::new(0));
+    let dense = Session::new(
+        &t,
+        input.total_rows(),
+        &[13; 32],
+        PrivacyMode::ZkConstantTime,
+    );
+    let sparse = Session::new(&t, input.total_rows(), &[13; 32], PrivacyMode::default());
+    assert!(dense.compact.is_none() && dense.hot.chunks.is_empty());
+    assert!(sparse.compact.as_ref().unwrap().gather && !sparse.plane_runs.is_empty());
+    assert!(!sparse.gram_words.is_empty());
+    let (p, want) = CpuEngine::scalar().execute_panel(&dense, 0, &input);
+    for isa in isas() {
+        let (q, got) = CpuEngine { isa }.execute_panel(&sparse, 0, &input);
+        assert_eq!(got.gram, want.gram);
+        assert_eq!(got.bin1, want.bin1);
+        assert!(got.cm == want.cm);
+        assert_eq!(q.root, p.root);
+        assert_eq!(got.z, want.z);
+    }
+}
+
+#[test]
+fn fully_selected_panel_has_no_dense_remainder() {
+    let mut t = spec();
+    t.num_wires = 256;
+    t.public_ties = 0;
+    t.constraints.clear();
+    t.forward_schedule.clear();
+    t.onehot_chunks.push(spliff_core::OneHotChunkSpec {
+        base_wire: 0,
+        log_width: 8,
+    });
+    let input = Inputs(65, AtomicUsize::new(0));
+    let s = Session::new(&t, input.total_rows(), &[27; 32], PrivacyMode::default());
+    assert!(s.compact.as_ref().unwrap().gather);
+    let (p, got) = CpuEngine::new().execute_panel(&s, 0, &input);
+    for (i, &z) in got.z.iter().enumerate() {
+        let expected = if i % 256 == 1 {
+            i32::from(p.alpha[0])
+        } else {
+            0
+        } + if i == 1 { i32::from(p.alpha[1]) } else { 0 };
+        assert_eq!(z, expected);
+    }
+    for (row, out) in got.bin1.chunks_exact(2).enumerate() {
+        let (pos, neg) = s.j.split_at(s.stride * panel::PROJECTIONS);
+        let sign = |i: usize| {
+            let j = row * s.stride + 8 * i;
+            ((pos[j] >> 1) & 1) as i32 - ((neg[j] >> 1) & 1) as i32
+        };
+        assert_eq!(out, &[(0..64).map(sign).sum::<i32>(), sign(0)]);
     }
 }
 
@@ -821,6 +958,22 @@ fn affine_integer_cone_and_ordered_roots() {
     }
     assert_ne!(w, v);
     assert_eq!(products.gram[1], products.gram[2]);
+    let mut bytes = Vec::new();
+    panel::encode(
+        |part| bytes.extend_from_slice(part),
+        &p,
+        &products.cm,
+        &products.gram,
+        &products.bin1,
+    );
+    assert_eq!(
+        bytes.len(),
+        16 + 4 * (p.cols * 3072 + p.cols * p.cols + 256 * p.cols)
+    );
+    assert_eq!(
+        blake3::keyed_hash(&s.seed, &bytes).as_bytes(),
+        p.root.as_ref().unwrap()
+    );
     let chain = |a, b| {
         let mut h = composite::PanelChain::new(s.seed);
         h.push(a);
@@ -871,8 +1024,14 @@ fn gather_matches_dense_across_rings_and_partial_rows() {
     let plan = b4::Plan::new(&panel::key(stride / 8));
     let active: Vec<_> = (0..(stride / 8) as u32).collect();
     assert!(
-        plan.commit_selected(Isa::detect(), stride, &active, &hot, &sel)
-            == plan.commit(Isa::Scalar, &w, stride, &active)
+        plan.commit(Isa::detect(), &w, stride, &active)
+            == plan.commit_with_privacy(
+                Isa::Scalar,
+                &w,
+                stride,
+                &active,
+                PrivacyMode::ZkConstantTime
+            )
     );
 }
 

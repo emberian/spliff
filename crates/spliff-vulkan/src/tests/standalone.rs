@@ -83,6 +83,7 @@ fn resident_partial_columns() {
     let (mut s, mut stmt) = instance(n);
     let (l, shape) = spliff_verify::b4_folded::layout(&s, n, &stmt).unwrap();
     let fl = FoldedLayout::for_schedule(&s, &l, Some(&shape)).unwrap();
+    assert_eq!((fl.k, fl.z_digits), (1024, 1));
     let k = fl.k;
     let mut words = vec![0; 2 * k * 2];
     for i in 0..n {
@@ -189,6 +190,92 @@ fn resident_partial_columns() {
 
 #[test]
 #[ignore = "requires Vulkan hardware"]
+fn tensor_high_coordinate_and_single_plane() {
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let n = 151;
+    let (s, stmt) = instance(n);
+    let l = Layout::for_folded(&s, vec![n], &stmt, false).unwrap();
+    let mut fl = FoldedLayout::new(&s, &l).unwrap();
+    assert_eq!((BIN1_R, fl.k, fl.z_digits), (768, 128, 1));
+    // Separate two small physical panels by a full 37-bit virtual stride.
+    fl.w_bits_max = 37;
+    fl.log_j = 38;
+    let mut tr = Transcript::new(&[3; 32], &[5; 32]);
+    let j = TensorBin1::new(&mut tr, fl.log_j).unwrap();
+    let alpha = vec![std::array::from_fn(|i| if i % 2 == 0 { -127 } else { 127 }); fl.k];
+    for mode in [PrivacyMode::default(), MODE] {
+        let mut state = engine
+            .resident_fold(&s, &fl, &[&Inputs(n)], &stmt, mode)
+            .unwrap();
+        let words = state.link_words(0, &[1]).unwrap();
+        assert_eq!(words[fl.k], row(fl.k)[1]);
+        let (y, _) = state.project(&j).unwrap();
+        for a in [0, 7, 22, 23, 127] {
+            for r in 0..BIN1_R {
+                let mut want = 0;
+                for p in 0..2 {
+                    let i = p * fl.k + a;
+                    if i >= n {
+                        continue;
+                    }
+                    for b in [1, 2, 3, 4, 64] {
+                        let bit = (row(i)[b / 64] >> (b % 64)) & 1;
+                        let outer = (r << j.l1) + (p << (j.l1 - 1));
+                        let sign = j.s1[outer] * j.s2[r << j.l2] * j.b3[(r << j.l3) + b];
+                        want += i32::from(sign) * bit as i32;
+                    }
+                }
+                assert_eq!(y[a * BIN1_R + r], want);
+            }
+        }
+        let z = state.fold(&alpha).unwrap();
+        for (p, live) in [128i16, 23].into_iter().enumerate() {
+            assert_eq!(z[0][65 * p + 1], alpha[0].map(|x| x * live));
+            assert_eq!(z[0][65 * p + 63], [0; 18]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn resident_pm60_full_block() {
+    use spliff_prover::stage1::{S1_BLOCK, S1_RANK};
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let (mut s, stmt) = instance(32);
+    let t = &mut s.tables[0];
+    t.num_wires = (S1_BLOCK * 64) as u32;
+    t.forward_schedule
+        .extend((65..t.num_wires).map(|dst| Not { dst, a: 0 }));
+    let l = Layout::for_folded(&s, vec![32], &stmt, false).unwrap();
+    let fl = FoldedLayout::new(&s, &l).unwrap();
+    let mut state = engine
+        .resident_fold(&s, &fl, &[&Inputs(32)], &stmt, PrivacyMode::default())
+        .unwrap();
+    let key: Vec<[u64; 64]> = (0..S1_RANK * S1_BLOCK)
+        .map(|i| std::array::from_fn(|j| elem(i * 64 + j).0[0]))
+        .collect();
+    let images = state.images(&key).unwrap();
+    // Check both 256-product chunks against negacyclic schoolbook multiplication.
+    let mut want = [0i128; 64];
+    for (i, ring) in key[..S1_BLOCK].iter().enumerate() {
+        let bits = if i == 0 { row(0)[0] } else { u64::MAX };
+        for b in 0..64 {
+            if (bits >> b) & 1 != 0 {
+                for (j, &v) in ring.iter().enumerate() {
+                    let x = i128::from(v);
+                    want[(b + j) % 64] += if b + j < 64 { x } else { -x };
+                }
+            }
+        }
+    }
+    assert_eq!(
+        images[0][0],
+        want.map(|x| x.rem_euclid(i128::from(P60)) as u64)
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
 fn resident_pm60_receipt() {
     let engine = VulkanRdnaEngine::try_new().unwrap();
     let (s, stmt) = instance(151);
@@ -246,13 +333,13 @@ fn signed_pcs_stripes_and_detached_w0() {
 
 fn check_pcs_stripes(mode: PrivacyMode) {
     use spliff_prover::stage1::W0Source;
-    use spliff_verify::pcs::PcsKey;
+    use spliff_verify::pcs::{PcsKey, PCS_BLOCK};
     let engine = VulkanRdnaEngine::try_new().unwrap();
     let key = PcsKey::universal();
     let mut cache = crate::w0::Cache::default();
-    // A complete 128 MiB spectrum, followed by a short stripe that
+    // Four 32 MiB spectrum tiles followed by a short stripe that
     // must reuse both the key and the same frequency indexing.
-    const STRIPE: usize = 64 * 2048;
+    const STRIPE: usize = 64 * PCS_BLOCK;
     let weights = std::array::from_fn(elem);
     let digit = |i: usize, j: usize| match i % 5 {
         0 => i16::MIN,
@@ -265,7 +352,7 @@ fn check_pcs_stripes(mode: PrivacyMode) {
         for (source, len) in [(W0Source::C, STRIPE + 1), (W0Source::Z, 127)] {
             cache.select(source, len);
             for first in (0..len).step_by(STRIPE) {
-                let n = STRIPE.min((len - first).next_multiple_of(2048));
+                let n = STRIPE.min((len - first).next_multiple_of(PCS_BLOCK));
                 let data: Vec<[i16; 64]> = (first..first + n)
                     .map(|i| std::array::from_fn(|j| if i < len { digit(i, j) } else { 0 }))
                     .collect();
@@ -281,7 +368,7 @@ fn check_pcs_stripes(mode: PrivacyMode) {
                     })
                     .collect();
                 let failures: Vec<_> = slots
-                    .chunks_exact(2048)
+                    .chunks_exact(PCS_BLOCK)
                     .enumerate()
                     .filter_map(|(block, chunk)| {
                         let actual = got[block].map(PcsKey::finish_frequency_dot);

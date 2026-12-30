@@ -11,6 +11,66 @@ the core library, so run its own Lake package after the core emitters.
 namespace Spliff.Srel
 set_option autoImplicit false
 
+/-- The six-link multiplier and the ripple-based descriptor accept
+exactly the same results for the MUL, ADD, XOR basic block. -/
+theorem rv64im_rows_iff_cone (x y z result : UInt64) :
+    Vm.MulAddXorRows x y z result ↔ Circuits.RvAccepts x y z result :=
+  (Vm.mulAddXorRows_iff ..).trans (Circuits.rv64im_uint64_iff ..).symm
+
+namespace Weighted
+open Circuits.Blake3 (W)
+
+/-- Each serial adder consumes the preceding low word and retains its
+own carry. This groups the bit-sliced schedule by adder instead of column. -/
+def serial (x : W) : List W → W × List Bool
+  | [] => (x,[])
+  | y :: ys =>
+    let r := Vm.ripple32 x y
+    let tail := serial r.1 ys
+    (tail.1, r.2 :: tail.2)
+
+private theorem serial_spec (x : W) (xs : List W) :
+    let r := serial x xs
+    r.1.toNat + 2^32 * (r.2.map Bool.toNat).sum = ((x::xs).map BitVec.toNat).sum ∧
+      (r.2.map Bool.toNat).sum ≤ xs.length := by
+  induction xs generalizing x with
+  | nil => simp [serial]
+  | cons y ys ih =>
+    have rest := ih (Vm.ripple32 x y).1
+    have step := Vm.ripple32_spec x y
+    have := (Vm.ripple32 x y).2.toNat_le
+    simp only [serial,List.map_cons,List.sum_cons,List.length_cons] at rest ⊢
+    omega
+
+/-- The final word and population of the serial SkipAdd carries are
+uniquely fixed by the integer equation, including for public outputs. -/
+theorem serial_iff (x : W) (xs : List W) (out : W) (overflow : Nat) :
+    let r := serial x xs
+    (↑((x::xs).map BitVec.toNat).sum : Int) - out.toNat - 2^32 * overflow = 0 ↔
+      out = r.1 ∧ overflow = (r.2.map Bool.toNat).sum := by
+  have := (serial_spec x xs).1
+  have := out.isLt
+  have := (serial x xs).1.isLt
+  dsimp only
+  rw [← BitVec.toNat_inj]
+  omega
+
+theorem byteCarries_iff_serial (n : Nat) (x : W) (xs : List W) (out : W)
+    (arity : xs.length + 1 ≤ 2^n) :
+    ByteCarries n (x::xs) out ↔ out = (serial x xs).1 := by
+  rw [← sumRow_iff_byteCarries n (x::xs) out arity]
+  simp only [SumRow,Circuits.Compact.weight_bits _ _ (BitVec.isLt _)]
+  constructor
+  · rintro ⟨c,h⟩
+    exact ((serial_iff x xs out c.toNat).mp h).1
+  · intro h
+    have bound := (serial_spec x xs).2
+    let c := ((serial x xs).2.map Bool.toNat).sum
+    have hc : c < 2^n := Nat.lt_of_le_of_lt bound arity
+    exact ⟨BitVec.ofNatLT c hc, (serial_iff x xs out c).mpr ⟨h,rfl⟩⟩
+
+end Weighted
+
 open PositiveConeGram.Gates in
 /-- The executable tag-4 check on three in-range forms is precisely
     vanishing of the integer cone on their signed evaluations. -/
@@ -65,7 +125,7 @@ private def product (a b : Wire) : Gen Wire := do
 /-- Doubling the three inputs moves the sum and carry to bits 1 and 2.
     One linear row uniquely fixes both Boolean results. -/
 private def add3 (a b c : Wire) : Gen (Wire × Wire) := do
-  let d ← emit (fun d => .skipAdd d (d+1) #v[a,a,b,b,c,c,0]) 2
+  let d ← emit (fun d => .skipAdd d (d+1) (fullInputs a b c 0)) 2
   row #[(a,1),(b,1),(c,1),(d,-1),(d+1,-2)]
   return (d,d+1)
 
@@ -505,27 +565,24 @@ private def hashPlan (name : String) (t : TableSpec) (model : (Nat → Bool) →
   let mk := fun input digest => Example.mk (bits 256 (unpack digest 32)) (bits 768 input)
   ⟨{name, tables := #[t]}, fun _ => mk kat answer :: extra.map fun x => mk x (model x)⟩
 
-/-- Local ISA row with PC = 0x10000, zero immediate and zero source
-registers except for the JALR target or the upper half of a memory word.
-The exit row supplies the pinned digest and a zero return register. -/
+/-- Local ISA examples use the specialized shift amount or memory lane.
+    The exit row supplies the pinned digest and a zero return register. -/
 private def vmExample (t : TableSpec) : Example := Id.run do
   if !t.onehotChunks.isEmpty then return ⟨#[], Vm.smokeHints t⟩
   if t.name == "exit" then
     let digest := #[0x241a51831a2ec40f,0x57af8dc2efbf8dab,0x8e249ad33d2032e6,0xd98250da66a4d7d9]
     return ⟨bits 256 (unpack digest 64) ++ bits 2368 (· == 16), bits 9 (fun _ => false)⟩
-  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
-  for op in [0x003,0x013,0x017,0x01b,0x023,0x033,0x037,0x067,0x093,0x0e3,0x103,0x123,
-             0x183,0x1a3,0x233,0x29b,0x333,0x3b3] do
-    for offset in [0,4] do
-      if t.name == s!"isa_{hex (op/256)}{hex (op/16)}{hex op}_{offset}" then
-        let x := if op == 0x67 then 65536 else offset
-        let z := if op == 0x67 then 65540 else if op == 0x17 then 65536 else 0
-        let h := bits t.numHints fun i =>
-          if i < 12 then op.testBit i
-          else if 50 ≤ i && i < 114 then x.testBit (i-50)
-          else if 184 ≤ i && i < 248 then z.testBit (i-184)
-          else i == 257 && op != 0x67
-        return ⟨#[], h⟩
+  for (op,offset) in Vm.kernelKeys do
+    if t.name == Vm.kernelName op offset then
+      let x := if op == 0x67 then 65536 else if Vm.immediateShift op then 0 else offset
+      let z := if op == 0x67 then 65540 else if op == 0x17 then 65536 else 0
+      let h := bits t.numHints fun i =>
+        if i < 12 then op.testBit i
+        else if i < 44 && Vm.immediateShift op then offset.testBit (i-12)
+        else if 50 ≤ i && i < 114 then x.testBit (i-50)
+        else if 184 ≤ i && i < 248 then z.testBit (i-184)
+        else i == 257 && op != 0x67
+      return ⟨#[], h⟩
   return ⟨#[], #[]⟩
 
 private def keccakCases (t : TableSpec) (hw : HotwireLinkSpec) (out : Array Wire) : Except String (List Example) := do
@@ -666,7 +723,7 @@ private def selfTest : IO Unit := do
   require ((decodeSrel (bs.push 0)).isNone && (decodeSrel (bs.extract 0 (bs.size-1))).isNone &&
     (decodeSrel (bs.set! 12 255)).isNone && (decodeSrel (bs.set! 4 2)).isNone)
     "malformed frame accepted"
-  for id in [35*2^24,2^32-1] do
+  for id in [(Weighted.MAX_SHIFT+1)*2^24,2^32-1] do
     let bad := {t with constraints := #[⟨#[(id,1)],.weighted⟩]}
     require ((encodeSrel {full with tables := #[bad]}).isNone) "invalid weight"
   require ((encodeSrel {full with tables := #[{t with numHints := 2^32}]}).isNone)

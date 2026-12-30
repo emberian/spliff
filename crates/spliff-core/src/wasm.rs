@@ -1,7 +1,6 @@
 //! Pair slots or adjacent NTT evaluations in two SIMD lanes.
 use crate::field::{
-    add60, eval8, fold8, interpolate, ntt16::Spectrum, red128_p60, Ring60, INNER_TILE, PM60_D,
-    TWISTS,
+    accumulate, eval8, fold128, ntt16::Spectrum, red128_p60, Ring60, INNER_TILE, PM60_D,
 };
 use core::arch::wasm32::*;
 use core::num::Wrapping as W;
@@ -73,11 +72,28 @@ impl Pointwise {
     }
 
     pub(crate) fn add(&mut self, row: &[Spectrum], input: &[Spectrum]) {
-        for (a, b) in row.iter().zip(input) {
-            for (k, sum) in self.0.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let y = b[k];
-                mac_packed(sum, a[k], y, i32x4_shuffle::<2, 3, 0, 1>(y, y));
+        // Keep two independent triples live across a block of columns.
+        let sums = self.0.as_chunks_mut::<3>().0;
+        for (xs, ys) in row.chunks(16).zip(input.chunks(16)) {
+            for (i, pair) in sums.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let mut acc = *pair;
+                for (a, b) in xs.iter().zip(ys) {
+                    for j in 0..2 {
+                        let k = 2 * i + j;
+                        let y = b[k];
+                        mac_packed(&mut acc[j], a[k], y, i32x4_shuffle::<2, 3, 0, 1>(y, y));
+                    }
+                }
+                *pair = acc;
             }
+        }
+    }
+
+    pub(crate) fn fold(&mut self) {
+        // The next 256 low digits add less than 2^40 to a residue below 2P.
+        for sum in self.0.as_chunks_mut::<3>().0 {
+            let lo = u64x2(fold128(lane_sum(*sum, 0)), fold128(lane_sum(*sum, 1)));
+            *sum = [lo, i64x2_splat(0), i64x2_splat(0)];
         }
     }
 
@@ -93,9 +109,9 @@ impl Pointwise {
 }
 
 #[inline(never)]
-fn finish(acc: &[[v128; 3]; 27], lane: usize, t: u64) -> [u64; 8] {
+fn finish(out: &mut Ring60, slot: usize, acc: &[[v128; 3]; 27], lane: usize) {
     let p = core::array::from_fn(|k| W(lane_sum(acc[k], lane)));
-    fold8(interpolate(p), t)
+    accumulate(out, slot, p);
 }
 
 #[inline(never)]
@@ -112,12 +128,8 @@ pub fn inner60(a: &[Ring60], b: &[Ring60]) -> Ring60 {
                     mac(&mut acc[k], u[k], v[k]);
                 }
             }
-            let a0 = finish(&acc, 0, TWISTS[i]);
-            let a1 = finish(&acc, 1, TWISTS[i + 1]);
-            for j in 0..8 {
-                out[8 * i + j] = add60(out[8 * i + j], a0[j]);
-                out[8 * i + 8 + j] = add60(out[8 * i + 8 + j], a1[j]);
-            }
+            finish(&mut out, i, &acc, 0);
+            finish(&mut out, i + 1, &acc, 1);
         }
     }
     out

@@ -169,6 +169,7 @@ impl Device {
         Job {
             runtime: self,
             needs_scrub: privacy == spliff_core::PrivacyMode::ZkConstantTime,
+            skip_zeros: privacy == spliff_core::PrivacyMode::ZkStructuralZeroSkip,
         }
     }
 }
@@ -178,6 +179,7 @@ impl Device {
 pub(super) struct Job<'a> {
     runtime: &'a Device,
     pub needs_scrub: bool,
+    pub skip_zeros: bool,
 }
 
 impl Job<'_> {

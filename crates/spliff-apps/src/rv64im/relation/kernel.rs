@@ -146,7 +146,7 @@ fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, 
 
 // The operands and the result are stored wires of this row, so each is
 // already a bit. AND and OR are one product row per bit on those wires.
-// XOR needs the product itself as a wire: x + y = r + 2xy.
+// For XOR the single equation a + b = r + 2p fixes both bits.
 fn logic(t: &mut TableSpec, x: Word, y: Word, f: u32) -> Word {
     let out = bits(2 + RESULT);
     for ((a, b), r) in x.into_iter().zip(y).zip(out) {
@@ -156,7 +156,9 @@ fn logic(t: &mut TableSpec, x: Word, y: Word, f: u32) -> Word {
                 .constraints
                 .push(SparseRow::product(vec![(a, 1), (b, 1), (r, -1)], a, b)),
             4 => {
-                let p = and(t, a, b);
+                let p = t.num_wires;
+                t.num_wires += 1;
+                t.forward_schedule.push(BitSliceOp::And { dst: p, a, b });
                 linear(t, [(a, 1), (b, 1), (p, -2), (r, -1)]);
             }
             _ => unreachable!(),
@@ -281,7 +283,15 @@ pub(super) fn circuit(
     let mut t = table(&format!("isa_{tag:03x}_{offset}"), layout.size() + extra);
     let base = 2 + layout.size();
     let scratch = t.num_wires;
-    t.num_wires += 1;
+    // Branches, comparisons, SUB and the signed or division M kernels
+    // also reuse a plane for the complemented subtrahend.
+    let subtracts = op == 0x63
+        || (tag & 2048 != 0 && !matches!(f, 0 | 3))
+        || (matches!(op, 0x13 | 0x1b | 0x33 | 0x3b)
+            && tag & 2048 == 0
+            && (matches!(f, 2 | 3) || f == 0 && tag & 1024 != 0));
+    let temps = 1 + u32::from(subtracts);
+    t.num_wires += temps;
     equal(&mut t, &bits(2)[..12], &constant(tag.into())[..12]);
     let imm = extend(bits(2 + IMM), 32, true);
     let (x, y) = (bits(2 + RS1 + 6), bits(2 + RS2 + 6));
@@ -352,12 +362,10 @@ pub(super) fn circuit(
     };
     let result = if word { extend(z, 32, true) } else { z };
     equal(&mut t, &bits(2 + RESULT), &result);
-    t.forward_schedule.push(BitSliceOp::Xor {
-        dst: scratch,
-        a: 0,
-        b: 0,
-    });
-    linear(&mut t, [(scratch, 1)]);
+    for dst in scratch..scratch + temps {
+        t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
+        linear(&mut t, [(dst, 1)]);
+    }
     t
 }
 

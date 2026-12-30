@@ -1,15 +1,8 @@
-//! `.srel` (`Spliff Relation`) single-file multi-table IR.
+//! Canonical `.srel` multi-table relation format.
 //!
-//! Replaces legacy `.cone` + `.bcone` + `.zmeta` + `cones_manifest.tsv` with ONE canonical
-//! Lean-emitted binary bundle (`vk_id = blake3(srel_bytes)`), natively supporting:
-//! - Sparse positive-cone integer linear/quadratic gates `L w = u ⊙ v` over `Z`,
-//! - Zero-gate `Z`-one-hot pointer chunks (`∑_{v < 2^w} e_v = 1` over `{0,1}` wires),
-//! - Virtual byte-carries (`8` carry bits per 64-bit `ADD`, `0` nonlinear gates),
-//! - Deterministic forward bit-sliced schedule verified against `L w = u ⊙ v` in Lean,
-//! - `Shout` static read-only tables (`virtual` uncommitted outputs),
-//! - `Twist` read-write register/RAM spaces with increments `Δ` + Vectorized Block Pointers,
-//! - `Hotwire` unordered multi-table cycle coverage (`σ_cyc ∈ [0, T)`, non-power-of-two `T`)
-//!   + virtual cross-table operand reads (`0` re-committed operands, `0` LogUp fractional GKR!).
+//! Each table carries integer constraints, one-hot chunks and a bit-sliced
+//! witness schedule. The bundle also encodes Shout ROMs, Twist memories and
+//! Hotwire links. The verification key digest covers the entire encoding.
 
 use alloc::{string::String, vec::Vec};
 use zeroize::Zeroize;
@@ -100,7 +93,7 @@ pub enum BitSliceOp {
     Not { dst: u32, a: u32 },
     /// `dst = majority3(a, b, c) = (a & b) | ((a ^ b) & c)` (`1`-cycle `lop3`/`VPTERNLOGD`)
     Maj3 { dst: u32, a: u32, b: u32, c: u32 },
-    /// 2-row 5/7-input positive-cone skip adder writing `(sum_lo, carry_hi)`.
+    /// Write bits 1 and 2 of the seven-input population count, LSB numbered 0.
     SkipAdd {
         dst_lo: u32,
         dst_hi: u32,
@@ -119,7 +112,7 @@ pub fn popcount_width(n: usize) -> Option<usize> {
     }
 }
 
-/// Balanced 3:2 reduction. In a column of 2^b-1 operands, consume triples
+/// Balanced 3:2 reduction. In a column of odd length, consume triples
 /// from the front, queue their sums at the back, and keep carries in the
 /// vacated prefix for the next column. The largest queue uses 31+15 slots.
 /// Inputs are captured before the caller writes any output.
@@ -136,8 +129,18 @@ pub fn popcount_planes<T: Copy>(
         *v = read(i);
     }
     let mut out = [zero; 5];
-    let mut n = (1 << width) - 1;
+    let mut n = inputs.len();
     for bit in &mut out[..width] {
+        if n == 1 {
+            *bit = queue[0];
+            break;
+        }
+        // Only even columns need a zero. The prefix holds live carries
+        // from the preceding column, so reset the padding on every pass.
+        if n % 2 == 0 {
+            queue[n] = zero;
+            n += 1;
+        }
         for i in 0..n / 2 {
             let (sum, carry) = adder(queue[3 * i], queue[3 * i + 1], queue[3 * i + 2]);
             queue[n + i] = sum;
@@ -409,25 +412,43 @@ impl SparseRow {
         if k != 1 {
             return self.folded_headroom_ok(k);
         }
-        if self.kind() != RowKind::Weighted {
+        let (RowKind::Weighted, terms) = self.parts() else {
             return true;
-        }
+        };
         let mut sides = [0u128; 2];
-        for (_, c) in self.coefficients() {
-            sides[usize::from(c < 0)] += u128::from(c.unsigned_abs());
+        for &(word, c) in terms {
+            let shift = word >> Self::WIRE_BITS;
+            if shift > Self::MAX_SHIFT {
+                return false;
+            }
+            sides[usize::from(c < 0)] += u128::from(c.unsigned_abs()) << shift;
         }
-        sides.into_iter().max().unwrap() < u128::from(crate::field::P60 / 2)
+        sides[0].max(sides[1]) < u128::from(crate::field::P60 / 2)
     }
 
     /// Apply the folded bound even for a one-column fold. Ordinary linear
     /// rows have small coefficients, but obey exactly the same V8 rule.
     pub fn folded_headroom_ok(&self, k: usize) -> bool {
-        if !self.is_linear() {
+        let (kind, terms) = self.parts();
+        if !matches!(kind, RowKind::Linear | RowKind::Weighted) {
             return true;
         }
-        let l1: u128 = self.coefficients().map(|(_, c)| u128::from(c.unsigned_abs())).sum();
-        k != 0 && l1.checked_mul(127 * k as u128)
-            .is_some_and(|v| v < u128::from(crate::field::P60 / 2))
+        let mut l1 = 0u128;
+        for &(word, c) in terms {
+            let shift = if kind == RowKind::Weighted {
+                word >> Self::WIRE_BITS
+            } else {
+                0
+            };
+            if shift > Self::MAX_SHIFT {
+                return false;
+            }
+            l1 += u128::from(c.unsigned_abs()) << shift;
+        }
+        k != 0
+            && l1
+                .checked_mul(127 * k as u128)
+                .is_some_and(|v| v < u128::from(crate::field::P60 / 2))
     }
 
     fn valid_word(kind: RowKind, w: u32) -> bool {
@@ -1071,7 +1092,8 @@ impl SrelBundle {
         }
         let name = r.str()?;
         let n_tables = r.u32()? as usize;
-        if n_tables > r.rem() {
+        // At least seven u32 fields per table, including the name length.
+        if n_tables > r.rem() / 28 {
             return None;
         }
         let mut tables = Vec::with_capacity(n_tables.min(64));
@@ -1083,7 +1105,8 @@ impl SrelBundle {
             let onehot_chunks = r.chunks()?;
             let constraints = r.rows()?;
             let n_ops = r.u32()? as usize;
-            if n_ops > r.rem() {
+            // The shortest instructions contain a tag and two u32 operands.
+            if n_ops > r.rem() / 9 {
                 return None;
             }
             let mut forward_schedule = Vec::with_capacity(n_ops.min(4096));
@@ -1273,10 +1296,8 @@ impl SrelBundle {
         })
     }
 
-    /// Compact single-table verifier decoder returning `(bundle_without_schedule, canonical_vk_digest)`.
-    /// Validates the entire canonical `.srel` byte stream (rejecting invalid opcodes, multi-table or
-    /// linked bundles, non-UTF-8 strings, and trailing bytes) and hashes the canonical bytes directly,
-    /// avoiding linking `SrelBundle::encode` and `forward_schedule` into `< 48 KiB` Wasm verifiers.
+    /// Parse one table and hash the canonical bytes without allocating its schedule.
+    /// The only permitted link metadata is a single `UniformColumns` marker.
     pub fn decode_single_table_for_verify(bytes: &[u8]) -> Option<(Self, [u8; 32])> {
         let mut r = Reader(bytes);
         if r.take(8)? != SREL_MAGIC {
@@ -1294,7 +1315,7 @@ impl SrelBundle {
         let constraints = r.rows()?;
         // Validate forward_schedule framing canonically without allocating Vec<BitSliceOp>.
         let n_ops = r.u32()? as usize;
-        if n_ops > r.rem() {
+        if n_ops > r.rem() / 9 {
             return None;
         }
         for _ in 0..n_ops {
@@ -1643,14 +1664,8 @@ impl TableSpec {
             }
             let base = chunk.base_wire as usize;
             let width = 1usize << chunk.log_width;
-            if base > nw || width > nw - base {
-                return None;
-            }
-            let mut sum: i64 = 0;
-            for v in 0..width {
-                sum += w[base + v] as i64;
-            }
-            if sum != 1 {
+            let bits = w.get(base..base.checked_add(width)?)?;
+            if bits.iter().map(|&bit| u32::from(bit)).sum::<u32>() != 1 {
                 return None;
             }
         }
@@ -1732,10 +1747,7 @@ impl<'a> Reader<'a> {
 
     #[inline(always)]
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.0.len() < n {
-            return None;
-        }
-        let (head, tail) = self.0.split_at(n);
+        let (head, tail) = self.0.split_at_checked(n)?;
         self.0 = tail;
         Some(head)
     }
@@ -1814,6 +1826,30 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popcount_uses_only_live_columns() {
+        let inputs: [u32; 31] = core::array::from_fn(|i| i as u32);
+        for n in 1..=31 {
+            // Lane i has exactly i set inputs for every i from 0 through n.
+            let mut adders = 0;
+            let planes = popcount_planes(
+                &inputs[..n],
+                0u32,
+                |i| !((2u32 << i) - 1),
+                |a, b, c| {
+                    adders += 1;
+                    (a ^ b ^ c, (a & b) | ((a ^ b) & c))
+                },
+            );
+            assert_eq!(adders, n - n.count_ones() as usize);
+            for i in 0..=n {
+                for (j, &plane) in planes.iter().enumerate() {
+                    assert_eq!((plane >> i) & 1, ((i >> j) & 1) as u32);
+                }
+            }
+        }
+    }
 
     #[test]
     fn checked_rows_reuse_scratch_and_reject_uninitialized_inputs() {
@@ -1898,6 +1934,10 @@ mod tests {
         table.constraints[0].terms[1].0 |= 64 << SparseRow::WIRE_BITS;
         assert!(!table.constraints[0].wires_in_range(2));
         assert!(!table.check_assignment(&[false, true]));
+        let mut row = SparseRow::weighted([(1, 1, 0)]);
+        row.terms[1].0 |= 64 << SparseRow::WIRE_BITS;
+        assert!(!row.weighted_headroom_ok(1));
+        assert!(!row.folded_headroom_ok(1));
     }
 
     #[test]
@@ -2227,7 +2267,7 @@ mod tests {
         assert!(bundle.tables[0].check_schedule());
         assert!(bundle.tables[0].check_forward_satisfies_matrix(&[true, true], &[true, false]));
         assert!(!bundle.tables[0].check_forward_satisfies_matrix(&[true, true], &[true, true]));
-        // B-5: reject schedules clobbering wire 0, wire 1, or any public_ties wire.
+        // Constants and public inputs are read-only.
         let mut bad = bundle.tables[0].clone();
         bad.forward_schedule[0] = BitSliceOp::Hint {
             dst: 2,

@@ -230,25 +230,31 @@ fn key_eval(
     const _: () = assert!(4 * B4_RANK * B4_N <= 1 << 16);
     let mut factors = Vec::with_capacity(shape.rank * 2 * B4_N);
     for base in (0..shape.rings()).step_by(CHUNKS) {
+        // The carry for each chunk is the next chunk's weight. The final
+        // carry wraps to the negative of the first weight at X^256.
+        let weights: [[E4; 2]; CHUNKS] = core::array::from_fn(|chunk| {
+            [&weights.lo, &weights.hi].map(|plane| {
+                let mut sum = E4::ZERO;
+                for (i, &weight) in chunks.iter().enumerate() {
+                    let idx = i + chunk;
+                    let term = weight.mul(plane[base + idx % CHUNKS]);
+                    sum = if idx < CHUNKS { sum.add(term) } else { sum.sub(term) };
+                }
+                sum
+            })
+        });
         for chunk in 0..CHUNKS {
-            let coefficients = [&weights.lo, &weights.hi].map(|plane| {
-                [0, 1].map(|carry| {
-                    let mut sum = E4::ZERO;
-                    for (i, &weight) in chunks.iter().enumerate() {
-                        let idx = i + chunk + carry;
-                        let term = weight.mul(plane[base + idx % CHUNKS]);
-                        sum = if idx < CHUNKS {
-                            sum.add(term)
-                        } else {
-                            sum.sub(term)
-                        };
-                    }
-                    sum
-                })
-            });
+            let next = if chunk + 1 == CHUNKS {
+                weights[0].map(|v| E4::ZERO.sub(v))
+            } else {
+                weights[chunk + 1]
+            };
             for d in 0..PM60_D {
-                factors
-                    .push(coefficients.map(|[a, b]| a.mul(kernel[0][d]).add(b.mul(kernel[1][d]))));
+                factors.push([0, 1].map(|i| {
+                    let a = weights[chunk][i].mul(kernel[0][d]);
+                    let v = a.add(next[i].mul(kernel[1][d]));
+                    v.0.map(|w| [w as u32, (w >> 32) as u32])
+                }));
             }
         }
     }
@@ -267,9 +273,9 @@ fn key_eval(
                 for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
                     for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
                         for limb in 0..4 {
-                            let w = e.0[limb];
-                            lo[limb] += u64::from(w as u32) * u64::from(digit);
-                            hi[limb] += (w >> 32) * u64::from(digit);
+                            let [a, b] = e[limb];
+                            lo[limb] += u64::from(a) * u64::from(digit);
+                            hi[limb] += u64::from(b) * u64::from(digit);
                         }
                     }
                 }

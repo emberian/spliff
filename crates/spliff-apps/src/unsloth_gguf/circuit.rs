@@ -9,12 +9,12 @@ use super::{
     trace::{self, Capture, Route},
     *,
 };
-use crate::{pointer, public_table, Row};
+use crate::{pointer, public_table, Packed, Row};
 use rayon::prelude::*;
 use spliff_core::{
     srel::{
         Port as P, SparseRow,
-        WireLink::{self, Copy, CopyStride, Pin, PinStride, Product},
+        WireLink::{self, Copy, Pin, PinStride, Product},
     },
     HotwireLinkSpec, TableSpec,
 };
@@ -53,6 +53,8 @@ impl Scope {
     }
 }
 
+const HEADER_BYTES: usize = 16 + ACTIVE + 32 + (ACTIVE + 1) * 32;
+
 pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
     let tokens = trace::tokens(root)?;
     let routes = scope
@@ -60,7 +62,8 @@ pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
         .into_par_iter()
         .map(|(pos, layer)| Capture { root, pos, layer }.route())
         .collect::<Result<Vec<_>>>()?;
-    build(root, scope, &tokens, &routes, true)
+    let ids: Vec<_> = routes.iter().map(|r| r.ids).collect();
+    build(root, scope, &tokens, &ids, Some(&routes), None)
 }
 
 /// Reconstruct the verification key from public inputs without opening any
@@ -75,19 +78,37 @@ pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
 /// Callers must check that the requested schedule is used and supply the
 /// intended public endpoints to `VerifierKey::verify`.
 pub fn verifier(root: &Path, scope: Scope, tokens: &[u32], ids: &[[u8; 8]]) -> Result<VerifierKey> {
-    if ids.len() != scope.schedule_len(tokens.len())? {
-        return Err("route count".into());
-    }
-    let routes: Vec<_> = ids
-        .iter()
-        .map(|&ids| Route {
-            ids,
-            scores: [0; EXPERTS],
-        })
+    Ok(VerifierKey::from_srel(
+        build(root, scope, tokens, ids, None, None)?.srel,
+    ))
+}
+
+/// Derive the key for the claimed expert IDs. Check every schedule header
+/// and the exact application trailer against the requested scope and tokens.
+/// Scores, activations and products remain claimed endpoints. Call
+/// `VerifierKey::verify` on this same statement to verify the proof.
+pub fn verifier_for_statement(
+    root: &Path,
+    scope: Scope,
+    tokens: &[u32],
+    statement: &[u8],
+) -> Result<VerifierKey> {
+    let count = scope.schedule_len(tokens.len())?;
+    let headers = statement.get(..HEADER_BYTES * count).ok_or("missing public schedule")?;
+    let ids: Vec<[u8; ACTIVE]> = headers.chunks_exact(HEADER_BYTES)
+        .map(|row| row[16..16 + ACTIVE].try_into().unwrap())
         .collect();
     Ok(VerifierKey::from_srel(
-        build(root, scope, tokens, &routes, false)?.srel,
+        build(root, scope, tokens, &ids, None, Some(statement))?.srel,
     ))
+}
+
+// Key construction records the public prefix length and keeps only the
+// trailer in memory. No placeholder streams or score arrays are needed.
+fn key_table(w: &mut Witness, spec: TableSpec, rows: usize) {
+    w.public_bits += rows * spec.public_ties as usize;
+    w.statement.extend_from_slice(&(rows as u64).to_le_bytes());
+    w.srel.tables.push(spec);
 }
 
 fn pin(links: &mut Vec<WireLink>, p: P, bytes: &[u8]) {
@@ -114,22 +135,24 @@ fn build(
     root: &Path,
     scope: Scope,
     tokens: &[u32],
-    routes: &[Route],
-    live: bool,
+    routes: &[[u8; ACTIVE]],
+    capture: Option<&[Route]>,
+    statement: Option<&[u8]>,
 ) -> Result<Witness> {
-    let key = Catalog::load(root)?;
+    let live = capture.is_some();
     let positions = scope.positions(tokens.len())?;
     if tokens.iter().any(|&x| x >= 248320) || routes.len() != positions.len() {
         return Err("request or route count".into());
     }
+    let key = Catalog::load(root)?;
     let request: Vec<_> = tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
     let request_hash = blake3::hash(&request);
     let mut w = Witness::new("unsloth/ud-q4km/v2", &request);
     let mut links = vec![];
-    let mut headers = Vec::with_capacity(344 * routes.len());
+    let mut headers = Vec::with_capacity(HEADER_BYTES * routes.len());
     let multi = routes.len() >= 2;
     for (i, (&(p, l), route)) in positions.iter().zip(routes).enumerate() {
-        let mut ids = route.ids;
+        let mut ids = *route;
         ids.sort_unstable();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate expert".into());
@@ -138,9 +161,9 @@ fn build(
         for x in [tokens[p], p as u32, l as u32, tokens.len() as u32] {
             headers.extend(x.to_le_bytes());
         }
-        headers.extend(route.ids);
+        headers.extend(route);
         headers.extend(request_hash.as_bytes());
-        for id in route.ids.map(usize::from).into_iter().chain([SHARED]) {
+        for id in route.map(usize::from).into_iter().chain([SHARED]) {
             headers.extend(key.leaf(l, id));
         }
         let header = &headers[start..];
@@ -171,7 +194,10 @@ fn build(
             ));
         }
     }
-    let width = (8 * headers.len() / routes.len()) as u32;
+    if statement.is_some_and(|s| !s.starts_with(&headers)) {
+        return Err("incorrect public schedule".into());
+    }
+    let width = (8 * HEADER_BYTES) as u32;
     let bits = routes.len().next_power_of_two().ilog2().max(1) as u8;
     let mut spec = public_table(
         "ud_request_and_selected_catalog",
@@ -179,10 +205,13 @@ fn build(
         2 * u32::from(bits),
     );
     let ptr = pointer(&mut spec, 2 + width, bits);
-    w.output_table(spec, routes.len(), Some(headers), 1, move |i, r| {
-        r.pointer(i as u64, bits)
-    });
-    router(&mut w, routes, &mut links, live);
+    if live {
+        let stream = Packed::new(routes.len(), &spec, move |out| out.pointer(bits, |i| i as u64));
+        w.with_outputs(spec, stream, Some(headers), 1);
+    } else {
+        key_table(&mut w, spec, routes.len());
+    }
+    router(&mut w, routes, &mut links, capture);
     if let Scope::Layer { position, layer } = scope {
         let model = Model::open(root)?;
         let c = Capture {
@@ -192,13 +221,13 @@ fn build(
         };
         let activations = live.then(|| c.inputs()).transpose()?;
         let mut by_kind: BTreeMap<Kind, Vec<Matrix>> = BTreeMap::new();
-        for slot in 0..=ACTIVE {
-            let id = if slot == ACTIVE {
-                SHARED
-            } else {
-                usize::from(routes[0].ids[slot])
-            };
-            for proj in 0..3 {
+        // Each read owns a file handle. Collect in slot/projection order
+        // before grouping by kind so the verification key stays deterministic.
+        let matrices = (0..(ACTIVE + 1) * 3)
+            .into_par_iter()
+            .map(|i| -> Result<_> {
+                let (slot, proj) = (i / 3, i % 3);
+                let id = routes[0].get(slot).copied().map_or(SHARED, usize::from);
                 let (kind, raw) = key.read(&model, layer, id, proj)?;
                 let inputs = if proj == 2 { 512 } else { 2048 };
                 let x = if let Some(activations) = &activations {
@@ -211,13 +240,11 @@ fn build(
                     Arc::default()
                 };
                 let source = if proj == 2 { slot + 1 } else { 0 };
-                by_kind.entry(kind).or_default().push(Matrix {
-                    raw,
-                    x,
-                    source,
-                    inputs,
-                });
-            }
+                Ok((kind, Matrix { raw, x, source, inputs }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (kind, matrix) in matrices {
+            by_kind.entry(kind).or_default().push(matrix);
         }
         let mut by_width: BTreeMap<usize, Vec<&Matrix>> = BTreeMap::new();
         for (&kind, mats) in &by_kind {
@@ -234,6 +261,9 @@ fn build(
             let act = &act_tables[&kind.layout().0];
             projections(&mut w, &mut links, kind, matrices, act, live);
         }
+    }
+    if statement.is_some_and(|s| s.get(w.public_bits.div_ceil(8)..) != Some(&w.statement)) {
+        return Err("unexpected GGUF statement length or metadata".into());
     }
     let mut hw = HotwireLinkSpec {
         regions: vec![(0, ptr, vec![], vec![])],
@@ -274,7 +304,12 @@ impl Equation {
     }
 }
 
-fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>, live: bool) {
+fn router(
+    w: &mut Witness,
+    routes: &[[u8; ACTIVE]],
+    links: &mut Vec<WireLink>,
+    capture: Option<&[Route]>,
+) {
     // Public scores, stable index suffixes and strictness. Fixed copies
     // connect every comparator to the original 256 public score words.
     const N: usize = EXPERTS + ACTIVE - 1;
@@ -294,22 +329,27 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>, live: bo
     gap.word(82, 1, -1, 0);
     gap.word(158, 38, -1, 0);
     gap.check(&mut spec);
-    let rows = if live { routes.len() * N } else { 0 };
+    let rows = capture.map_or(0, |r| r.len() * N);
+    links.reserve(routes.len() * (2 * N + ACTIVE - 1));
     let mut public = Vec::with_capacity(12 * rows);
     let mut hints = Vec::with_capacity(rows);
-    for (n, r) in routes.iter().enumerate() {
-        let pivot = r.ids[7];
+    for (n, ids) in routes.iter().enumerate() {
+        let pivot = ids[ACTIVE - 1];
+        let mut selected = [false; EXPERTS];
+        for &id in ids {
+            selected[id as usize] = true;
+        }
         let source = |id: u8| {
             P(
                 1,
                 (n * N + usize::from(id)) as u32,
-                if r.ids.contains(&id) { 2 } else { 34 },
+                if selected[id as usize] { 2 } else { 34 },
             )
         };
         for i in 0..N {
-            let (a, b, strict) = if i >= 256 {
-                (r.ids[i - 256], r.ids[i - 255], true)
-            } else if r.ids.contains(&(i as u8)) {
+            let (a, b, strict) = if i >= EXPERTS {
+                (ids[i - EXPERTS], ids[i - EXPERTS + 1], true)
+            } else if selected[i] {
                 (i as u8, pivot, false)
             } else {
                 (pivot, i as u8, true)
@@ -319,16 +359,16 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>, live: bo
             pin(links, P(1, row, 66), &suffix);
             for (id, wire) in [(a, 2), (b, 34)] {
                 let dst = P(1, row, wire);
-                if source(id) != dst {
-                    links.push(Copy(source(id), dst, 32));
-                }
-                if live {
-                    public.extend(r.scores[id as usize].to_le_bytes());
+                let src = source(id);
+                if src != dst {
+                    links.push(Copy(src, dst, 32));
                 }
             }
-            if !live {
+            let Some(r) = capture.map(|rows| &rows[n]) else {
                 continue;
-            }
+            };
+            public.extend(r.scores[a as usize].to_le_bytes());
+            public.extend(r.scores[b as usize].to_le_bytes());
             public.extend(suffix);
             let key = |i: u8| (u64::from(r.scores[i as usize]) << 8) + u64::from(!i);
             let margin = key(a).saturating_sub(key(b) + u64::from(strict));
@@ -339,16 +379,21 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>, live: bo
             ));
         }
     }
-    if !live {
-        w.srel.tables.push(spec);
+    if capture.is_none() {
+        key_table(w, spec, routes.len() * N);
         return;
     }
-    w.output_table(spec, hints.len(), Some(public), 1, move |i, r| {
-        let (a, b, m) = hints[i];
-        r.put(a.into(), 30);
-        r.put(b.into(), 30);
-        r.put(m, 38);
+    let stream = Packed::new(rows, &spec, move |out| {
+        out.split(
+            60,
+            |dst| {
+                dst.bits(30, |i| hints[i].0.into());
+                dst.bits(30, |i| hints[i].1.into());
+            },
+            |dst| dst.bits(38, |i| hints[i].2),
+        )
     });
+    w.with_outputs(spec, stream, Some(public), 1);
 }
 
 struct Matrix {
@@ -394,9 +439,10 @@ fn activation_table(
         }
     }
     if !live {
-        w.srel.tables.push(spec);
+        key_table(w, spec, next_row as usize);
     } else {
-        w.output_table(spec, next_row as usize, Some(values), 1, |_, _| {});
+        let stream = Packed::new(next_row as usize, &spec, |_| {});
+        w.with_outputs(spec, stream, Some(values), 1);
     }
     ActivationIndex { table, rows }
 }
@@ -677,7 +723,7 @@ fn projections(
         .sum::<usize>();
     let row_words = width.div_ceil(64);
     let mut values = vec![0; if live { rows * public / 8 } else { 0 }];
-    let mut data = vec![0; if live { rows * row_words } else { 0 }];
+    let mut data = zeroize::Zeroizing::new(vec![0; if live { rows * row_words } else { 0 }]);
     let mut row = 0u32;
     links.reserve(rows * total_coeff.div_ceil(64) + matrices.len() * 128);
     for matrix in matrices {
@@ -694,43 +740,14 @@ fn projections(
                 P(table, first_row, x_base),
                 x_hint_bits as u16,
             ));
-            if groups >= 3 {
-                let total = groups - 1;
-                let mut done = 0usize;
-                while done < total {
-                    let remain = total - done;
-                    let count = if remain > usize::from(u16::MAX) {
-                        1 << 15
-                    } else {
-                        remain
-                    };
-                    let src_r = first_row + (done * parts) as u32;
-                    let dst_r = src_r + parts as u32;
-                    if count == 1 {
-                        links.push(Copy(
-                            P(table, src_r, x_base),
-                            P(table, dst_r, x_base),
-                            x_hint_bits as u16,
-                        ));
-                    } else {
-                        links.push(CopyStride(
-                            P(table, src_r, x_base),
-                            P(table, dst_r, x_base),
-                            x_hint_bits as u16,
-                            count as u16,
-                            parts as u32,
-                            parts as u32,
-                        ));
-                    }
-                    done += count;
-                }
-            } else if groups == 2 {
-                links.push(Copy(
-                    P(table, first_row, x_base),
-                    P(table, first_row + parts as u32, x_base),
-                    x_hint_bits as u16,
-                ));
-            }
+            crate::copy_rows(
+                links,
+                P(table, first_row, x_base),
+                P(table, first_row + parts as u32, x_base),
+                x_hint_bits as u16,
+                groups - 1,
+                parts as u32,
+            );
         }
         // Each task owns one consecutive row of pins and, for a live trace,
         // its matching output and hint slices. Keep channel-major row order.
@@ -796,33 +813,44 @@ fn projections(
                 let start = x_hint_bits / 64;
                 r.data[start..start + pin_count].copy_from_slice(&coeff_words[..pin_count]);
                 r.pos += total_coeff;
+                // All channels use the same activation sums. Keep the products
+                // in wire order and accumulate each subtotal as it is written.
+                let mut sums = [0u64; 16];
+                if shape.groups != 0 {
+                    for (sum, chunk) in sums.iter_mut().zip(a.x.chunks_exact(shape.sub_len)) {
+                        *sum = chunk.iter().map(|&v| u64::from(v as u8 ^ 128)).sum();
+                    }
+                }
                 for block in blocks.iter() {
-                    for (&q, &bx) in block.q[..n].iter().zip(&a.x) {
-                        r.put(u64::from(q) * u64::from(bx as u8 ^ 128), shape.q_bits + 8);
+                    if shape.groups == 0 {
+                        for (&q, &x) in block.q[..n].iter().zip(&a.x) {
+                            r.put(u64::from(q) * u64::from(x as u8 ^ 128), shape.q_bits + 8);
+                        }
+                        continue;
+                    }
+                    let mut products = [0u64; 16];
+                    let len = shape.sub_len;
+                    let chunks = block.q[..n].chunks_exact(len).zip(a.x.chunks_exact(len));
+                    for (subtotal, (qs, xs)) in products.iter_mut().zip(chunks) {
+                        for (&q, &x) in qs.iter().zip(xs) {
+                            let product = u64::from(q) * u64::from(x as u8 ^ 128);
+                            r.put(product, shape.q_bits + 8);
+                            *subtotal += product;
+                        }
                     }
                     for g in 0..shape.groups {
                         let sc = u64::from(block.scales[g]);
-                        let lo = g * shape.sub_len;
-                        let hi = lo + shape.sub_len;
-                        let u: u64 = block.q[lo..hi]
-                            .iter()
-                            .zip(&a.x[lo..hi])
-                            .map(|(&q, &bx)| u64::from(q) * u64::from(bx as u8 ^ 128))
-                            .sum();
+                        let u = products[g];
                         r.put(u, shape.u_bits);
                         r.put(sc * u, shape.scale_bits + shape.u_bits);
                         if shape.r_bits > 0 {
-                            let rb: u64 = a.x[lo..hi]
-                                .iter()
-                                .map(|&bx| u64::from(bx as u8 ^ 128))
-                                .sum();
+                            let rb = sums[g];
                             r.put(rb, shape.r_bits);
                             r.put(sc * rb, shape.scale_bits + shape.r_bits);
                         }
                     }
                     if shape.has_min {
-                        for (&m, chunk) in block.min.iter().zip(a.x.chunks_exact(32)) {
-                            let s: u64 = chunk.iter().map(|&v| u64::from(v as u8 ^ 128)).sum();
+                        for (&m, &s) in block.min.iter().zip(&sums) {
                             r.put(s, 13);
                             r.put(s * u64::from(m), 19);
                         }
@@ -852,15 +880,10 @@ fn projections(
     }
     assert_eq!(row as usize, rows);
     if !live {
-        // Key generation consumes just the spec and fixed links.
-        w.srel.tables.push(spec);
+        key_table(w, spec, rows);
         return;
     }
-    w.output_table(spec, rows, Some(values), 1, move |i, r| {
-        let start = i * row_words;
-        r.data.copy_from_slice(&data[start..start + row_words]);
-        r.pos = width;
-    });
+    w.prepacked_table(spec, rows, values, data);
 }
 
 #[cfg(test)]
@@ -1029,7 +1052,7 @@ mod tests {
         let hw = live_w.srel.hotwire.as_ref().unwrap();
         let mut stride_copies = 0usize;
         for &link in &hw.bindings {
-            if matches!(link, CopyStride(..)) {
+            if matches!(link, WireLink::CopyStride(..)) {
                 stride_copies += 1;
             }
             for rep in 0..link.repetitions() {
@@ -1075,15 +1098,17 @@ mod tests {
     #[test]
     fn tied_scores_choose_lowest_ids() {
         let mut w = Witness::new("router", &[]);
-        router(
-            &mut w,
-            &[Route {
-                ids: [0, 1, 2, 3, 4, 5, 6, 7],
-                scores: [0; 256],
-            }],
-            &mut vec![],
-            true,
-        );
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7];
+        let capture = [Route { ids, scores: [0; EXPERTS] }];
+        let mut live_links = vec![];
+        router(&mut w, &[ids], &mut live_links, Some(&capture));
+        let mut key = Witness::new("router", &[]);
+        let mut key_links = vec![];
+        router(&mut key, &[ids], &mut key_links, None);
+        assert_eq!(key_links, live_links);
+        assert_eq!(key.srel, w.srel);
+        assert_eq!(key.public_bits, w.public_bits);
+        assert_eq!(key.statement, w.statement[w.public_bits / 8..]);
         let t = &w.srel.tables[0];
         for i in 0..263 {
             let row = crate::tests::check_row(&w, 0, i);

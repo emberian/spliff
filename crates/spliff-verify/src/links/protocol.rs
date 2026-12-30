@@ -160,47 +160,49 @@ const fn inv_factorials() -> [u64; 13] {
 }
 const INV_FACT: [u64; 13] = inv_factorials();
 
-pub(crate) fn interpolate(y: &[F], x: F) -> F {
+/// After absorption the grid doubles as Lagrange scratch for large degrees.
+pub(crate) fn interpolate(y: &mut [F], x: F) -> F {
+    use spliff_core::field::mul60;
     // Newton's quadratic needs no prefix scratch in the Twist address loop.
-    if let &[a, b, c] = y {
+    if let [a, b, c] = *y {
         let slope = b.sub(a);
         let quadratic = c.sub(b).sub(slope).scale(P60.div_ceil(2));
         return a.add(x.mul(slope.add(x.sub(F::ONE).mul(quadratic))));
     }
-    let n = y.len();
-    let d = n - 1;
-    let mut local = [F::ONE; INV_FACT.len()];
-    let mut large;
-    let pref = if n <= local.len() {
-        &mut local[..n]
+    let d = y.len() - 1;
+    let mut local = [F::ZERO; INV_FACT.len()];
+    let terms = if d < INV_FACT.len() {
+        let terms = &mut local[..=d];
+        for (i, v) in terms.iter_mut().enumerate() {
+            *v = y[i].scale(mul60(INV_FACT[i], INV_FACT[d - i]));
+        }
+        terms
     } else {
-        large = vec![F::ONE; n];
-        large.as_mut_slice()
+        // Apply 1/i! and 1/(d-i)! from opposite ends with one inversion.
+        let factorial = (1..=d).fold(1, |a, i| mul60(a, i as u64));
+        let mut inv = pow60(factorial, P60 - 2);
+        for i in (2..=d).rev() {
+            y[i] = y[i].scale(inv);
+            y[d - i] = y[d - i].scale(inv);
+            inv = mul60(inv, i as u64);
+        }
+        y
     };
-    for i in 1..n {
-        pref[i] = pref[i - 1].mul(x.sub(F::from_scalar((i - 1) as u64)));
+    let mut prefix = F::ONE;
+    for (i, v) in terms.iter_mut().enumerate() {
+        *v = v.mul(prefix);
+        prefix = prefix.mul(x.sub(F::from_scalar(i as u64)));
     }
-    let mut suff = F::ONE;
+    let mut suffix = F::ONE;
     let mut result = F::ZERO;
-    for i in (0..n).rev() {
-        let inv_den = if d < INV_FACT.len() {
-            let mag = spliff_core::field::mul60(INV_FACT[i], INV_FACT[d - i]);
-            if (d - i) % 2 == 1 {
-                spliff_core::field::sub60(0, mag)
-            } else {
-                mag
-            }
+    for (i, &v) in terms.iter().enumerate().rev() {
+        let term = v.mul(suffix);
+        result = if (d - i) % 2 == 0 {
+            result.add(term)
         } else {
-            let mut den = 1u64;
-            for j in 0..n {
-                if j != i {
-                    den = spliff_core::field::mul60(den, signed60(i as i128 - j as i128));
-                }
-            }
-            pow60(den, P60 - 2)
+            result.sub(term)
         };
-        result = result.add(pref[i].mul(suff).mul(y[i]).scale(inv_den));
-        suff = suff.mul(x.sub(F::from_scalar(i as u64)));
+        suffix = suffix.mul(x.sub(F::from_scalar(i as u64)));
     }
     result
 }
@@ -356,9 +358,8 @@ fn index(
             parts.push((scale, [sess.alloc(), sess.alloc()], [h, y]));
         }
         let end = sess.current(&st)?;
-        let x = sess.extra(tr, &mut st, 3, |pads| {
+        let x = sess.extra_grid(tr, &mut st, 3, |pads, grid| {
             let mut public = end;
-            let mut grid = [F::ZERO; 4];
             for &(scale, [a, b], [h, y]) in &parts {
                 public = public.sub(scale.mul(h).mul(y));
                 let (a, b) = (*pads.get(a as usize)?, *pads.get(b as usize)?);
@@ -369,12 +370,10 @@ fn index(
                     *g = g.add(scale.mul(h).mul(y));
                 }
             }
-            Some(
-                grid.iter()
-                    .enumerate()
-                    .map(|(t, g)| g.add(public).scale(sub60(1, t as u64)))
-                    .collect(),
-            )
+            for (t, g) in grid.iter_mut().enumerate() {
+                *g = g.add(public).scale(sub60(1, t as u64));
+            }
+            Some(())
         })?;
         for (scale, [a, b], [h, y]) in parts {
             let (sent_h, h) = sess.blind(tr, x, a, h)?;
@@ -514,20 +513,7 @@ fn twist(
             // values sent under the masking variable.
             let values = [sess.truth(Query::At(0, 0))?, sess.truth(Query::At(0, 1))?];
             let pads = [sess.alloc(), sess.alloc()];
-            let t = sess.extra(tr, &mut st, 3, |secret| {
-                let p = *secret.get(pads[0] as usize)?;
-                let q = *secret.get(pads[1] as usize)?;
-                Some(
-                    (0..4u64)
-                        .map(|t| {
-                            let keep = sub60(1, t);
-                            let a = values[0].scale(keep).add(p.scale(t));
-                            let v = values[1].scale(keep).add(q.scale(t));
-                            a.mul(v).scale(keep)
-                        })
-                        .collect(),
-                )
-            })?;
+            let t = sess.extra_product(tr, &mut st, values, pads)?;
             let (sent_a, a) = sess.blind(tr, t, pads[0], values[0])?;
             let (sent_v, v) = sess.blind(tr, t, pads[1], values[1])?;
             let (mut time, end) = sess.finish(st)?;
@@ -931,19 +917,27 @@ fn run(
         for &(i, j) in &opened {
             values.push((sess.truth(Query::At(i, j))?, sess.alloc()));
         }
-        let x = sess.extra(tr, &mut st, degree + 1, |pads| {
-            let mut grid = Vec::with_capacity(degree + 2);
-            let mut terms = Vec::with_capacity(scales.len());
-            for t in 0..degree as u64 + 2 {
+        let x = sess.extra_grid(tr, &mut st, degree + 1, |pads, grid| {
+            // Opened factors are in row order, so each term can be
+            // finished before the next one without copying all scales.
+            for (t, dst) in grid.iter_mut().enumerate() {
+                let t = t as u64;
                 let keep = sub60(1, t);
-                terms.clone_from(&scales);
-                for (&(i, _), &(v, k)) in opened.iter().zip(&values) {
-                    let pad = pads.get(k as usize)?.scale(t);
-                    terms[i] = terms[i].mul(v.scale(keep).add(pad));
+                let mut sum = F::ZERO;
+                let mut pos = 0;
+                for (i, &scale) in scales.iter().enumerate() {
+                    let mut term = scale;
+                    while pos < opened.len() && opened[pos].0 == i {
+                        let (v, k) = values[pos];
+                        let pad = pads.get(k as usize)?.scale(t);
+                        term = term.mul(v.scale(keep).add(pad));
+                        pos += 1;
+                    }
+                    sum = sum.add(term);
                 }
-                grid.push(total(&terms).scale(keep));
+                *dst = sum.scale(keep);
             }
-            Some(grid)
+            Some(())
         })?;
         for (&(i, j), (v, k)) in opened.iter().zip(values) {
             let (sent, v) = sess.blind(tr, x, k, v)?;

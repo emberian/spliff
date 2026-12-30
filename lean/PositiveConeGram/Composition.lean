@@ -6,7 +6,7 @@ import PositiveConeGram.Extraction
 # `PositiveConeGram.Composition` — Streaming, Leaf Contraction, Full-Rank ZK Hiding, Deferred Recursion & Secret-Circuit `4-LUT`
 
 Mechanizes the five composition, hiding, and function-privacy theorems extending `PositiveConeGram`
-(`Init`/`Std` only, zero Mathlib, zero `sorry`, zero custom axioms):
+using Lean’s standard library:
 
 1. **Streaming Bit-Plane Norm-Reset Soundness & Compression (`streaming_bit_reset_sound_and_shrinks` & `reset_expands_at_k64_k256`)**:
    - Resets a `τ`-column signed integer accumulator `W_acc ∈ [-2^{b-1}, 2^{b-1})^{M × τ}` into
@@ -66,159 +66,12 @@ open PositiveConeGram.Extraction
 
 /-! ## Local Summation & Counting Helpers -/
 
-private theorem sumR_comm_comp (n m : Nat) (f : Nat → Nat → Int) :
-    sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
-  induction n with
-  | zero =>
-    have hz : ∀ k, sumR k (fun _ => (0 : Int)) = 0 := by
-      intro k; induction k with
-      | zero => rfl
-      | succ k ih => simp [sumR, ih]
-    simp [sumR, hz]
-  | succ n ih => simp only [sumR, ih, sumR_add_ext]
-
-private theorem sumR_nonneg_comp (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
-    0 ≤ sumR n f := by
-  induction n with
-  | zero => exact Int.le_refl 0
-  | succ n ih =>
-    simp only [sumR]
-    exact Int.add_nonneg (ih (fun i hi => h i (by omega))) (h n (by omega))
-
-private theorem sumR_le_comp (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) :
-    sumR n f ≤ sumR n g := by
-  induction n with
-  | zero => exact Int.le_refl 0
-  | succ n ih =>
-    simp only [sumR]
-    exact Int.add_le_add (ih (fun i hi => h i (by omega))) (h n (by omega))
-
-private theorem sumR_eq_zero_iff_of_nonneg_comp (n : Nat) (f : Nat → Int)
-    (h : ∀ i, i < n → 0 ≤ f i) :
-    sumR n f = 0 ↔ ∀ i, i < n → f i = 0 := by
-  induction n with
-  | zero =>
-    simp only [sumR, true_iff]
-    intro i hi; omega
-  | succ n ih =>
-    simp only [sumR]
-    have hpre := sumR_nonneg_comp n f (fun i hi => h i (by omega))
-    have hlast := h n (by omega)
-    constructor
-    · intro hz i hi
-      by_cases hin : i = n
-      · subst hin; omega
-      · exact (ih (fun j hj => h j (by omega))).mp (by omega) i (by omega)
-    · intro hall
-      have h1 := (ih (fun j hj => h j (by omega))).mpr (fun j hj => hall j (by omega))
-      have h2 := hall n (by omega)
-      omega
-
-private theorem sumR_const_one (M : Nat) : sumR M (fun _ => (1 : Int)) = (M : Int) := by
-  induction M with
-  | zero => rfl
-  | succ M ih => simp only [sumR, ih]; omega
-
-private theorem listSumNat_add_comp : ∀ (xs : List Int) (f g : Int → Nat),
-    listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g)
-  | [], _, _ => rfl
-  | x :: xs, f, g => by
-    simp only [List.map_cons, listSumNat, listSumNat_add_comp xs f g]
-    omega
-
-private theorem listSumNat_mul_right_comp : ∀ (xs : List Int) (f : Int → Nat) (c : Nat),
-    listSumNat (xs.map (fun x => f x * c)) = listSumNat (xs.map f) * c
-  | [], _, _ => by simp [listSumNat]
-  | x :: xs, f, c => by
-    simp only [List.map_cons, listSumNat, listSumNat_mul_right_comp xs f c, Nat.add_mul]
-
-private theorem listSumNat_le_comp : ∀ (xs : List Int) (f g : Int → Nat),
-    (∀ x ∈ xs, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g)
-  | [], _, _, _ => Nat.le_refl 0
-  | x :: xs, f, g, h => by
-    simp only [List.map_cons, listSumNat]
-    exact Nat.add_le_add (h x (List.Mem.head xs))
-      (listSumNat_le_comp xs f g (fun y hy => h y (List.Mem.tail x hy)))
-
-private theorem listSumNat_const_comp : ∀ (xs : List Int) (c : Nat),
-    listSumNat (xs.map (fun _ => c)) = xs.length * c
-  | [], _ => by simp [listSumNat]
-  | _ :: xs, c => by
-    simp only [List.map_cons, List.length_cons, listSumNat, listSumNat_const_comp xs c]
-    rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
-
-private theorem sumOverVec_add_comp (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat),
-      sumOverVec S k (fun v => F v + G v) = sumOverVec S k F + sumOverVec S k G
-  | 0, _, _ => rfl
-  | k + 1, F, G => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x) + G (updateAt v k x))) =
-        S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x)) +
-                        sumOverVec S k (fun v => G (updateAt v k x))) :=
-      List.map_congr_left (fun x _ => sumOverVec_add_comp S k _ _)
-    rw [hmap, listSumNat_add_comp]
-
-private theorem sumOverVec_mul_right_comp (S : List Int) :
-    ∀ (k : Nat) (F : Vec → Nat) (c : Nat),
-      sumOverVec S k (fun v => F v * c) = sumOverVec S k F * c
-  | 0, _, _ => rfl
-  | k + 1, F, c => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x) * c)) =
-        S.map (fun x => sumOverVec S k (fun v => F (updateAt v k x)) * c) :=
-      List.map_congr_left (fun x _ => sumOverVec_mul_right_comp S k _ c)
-    rw [hmap, listSumNat_mul_right_comp]
-
-private theorem sumOverVec_const_comp (S : List Int) :
-    ∀ (k c : Nat), sumOverVec S k (fun _ => c) = c * (S.length ^ k)
-  | 0, c => by simp [sumOverVec]
-  | k + 1, c => by
-    simp only [sumOverVec]
-    have hmap : S.map (fun _ => sumOverVec S k (fun _ => c)) =
-        S.map (fun _ => c * (S.length ^ k)) :=
-      List.map_congr_left (fun _ _ => sumOverVec_const_comp S k c)
-    rw [hmap, listSumNat_const_comp, Nat.pow_succ]
-    ac_rfl
-
-private theorem sumOverVec_le_comp (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat), (∀ v, F v ≤ G v) → sumOverVec S k F ≤ sumOverVec S k G
-  | 0, _, _, h => h (fun _ => 0)
-  | k + 1, F, G, h => by
-    simp only [sumOverVec]
-    exact listSumNat_le_comp S _ _ (fun x _ =>
-      sumOverVec_le_comp S k _ _ (fun v => h (updateAt v k x)))
-
-private theorem sumOverVec_congr_comp (S : List Int) :
-    ∀ (k : Nat) (F G : Vec → Nat), (∀ v, F v = G v) → sumOverVec S k F = sumOverVec S k G
-  | 0, _, _, h => h (fun _ => 0)
-  | k + 1, F, G, h => by
-    simp only [sumOverVec]
-    congr 1
-    exact List.map_congr_left (fun x _ =>
-      sumOverVec_congr_comp S k _ _ (fun v => h (updateAt v k x)))
-
-private theorem sumR_extract_one_comp : ∀ (K a : Nat), a < K → ∀ (f : Nat → Int),
-    sumR K f = f a + sumR K (fun i => if i = a then 0 else f i)
-  | 0, _, ha, _ => by omega
-  | n + 1, a, ha, f => by
-    by_cases han : a = n
-    · subst han
-      simp only [sumR, ↓reduceIte]
-      have hr : sumR a (fun i => if i = a then 0 else f i) = sumR a f :=
-        sumR_congr_ext a _ _ (fun i hi => by split <;> omega)
-      rw [hr]; omega
-    · simp only [sumR]
-      rw [sumR_extract_one_comp n a (by omega) f]
-      have hna : ¬ (n = a) := by omega
-      simp only [hna, ↓reduceIte]; omega
-
 private theorem countVec_le_total_comp (S : List Int) (k : Nat) (P : Vec → Bool) :
     countVec S k P ≤ S.length ^ k := by
   unfold countVec
   calc sumOverVec S k (fun v => if P v then 1 else 0)
-      ≤ sumOverVec S k (fun _ => 1) := sumOverVec_le_comp S k _ _ (fun v => by cases P v <;> decide)
-    _ = S.length ^ k := by rw [sumOverVec_const_comp, Nat.one_mul]
+      ≤ sumOverVec S k (fun _ => 1) := sumOverVec_le S k _ _ (fun v => by cases P v <;> decide)
+    _ = S.length ^ k := by rw [sumOverVec_const, Nat.one_mul]
 
 /-! ## 1. Streaming Bit-Plane Norm-Reset Soundness & Compression -/
 
@@ -445,21 +298,11 @@ theorem streaming_bit_reset_sound_and_shrinks
     ((b * tau < K → K - b * tau > 0) ∧ (18 * 18 = 324 ∧ 18 * 18 < 1024)) := by
   have hBits : ∀ t, t < b * tau → ∀ i, i < M → B t i = 0 ∨ B t i = 1 := by
     intro t ht
-    have htie := hRaw t ht
-    have hdef0 : sumR M (fun i => boolDefect (B t i)) = 0 := by
-      have hexp : sumR M (fun i => boolDefect (B t i)) = sq M (B t) - sumR M (fun i => B t i) := by
-        unfold sq boolDefect
-        rw [← sumR_sub_ext]
-        apply sumR_congr_ext; intro i _; rw [Int.mul_sub, Int.mul_one]
-      rw [hexp, htie]; omega
-    have hall0 := (sumR_eq_zero_iff_of_nonneg_comp M _ (fun i _ => boolDefect_nonneg (B t i))).mp hdef0
-    intro i hi
-    exact (boolDefect_eq_zero_iff (B t i)).mp (hall0 i hi)
+    exact (ip_self_eq_sum_iff_bits M (B t)).mp (hRaw t ht)
   refine ⟨⟨hBits, ?_⟩, ?_, ⟨by omega, by decide⟩⟩
   · intro t ht
-    unfold sq
-    rw [← sumR_const_one M]
-    apply sumR_le_comp
+    suffices sq M (B t) ≤ (M : Int) * 1 by simpa only [Int.mul_one] using this
+    apply sumR_le_const
     intro i hi
     rcases hBits t ht i hi with h | h <;> rw [h] <;> decide
   · intro j1 hj1 j2 hj2
@@ -484,7 +327,7 @@ theorem streaming_bit_reset_sound_and_shrinks
                 rw [← sumR_mul_left_ext]
                 apply sumR_congr_ext; intro t _; ac_rfl
           _ = sumR (b * tau) (fun t => sumR M (fun i => (L r i * B t i) * gadgetPow b t j)) :=
-                sumR_comm_comp M (b * tau) _
+                sumR_comm M (b * tau) _
           _ = sumR (b * tau) (fun t => ip M (L r) (B t) * gadgetPow b t j) := by
                 apply sumR_congr_ext; intro t _; dsimp only [ip]
                 rw [← sumR_mul_right_ext]
@@ -524,11 +367,11 @@ theorem streaming_bit_reset_sound_and_shrinks
         _ = sumR (b * tau) (fun t1 => sumR N (fun r => sumR (b * tau) (fun t2 =>
               gadgetPow b t1 j1 * ((sumR M (fun i => L r i * B t1 i) *
                 sumR M (fun i => L r i * B t2 i)) * gadgetPow b t2 j2)))) :=
-              sumR_comm_comp N (b * tau) _
+              sumR_comm N (b * tau) _
         _ = sumR (b * tau) (fun t1 => sumR (b * tau) (fun t2 => sumR N (fun r =>
               gadgetPow b t1 j1 * ((sumR M (fun i => L r i * B t1 i) *
                 sumR M (fun i => L r i * B t2 i)) * gadgetPow b t2 j2)))) := by
-              apply sumR_congr_ext; intro t1 _; exact sumR_comm_comp N (b * tau) _
+              apply sumR_congr_ext; intro t1 _; exact sumR_comm N (b * tau) _
         _ = sumR (b * tau) (fun t1 => sumR (b * tau) (fun t2 =>
               gadgetPow b t1 j1 * (sumR N (fun r =>
                 sumR M (fun i => L r i * B t1 i) * sumR M (fun i => L r i * B t2 i)) *
@@ -546,7 +389,7 @@ theorem streaming_bit_reset_sound_and_shrinks
               apply sumR_congr_ext; intro t1 _; ac_rfl
         _ = sumR (b * tau) (fun t1 => sumR N (fun r =>
               gadgetPow b t1 j1 * (sumR M (fun i => L r i * B t1 i) * d2 r))) :=
-              sumR_comm_comp N (b * tau) _
+              sumR_comm N (b * tau) _
         _ = sumR (b * tau) (fun t1 => gadgetPow b t1 j1 *
               sumR N (fun r => sumR M (fun i => L r i * B t1 i) * d2 r)) := by
               apply sumR_congr_ext; intro t1 _; exact sumR_mul_left_ext N _ _
@@ -561,7 +404,7 @@ theorem streaming_bit_reset_sound_and_shrinks
               apply sumR_congr_ext; intro t2 _; ac_rfl
         _ = sumR (b * tau) (fun t2 => sumR N (fun r =>
               gadgetPow b t2 j2 * (d1 r * sumR M (fun i => L r i * B t2 i)))) :=
-              sumR_comm_comp N (b * tau) _
+              sumR_comm N (b * tau) _
         _ = sumR (b * tau) (fun t2 => gadgetPow b t2 j2 *
               sumR N (fun r => d1 r * sumR M (fun i => L r i * B t2 i))) := by
               apply sumR_congr_ext; intro t2 _; exact sumR_mul_left_ext N _ _
@@ -612,7 +455,7 @@ theorem transpose_tie_identity_over_Z
                     rw [← sumR_mul_left_ext]
                     apply sumR_congr_ext; intro i _; ac_rfl
               _ = sumR M (fun i => sumR N (fun r => (L r i * e r) * W' j i)) :=
-                    sumR_comm_comp N M _
+                    sumR_comm N M _
               _ = sumR M (fun i => sumR N (fun r => L r i * e r) * W' j i) := by
                     apply sumR_congr_ext; intro i _
                     rw [← sumR_mul_right_ext]
@@ -651,7 +494,7 @@ theorem bilinear_contraction_zero_count_le
             rw [← sumR_mul_left_ext]
             apply sumR_congr_ext; intro k _; ac_rfl
       _ = sumR tau (fun k => sumR tau (fun j => d k * (a j * E j k))) :=
-            sumR_comm_comp tau tau _
+            sumR_comm tau tau _
       _ = sumR tau (fun k => d k * sumR tau (fun j => a j * E j k)) := by
             apply sumR_congr_ext; intro k _; exact sumR_mul_left_ext tau _ _
   have hpoint : ∀ a : Vec,
@@ -662,7 +505,7 @@ theorem bilinear_contraction_zero_count_le
     have hcongr_d : countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)) =
         countVec S_leaf tau (fun d => decide (ip tau d (vOf a) = 0)) := by
       unfold countVec
-      exact sumOverVec_congr_comp S_leaf tau _ _ (fun d => by simp only [hqf_eq a d])
+      exact sumOverVec_congr S_leaf tau _ _ (fun d => by simp only [hqf_eq a d])
     rw [hcongr_d]
     by_cases hv0 : vOf a j2 = 0
     · simp only [hv0, decide_true, ↓reduceIte, Nat.one_mul]
@@ -678,10 +521,10 @@ theorem bilinear_contraction_zero_count_le
     calc sumOverVec S_leaf tau (fun a => countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)))
         ≤ sumOverVec S_leaf tau (fun a =>
             (if decide (vOf a j2 = 0) then 1 else 0) * (S_leaf.length ^ tau) +
-            S_leaf.length ^ (tau - 1)) := sumOverVec_le_comp S_leaf tau _ _ hpoint
+            S_leaf.length ^ (tau - 1)) := sumOverVec_le S_leaf tau _ _ hpoint
       _ = countVec S_leaf tau (fun a => decide (vOf a j2 = 0)) * (S_leaf.length ^ tau) +
           (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) := by
-            rw [sumOverVec_add_comp, sumOverVec_mul_right_comp, sumOverVec_const_comp]; rfl
+            rw [sumOverVec_add, sumOverVec_mul_right, sumOverVec_const]; rfl
       _ ≤ (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) +
           (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) :=
             Nat.add_le_add_right (Nat.mul_le_mul_right _ hbad_a) _
@@ -846,7 +689,7 @@ theorem honest_zk_masked_gram_complete
               rw [← sumR_mul_right_ext]
               apply sumR_congr_ext; intro a _; ac_rfl
         _ = sumR p.K (fun a => sumR p.M (fun r => Alpha a j1 * (W a r * matVec p.M spec.Q (R j2) r))) :=
-              sumR_comm_comp p.M p.K _
+              sumR_comm p.M p.K _
         _ = sumR p.K (fun a => Alpha a j1 * sumR p.M (fun r => W a r * matVec p.M spec.Q (R j2) r)) := by
               apply sumR_congr_ext; intro a _; exact sumR_mul_left_ext p.M _ _
     have hcross2 : quadForm p.M spec.Q (R j1) u2 =
@@ -862,7 +705,7 @@ theorem honest_zk_masked_gram_complete
                 apply sumR_congr_ext; intro c hc
                 rw [spec.symm r c hr hc]; ac_rfl
           _ = sumR p.M (fun c => sumR p.M (fun r => y c * (spec.Q c r * x r))) :=
-                sumR_comm_comp p.M p.M _
+                sumR_comm p.M p.M _
           _ = sumR p.M (fun c => y c * sumR p.M (fun r => spec.Q c r * x r)) := by
                 apply sumR_congr_ext; intro c _; exact sumR_mul_left_ext p.M _ _
       rw [hsymm_quad (R j1) u2]
@@ -873,7 +716,7 @@ theorem honest_zk_masked_gram_complete
               rw [← sumR_mul_right_ext]
               apply sumR_congr_ext; intro a _; ac_rfl
         _ = sumR p.K (fun a => sumR p.M (fun r => (W a r * matVec p.M spec.Q (R j1) r) * Alpha a j2)) :=
-              sumR_comm_comp p.M p.K _
+              sumR_comm p.M p.K _
         _ = sumR p.K (fun a => sumR p.M (fun r => W a r * matVec p.M spec.Q (R j1) r) * Alpha a j2) := by
               apply sumR_congr_ext; intro a _; exact sumR_mul_right_ext p.M _ _
     change quadForm p.M spec.Q (fun i => u1 i + R j1 i) (fun i => u2 i + R j2 i) = _
@@ -923,7 +766,7 @@ theorem countVec_inhomog_quad_symm_nonzero_le
       2 * (S.length ^ (K - 1)) := by
   have hsum_ext1 : ∀ (a : Nat), a < K → ∀ (f : Nat → Int),
       sumR K f = f a + sumR K (fun i => if i = a then 0 else f i) :=
-    fun a ha f => sumR_extract_one_comp K a ha f
+    fun a ha f => sumR_extract_one K a ha f
   by_cases hDiag : ∃ a, a < K ∧ D a a ≠ 0
   · obtain ⟨a, ha, hDaa⟩ := hDiag
     unfold countVec
@@ -1207,7 +1050,7 @@ theorem zk_masked_gram_sound_or_msis
           have hoth := rwFam.hOtherRows a ha b hb hba
           change f b * rwFam.Alpha' a b (rwFam.jStar a) - f b * Alpha0 b (rwFam.jStar a) = 0
           rw [hoth]; omega
-      rw [hterm, sumR_extract_one_comp p.K a ha]
+      rw [hterm, sumR_extract_one p.K a ha]
       simp only [↓reduceIte]
       have hz : sumR p.K (fun i => if i = a then 0 else if i = a then delta * f a else 0) = 0 :=
         sumR_eq_zero_of_forall_zero p.K _ (fun i _ => by by_cases h : i = a <;> simp [h])
@@ -1281,7 +1124,7 @@ theorem zk_masked_gram_sound_or_msis
                 apply sumR_congr_ext; intro c hc
                 rw [spec.symm r c hr hc]; ac_rfl
           _ = sumR p.M (fun c => sumR p.M (fun r => Wstar b c * (spec.Q c r * Wstar a r))) :=
-                sumR_comm_comp p.M p.M _
+                sumR_comm p.M p.M _
           _ = sumR p.M (fun c => Wstar b c * sumR p.M (fun r => spec.Q c r * Wstar a r)) := by
                 apply sumR_congr_ext; intro c _; exact sumR_mul_left_ext p.M _ _
       rw [hQsymm, hGsymm a b ha hb]
@@ -1335,7 +1178,7 @@ theorem zk_masked_gram_sound_or_msis
                   apply sumR_congr_ext; intro r _; rw [← sumR_mul_right_ext]
                   apply sumR_congr_ext; intro a _; ac_rfl
             _ = sumR p.K (fun a => sumR p.M (fun r => Alpha0 a j1 * (Wstar a r * matVec p.M spec.Q (Rref j2) r))) :=
-                  sumR_comm_comp p.M p.K _
+                  sumR_comm p.M p.K _
             _ = sumR p.K (fun a => Alpha0 a j1 * sumR p.M (fun r => Wstar a r * matVec p.M spec.Q (Rref j2) r)) := by
                   apply sumR_congr_ext; intro a _; exact sumR_mul_left_ext p.M _ _
         have hc2 : quadForm p.M spec.Q (Rref j1) u2 =
@@ -1347,7 +1190,7 @@ theorem zk_masked_gram_sound_or_msis
                     apply sumR_congr_ext; intro r hr; rw [← sumR_mul_left_ext]
                     apply sumR_congr_ext; intro c hc; rw [spec.symm r c hr hc]; ac_rfl
               _ = sumR p.M (fun c => sumR p.M (fun r => u2 c * (spec.Q c r * Rref j1 r))) :=
-                    sumR_comm_comp p.M p.M _
+                    sumR_comm p.M p.M _
               _ = sumR p.M (fun c => u2 c * sumR p.M (fun r => spec.Q c r * Rref j1 r)) := by
                     apply sumR_congr_ext; intro c _; exact sumR_mul_left_ext p.M _ _
           rw [hsymm_q]
@@ -1357,7 +1200,7 @@ theorem zk_masked_gram_sound_or_msis
                   apply sumR_congr_ext; intro r _; rw [← sumR_mul_right_ext]
                   apply sumR_congr_ext; intro a _; ac_rfl
             _ = sumR p.K (fun a => sumR p.M (fun r => (Wstar a r * matVec p.M spec.Q (Rref j1) r) * Alpha0 a j2)) :=
-                  sumR_comm_comp p.M p.K _
+                  sumR_comm p.M p.K _
             _ = sumR p.K (fun a => sumR p.M (fun r => Wstar a r * matVec p.M spec.Q (Rref j1) r) * Alpha0 a j2) := by
                   apply sumR_congr_ext; intro a _; exact sumR_mul_right_ext p.M _ _
         rw [hsplit, hu1u2, hc1, hc2]
@@ -1472,7 +1315,7 @@ theorem zk_masked_gram_sound_or_msis
                   apply sumR_congr_ext; intro i _; rw [← sumR_mul_left_ext]
                   apply sumR_congr_ext; intro a _; ac_rfl
             _ = sumR p.K (fun a => sumR p.M (fun i => (A k i * Wstar a i) * Alpha0 a j)) :=
-                  sumR_comm_comp p.M p.K _
+                  sumR_comm p.M p.K _
             _ = sumR p.K (fun a => sumR p.M (fun i => A k i * Wstar a i) * Alpha0 a j) := by
                   apply sumR_congr_ext; intro a _; exact sumR_mul_right_ext p.M _ _
         rw [h1, h2]
@@ -1656,7 +1499,7 @@ theorem tooth5_rank1_blinding_nullspace_leak
         by_cases hj : j = jStar
         · subst hj; simp [Int.sub_mul]
         · simp [hj]
-      rw [hcongr, sumR_extract_one_comp tau jStar hjStar]
+      rw [hcongr, sumR_extract_one tau jStar hjStar]
       simp only [↓reduceIte]
       have hz : sumR tau (fun j => if j = jStar then 0 else if j = jStar then (r1 - r2) * v jStar else 0) = 0 :=
         sumR_eq_zero_of_forall_zero tau _ (fun j _ => by by_cases h : j = jStar <;> simp [h])
@@ -1713,7 +1556,7 @@ theorem deferred_genesis_matrix_batch_sound
             rw [← sumR_mul_left_ext]
             apply sumR_congr_ext; intro u _; ac_rfl
       _ = sumR U (fun u => sumR M_leaf (fun x => γ u * (F_leaf x * w u x))) :=
-            sumR_comm_comp M_leaf U _
+            sumR_comm M_leaf U _
       _ = sumR U (fun u => γ u * sumR M_leaf (fun x => F_leaf x * w u x)) := by
             apply sumR_congr_ext; intro u _; exact sumR_mul_left_ext M_leaf _ _
   refine ⟨hhom, ?_, ?_⟩
@@ -1727,7 +1570,7 @@ theorem deferred_genesis_matrix_batch_sound
         decide (evalTable M_leaf F_leaf (batchWeights U γ w) = batchClaims U γ y)) =
         countVec S_γ U (fun γ => decide (ip U γ errVec = 0)) := by
       unfold countVec
-      apply sumOverVec_congr_comp S_γ U
+      apply sumOverVec_congr S_γ U
       intro γ
       have hiff : (evalTable M_leaf F_leaf (batchWeights U γ w) = batchClaims U γ y) ↔
           ip U γ errVec = 0 := by
@@ -1947,40 +1790,6 @@ private theorem isOneHot_ofFn_exists : ∀ {n : Nat} (f : Fin n → Int),
           apply hidx0 j'
           intro heq; apply hj; rw [heq]
 
-private theorem finSum_nonneg_comp : ∀ {n : Nat} (g : Fin n → Int),
-    (∀ i : Fin n, 0 ≤ g i) → 0 ≤ finSum g
-  | 0, _, _ => Int.le_refl 0
-  | n + 1, g, hg =>
-    Int.add_nonneg
-      (finSum_nonneg_comp (fun i => g ⟨i.val, by omega⟩) (fun i => hg ⟨i.val, by omega⟩))
-      (hg ⟨n, by omega⟩)
-
-private theorem finSum_eq_zero_iff_comp : ∀ {n : Nat} (g : Fin n → Int),
-    (∀ i : Fin n, 0 ≤ g i) → (finSum g = 0 ↔ ∀ i : Fin n, g i = 0)
-  | 0, _, _ => by
-    simp only [finSum, true_iff]; intro i; exact Fin.elim0 i
-  | n + 1, g, hg => by
-    simp only [finSum]
-    let gPre : Fin n → Int := fun i => g ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩
-    have hgPre : ∀ i : Fin n, 0 ≤ gPre i := fun i => hg ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩
-    have hpre_nn : 0 ≤ finSum gPre := finSum_nonneg_comp gPre hgPre
-    have hlast_nn : 0 ≤ g ⟨n, Nat.lt_succ_self n⟩ := hg ⟨n, Nat.lt_succ_self n⟩
-    constructor
-    · intro hz i
-      by_cases hin : i.val = n
-      · have heq : i = ⟨n, Nat.lt_succ_self n⟩ := Fin.ext hin
-        rw [heq]; dsimp only [gPre] at hpre_nn; omega
-      · have hpre0 : finSum gPre = 0 := by dsimp only [gPre] at hpre_nn ⊢; omega
-        have hi_lt : i.val < n := by omega
-        have := (finSum_eq_zero_iff_comp gPre hgPre).mp hpre0 ⟨i.val, hi_lt⟩
-        simpa [gPre] using this
-    · intro hall
-      have h1 : finSum gPre = 0 :=
-        (finSum_eq_zero_iff_comp gPre hgPre).mpr (fun j => hall ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩)
-      have h2 := hall ⟨n, Nat.lt_succ_self n⟩
-      dsimp only [gPre] at h1
-      omega
-
 /-- **Theorem C.5a (`secLut_nonneg`) — Function-Private Secret-Circuit `4-LUT` Nonnegativity**:
 For **every** `(T_g, r) ∈ ℤ^{16} × ℤ^{32}` (including arbitrary negative cheating integers!),
 `0 ≤ secLutEnergy T_g r`! -/
@@ -1998,7 +1807,7 @@ theorem secLut_nonneg (Tg : Fin 16 → Int) (r : Fin 32 → Int) :
       fun k => hTbits_list (Tg k) (mem_ofFn_fin Tg k)
     have hmis_nn : 0 ≤ secLutMismatch Tg r := by
       unfold secLutMismatch
-      apply finSum_nonneg_comp
+      apply finSum_nonneg
       intro k
       rcases hTbits k with hT | hT <;>
       rcases hrBits ⟨2 * k.val + 1, by omega⟩ with hr1 | hr1 <;>
@@ -2047,7 +1856,7 @@ theorem secLut_eq_zero_iff (Tg : Fin 16 → Int) (r : Fin 32 → Int) :
       rcases hrBits ⟨2 * k.val + 1, by omega⟩ with hr1 | hr1 <;>
       rcases hrBits ⟨2 * k.val, by omega⟩ with hr0 | hr0 <;>
       rw [hT, hr1, hr0] <;> decide
-    have hall_k0 := (finSum_eq_zero_iff_comp _ hterm_nn).mp hmis0
+    have hall_k0 := (finSum_eq_zero_iff_of_nonneg _ hterm_nn).mp hmis0
     let kStar : Fin 16 := ⟨idx.val / 2, by omega⟩
     let oStar : Fin 2 := ⟨idx.val % 2, by omega⟩
     have hidx_eq : (⟨2 * kStar.val + oStar.val, by omega⟩ : Fin 32) = idx := by
@@ -2090,7 +1899,7 @@ theorem secLut_eq_zero_iff (Tg : Fin 16 → Int) (r : Fin 32 → Int) :
       · have h0 := hidx0 ⟨2 * kStar.val + oStar.val, by omega⟩ heq
         omega
     have hmis0 : secLutMismatch Tg r = 0 := by
-      apply (finSum_eq_zero_iff_comp _ ?_).mpr
+      apply (finSum_eq_zero_iff_of_nonneg _ ?_).mpr
       · intro k
         by_cases hk : k = kStar
         · subst hk
@@ -2200,7 +2009,7 @@ def ZkRowRewindFamily.ofHonestUnitFork
         unfold honestFold; rw [← sumR_sub_ext]
         apply sumR_congr_ext; intro r _; rw [Int.mul_sub]
       have hunit : sumR p.K (fun r => W r i * (bumpRowCol0 Alpha0 a r 0 - Alpha0 r 0)) = W a i := by
-        rw [sumR_extract_one_comp p.K a ha]
+        rw [sumR_extract_one p.K a ha]
         have h0_rest : sumR p.K (fun r => if r = a then 0 else W r i * (bumpRowCol0 Alpha0 a r 0 - Alpha0 r 0)) =
             sumR p.K (fun _ => 0) := by
           apply sumR_congr_ext; intro r _

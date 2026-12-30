@@ -116,7 +116,7 @@ def measure(args):
         profile = "zero-abort" if case == "down-zero" else "compact"
         cmd = ["/usr/bin/time", "-f", "%M", "-o", dest / "rss-kib", release / "spliff",
                "zkml", "qwen4-35b-" + case.split("-")[0], "--engine", "cpu",
-               "--input", root, "--privacy", "constant", "--profile", profile,
+               "--input", root, "--privacy", args.privacy, "--profile", profile,
                "--srel", dest / "relation.srel", "--statement", dest / "statement.bin",
                "--out", dest / "proof.bin"]
         if case == "greedy-first":
@@ -206,6 +206,8 @@ if __name__ == "__main__":
     parser.add_argument("case", nargs="?", choices=CASES)
     parser.add_argument("dest", type=Path, nargs="?")
     parser.add_argument("--cpu", type=int, default=2)
+    parser.add_argument("--privacy", choices=("structural", "constant-time"), default="structural",
+                        help="proving policy, structural allows witness-dependent memory accesses")
     parser.add_argument("--jobs", type=int, default=5, help="workers for untimed mutations")
     args = parser.parse_args()
     if args.action == "audit":

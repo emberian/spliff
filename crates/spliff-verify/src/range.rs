@@ -14,23 +14,46 @@ pub fn eq_points(a: &[E4], b: &[E4]) -> E4 {
 /// `sum_{i < len} eq(a, i) eq(b, i)` for `len <= 2^n`.
 pub fn eq_prefix(a: &[E4], b: &[E4], mut len: usize) -> E4 {
     debug_assert_eq!(a.len(), b.len());
+    if len == 0 {
+        return E4::ZERO;
+    }
     if a.len() < usize::BITS as usize && len >= 1 << a.len() {
         return eq_points(a, b);
     }
     let mut all = E4::ONE;
     let mut below = E4::ZERO;
     for (&u, &v) in a.iter().zip(b) {
-        let zero = E4::ONE.sub(u).mul(E4::ONE.sub(v));
+        // Reuse uv in both branches of the equality polynomial.
         let one = u.mul(v);
+        let zero = E4::ONE.sub(u).sub(v).add(one);
         below = if len & 1 == 0 {
             below.mul(zero)
         } else {
             all.mul(zero).add(below.mul(one))
         };
-        all = all.mul(zero.add(one));
         len >>= 1;
+        if len != 0 {
+            all = all.mul(zero.add(one));
+        }
     }
     below
+}
+
+#[test]
+fn prefix_matches_dense_equality_weights() {
+    let mut tr = Transcript::cascade();
+    let a = crate::pcs::draw_e4_vec(&mut tr, b"a", 7);
+    let b = crate::pcs::draw_e4_vec(&mut tr, b"b", 7);
+    for n in 0..=a.len() {
+        let x = crate::tensor_bin1::eq_e4(&a[..n]);
+        let y = crate::tensor_bin1::eq_e4(&b[..n]);
+        let mut expected = E4::ZERO;
+        for len in 0..x.len() {
+            assert_eq!(eq_prefix(&a[..n], &b[..n], len), expected);
+            expected = expected.add(x[len].mul(y[len]));
+        }
+        assert_eq!(eq_prefix(&a[..n], &b[..n], x.len()), expected);
+    }
 }
 
 #[inline]
@@ -67,15 +90,12 @@ impl Vanish {
     }
     pub fn at(&self, r: &[E4], l: E4, w: E4) -> E4 {
         let high = eq_points(&self.tau[3..], &r[3..]);
-        let sign = r[0].mul(r[1]).mul(r[2]);
-        l.mul(w).add(
-            high.mul(
-                self.beta
-                    .mul(eq_points(&self.tau[..3], &r[..3]))
-                    .mul(p4(w))
-                    .add(self.sign.mul(sign).mul(p2(w))),
-            ),
-        )
+        let mut check = self.beta.mul(eq_points(&self.tau[..3], &r[..3])).mul(p4(w));
+        if self.sign != E4::ZERO {
+            let sign = r[0].mul(r[1]).mul(r[2]);
+            check = check.add(self.sign.mul(sign).mul(p2(w)));
+        }
+        l.mul(w).add(high.mul(check))
     }
 }
 

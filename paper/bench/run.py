@@ -1,6 +1,7 @@
 """Print paired verifier measurements. Run from the repository root."""
 
 from pathlib import Path
+import argparse
 import csv
 import json
 import sys
@@ -8,6 +9,9 @@ import os
 import subprocess
 import tempfile
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--privacy", choices=("structural", "constant-time"), default="structural")
+args = parser.parse_args()
 base = Path(__file__).resolve().parent
 os.chdir(base.parents[1])
 os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
@@ -62,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ],
         check=True,
     )
-    native = subprocess.check_output([exe, tmp], text=True)
+    native = subprocess.check_output([exe, tmp, args.privacy], text=True)
     wasm_run = subprocess.check_output(["node", base / "profiles.mjs", tmp, wasm["wasm_verify"]], text=True)
     out = csv.writer(sys.stdout, lineterminator="\n")
     for left, right in zip(csv.reader(native.splitlines()), csv.reader(wasm_run.splitlines()), strict=True):

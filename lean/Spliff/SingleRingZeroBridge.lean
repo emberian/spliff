@@ -1,11 +1,14 @@
 import Spliff.P60
 import Spliff.InteractiveRewinding
-import Spliff.CompletenessProofs
 import Spliff.LeafSumcheck
 
 /-!
 # PM60 and shared-block Gram folding
 
+* `Replay` describes CPU, CUDA, Metal and Vulkan panel arithmetic with 256 signed mask rows
+  and a single signed fold. The shared PM60 experiments below have their
+  own projection counts. The folded receipt uses 768 rows of the
+  three-factor tensor in `Spliff.ConfidenceTheorems`.
 * `Shared.verify` uses explicit Y, G and Z. The same A, J and challenge
   appear in every block. Theorem 3′ includes resampling, key averaging
   and output checks. The unmasked experiment has no privacy claim.
@@ -23,10 +26,10 @@ import Spliff.LeafSumcheck
   term is the hiding advantage of a pair of padded commitments. The
   reduction exposes even the continuation strategy after the e draw.
 
-The experimental PM60V01 checker requires an external pin. It does
-not implement these public checks. The four-plane mixed-response range
-lemma concerns its integer arithmetic separately from the two-plane
-opening inside `PM.verify`.
+The four-plane mixed-response range lemma concerns the historical
+PM60V01 construction. The two balanced planes in `PM.verify` belong to
+that public-coin experiment. Standalone SPLF60 v2 B4 uses a single
+signed Z digit per challenge.
 -/
 
 namespace Spliff.SingleRingZeroBridge
@@ -44,6 +47,122 @@ set_option maxHeartbeats 1600000
 local macro:max "rewind% " n:ident : term =>
   pure (Lean.mkIdentFrom n (Lean.mkPrivateNameCore `Spliff.InteractiveRewinding
     (`Spliff.InteractiveRewinding ++ n.getId)))
+
+namespace Replay
+
+/-- The packed CUDA and Metal folds store an accepted byte minus 127 in eight
+planes. The last plane has weight −128. -/
+theorem signed_planes (byte : Fin 255) :
+    let a : Int := byte.val - 127
+    let x := a % 256
+    x%2 + 2*(x/2%2) + 4*(x/4%2) + 8*(x/8%2) + 16*(x/16%2) +
+      32*(x/32%2) + 64*(x/64%2) - 128*(x/128%2) = a := by
+  dsimp only
+  have := byte.isLt
+  omega
+
+/-- Per-bit identity behind the packed projection. The positive and negative
+masks are the two halves of the `spliff/bin1` stream at index zero. -/
+theorem signed_mask (w pos neg : Bool) :
+    (((w ^^ neg) && (pos ^^ neg)).toNat : Int) - (neg && (pos ^^ neg)).toNat =
+      (w.toNat : Int) * ((pos.toNat : Int) - neg.toNat) := by
+  cases w <;> cases pos <;> cases neg <;> decide
+
+/-- The low bit of the first `spliff/beta` byte at the panel index.
+The first panel always has positive sign. -/
+def beta (panel : Nat) (odd : Bool) : Int :=
+  if panel = 0 ∨ odd = false then 1 else -1
+
+/-- One coordinate across the packed columns of a table. Each column uses
+its panel's sign and an accepted XOF byte (255 is rejected). The session
+checks the column count before accumulating signed 32-bit results. -/
+theorem fold_i32 (cols : Nat) (panel : Nat → Nat) (odd : Nat → Bool)
+    (byte : Nat → Fin 255) (w : Nat → Bool) (fit : cols ≤ (2^31 - 1) / 127) :
+    (sumR cols fun i => beta (panel i) (odd (panel i)) *
+      ((byte i).val - 127 : Int) * (w i).toNat).natAbs ≤ 2^31 - 1 := by
+  apply Nat.le_trans (Split.sum_abs (b := 127) ?_) (by omega)
+  intro i _
+  have := (byte i).isLt
+  dsimp only [beta]
+  cases w i <;> split <;> simp <;> omega
+
+end Replay
+
+/-! ## PM60 device arithmetic -/
+
+/-- The folded high nibble of a 64-bit word needs at most one subtraction.
+The tree dot product uses the same congruence one limb higher. -/
+theorem pm60_word_reduction (x : Nat) (hx : x < 2^64) :
+    let t := x % 2^60 + x / 2^60 * 399
+    (if t ≥ P60 then t - P60 else t) = x % P60 ∧ 2^64 % P60 = 6384 := by
+  intro t
+  refine ⟨?_, by decide⟩
+  have h : x = t + x / 2^60 * P60 := by unfold t P60; omega
+  have ht : t < 2 * P60 := by unfold t P60; omega
+  conv => rhs; rw [h, Nat.add_mul_mod_self_right]
+  split
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+  · exact (Nat.mod_eq_of_lt (by omega)).symm
+
+/-- Spectrum evaluation and W0 contraction split each weight at bit 32.
+The signed high sum uses arithmetic shift by 28, including for negative
+digits. Biasing by P60 gives a nonnegative input to the word reduction. -/
+theorem pm60_signed_dot (lo hi : Int) (hl : lo.natAbs ≤ 64 * 2^15 * 2^32)
+    (hh : hi.natAbs ≤ 64 * 2^15 * 2^28) :
+    let t := lo + (hi % 2^28) * 2^32 + (hi / 2^28) * 399 + P60
+    0 ≤ t ∧ t < 2^63 ∧ t % P60 = (lo + hi * 2^32) % P60 := by
+  intro t
+  refine ⟨by unfold t P60; omega, by unfold t P60; omega, ?_⟩
+  apply Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
+  have h : t - (lo + hi * 2^32) = (P60 : Int) * (1 - hi / 2^28) := by
+    unfold t P60
+    omega
+  rw [h, Int.mul_emod_right]
+
+/-- The CUDA tree dot folds the high limb with 6384, then includes
+the carry above bit 63 in the next fold at bit 60. -/
+theorem pm60_tree_reduction (lo hi : Nat) (hl : lo < 2^64) (hh : hi < 2^64) :
+    let x := lo + hi * 6384
+    let v := x % 2^64
+    let carry := x / 2^64
+    let t := v % 2^60 + (v / 2^60 + carry * 16) * 399
+    t < 2^64 ∧ t % P60 = (lo + hi * 2^64) % P60 := by
+  intro x v carry t
+  have split : lo + hi * 2^64 = t + (16 * hi + v / 2^60 + carry * 16) * P60 := by
+    unfold t v carry x P60
+    omega
+  refine ⟨by unfold t v carry x; omega, ?_⟩
+  rw [split, Nat.add_mul_mod_self_right]
+
+/-- In the Vulkan wide reduction, the upper 32 bits of the high limb
+are multiplied by 6384 before the split at bit 28. The resulting sum
+fits one word and can be passed directly to `pm60_word_reduction`. -/
+theorem pm60_wide_reduction (lo hi : Nat) (hl : lo < 2^64) (hh : hi < 2^64) :
+    let carry := hi / 2^32 * 6384
+    let t := lo % 2^60 + lo / 2^60 * 399 + hi % 2^32 * 6384 +
+      carry % 2^28 * 2^32 + carry / 2^28 * 399
+    t < 2^64 ∧ t % P60 = (lo + hi * 2^64) % P60 := by
+  intro carry t
+  have split : lo + hi * 2^64 = t + (lo / 2^60 + 16 * hi + carry / 2^28) * P60 := by
+    unfold t carry P60
+    omega
+  refine ⟨by unfold t carry; omega, ?_⟩
+  rw [split, Nat.add_mul_mod_self_right]
+
+/-- The prepared key stores both axes in bit-reversed order. Slot j uses
+the odd root of the CRT map and frequency i uses a cyclic sixteenth root. -/
+def spectrumSlot (j : Fin 8) : Fin 8 :=
+  ⟨4 * (j.val % 2) + 2 * (j.val / 2 % 2) + j.val / 4, by omega⟩
+
+def spectrumFrequency (i : Fin 16) : Nat :=
+  8 * (i.val % 2) + 4 * (i.val / 2 % 2) + 2 * (i.val / 4 % 2) + i.val / 8
+
+theorem pm60_spectrum_order :
+    (List.finRange 8).map (fun j => 2 * (spectrumSlot j).val + 1) = [1,9,5,13,3,11,7,15] ∧
+    (List.finRange 16).map spectrumFrequency = [0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15] ∧
+    ∀ j : Fin 8, root (spectrumSlot j) =
+      (Fin.ofNat P60 ZETA16 : F) ^ (2 * (spectrumSlot j).val + 1) := by
+  exact ⟨by decide +kernel, by decide +kernel, fun j => (odd_roots (spectrumSlot j)).1⟩
 
 /-! ## A common challenge for a stack of blocks
 
@@ -785,17 +904,7 @@ theorem embed_lin (x y a : Int) :
     embed (x + a*y) = embed x + embed a * embed y := by
   unfold embed; rw [Ring.intCast_add,Ring.intCast_mul]
 
-theorem mle_lin {X : Type} [CommRing X] (rs : List X) (f g : Nat → X) (a : X) :
-    mle (fun i => f i + a * g i) rs = mle f rs + a * mle g rs := by
-  induction rs generalizing f g with
-  | nil => rfl
-  | cons r rs ih =>
-    simp only [mle]
-    rw [← ih]
-    congr 1
-    funext i
-    unfold restrictBit
-    grind only
+export Spliff (mle_lin)
 
 theorem mle_ip (rs : List E) (n : Nat) (L : Mat) (x y : Vec) (a : Int) :
     mle (fun r => embed (ip n (L r) (lin x y a))) rs =
@@ -1111,12 +1220,6 @@ private theorem mle_sum (rs : List E) (c : Vec) (V : Mat) (k : Nat) :
         embed (c r + sumR k (fun i => V i r)) + (1 : E) * embed (V k r) := by
       funext r; rw [sumR,← Int.add_assoc,Semiring.one_mul]; exact Ring.intCast_add ..
     rw [e,mle_lin,Semiring.one_mul,ih,Spliff.total,Semiring.add_assoc]
-
-private theorem total_congr {n : Nat} {f h : Nat → E} (eq : ∀ i, i < n → f i = h i) :
-    Spliff.total n f = Spliff.total n h := by
-  induction n with
-  | zero => rfl
-  | succ n ih => rw [Spliff.total,Spliff.total,ih (fun i hi => eq i (by omega)),eq _ (by omega)]
 
 theorem terminal_auth (safe : s.Safe) (e : Int) (rs : List E) (t : Cascade s.B)
     (h : Rewound (s.probe rs) s.K.flat.rows (s.K.flat.rows+s.B) t) (bit : Bool) :
@@ -2626,8 +2729,16 @@ end Spliff.SingleRingZeroBridge
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.SingleRingZeroBridge.Replay.signed_planes
+  Spliff.SingleRingZeroBridge.Replay.signed_mask
+  Spliff.SingleRingZeroBridge.Replay.fold_i32
   Spliff.SingleRingZeroBridge.p60_prime
   Spliff.SingleRingZeroBridge.zeta16_order
+  Spliff.SingleRingZeroBridge.pm60_word_reduction
+  Spliff.SingleRingZeroBridge.pm60_signed_dot
+  Spliff.SingleRingZeroBridge.pm60_tree_reduction
+  Spliff.SingleRingZeroBridge.pm60_wide_reduction
+  Spliff.SingleRingZeroBridge.pm60_spectrum_order
   Spliff.SingleRingZeroBridge.p60_eight_slot_splitting
   Spliff.SingleRingZeroBridge.p60_lyubashevsky_seiler
   Spliff.SingleRingZeroBridge.shared_block_theorem3_prime_knowledge_soundness

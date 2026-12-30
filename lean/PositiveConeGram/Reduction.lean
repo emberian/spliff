@@ -188,11 +188,11 @@ private theorem sumBin1Mat_const (M : Nat) : ∀ (R : Nat) (c : Int),
     rw [hpow, Nat.pow_add, Int.natCast_mul]
     ac_rfl
 
-private theorem sumBin1MatNat_const (M : Nat) : ∀ (R c : Nat),
+theorem Bin1.sumBin1MatNat_const (M : Nat) : ∀ (R c : Nat),
     sumBin1MatNat M R (fun _ => c) = (4 ^ (R * M)) * c
   | 0, c => by simp [sumBin1MatNat]
   | r + 1, c => by
-    simp only [sumBin1MatNat, sumBin1MatNat_const M r c, sumBin1RowNat_const]
+    simp only [sumBin1MatNat, Bin1.sumBin1MatNat_const M r c, sumBin1RowNat_const]
     have hpow : (r + 1) * M = r * M + M := Nat.succ_mul r M
     rw [hpow, Nat.pow_add]
     ac_rfl
@@ -600,25 +600,19 @@ private theorem sumBin1RowNat_add : ∀ (M : Nat) (F G : Vec → Nat),
   | 0, _, _ => rfl
   | m + 1, F, G => by simp only [sumBin1RowNat, sumBin1RowNat_add m]; omega
 
-private theorem sumBin1MatNat_add (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
+theorem Bin1.sumBin1MatNat_add (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
     sumBin1MatNat M R (fun J => F J + G J) = sumBin1MatNat M R F + sumBin1MatNat M R G
   | 0, _, _ => rfl
   | r + 1, F, G => by
     simp only [sumBin1MatNat]
-    have hcongr : ∀ (m : Nat) (A B : Vec → Nat), (∀ j, A j = B j) → sumBin1RowNat m A = sumBin1RowNat m B := by
-      intro m; induction m with
-      | zero => intro A B h; exact h _
-      | succ m ihm =>
-        intro A B h; simp only [sumBin1RowNat]
-        rw [ihm _ _ (fun _ => h _), ihm _ _ (fun _ => h _), ihm _ _ (fun _ => h _)]
-    rw [hcongr M _ _ (fun row => sumBin1MatNat_add M r _ _), sumBin1RowNat_add]
+    simp only [Bin1.sumBin1MatNat_add M r, sumBin1RowNat_add]
 
-private theorem sumBin1MatNat_le (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
+theorem Bin1.sumBin1MatNat_le (M : Nat) : ∀ (R : Nat) (F G : Mat → Nat),
     (∀ J, F J ≤ G J) → sumBin1MatNat M R F ≤ sumBin1MatNat M R G
   | 0, _, _, h => h _
   | r + 1, F, G, h => by
     simp only [sumBin1MatNat]
-    exact sumBin1RowNat_le M _ _ (fun row => sumBin1MatNat_le M r _ _ (fun J => h _))
+    exact sumBin1RowNat_le M _ _ (fun row => Bin1.sumBin1MatNat_le M r _ _ (fun J => h _))
 
 private theorem sumBin1Row_nonneg : ∀ (M : Nat) (F : Vec → Int),
     (∀ j, 0 ≤ F j) → 0 ≤ sumBin1Row M F
@@ -847,8 +841,8 @@ theorem honest_bin1_markov_and_multicolumn_nonvacuous
         have hcf0 : countBin1ColFail p.nProj p.M p.bProj (W a) = 0 := by
           unfold countBin1ColFail
           have heq0 : ∀ R0, sumBin1MatNat p.M R0 (fun _ => (0 : Nat)) = 0 := by
-            intro R0; rw [sumBin1MatNat_const, Nat.mul_zero]
-          have hle0 := sumBin1MatNat_le p.M p.nProj
+            intro R0; rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]
+          have hle0 := Bin1.sumBin1MatNat_le p.M p.nProj
             (fun J => if decide (p.bProj * p.bProj < sq p.nProj (fun r => ip p.M (J r) (W a))) then 1 else 0)
             (fun _ => 0)
             (fun J => by rw [h0sq J]; simp [hnlt])
@@ -924,7 +918,7 @@ theorem honest_bin1_markov_and_multicolumn_nonvacuous
       | zero =>
         unfold countBin1AnyColFail
         have hz : sumBin1MatNat p.M p.nProj (fun _ => 0) = 0 := by
-          rw [sumBin1MatNat_const, Nat.mul_zero]
+          rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]
         simp [allRangeBool, hz]
       | succ k ihk =>
         have hbool_step : ∀ (b1 b2 b3 : Bool), (b2 = false → b3 = true) →
@@ -947,8 +941,8 @@ theorem honest_bin1_markov_and_multicolumn_nonvacuous
             countBin1AnyColFail k p.nProj p.M p.bProj W +
             countBin1ColFail p.nProj p.M p.bProj (W k) := by
           unfold countBin1AnyColFail countBin1ColFail
-          rw [← sumBin1MatNat_add]
-          exact sumBin1MatNat_le p.M p.nProj _ _ hstep_pt
+          rw [← Bin1.sumBin1MatNat_add]
+          exact Bin1.sumBin1MatNat_le p.M p.nProj _ _ hstep_pt
         have prev := ihk (by omega)
         have cur := hColCheb k (by omega)
         have hgap2_nn : 0 ≤ gap * gap := mul_self_nonneg gap
@@ -2639,15 +2633,15 @@ theorem bin1_disjoint_coset_fractional_clearing
               sumBin1MatNat M R0 A = sumBin1MatNat M R0 B := by
             intro R0 A B hAB
             exact Nat.le_antisymm
-              (sumBin1MatNat_le M R0 A B (fun J => by rw [hAB J]; exact Nat.le_refl _))
-              (sumBin1MatNat_le M R0 B A (fun J => by rw [hAB J]; exact Nat.le_refl _))
+              (Bin1.sumBin1MatNat_le M R0 A B (fun J => by rw [hAB J]; exact Nat.le_refl _))
+              (Bin1.sumBin1MatNat_le M R0 B A (fun J => by rw [hAB J]; exact Nat.le_refl _))
           apply hcongr_m
           intro J; rw [hall_upd J, hdec_t, Bool.and_true]
         · have hdec_f : decide (-bProj ≤ ctrMod q (ip M row wMod) ∧ ctrMod q (ip M row wMod) ≤ bProj) = false :=
             decide_eq_false hrow_ok
           rw [hdec_f]
           simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
-          have hzero : sumBin1MatNat M r (fun _ => 0) = 0 := by rw [sumBin1MatNat_const, Nat.mul_zero]
+          have hzero : sumBin1MatNat M r (fun _ => 0) = 0 := by rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]
           apply Nat.le_antisymm _ (Nat.zero_le _)
           calc sumBin1MatNat M r (fun J =>
                 if allRangeBool (r + 1) (fun k =>
@@ -2655,7 +2649,7 @@ theorem bin1_disjoint_coset_fractional_clearing
                           ctrMod q (ip M (updateRow J r row k) wMod) ≤ bProj))
                 then 1 else 0)
               ≤ sumBin1MatNat M r (fun _ => 0) :=
-                sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_f, Bool.and_false]; simp)
+                Bin1.sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_f, Bool.and_false]; simp)
             _ = 0 := hzero
       -- Sum over `row`:
       have hmul_row : ∀ (m c : Nat) (F : Vec → Nat),
@@ -2684,7 +2678,7 @@ theorem bin1_disjoint_coset_fractional_clearing
               decide (-bProj ≤ ctrMod q (ip M (J k) wMod) ∧ ctrMod q (ip M (J k) wMod) ≤ bProj))
             then 1 else 0) := by
           unfold countBin1MatPassV1
-          apply sumBin1MatNat_le
+          apply Bin1.sumBin1MatNat_le
           intro J
           by_cases hsq : sq R (fun r => ctrMod q (ip M (J r) wMod)) ≤ bProj * bProj
           · have hall_true : ∀ k, k ≤ R →
@@ -2879,12 +2873,12 @@ theorem bin1_one_sparse_tail_bound
             decide_eq_true hrow_ok
           rw [hdec_t]; simp only [↓reduceIte, Nat.one_mul]
           apply Nat.le_antisymm
-          · exact sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
-          · exact sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
+          · exact Bin1.sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
+          · exact Bin1.sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
         · have hdec_f : decide (-bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj) = false :=
             decide_eq_false hrow_ok
           rw [hdec_f]; simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
-          have hzero : sumBin1MatNat M r (fun _ => 0) = 0 := by rw [sumBin1MatNat_const, Nat.mul_zero]
+          have hzero : sumBin1MatNat M r (fun _ => 0) = 0 := by rw [Bin1.sumBin1MatNat_const, Nat.mul_zero]
           apply Nat.le_antisymm _ (Nat.zero_le _)
           calc sumBin1MatNat M r (fun J =>
                 if allRangeBool (r + 1) (fun k =>
@@ -2892,7 +2886,7 @@ theorem bin1_one_sparse_tail_bound
                           ctrMod q (ip M (updateRow J r row k) wSparse) ≤ bProj))
                 then 1 else 0)
               ≤ sumBin1MatNat M r (fun _ => 0) :=
-                sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_f, Bool.and_false]; simp)
+                Bin1.sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_f, Bool.and_false]; simp)
             _ = 0 := hzero
       have hmul_row : ∀ (m c : Nat) (F : Vec → Nat),
           sumBin1RowNat m (fun j => F j * c) = sumBin1RowNat m F * c := by
@@ -2920,7 +2914,7 @@ theorem bin1_one_sparse_tail_bound
               decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj))
             then 1 else 0) := by
           unfold countBin1MatPassV1
-          apply sumBin1MatNat_le
+          apply Bin1.sumBin1MatNat_le
           intro J
           by_cases hsq : sq R (fun r => ctrMod q (ip M (J r) wSparse)) ≤ bProj * bProj
           · have hall_true : ∀ k, k ≤ R →
@@ -2988,15 +2982,6 @@ def extractRowDenominator (p : GramParams) {spec : PositiveConeSpec p.M}
   let delta := fam.AlphaFork a a j - Alpha0 a j
   let wBar : Vec := fun i => fam.WFork a j i - W0 j i
   (canonicalReducedWitness p.M delta wBar).1
-
-private theorem sumR_comm_red (n m : Nat) (f : Nat → Nat → Int) :
-    sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
-  induction n with
-  | zero =>
-    have hz : ∀ k, sumR k (fun _ => (0 : Int)) = 0 := by
-      intro k; induction k with | zero => rfl | succ k ih => simp [sumR, ih]
-    simp [sumR, hz]
-  | succ n ih => simp only [sumR, ih, sumR_add_ext]
 
 /-- **Pillar II.4a (`cleared_denominator_gram_soundness`) — Cleared-Denominator Knowledge Soundness Dichotomy**:
 Assuming `hCleared : ∀ a < p.K, extractRowDenominator p fam a = 1` (which holds outside the
@@ -3156,7 +3141,7 @@ theorem cleared_denominator_gram_soundness
         have s2 : sumR p.M (fun c => Wstar b c * sumR p.M (fun r => spec.Q c r * Wstar a r)) =
             sumR p.M (fun c => sumR p.M (fun r => Wstar b c * (spec.Q c r * Wstar a r))) :=
           sumR_congr_ext p.M _ _ (fun c _ => (sumR_mul_left_ext p.M (Wstar b c) _).symm)
-        rw [s1, s2, sumR_comm_red]
+        rw [s1, s2, sumR_comm]
         apply sumR_congr_ext; intro c hc; apply sumR_congr_ext; intro r hr
         rw [spec.symm r c hr hc]; ac_rfl
       rw [hQsymm, hGsymm]
@@ -3253,7 +3238,7 @@ theorem cleared_denominator_gram_soundness
                 apply sumR_congr_ext; intro i _; rw [← sumR_mul_left_ext]
                 apply sumR_congr_ext; intro a _; ac_rfl
             _ = sumR p.K (fun a => sumR p.M (fun i => (A k i * Wstar a i) * Alpha0 a j)) :=
-                sumR_comm_red p.M p.K _
+                sumR_comm p.M p.K _
             _ = sumR p.K (fun a => sumR p.M (fun i => A k i * Wstar a i) * Alpha0 a j) := by
                 apply sumR_congr_ext; intro a _; exact sumR_mul_right_ext p.M _ _
         rw [s1, s2]

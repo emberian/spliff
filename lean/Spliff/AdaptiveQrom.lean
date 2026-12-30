@@ -3165,7 +3165,7 @@ theorem spliff_composed_multiround_qrom_soundness
     (fun i _ hi => check_cap a fresh i hi)
 
 
-/-! The deployed route below never switches keys. Counting applies to the
+/-! The fixed-key analysis below keeps a single key. Counting applies to the
 whole short box, including the blinding coordinates. It characterizes the
 capacity obstruction only. A zero matrix can meet the size test and still
 identify distinct short inputs. -/
@@ -5429,15 +5429,12 @@ theorem onehot_fiat_shamir_bound {w d rows : Nat}
   rw [price] at h
   exact h
 
-/-! ## `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) Unrestricted Adaptive QROM Soundness
+/-! ## Slot8 and E4 typed-oracle games
 
-Upgrades the adaptive QROM reduction from legacy `Fp3` (`p = 2^61 - 1`, where
-`2(Q+1)^2 * 3/p^3 < 2^-128` breaks above `Q = 2^26.2`) to `SPLF60` over
-`P60 = 2^60 - 399` and its degree-8 extension `Slot8 = F_{P60^8}` (and degree-4
-subfield `E4 = F_{P60^4}`), AND discharges the `¬ ∃ o, Opens C o` branch of
-`unrestricted` via two-layer outer/Gram terminal extraction (`PublicFacts.short`,
-`.binds`, `.projBinds`) so the bound holds for **all** `Q`-query quantum adversaries
-with NO `ValidSender` and NO `KeepsCommitment` restriction.
+The reduction treats arbitrary outputs in `ConcreteSplf60Game` under the
+stated parsing, parameter and false-statement hypotheses. It retains a
+binding event and uses independent Bin1 projection entries. The concluding
+numerical bounds apply only to their specified fields and round counts.
 -/
 
 namespace Splf60
@@ -6010,9 +6007,9 @@ def terminalF (p : FsStatement) (d : ConeDesc) (f : FsFold) (rs : List F) (post 
   total p.gp.tau fun j => l j * sf.pack (fun k => post k j +
     sumR p.gp.K fun i => f.A j i * ip (2 ^ p.m) (weightsF sf rs k) (coneConstVec d p.shared))
 
-/-- Public `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) wire-succinct verifier.
-    Checks ALL public equations `(V1)–(V8)`, `P60` no-wrap margin, `F`-sumcheck,
-    and outer `{0, 1}`-mixed binding against both the commitment key `K` and `Bin_1` matrix `J`. -/
+/-- Check a typed transcript against the decoded CONE1 descriptor,
+including shape, public bounds, sumcheck and the outer linear equations.
+`verifyLinkF` separately checks consistency with the typed oracle. -/
 def verifySplf60 (p : FsStatement) (t : TranscriptF F) : Bool :=
   match decodeCone p.bytes with
   | none => false
@@ -6186,8 +6183,9 @@ def tailRate60 (p : FsStatement) : Rat := Anchor.larger (value (scRate60 sf)) (v
 def fullRate60 (p : FsStatement) : Rat :=
   Anchor.larger (value (binRate60 p)) (Anchor.larger (value p.gramRate) (tailRate60 sf p))
 
-/-- Unbounded integer unsatisfiability predicate (`FalseStatement` over all integer openings `o`,
-    automatically implied by `¬ ∃ W, p.Satisfies d W`). -/
+/-- Every integer opening is false for the corresponding anchor.
+`falseUnbounded_of_unsatisfied` supplies this implication from unsatisfiability
+under descriptor shape, padding and input-mode hypotheses. -/
 def FalseStatementUnbounded (p : FsStatement) (d : ConeDesc) : Prop :=
   ∀ o : Opening, (p.anchor d (fun _ => o) (fun _ _ => 0)).FalseOpening
 
@@ -6376,12 +6374,10 @@ noncomputable def expectedExt (p : FsStatement) (f : FsFold) (D : Mat) (u : Nat)
 noncomputable def responseDiffExt (p : FsStatement) (t : TranscriptF F) (u : Nat) : Vec :=
   fun i => t.Z u i - expectedExt p t.f t.D u i
 
-/-- Unrestricted binding violation predicate:
-    - Class III (`AllIntegral`): explicit `ResponseCollision` on `t.Z u - expectedExt p t.f t.D u`;
-    - Class II (`HasFractional`): `J` cleared the fractional witness, `Y` met `(V1)`, and
-      an augmented rational opening `(d', u')` of `(C a*, Y a*)` yields the explicit MSIS
-      collision `d* · u' - d' · u*` at radius `16 * B_α * bOuter`;
-    - Class I (`NoRational`): **identically `False`** (purely information-theoretic!). -/
+/-- The integral case tests a response collision. The fractional
+case requires failure of `PassRat`, a bounded projection column and an
+augmented opening. The event is excluded on `NoRational` under the
+hypotheses of `unrestrictedBinding_false_of_noRational`. -/
 def UnrestrictedBinding (p : FsStatement) (t : TranscriptF F) : Prop :=
   (AllIntegral p t.f.C ∧
     ∃ u, u < p.kOut ∧ Collision (p.key.joint p.n) p.gp.M (2 * respBoundExt p) (responseDiffExt p t u)) ∨
@@ -6391,9 +6387,8 @@ def UnrestrictedBinding (p : FsStatement) (t : TranscriptF F) : Prop :=
     AugRationalAt p t.f.J (t.f.C (fracColIdx p t.f.C)) (t.f.Y (fracColIdx p t.f.C)))
 
 omit [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] in
-/-- Every state satisfying `UnrestrictedBinding` produces a genuine MSIS `Collision`
-    of `p.key.joint p.n` at radius `msisRadius60 p`, and on Class I (`NoRational`)
-    `UnrestrictedBinding` is identically `False`. -/
+/-- Under `Parameters60` the binding event implies existence of a
+collision for the joint key within `msisRadius60`. -/
 theorem unrestrictedBinding_implies_collision (p : FsStatement) (params : Parameters60 p)
     (t : TranscriptF F) (hb : UnrestrictedBinding p t) :
     ∃ z, Collision (p.key.joint p.n) p.gp.M (msisRadius60 p) z := by
@@ -6779,27 +6774,9 @@ noncomputable def compareAtF (p : FsStatement) (d : ConeDesc) (f : FsFold)
     (restrictHistoryF (tableF sf p d (intRef p) f fun i => b.2.getD i 0) prev)
 
 open Classical in
-/-- Unified per-query flag for ALL unrestricted `Q`-query adversaries over `Splf60Field F`:
-    - `.projection C`: (Class II) `J` passes `Bin_1` clearing on the canonical fractional witness
-      (rate `≤ K / 2^{nProj} = binRate60`).
-    - `.gram C J Y G`:
-      * Class I (`NoRational C`): every folded column `(C · A)_j` has a `(2 * bOuter)`-short
-        opening (rate `≤ |S|^{-τ} ≤ gramRate`).
-      * Class II (`HasFractional C`, `¬ PassRat`, `¬ AugRationalAt`): every folded column
-        `((C · A)_j, (Y · A)_j)` has an augmented `(2 * bOuter)`-short opening
-        (rate `≤ |S|^{-τ} ≤ gramRate`).
-      * Class III (`AllIntegral C`): `Cleared60` (rate `≤ gramRate`).
-    - `.mixer f` / `.check f b prev q`: (Class III) bilinear mixer or `F`-sumcheck escape
-      (rate `≤ 3 / |F| = scRate60`).
-    - `.outer f b prev post`:
-      * Class I (with some un-openable `(C · A)_{j*}`): `D` admits a `bOuter`-short opening
-        of `(C · A · D)_u` for all `u < kOut` (rate `≤ 2^{-kOut}`).
-      * Class II (with `¬ PassRat`, `¬ AugRationalAt`, and some un-openable `((C · A)_{j*}, (Y · A)_{j*})`):
-        `D` admits an augmented `bOuter`-short opening of `((C · A · D)_u, (Y · A · D)_u)`
-        for all `u < kOut` (rate `≤ 2^{-kOut}`).
-      * Class III: if some `(leafF.Z j*)` violates `Small (2 * bOuter)`, `D` still keeps
-        `expectedExt` inside `Small bOuter` (rate `≤ 2^{-kOut}`); otherwise `BadRowF`
-        annihilation (rate `≤ 2^{-kOut}`). -/
+/-- The five tags test a projection, a Gram fold, a mixer, a sumcheck
+round or an outer fold. `unrestrictedFlag_sparse` bounds their densities
+by the maximum of the four rates, sharing one rate for mixer and sumcheck. -/
 noncomputable def unrestrictedFlag {N : Nat} [NeZero N] (p : FsStatement) (d : ConeDesc)
     (fit : FitsF sf p N) : InputF F → Fin N → Bool
   | .projection C, z =>
@@ -6866,7 +6843,7 @@ private theorem draw_bound60 {N : Nat} [NeZero N] (l : List α) (h : l.length �
   exact value_mono (a := ⟨_, l.length, pos⟩) cnt
 
 set_option maxHeartbeats 1600000 in
-/-- Exact per-query sparsity of `unrestrictedFlag` across all 5 oracle tags (`≤ fullRate60`). -/
+/-- Under the stated hypotheses each flag density is at most `fullRate60`. -/
 theorem unrestrictedFlag_sparse {X : Type} {N : Nat} [NeZero N]
     (p : FsStatement) (d : ConeDesc) (fit : FitsF sf p N) (c : CodecF F X)
     (params : Parameters60 p) (bad : FalseStatementUnbounded p d) :
@@ -7329,10 +7306,8 @@ private theorem round_markF {X : Type} {N : Nat} [NeZero N]
           (by rw [lg]; rfl) (by rw [lh]; rfl) out next
         exact ⟨x, fun H hc => hx H hc.2⟩
 
-/-- Pointwise discharge for ANY unrestricted transcript `t` accepted by `verifyLinkF`:
-    either `UnrestrictedBinding p t` holds (yielding an explicit MSIS collision, and
-    identically `False` on Class I `NoRational`), OR `t` deterministically locates a
-    `HitLocation` oracle address `x` triggering `unrestrictedFlag`. -/
+/-- For a linked, accepting transcript, either the binding event holds
+or there exists a flagged address for the transcript. -/
 theorem unrestricted_measured_path {X : Type} {N : Nat} [NeZero N]
     (p : FsStatement) (d : ConeDesc) (fit : FitsF sf p N) (c : CodecF F X)
     (parsed : decodeCone p.bytes = some d) (params : Parameters60 p)
@@ -7565,15 +7540,11 @@ noncomputable def ConcreteSplf60Game.hitAddr {W X : Type} [Register W] [Register
     {N : Nat} [NeZero N] (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc) (s : Basis W X N) : X :=
   if h : HitLocation sf G.statement d G.fit G.codec (G.output s) then h.choose else s.2.1
 
-/-- **Unrestricted `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) Adaptive QROM Soundness Theorem**:
-    Closes `lean-b.md` Findings `F1`, `F2`, and `F3`:
-    Holds for **EVERY** `Q`-query quantum adversary `G` with **NO `ValidSender`**, **NO `KeepsCommitment`**,
-    **NO collapsing-game cut**, and **NO unbounded `simulatorProb`**!
-    The `¬ ∃ o, Opens C o` branch is completely discharged via two-layer outer/Gram extraction:
-    - Every accepting output either triggers `UnrestrictedBinding` (which yields an explicit MSIS
-      `Collision` witness of radius `msisRadius60 p`, and is identically `False` on Class I
-      `NoRational` commitments!), OR hits `unrestrictedFlag` (bounded by `(Q + 1)^2 * (2 * fullRate60)`
-      via Zhandry's compressed-oracle bound). -/
+/-- For a parsed false statement satisfying `Parameters60`, bound acceptance
+by the binding probability plus the compressed-oracle term. A binding event
+implies collision existence and is excluded for `NoRational` outputs.
+This is a statement about the finite typed game, with no efficiency
+claim for finding an opening or bounding the binding probability. -/
 theorem splf60_unrestricted_adaptive_qrom_soundness {W X : Type}
     [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
     (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc)
@@ -7609,10 +7580,8 @@ theorem splf60_unrestricted_adaptive_qrom_soundness {W X : Type}
     simp only [hitEv, ConcreteSplf60Game.hitAddr, hHit, ↓reduceDIte]
     exact hHit.choose_spec H (of_decide_eq_true (Bool.and_eq_true_iff.mp hwin).1)
 
-/-- Corollary directly refuting `lean-b.md` F1's non-openable commitment counterexample
-    (`C := fun _ _ => 1` under a key with no short opening): on ANY `Q`-query quantum
-    adversary whose outputs lie in `NoRational`, `unrestrictedBindingProb = 0` identically
-    and soundness is purely information-theoretic `≤ 2(Q + 1)^2 * fullRate60`! -/
+/-- If all outputs are in `NoRational`, the binding term vanishes
+and the compressed-oracle term alone bounds acceptance. -/
 theorem splf60_no_rational_opening_pure_statistical {W X : Type}
     [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
     (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc)
@@ -7633,9 +7602,8 @@ theorem splf60_no_rational_opening_pure_statistical {W X : Type}
   refine ⟨hZero, ?_⟩
   simpa only [hZero, Rat.zero_add] using hMain.2.2
 
-/-- **Collapsing-Game `SPLF60` (`Slot8` / `E4`) Adaptive QROM Soundness Theorem**:
-    Direct `SPLF60` upgrade of `spliff_bona_fide_adaptive_qrom_soundness` for any
-    `UnruhCollapsingGame` (requires NO `ValidSender` either!). -/
+/-- The collapsing-game bound adds the measured game's binding
+probability and the compressed-oracle term to the collapsing advantage. -/
 theorem splf60_collapsing_adaptive_qrom_soundness {W X : Type} {D : Nat}
     [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N] [NeZero D]
     (p : FsStatement) (d : ConeDesc) (parsed : decodeCone p.bytes = some d)
@@ -7655,7 +7623,7 @@ theorem splf60_collapsing_adaptive_qrom_soundness {W X : Type} {D : Nat}
 
 end Protocol
 
-/-! ### Explicit Concrete Instantiations & Kernel-Checked `Q = 2^64` Security Certificates -/
+/-! ### Slot8 and E4 instantiations and numerical bounds -/
 
 /-- Specialized Unrestricted `SPLF60` Adaptive QROM Soundness for **degree-8 `Slot8` (`|Slot8| = P60^8`)**. -/
 theorem splf60_slot8_unrestricted_adaptive_qrom_soundness {W X : Type}
@@ -7683,59 +7651,35 @@ section NumericCerts
 set_option exponentiation.threshold 2048
 set_option maxRecDepth 16384
 
-private theorem scRate60_lt_twoNeg {F : Type} [Lean.Grind.CommRing F] [DecidableEq F] [Domain F]
-    (sf : Splf60Field F) (L factor exp : Nat) (hL : sf.coins.length = L)
-    (h : (factor * 3) * 2 ^ exp < 1 * L) :
-    ((factor : Nat) : Frac) * scRate60 sf < Frac.twoNeg exp := by
-  rw [Frac.lt_def]
-  change (factor * 3) * 2 ^ exp < 1 * (1 * sf.coins.length)
-  rw [Nat.one_mul, hL]
-  exact h
+private theorem rat_lt_of_le_of_lt {a b c : Rat} (h : a ≤ b) (h' : b < c) : a < c := by
+  grind only
 
-/-- **Kernel-Checked `Q = 2^64` `Slot8` Sumcheck/Mixer Loss `< 2^{-348} << 2^{-128}`**:
-    Directly resolves `lean-b.md` Finding `F2`: whereas legacy `Fp3` (`p = 2^61 - 1`) broke
-    above `Q = 2^26.2`, `SPLF60` `Slot8` (`|Slot8| = P60^8 ≈ 2^480`) keeps the quadratic
-    compressed-oracle sumcheck loss below `2^{-348}` (more than 220 bits better than `2^{-128}`!)
-    even at **`Q = 2^64` quantum random-oracle queries**! -/
+private theorem scRate60_size {F : Type} [Lean.Grind.CommRing F] [DecidableEq F] [Domain F]
+    (sf : Splf60Field F) (n : Nat) (pos : 0 < n) (h : sf.coins.length = n) :
+    scRate60 sf = Frac.ofDiv 3 n := by
+  unfold scRate60 Frac.ofDiv
+  simp only [pos, ↓reduceDIte]
+  cases h
+  rfl
+
+/-- Slot8 sumcheck component at the query cap, with no binding term included. -/
 theorem splf60_slot8_q64_sumcheck_tail_lt_2neg348 :
     let Q : Nat := 2 ^ 64
     let scLoss : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac) * scRate60 slot8Field
     scLoss < Frac.twoNeg 348 ∧ scLoss < Frac.twoNeg 128 := by
-  have h1 : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-      (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 9 348 <
-      1 * Spliff.PaperProofs.fastPowNat P60 4 8 := by decide +kernel
-  have h2 : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-      (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 8 128 <
-      1 * Spliff.PaperProofs.fastPowNat P60 4 8 := by decide +kernel
-  rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq 2 9 348 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq P60 4 8 (by decide)] at h1
-  rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq P60 4 8 (by decide)] at h2
-  exact ⟨scRate60_lt_twoNeg slot8Field (P60 ^ 8) _ 348 slot8Coins_spec.2 h1,
-    scRate60_lt_twoNeg slot8Field (P60 ^ 8) _ 128 slot8Coins_spec.2 h2⟩
+  rw [scRate60_size slot8Field (P60 ^ 8) (by decide) slot8Coins_spec.2]
+  decide +kernel
 
-/-- **Kernel-Checked `Q = 2^54` `E4` Sumcheck/Mixer Loss `< 2^{-128}`** (`|E4| = P60^4 ≈ 2^240`). -/
+/-- The degree-four certificate is for the sumcheck component alone at `Q = 2^54`. -/
 theorem splf60_e4_q54_sumcheck_tail_lt_2neg128 :
     let Q : Nat := 2 ^ 54
     let scLoss : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac) * scRate60 e4Field
     scLoss < Frac.twoNeg 128 := by
-  have h1 : (2 * (Spliff.PaperProofs.fastPowNat 2 6 54 + 1) *
-      (Spliff.PaperProofs.fastPowNat 2 6 54 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 8 128 <
-      1 * Spliff.PaperProofs.fastPowNat P60 3 4 := by decide +kernel
-  rw [Spliff.PaperProofs.fastPowNat_eq 2 6 54 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
-      Spliff.PaperProofs.fastPowNat_eq P60 3 4 (by decide)] at h1
-  exact scRate60_lt_twoNeg e4Field (P60 ^ 4) _ 128 e4Coins_spec.2 h1
+  rw [scRate60_size e4Field (P60 ^ 4) (by decide) e4Coins_spec.2]
+  decide +kernel
 
-/-- **Kernel-Checked `Q = 2^64` `SPLF60` (`Slot8`) Tail, Projection & Full QROM Rate `< 2^{-128}`**:
-    At **`Q = 2^64` quantum random-oracle queries**, certifies all four components of `fullRate60`
-    simultaneously under `2 * (Q + 1)^2 * r < 2^{-128}`:
-    1. `Slot8` sumcheck/mixer loss `< 2^{-348} < 2^{-128}`,
-    2. `Bin_1` projection clearing loss at `K = 1024, R = 280` (and `R = 1024`) `< 2^{-128}`,
-    3. Outer `{0, 1}` extraction/tail loss at `kOut = 260` `< 2^{-128}`,
-    4. Gram fold loss at `B_α = 127` (`|S| = 255`), `τ = 33` `< 2^{-128}`. -/
+/-- Four separate scaled component inequalities at `Q = 2^64` for the
+illustrative independent-row profile `R = 280, τ = 33, kOut = 260`. -/
 theorem splf60_slot8_q64_full_qrom_loss_lt_2neg128 :
     let Q : Nat := 2 ^ 64
     let factor : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac)
@@ -7743,86 +7687,87 @@ theorem splf60_slot8_q64_full_qrom_loss_lt_2neg128 :
     factor * Frac.ofDiv 1024 (2 ^ 280) < Frac.twoNeg 128 ∧
     factor * Frac.twoNeg 260 < Frac.twoNeg 128 ∧
     factor * epsGramExact 255 33 < Frac.twoNeg 128 := by
-  refine ⟨splf60_slot8_q64_sumcheck_tail_lt_2neg348.2, ?_, ?_, ?_⟩
-  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 1024) * Spliff.PaperProofs.fastPowNat 2 8 128 <
-        1 * (1 * Spliff.PaperProofs.fastPowNat 2 9 280) := by decide +kernel
-    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 2 9 280 (by decide)] at h
-    have hpos : 0 < 2 ^ 280 := Nat.pow_pos (by decide)
-    simp only [Frac.ofDiv, hpos, ↓reduceDIte, Frac.lt_def, Frac.twoNeg]
-    exact h
-  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 1) * Spliff.PaperProofs.fastPowNat 2 8 128 <
-        1 * (1 * Spliff.PaperProofs.fastPowNat 2 9 260) := by decide +kernel
-    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 2 9 260 (by decide)] at h
-    exact h
-  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
-        ((255 - 1) + 2 * 255 * (Spliff.PaperProofs.fastPowNat 255 6 33 - 1))) *
-        Spliff.PaperProofs.fastPowNat 2 8 128 <
-        1 * (1 * ((255 - 1) * Spliff.PaperProofs.fastPowNat 255 7 66)) := by decide +kernel
-    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 255 6 33 (by decide),
-        Spliff.PaperProofs.fastPowNat_eq 255 7 66 (by decide)] at h
-    have hpos : 0 < (255 - 1) * 255 ^ (2 * 33) := Nat.mul_pos (by decide) (Nat.pow_pos (by decide))
-    simp only [epsGramExact, Frac.ofDiv, hpos, ↓reduceDIte, Frac.lt_def, Frac.twoNeg]
-    exact h
+  exact ⟨splf60_slot8_q64_sumcheck_tail_lt_2neg348.2, by decide +kernel⟩
 
-/-- **Kernel-Checked `SPLF60` `Q = 2^64` `Rat` Evaluation for `fullRate60`**:
-    Connects the exact `Rat` expression `((Q : Rat) + 1)^2 * (2 * fullRate60 slot8Field p) < 1 / 2^128`
-    directly to `splf60_slot8_unrestricted_adaptive_qrom_soundness`! -/
+private theorem gram_cap {t : Nat} (ht : 33 ≤ t) :
+    epsGramExact 255 t ≤ Frac.twoNeg 260 := by
+  have mono (a b c : Nat) (hb : 0 < b) (hbc : b ≤ c) :
+      Frac.ofDiv a c ≤ Frac.ofDiv a b := by
+    have hc := Nat.lt_of_lt_of_le hb hbc
+    simp only [Frac.ofDiv, hb, hc, ↓reduceDIte, Frac.le_def]
+    exact Nat.mul_le_mul_left _ hbc
+  apply Frac.le_trans (epsGramExact_le_epsGram 255 t (by decide))
+  apply Frac.le_trans (b := epsGram 255 33) _ (by decide +kernel)
+  exact Frac.add_le_add
+    (mono _ _ _ (by decide) (Nat.mul_le_mul_left _ (Nat.pow_le_pow_right (by decide) ht)))
+    (mono _ _ _ (by decide) (Nat.pow_le_pow_right (by decide) (Nat.mul_le_mul_left _ ht)))
+
+private theorem slot8_fullRate_cap (p : FsStatement)
+    (hK : p.gp.K ≤ 1024) (hR : 270 ≤ p.gp.nProj)
+    (hB : p.gp.bAlpha.toNat = 127) (hTau : 33 ≤ p.gp.tau) (hOut : 260 ≤ p.kOut) :
+    fullRate60 slot8Field p ≤ value (Frac.twoNeg 260) := by
+  refine larger_le (value_mono ?_) (larger_le (value_mono ?_)
+    (larger_le (value_mono ?_) (value_mono ?_)))
+  · change p.gp.K * 2 ^ 260 ≤ 1 * 2 ^ p.gp.nProj
+    exact Nat.le_trans (Nat.mul_le_mul_right _ hK)
+      (Nat.le_trans (by decide : 1024 * 2 ^ 260 ≤ 1 * 2 ^ 270)
+        (Nat.mul_le_mul_left 1 (Nat.pow_le_pow_right (by decide) hR)))
+  · unfold FsStatement.gramRate
+    rw [hB]
+    exact gram_cap hTau
+  · rw [scRate60_size slot8Field (P60 ^ 8) (by decide) slot8Coins_spec.2]
+    decide +kernel
+  · exact Nat.mul_le_mul_left 1 (Nat.pow_le_pow_right (by decide : 0 < 2) hOut)
+
+/-- The maximum of the four rate terms costs less than `2⁻¹³⁰` for every
+`Q ≤ 2^64` in this Slot8 model. The projection rows here are independent
+Bin1 draws. The round floor `τ ≥ 33` is separate from the 18-round
+stage-one parameters and this certificate does not cover tensor draws. -/
+theorem splf60_slot8_q_le_q64_loss_lt_2neg130 (p : FsStatement) (Q : Nat) (hQ : Q ≤ 2 ^ 64)
+    (hK : p.gp.K ≤ 1024) (hR : 270 ≤ p.gp.nProj)
+    (hB : p.gp.bAlpha.toNat = 127) (hTau : 33 ≤ p.gp.tau) (hOut : 260 ≤ p.kOut) :
+    ((Q : Rat) + 1) ^ 2 * (2 * fullRate60 slot8Field p) < value (Frac.twoNeg 130) := by
+  have hq := (Rat.add_le_add_right (c := 1)).mpr (Rat.natCast_le_natCast.mpr hQ)
+  have pos (n : Nat) : 0 ≤ (n : Rat) + 1 := Rat.add_nonneg Rat.natCast_nonneg (by decide)
+  have sq : ((Q : Rat) + 1) ^ 2 ≤ (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 := by
+    simp only [Rat.pow_succ, Rat.pow_zero, Rat.one_mul]
+    exact Rat.le_trans (Rat.mul_le_mul_of_nonneg_right hq (pos Q))
+      (Rat.mul_le_mul_of_nonneg_left hq (pos _))
+  have rate := slot8_fullRate_cap p hK hR hB hTau hOut
+  have scaled := Rat.mul_le_mul_of_nonneg_left
+    (Rat.mul_le_mul_of_nonneg_left rate (by decide : (0 : Rat) ≤ 2))
+    (Rat.pow_nonneg (n := 2) (pos Q))
+  have bound := Rat.le_trans scaled (Rat.mul_le_mul_of_nonneg_right sq
+    (Rat.mul_nonneg (by decide) (frac_nonneg _)))
+  have cap : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (Frac.twoNeg 260)) <
+      value (Frac.twoNeg 130) := by decide +kernel
+  exact rat_lt_of_le_of_lt bound cap
+
+/-- The original fixed-parameter certificate follows from the uniform bound. -/
 theorem splf60_slot8_q64_rat_bound_lt_2neg128 (p : FsStatement)
     (hK : p.gp.K = 1024) (hR : p.gp.nProj = 280)
     (hB : p.gp.bAlpha.toNat = 127) (hTau : p.gp.tau = 33) (hOut : p.kOut = 260) :
     (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * fullRate60 slot8Field p) <
       value (Frac.twoNeg 128) := by
-  have hlt (a b : Frac) (h : a < b) : value a < value b := by
-    have ha := Rat.natCast_pos.mpr a.pos
-    have hb := Rat.natCast_pos.mpr b.pos
-    apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt (Rat.mul_pos ha hb))
-    unfold value
-    rw [← Rat.mul_assoc, Rat.div_mul_cancel (Rat.ne_of_gt ha),
-      Rat.mul_comm (a.den : Rat), ← Rat.mul_assoc, Rat.div_mul_cancel (Rat.ne_of_gt hb),
-      ← Rat.natCast_mul, ← Rat.natCast_mul]
-    exact Rat.natCast_lt_natCast.mpr h
-  have hfac (r : Frac) :
-      (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value r) =
-      value ((((2 * (2 ^ 64 + 1) * (2 ^ 64 + 1) : Nat) : Frac) * r)) := by
-    unfold value
-    change (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * ((r.num : Rat) / (r.den : Rat))) =
-      (((2 * (2 ^ 64 + 1) * (2 ^ 64 + 1) * r.num : Nat) : Rat) / ((1 * r.den : Nat) : Rat))
-    rw [Nat.one_mul, Rat.natCast_mul, Rat.natCast_mul, Rat.natCast_mul, Rat.natCast_add,
-      Rat.natCast_ofNat, Rat.natCast_ofNat, Rat.pow_succ, Rat.pow_one, Rat.div_def, Rat.div_def]
-    grind only
-  obtain ⟨hSc, hBin, hOutB, hGram⟩ := splf60_slot8_q64_full_qrom_loss_lt_2neg128
-  have h1 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (scRate60 slot8Field)) < value (Frac.twoNeg 128) := by
-    rw [hfac]; exact hlt _ _ hSc
-  have h2 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (binRate60 p)) < value (Frac.twoNeg 128) := by
-    have hbEq : value (binRate60 p) = value (Frac.ofDiv 1024 (2 ^ 280)) := by
-      have hpos : 0 < 2 ^ 280 := Nat.pow_pos (by decide)
-      unfold value binRate60 Frac.ofDiv
-      simp only [hpos, ↓reduceDIte]
-      change (p.gp.K : Rat) / ((2 ^ p.gp.nProj : Nat) : Rat) = (1024 : Rat) / ((2 ^ 280 : Nat) : Rat)
-      rw [hK, hR]
-      rfl
-    rw [hbEq, hfac]; exact hlt _ _ hBin
-  have h3 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (Frac.twoNeg p.kOut)) < value (Frac.twoNeg 128) := by
-    rw [hOut, hfac]; exact hlt _ _ hOutB
-  have h4 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value p.gramRate) < value (Frac.twoNeg 128) := by
-    have hgEq : p.gramRate = epsGramExact 255 33 := by
-      unfold FsStatement.gramRate; rw [hB, hTau]
-    rw [hgEq, hfac]; exact hlt _ _ hGram
-  have hMulMax (a b : Rat)
-      (ha : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * a) < value (Frac.twoNeg 128))
-      (hb : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * b) < value (Frac.twoNeg 128)) :
-      (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * Anchor.larger a b) < value (Frac.twoNeg 128) := by
-    unfold Anchor.larger; split <;> assumption
-  exact hMulMax _ _ h2 (hMulMax _ _ h4 (hMulMax _ _ h1 h3))
+  exact rat_lt_of_le_of_lt (Rat.le_of_lt (splf60_slot8_q_le_q64_loss_lt_2neg130 p _ (Nat.le_refl _)
+    (by omega) (by omega) hB (by omega) (by omega))) (by decide +kernel)
+
+/-- Apply the numerical loss to the actual query count of the finite
+typed game. The unrestricted binding probability remains additive. -/
+theorem splf60_slot8_q_le_q64_soundness {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game Slot.E W X slot8Field N) (d : ConeDesc)
+    (parsed : decodeCone G.statement.bytes = some d)
+    (params : Parameters60 G.statement) (bad : FalseStatementUnbounded G.statement d)
+    (hQ : G.A.steps.length ≤ 2 ^ 64)
+    (hK : G.statement.gp.K ≤ 1024) (hR : 270 ≤ G.statement.gp.nProj)
+    (hB : G.statement.gp.bAlpha.toNat = 127) (hTau : 33 ≤ G.statement.gp.tau)
+    (hOut : 260 ≤ G.statement.kOut) :
+    G.chance < G.unrestrictedBindingProb + value (Frac.twoNeg 130) := by
+  have base := splf60_slot8_unrestricted_adaptive_qrom_soundness G d parsed params bad
+  have loss := splf60_slot8_q_le_q64_loss_lt_2neg130 G.statement _ hQ hK hR hB hTau hOut
+  exact rat_lt_of_le_of_lt base
+    (Rat.add_lt_add_left.mpr loss)
 
 end NumericCerts
 
@@ -7853,3 +7798,5 @@ open PositiveConeGram.AxiomAudit in
   Spliff.AdaptiveQrom.Splf60.splf60_e4_q54_sumcheck_tail_lt_2neg128
   Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_full_qrom_loss_lt_2neg128
   Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_rat_bound_lt_2neg128
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q_le_q64_loss_lt_2neg130
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q_le_q64_soundness

@@ -44,7 +44,7 @@ pub fn key_tiles(rings: usize, tile: usize) -> impl Iterator<Item = Vec<B4Ring>>
         .update(&0u64.to_le_bytes())
         .finalize_xof();
     let mut bytes = [0; 4096];
-    let mut pos = bytes.len();
+    let mut pos = bytes.len() / 4;
     // Even nth() and skip() must advance the rejection stream through
     // skipped tiles. A stateful map over tile indices can skip that work.
     let mut remaining = rings;
@@ -59,13 +59,12 @@ pub fn key_tiles(rings: usize, tile: usize) -> impl Iterator<Item = Vec<B4Ring>>
             for (p, values) in PRIMES.into_iter().zip([&mut ring.p1, &mut ring.p2]) {
                 for v in values {
                     loop {
-                        if pos == bytes.len() {
+                        if pos == bytes.len() / 4 {
                             reader.fill(&mut bytes);
                             pos = 0;
                         }
-                        let x = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap())
-                            & 0x7fffffff;
-                        pos += 4;
+                        let x = u32::from_le_bytes(bytes.as_chunks::<4>().0[pos]) & 0x7fff_ffff;
+                        pos += 1;
                         if x < p {
                             *v = x;
                             break;
@@ -115,11 +114,24 @@ fn mul_root<const P: u32>(x: u32, [w, quotient]: [u32; 2]) -> u32 {
 }
 
 fn bit_reverse(a: &mut [u32; N]) {
-    for i in 0..N {
-        let j = (i as u8).reverse_bits() as usize;
-        if i < j {
-            a.swap(i, j);
+    // Sixteen eight-bit palindromes stay in place. Each other index
+    // appears in exactly one pair.
+    const SWAPS: [(u8, u8); (N - 16) / 2] = {
+        let mut pairs = [(0, 0); (N - 16) / 2];
+        let (mut i, mut n) = (0, 0);
+        while i < N {
+            let j = (i as u8).reverse_bits();
+            if (i as u8) < j {
+                pairs[n] = (i as u8, j);
+                n += 1;
+            }
+            i += 1;
         }
+        assert!(n == pairs.len());
+        pairs
+    };
+    for &(i, j) in &SWAPS {
+        a.swap(usize::from(i), usize::from(j));
     }
 }
 
@@ -140,16 +152,24 @@ fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
             let (lo, hi) = pair.split_at_mut(half);
             for (x, y) in lo.iter_mut().zip(hi) {
                 let b = if inverse { *y } else { mul_root::<P>(*y, w) };
-                let diff = reduce::<P>(*x + P - b);
+                // Shoup accepts the entire u32 range, including this lazy difference.
+                let diff = *x + P - b;
                 *x = reduce::<P>(*x + b);
-                *y = if inverse { mul_root::<P>(diff, w) } else { diff };
+                *y = if inverse {
+                    mul_root::<P>(diff, w)
+                } else {
+                    reduce::<P>(diff)
+                };
             }
         }
     }
     if inverse {
-        let scale = shoup(P - (P - 1) / N as u32, P);
+        // P = 1 mod 256. Choose k so (v + kP)/256 is integral, then
+        // split P = 1 + 256m to keep every operation in 32-bit lanes.
+        const { assert!(N == 256 && P % 256 == 1 && P < 1 << 31) };
         for v in a {
-            *v = mul_root::<P>(*v, scale);
+            let k = v.wrapping_neg() & 255;
+            *v = ((*v + 255) >> 8) + k * (P >> 8);
         }
     } else {
         bit_reverse(a);
@@ -196,7 +216,7 @@ impl BlockKey {
             .map(|mut r| {
                 transform(&mut r, true);
                 let mut swapped = B4Ring {
-                    p1: r.p2.map(|v| v % B4_P1),
+                    p1: r.p2.map(reduce::<B4_P1>),
                     p2: r.p1,
                 };
                 transform(&mut swapped, false);

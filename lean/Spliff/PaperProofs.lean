@@ -89,9 +89,7 @@ def sumFrac : Nat → (Nat → Frac) → Frac
 
 theorem Frac.eqv_iff_le_and_ge (a b : Frac) :
     Frac.eqv a b ↔ (a ≤ b ∧ b ≤ a) := by
-  unfold Frac.eqv
-  rw [Frac.le_def, Frac.le_def]
-  omega
+  exact ⟨fun h => ⟨Nat.le_of_eq h, Nat.le_of_eq h.symm⟩, fun h => Nat.le_antisymm h.1 h.2⟩
 
 theorem Frac.eqv_refl (a : Frac) : Frac.eqv a a := rfl
 
@@ -621,10 +619,6 @@ structure InteractiveResamplingGame (p : GramParams) where
   header : Mat → Mat → (Nat → Vec) × Mat
   reply  : Mat → Mat → Mat → (Nat → Vec)
 
-theorem InteractiveResamplingGame.fields_spec {p : GramParams} (g : InteractiveResamplingGame p) :
-    InteractiveResamplingGame.mk g.N g.nPub g.L g.c_col g.O g.U g.commit g.header g.reply = g := by
-  cases g; rfl
-
 /-- Full `(V1)–(V8)` anchor verification predicate for `g : InteractiveResamplingGame p` on `(A, J, M)`. -/
 def gameAnchorAcceptBool (p : GramParams) (g : InteractiveResamplingGame p)
     (A J : Mat) (M : Nat → Vec) : Bool :=
@@ -838,11 +832,6 @@ structure KeyResamplingAccount (K : Nat) where
   advConsKey   : Frac
   advUniqKey   : Frac
   rowCandMass  : Nat → List Frac
-
-theorem KeyResamplingAccount.fields_spec {K : Nat} (acc : KeyResamplingAccount K) :
-    KeyResamplingAccount.mk acc.epsKey acc.epsExtKey acc.repeatKey acc.fracSurvKey
-      acc.badGramKey acc.badPortKey acc.advConsKey acc.advUniqKey acc.rowCandMass = acc := by
-  cases acc; rfl
 
 /-- Off-mode rational-candidate mass `π_a(A) - max_x π_{a,x}(A)` for row `a` on key `A`. -/
 def rowOffModeMass {K : Nat} (acc : KeyResamplingAccount K) (a : Nat) : Frac :=

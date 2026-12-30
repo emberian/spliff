@@ -125,13 +125,22 @@ pub fn commit_packed_with_privacy(
         if part.len() != images.len() {
             return Err(ProveError::Layout);
         }
-        for (i, (dst, v)) in images.iter_mut().zip(part).enumerate() {
-            let p = PRIMES[i / 256 % 2];
-            if v >= p {
-                return Err(ProveError::Layout);
+        for (pair, addend) in images.chunks_exact_mut(512).zip(part.chunks_exact(512)) {
+            for ((dst, src), p) in pair
+                .chunks_exact_mut(256)
+                .zip(addend.chunks_exact(256))
+                .zip(PRIMES)
+            {
+                let mut invalid = false;
+                for (x, &v) in dst.iter_mut().zip(src) {
+                    invalid |= v >= p;
+                    let sum = x.wrapping_add(v);
+                    *x = sum.min(sum.wrapping_sub(p));
+                }
+                if invalid {
+                    return Err(ProveError::Layout);
+                }
             }
-            let sum = *dst + v;
-            *dst = sum.min(sum.wrapping_sub(p));
         }
     }
     Ok(images)
@@ -154,14 +163,17 @@ impl CpuEngine {
         const BATCH: usize = 8;
         out.par_chunks_mut(BATCH * IMAGE)
             .zip(t.w.par_chunks(BATCH * t.stride))
-            .for_each(|(dst, w_chunk)| {
-                crate::pin_current_rayon_worker();
-                let cm = plan.commit_with_privacy(self.isa, w_chunk, t.stride, &active, privacy);
-                for (slot, c) in dst.chunks_exact_mut(512).zip(cm) {
-                    slot[..256].copy_from_slice(&c.p1);
-                    slot[256..].copy_from_slice(&c.p2);
-                }
-            });
+            .for_each_init(
+                || Scratch(Vec::<B4Ring>::new(), privacy),
+                |cm, (dst, w_chunk)| {
+                    crate::pin_current_rayon_worker();
+                    plan.commit_into(self.isa, w_chunk, t.stride, &active, cm, privacy);
+                    for (slot, c) in dst.chunks_exact_mut(512).zip(cm.iter()) {
+                        slot[..256].copy_from_slice(&c.p1);
+                        slot[256..].copy_from_slice(&c.p2);
+                    }
+                },
+            );
         out
     }
 }
@@ -215,8 +227,25 @@ pub(super) fn packed(
             .par_chunks_mut(BATCH * image_words)
             .enumerate()
             .for_each_init(
-                || (Scratch(vec![0u32; BATCH * stride], privacy), Vec::new()),
+                || {
+                    (
+                        Scratch(vec![0u32; BATCH * stride], privacy),
+                        Scratch(Vec::<B4Ring>::new(), privacy),
+                    )
+                },
                 |(buffer, part), (batch, dst)| {
+                    // Later columns can only have fewer panels in the last
+                    // pack. The first column bounds the whole SIMD batch.
+                    let live = if privacy == PrivacyMode::ZkStructuralZeroSkip {
+                        let first = batch * BATCH / fl.k * pack;
+                        let available = (panels - first).min(pack) * blocks;
+                        available.saturating_sub(b * TILE).min(len)
+                    } else {
+                        len
+                    };
+                    if live == 0 {
+                        return;
+                    }
                     crate::pin_current_rayon_worker();
                     let packed = &mut buffer[..dst.len() / image_words * stride];
                     for (a, col) in packed.chunks_exact_mut(stride).enumerate() {
@@ -241,7 +270,7 @@ pub(super) fn packed(
                         }
                         rest.fill(0);
                     }
-                    plan.commit_into(engine.isa, packed, stride, &active, part, privacy);
+                    plan.commit_into(engine.isa, packed, stride, &active[..live], part, privacy);
                     for (row, cm) in dst.chunks_exact_mut(512).zip(part.iter()) {
                         for ((chunk, coeff), p) in
                             row.chunks_exact_mut(256).zip([&cm.p1, &cm.p2]).zip(PRIMES)

@@ -52,6 +52,14 @@ fn weighted_hashes_match_lean() {
 }
 
 #[test]
+fn simon128_matches_lean() {
+    let w = batch(Hash::Simon128, 33, false).unwrap();
+    let bytes = include_bytes!("../../../srel/simon128.srel");
+    assert_eq!(w.srel.tables[0].num_wires, 15_457);
+    assert!(w.srel.encode() == bytes);
+}
+
+#[test]
 fn rv64im_retirements_match_lean() {
     let w = spliff_apps::rv64im::execute("sha256", 7000).unwrap();
     let bytes = include_bytes!("../../../srel/rv64im.srel");

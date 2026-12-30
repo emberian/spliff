@@ -32,6 +32,7 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
         G(y,z,w,x,m2.z,m2.w,true)
         G(z,w,x,y,m3.x,m3.y,true)
         G(w,x,y,z,m3.z,m3.w,true)
+        if(round==6) break;
         uvec4 n0=uvec4(m0.z,m1.z,m0.w,m2.z);
         uvec4 n1=uvec4(m1.w,m0.x,m1.x,m3.y);
         uvec4 n2=uvec4(m0.y,m2.w,m3.x,m1.y);

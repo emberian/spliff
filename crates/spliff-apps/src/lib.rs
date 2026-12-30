@@ -11,7 +11,6 @@ use planes::{Packed, Planes};
 
 pub mod co_spliff;
 pub mod hashes;
-pub mod osaka_evm;
 pub mod pq_sigs;
 pub mod recursion;
 pub mod rv64im;
@@ -237,8 +236,6 @@ impl<F: Fn(usize, &mut Row) + Send + Sync> TableInputStream for Inputs<F> {
     }
 
     fn fill_batch(&self, start: u64, count: usize, public: &mut [u32], hints: &mut [u32]) {
-        use rayon::prelude::*;
-
         assert!(start <= self.total_rows() && count as u64 <= self.total_rows() - start);
         public.fill(0);
         let stride = count.div_ceil(32);
@@ -249,59 +246,11 @@ impl<F: Fn(usize, &mut Row) + Send + Sync> TableInputStream for Inputs<F> {
             return;
         }
 
-        // Writers own consecutive rows. Transposers own whole planes, so
-        // even adjacent lane groups never need a shared mutable buffer.
-        let parallel = count >= 256 && rayon::current_num_threads() > 1;
-        let words = self.width.div_ceil(64).max(1);
-        let groups = if parallel {
-            // Amortize the two parallel passes over up to 2 MiB of rows,
-            // retaining at least two lane groups per worker for wide rows.
-            (8192 / words).max(2 * rayon::current_num_threads())
-        } else {
-            1
-        };
-        let len = count.min(32 * groups).checked_mul(words).expect("row scratch size");
-        let mut scratch = zeroize::Zeroizing::new(vec![0u64; len]);
-        for first in (0..stride).step_by(groups) {
-            let n = (count - first * 32).min(groups * 32);
-            let batch = &mut scratch[..n * words];
-            let write = |(group, rows): (usize, &mut [u64])| {
-                if first != 0 {
-                    rows.fill(0);
-                }
-                for (lane, data) in rows.chunks_exact_mut(words).enumerate() {
-                    let mut row = Row { data, pos: 0 };
-                    (self.write)(start as usize + (first + group) * 32 + lane, &mut row);
-                    assert_eq!(row.pos, self.width, "row schema differs from input");
-                }
-            };
-            if parallel {
-                batch.par_chunks_mut(32 * words).enumerate().for_each(write);
-            } else {
-                write((0, batch));
-            }
-            let pack = |(word, planes): (usize, &mut [u32])| {
-                for (group, rows) in batch.chunks(32 * words).enumerate() {
-                    let mut lo = [0; 32];
-                    let mut hi = [0; 32];
-                    for (lane, row) in rows.chunks_exact(words).enumerate() {
-                        lo[lane] = row[word] as u32;
-                        hi[lane] = (row[word] >> 32) as u32;
-                    }
-                    for (out, tile) in planes.chunks_mut(32 * stride).zip([&mut lo, &mut hi]) {
-                        planes::transpose(tile);
-                        for (plane, &mask) in out.chunks_exact_mut(stride).zip(tile.iter()) {
-                            plane[first + group] = mask;
-                        }
-                    }
-                }
-            };
-            if parallel {
-                dst.par_chunks_mut(64 * stride).enumerate().for_each(pack);
-            } else {
-                dst.chunks_mut(64 * stride).enumerate().for_each(pack);
-            }
-        }
+        Planes::new(start as usize, count, dst).row_tiles(
+            self.width,
+            || (),
+            |_, i, row| (self.write)(i, row),
+        );
     }
 }
 
@@ -332,8 +281,10 @@ impl Row<'_> {
         for &word in words {
             self.put(u64::from_le_bytes(word), 64);
         }
-        for &b in tail {
-            self.put(b.into(), 8);
+        if !tail.is_empty() {
+            let mut last = [0; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            self.put(u64::from_le_bytes(last), tail.len() * 8);
         }
     }
 
@@ -355,32 +306,65 @@ impl Row<'_> {
 }
 
 fn table(name: &str, hints: u32) -> TableSpec {
+    public_table(name, 0, hints)
+}
+
+pub(crate) fn public_table(name: &str, public: u32, hints: u32) -> TableSpec {
+    let base = 2 + public;
     TableSpec {
         name: name.into(),
-        num_wires: hints + 2,
-        public_ties: 0,
+        num_wires: base + hints,
+        public_ties: public,
         num_hints: hints,
         onehot_chunks: vec![],
         constraints: vec![],
         forward_schedule: (0..hints)
             .map(|hint_idx| BitSliceOp::Hint {
-                dst: hint_idx + 2,
+                dst: base + hint_idx,
                 hint_idx,
             })
             .collect(),
     }
 }
 
-pub(crate) fn public_table(name: &str, public: u32, hints: u32) -> TableSpec {
-    let mut t = table(name, hints);
-    t.public_ties = public;
-    t.num_wires += public;
-    for op in &mut t.forward_schedule {
-        if let BitSliceOp::Hint { dst, .. } = op {
-            *dst += public;
+// Keep repeated links in row order. Split a full 65536-row panel into
+// two representable counts instead of leaving a scalar tail.
+fn stride_runs(n: usize) -> impl Iterator<Item = (u32, u16)> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let left = n - start;
+        if left == 0 {
+            return None;
         }
+        let count = u16::try_from(left).unwrap_or(1 << 15);
+        let first = u32::try_from(start).expect("link row index");
+        start += usize::from(count);
+        Some((first, count))
+    })
+}
+
+fn copy_rows(
+    links: &mut Vec<spliff_core::srel::WireLink>,
+    from: spliff_core::srel::Port,
+    to: spliff_core::srel::Port,
+    width: u16,
+    rows: usize,
+    step: u32,
+) {
+    use spliff_core::srel::{Port, WireLink};
+    assert!(step > 0);
+    for (start, count) in stride_runs(rows) {
+        let advance = |Port(t, row, w): Port| {
+            let at = start.checked_mul(step).and_then(|i| row.checked_add(i));
+            Port(t, at.expect("link row index"), w)
+        };
+        let (a, b) = (advance(from), advance(to));
+        links.push(if count == 1 {
+            WireLink::Copy(a, b, width)
+        } else {
+            WireLink::CopyStride(a, b, width, count, step, step)
+        });
     }
-    t
 }
 
 fn pointer(t: &mut TableSpec, mut base: u32, bits: u8) -> Vec<OneHotChunkSpec> {
@@ -443,6 +427,30 @@ fn weighted(terms: &mut Vec<(u32, i8)>, wire: u32, mut k: i32) {
     }
 }
 
+// Carries out of bit 31 and bit 63 in a wrapping 64-bit addition.
+fn add64_carries(x: u64, y: u64) -> u64 {
+    u64::from((x as u32).overflowing_add(y as u32).1)
+        | (u64::from(x.overflowing_add(y).1) << 1)
+}
+fn add64(t: &mut TableSpec, x: u32, y: u32, z: u32, carry: u32) {
+    for j in 0..2 {
+        let mut eq = Vec::with_capacity(98);
+        eq.push((carry + j, -1, 32));
+        if j != 0 {
+            eq.push((carry, 1, 0));
+        }
+        for i in 0..32 {
+            let k = j * 32 + i;
+            eq.extend([
+                (x + k, 1, i as u8),
+                (y + k, 1, i as u8),
+                (z + k, -1, i as u8),
+            ]);
+        }
+        t.constraints.push(SparseRow::weighted(eq));
+    }
+}
+
 // x + y = z (+ 2^bits on overflow). One bit per byte boundary.
 fn byte_add(t: &mut TableSpec, [x, y, z]: [u32; 3], carry: u32, bytes: u32, wrapping: bool) {
     for i in 0..bytes {
@@ -479,6 +487,25 @@ pub(crate) mod reprove;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strided_copy_splits_both_endpoints_at_the_count_limit() {
+        use spliff_core::srel::{Port, WireLink::*};
+        let a = Port(0, 1, 2);
+        let b = Port(1, 5, 6);
+        let mut links = Vec::new();
+        copy_rows(&mut links, a, b, 8, 0, 3);
+        copy_rows(&mut links, a, b, 8, 1, 3);
+        copy_rows(&mut links, a, b, 8, 65535, 3);
+        copy_rows(&mut links, a, b, 8, 65536, 3);
+        let offset = 32768 * 3;
+        assert_eq!(links, [
+            Copy(a, b, 8),
+            CopyStride(a, b, 8, 65535, 3, 3),
+            CopyStride(a, b, 8, 32768, 3, 3),
+            CopyStride(Port(0, 1 + offset, 2), Port(1, 5 + offset, 6), 8, 32768, 3, 3),
+        ]);
+    }
 
     pub(crate) fn check_row(w: &Witness, id: usize, row: u64) -> Vec<bool> {
         let t = &w.srel.tables[id];

@@ -22,6 +22,7 @@ fn slot_leaders_and_sha512() -> Result<()> {
     );
     let l = (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128);
     let t = sha::leader(&a, &l);
+    assert_eq!((t.num_wires, t.constraints.len()), (76_231, 34_690));
     let input = [0x42u8; 32];
     let expected = Sha512::new()
         .chain_update(input)
@@ -37,8 +38,15 @@ fn slot_leaders_and_sha512() -> Result<()> {
     let mut row = t.checked_row(&bits(&data), &[]).unwrap();
     let last = row.len() - 512;
     assert_eq!(row[last..], bits(&expected));
-    row[last] ^= true;
-    assert!(!t.check_assignment(&row));
+    let overflow = t.forward_schedule.iter().find_map(|op| match op {
+        BitSliceOp::PopCount { dst, .. } => Some(*dst as usize),
+        _ => None,
+    }).unwrap();
+    for bit in [last, overflow, overflow + 3] {
+        row[bit] ^= true;
+        assert!(!t.check_assignment(&row));
+        row[bit] ^= true;
+    }
     data[32..64].copy_from_slice(&le(&l, 32));
     assert!(t.checked_row(&bits(&data), &[]).is_none());
     Ok(())

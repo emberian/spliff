@@ -2,7 +2,7 @@
 layout(push_constant) uniform Params {
     uint w, words, ntt, twiddles, key, images, mask, spans, powers, selectors;
     uint columns, first, rings, cols;
-    uint pitch, pack, panels, group;
+    uint pitch, pack, panels, group, skip;
 } p;
 const uvec2 P=uvec2(2013265921u,2130706433u);
 uvec2 red(uvec2 x) { return min(x,x-P); }

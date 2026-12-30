@@ -1,8 +1,6 @@
-//! Recursive `PM60` Vector Commitment Scheme (`Kestrel` Protocol 1 + Geometric `A_inner` Tree).
-//!
-//! Every level uses a prefix of the same 12 × 2048 ring key. The E4
-//! sumchecks reduce to at most `PCS_LEAF_MAX` rings before the terminal
-//! opens the witness and the low digits of its root.
+//! PM60 commitments over a shared 12 × 2048 ring matrix. Standalone
+//! receipts use the hiding radix-four reduction in [layers]. The separate
+//! compact and short schedules use 15-bit digits and 28-bit root drops.
 
 use crate::tensor_bin1::eq_e4;
 use alloc::{vec, vec::Vec};
@@ -37,7 +35,7 @@ pub const DIGIT_OFFSET: u64 =
     ((16384u128 * (1u128 + (1u128 << 15) + (1u128 << 30) + (1u128 << 45))) % (P60 as u128)) as u64;
 pub const W_POWERS: [u64; 3] = [1, 1 << 15, 1 << 30];
 
-/// Public seed for the inner matrix of the v3 folded transcript. The
+/// Public matrix seed shared by both folded transcript families. The
 /// relation digest still seeds both transcripts and the terminal key.
 pub const PCS_UNIVERSAL_SEED: [u8; 32] = *b"spliff/pm60/universal-pcs/v3....";
 
@@ -116,14 +114,32 @@ fn finish_contraction(
     )
 }
 
+impl crate::VerifierKey {
+    /// Only the immutable universal matrix is cached. Reuse full commitment
+    /// spectra when available, otherwise prepare 244 columns per row.
+    pub(crate) fn leaf_spectra(&self) -> (&[ntt16::Spectrum], usize) {
+        let key = self.pcs_key();
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        if let Some(full) = key.freq_cell.get() {
+            return (full, PCS_BLOCK);
+        }
+        #[cfg(feature = "std")]
+        let cell = {
+            static PREFIX: crate::LazyKey<Vec<ntt16::Spectrum>> = crate::LazyKey::new();
+            &PREFIX
+        };
+        #[cfg(not(feature = "std"))]
+        let cell = &self.leaf_freqs;
+        (cell.get_or_init(|| key.leaf_prefix()), layers::LEAF_WIDTH)
+    }
+}
+
 impl PcsKey {
     /// Share the immutable slot matrix and its native commitment spectra
     /// across all relations. Initialization never waits on a Rayon worker.
     #[cfg(feature = "std")]
     pub fn universal() -> &'static Self {
         static KEY: std::sync::OnceLock<PcsKey> = std::sync::OnceLock::new();
-        // Verifiers use the slots directly. Only commitment callers need
-        // the additional spectra, initialized by prepared_freqs.
         KEY.get_or_init(|| Self::expand(&PCS_UNIVERSAL_SEED))
     }
 
@@ -147,6 +163,14 @@ impl PcsKey {
         // `commit_block_coeff` from inside Rayon worker threads (par_iter here would deadlock!).
         self.freq_cell
             .get_or_init(|| self.inner.iter().map(ntt16::forward).collect())
+    }
+
+    fn leaf_prefix(&self) -> Vec<ntt16::Spectrum> {
+        let mut out = Vec::with_capacity(PCS_RANK * layers::LEAF_WIDTH);
+        for row in self.inner.chunks_exact(PCS_BLOCK) {
+            out.extend(row[..layers::LEAF_WIDTH].iter().map(ntt16::forward));
+        }
+        out
     }
 
     /// Return a pointwise dot product to the canonical coefficient basis.
@@ -863,6 +887,10 @@ impl<'a> E4Cursor<'a> {
         self.pos += 1;
         Some(v)
     }
+    /// Each pair of slots holds four extension elements, including final padding.
+    pub(crate) fn fits_tail(&self, words: usize) -> bool {
+        self.pos.checked_add(words).is_some_and(|end| end.div_ceil(4) == self.slots.len())
+    }
     /// Check the padding at the end of an E4 prefix and return the
     /// number of complete wire pairs it occupied.
     pub(crate) fn finish_prefix(&mut self) -> Option<usize> {
@@ -1362,7 +1390,7 @@ pub fn short_claim(
 /// equality tables, including calls through the standalone PCS API.
 pub(crate) const MAX_LAYER_RINGS: usize = 1 << 30;
 
-/// Terminal shapes used by the canonical folded protocol.
+/// Terminal shapes for the separate compact and short PCS schedules.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LayerSchedule {
     Compact,
@@ -2033,6 +2061,18 @@ fn pcs_spectra_match_device_order_and_slot_products() {
     let mut key = PcsKey::expand(&[17; 32]);
     let mut data = vec![[0; PM60_D]; PCS_BLOCK];
     assert_eq!(key.commit_block_coeff(&data), [[0; PM60_D]; PCS_RANK]);
+    assert!(key.freq_cell.get().is_none());
+    let prefix = key.leaf_prefix();
+    let stride = layers::LEAF_WIDTH;
+    assert_eq!(prefix.len(), PCS_RANK * stride);
+    let input = &key.inner[..stride];
+    let transformed: Vec<_> = input.iter().map(ntt16::forward).collect();
+    for (row, slots) in prefix.chunks_exact(stride).zip(key.inner.chunks_exact(PCS_BLOCK)) {
+        assert_eq!(
+            ntt16::dot(core::iter::once((row, transformed.as_slice()))),
+            inner60(&slots[..stride], input)
+        );
+    }
     assert!(key.freq_cell.get().is_none());
     for i in [
         0,

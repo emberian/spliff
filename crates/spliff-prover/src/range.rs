@@ -4,7 +4,7 @@
 //! before evaluating the polynomial on each distinct pattern.
 use crate::pcs::E4Sink;
 use rayon::prelude::*;
-use spliff_core::{field::signed60, Transcript, E4};
+use spliff_core::{Transcript, E4};
 use spliff_verify::{
     pcs::{e4_dot, layers::Linear},
     range::{self, p2, p4, Vanish},
@@ -62,15 +62,16 @@ impl Mask<'_> {
     }
 }
 
-fn table(r: &[E4]) -> Vec<E4> {
-    let w = eq_e4(r);
-    (0..1usize << (2 * w.len()))
-        .map(|code| {
-            w.iter().enumerate().fold(E4::ZERO, |s, (i, &v)| {
-                s.add(v.scale(signed60(((code >> (2 * i)) & 3) as i128 - 2)))
-            })
-        })
-        .collect()
+// The high half of a code selects the odd value. Build each level
+// once and reuse the last one for the third grid and its bind.
+fn extend_table<const N: usize>(values: &[E4], x: E4) -> [E4; N] {
+    debug_assert_eq!(values.len() * values.len(), N);
+    core::array::from_fn(|k| lerp(values[k % values.len()], values[k / values.len()], x))
+}
+
+fn alphabet() -> [E4; 4] {
+    let minus_one = E4::ZERO.sub(E4::ONE);
+    [minus_one.add(minus_one), minus_one, E4::ZERO, E4::ONE]
 }
 
 #[derive(Clone, Copy, Default)]
@@ -107,64 +108,94 @@ fn binary_xor(group: &[[E4; 2]]) -> E4 {
     group[code(&[0, 1])][1].add(group[code(&[1, 0])][1])
 }
 
+type Bucket = [E4; 2];
+
+fn merge(dst: &mut Bucket, [l, eq]: Bucket) {
+    dst[0] = dst[0].add(l);
+    dst[1] = dst[1].add(eq);
+}
+
+// The first two rounds use the same high-coordinate weights. Reduce
+// four-digit buckets once, then marginalize the low and high nibbles.
+fn buckets(digits: &[i8], items: &[Item]) -> ([Bucket; 64], Vec<Bucket>) {
+    const SIZE: usize = 2 * 256;
+    let workers = items.len().div_ceil(8192).min(rayon::current_num_threads());
+    let block = items.len().div_ceil(workers);
+    let mut sums = vec![[E4::ZERO; 2]; SIZE * workers];
+    sums.par_chunks_exact_mut(SIZE)
+        .zip(items.par_chunks(block))
+        .enumerate()
+        .for_each(|(j, (dst, rows))| {
+            for (i, row) in rows.iter().enumerate() {
+                let off = (j * block + i) * 8;
+                let d = digits.get(off..off + 8).unwrap_or(&[0; 8]);
+                let w = [row.l, row.eq];
+                merge(&mut dst[code(&d[..4])], w);
+                merge(&mut dst[256 + code(&d[4..])], w);
+            }
+        });
+    let (total, rest) = sums.split_at_mut(SIZE);
+    for part in rest.chunks_exact(SIZE) {
+        for (dst, &v) in total.iter_mut().zip(part) {
+            merge(dst, v);
+        }
+    }
+    let mut pairs = [[E4::ZERO; 2]; 64];
+    for (dst, group) in pairs.chunks_exact_mut(32).zip(total.chunks_exact(256)) {
+        for (k, &w) in group.iter().enumerate() {
+            merge(&mut dst[k & 15], w);
+            merge(&mut dst[16 + (k >> 4)], w);
+        }
+    }
+    sums.truncate(SIZE);
+    (pairs, sums)
+}
+
+// P4(2b-a) in code order (a+2) + 4(b+2). Eight pairs vanish.
+// An endpoint shift changes even the diagonal pairs.
+fn quartic_at_two(group: &[Bucket]) -> E4 {
+    let w = |k: usize| group[k][1];
+    w(1).add(w(7))
+        .add(w(8))
+        .add(w(14))
+        .scale(24)
+        .add(w(2).add(w(13)).scale(120))
+        .add(w(3).add(w(12)).scale(360))
+}
+
 fn prefix(
-    digits: &[i8],
-    items: &[Item],
+    buckets: &[Bucket],
+    values: &[E4],
     v: &Vanish,
     r: &[E4],
     shift: E4,
     q: E4,
     degree: usize,
 ) -> Grid {
-    let n = 2 << r.len();
-    let count = 1 << (2 * n);
-    let groups = 8 / n;
-    let buckets = items
-        .par_chunks(8192)
-        .enumerate()
-        .map(|(block, rows)| {
-            let mut sums = vec![[E4::ZERO; 2]; groups * count];
-            for (i, row) in rows.iter().enumerate() {
-                let off = (block * 8192 + i) * 8;
-                let digits = digits.get(off..off + 8).unwrap_or(&[0; 8]);
-                for (j, chunk) in digits.chunks_exact(n).enumerate() {
-                    let b = &mut sums[j * count + code(chunk)];
-                    b[0] = b[0].add(row.l);
-                    b[1] = b[1].add(row.eq);
-                }
-            }
-            sums
-        })
-        .reduce_with(|mut a, b| {
-            for (x, y) in a.iter_mut().zip(b) {
-                x[0] = x[0].add(y[0]);
-                x[1] = x[1].add(y[1]);
-            }
-            a
-        })
-        .unwrap();
-    let values = table(r);
+    let count = values.len() * values.len();
     let mut grid = [E4::ZERO; 10];
+    let mut patterns = [[E4::ZERO; 3]; 256];
+    let patterns = &mut patterns[..count];
     for (t, y) in grid[..=degree].iter_mut().enumerate() {
         let x = E4::from_scalar(t as u64);
-        let delta = shift.add(q.mul(p2(x)));
-        // The tuple table depends only on the public challenges and
-        // the committed shift. Reuse it for all high digit indices.
-        let patterns: Vec<_> = (0..count)
-            .map(|k| {
-                let u = lerp(values[k % values.len()], values[k / values.len()], x);
-                let w = u.add(delta);
-                let binary = r.is_empty() && (k & 0b1010) == 0b1010;
-                // For binary pairs the unshifted term is accounted for
-                // once by binary_xor. Keep the correction P2(u+d)-P2(u).
-                let sign = if binary {
-                    delta.mul(u.add(w).sub(E4::ONE))
-                } else {
-                    p2(w)
-                };
-                (w, p4(w), sign)
-            })
-            .collect();
+        let xt = p2(x);
+        let delta = shift.add(q.mul(xt));
+        let boolean = r.is_empty() && t <= 1;
+        let sparse = r.is_empty() && degree == 5 && t == 2;
+        for (k, dst) in patterns.iter_mut().enumerate() {
+            let lo = values[k % values.len()];
+            let hi = values[k / values.len()];
+            let u = lo.add(hi.sub(lo).scale(t as u64));
+            let w = u.add(delta);
+            // The binary pair's unshifted contribution is in the XOR
+            // bucket. The correction is P2(u+d)-P2(u) = d(2u+d-1).
+            let sign = if r.is_empty() && (k & 0b1010) == 0b1010 {
+                delta.mul(u.add(w).sub(E4::ONE))
+            } else {
+                p2(w)
+            };
+            *dst = [w, if boolean || sparse { E4::ZERO } else { p4(w) }, sign];
+        }
         for (j, group) in buckets.chunks_exact(count).enumerate() {
             let mut pt = [E4::ZERO; 3];
             pt[..r.len()].copy_from_slice(r);
@@ -173,19 +204,30 @@ fn prefix(
                 *p = E4::from_scalar((j as u64 >> k) & 1);
             }
             let (l, a, b) = factors(v, &pt);
-            let mut lin = E4::ZERO;
-            let mut four = E4::ZERO;
-            let mut two = if r.is_empty() {
-                binary_xor(group).mul(p2(x))
-            } else {
-                E4::ZERO
+            let dot = |weight: usize, col: usize| {
+                E4::sum_products(
+                    group
+                        .iter()
+                        .zip(patterns.iter())
+                        .map(|(w, p)| (w[weight], p[col])),
+                )
             };
-            for (&[lw, eq], &(w, vanish, sign)) in group.iter().zip(&patterns) {
-                lin = lin.add(lw.mul(w));
-                four = four.add(eq.mul(vanish));
-                two = two.add(eq.mul(sign));
+            *y = y.add(dot(0, 0).mul(l));
+            if !boolean {
+                let four = if sparse {
+                    quartic_at_two(group)
+                } else {
+                    dot(1, 1)
+                };
+                *y = y.add(four.mul(a));
             }
-            *y = y.add(lin.mul(l)).add(four.mul(a)).add(two.mul(b));
+            if b != E4::ZERO {
+                let mut two = dot(1, 2);
+                if r.is_empty() {
+                    two = two.add(binary_xor(group).mul(xt));
+                }
+                *y = y.add(two.mul(b));
+            }
         }
     }
     grid
@@ -242,7 +284,7 @@ pub(crate) fn prove(
         rounds: shape.rounds(),
         claim: linear.target,
         leaf,
-        r: Vec::new(),
+        r: Vec::with_capacity(shape.rounds()),
     };
     let q = if leaf {
         E4::ZERO
@@ -269,12 +311,25 @@ pub(crate) fn prove(
             };
         }
     });
-    let grid = prefix(digits, &items, v, &[], E4::ZERO, q, range::degree(0, leaf));
+    sink.reserve(shape.masks());
+    let (even_odd, quads) = buckets(digits, &items);
+    let digits4 = alphabet();
+    let grid = prefix(
+        &even_odd,
+        &digits4,
+        v,
+        &[],
+        E4::ZERO,
+        q,
+        range::degree(0, leaf),
+    );
     let first = mask.send(tr, sink, grid)?;
     let shift = q.mul(p2(first));
-    let grid = prefix(digits, &items, v, &mask.r, shift, E4::ZERO, 5);
+    let pairs = extend_table::<16>(&digits4, first);
+    let grid = prefix(&quads, &pairs, v, &mask.r, shift, E4::ZERO, 5);
+    drop(quads);
     mask.send(tr, sink, grid)?;
-    let halves = table(&mask.r);
+    let halves = extend_table::<256>(&pairs, mask.r[1]);
     let pairs = |i: usize| {
         let d = digits.get(8 * i..8 * i + 8).unwrap_or(&[0; 8]);
         [
@@ -341,6 +396,45 @@ pub(crate) fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spliff_core::field::signed60;
+    #[test]
+    fn second_prefix_matches_dense_with_zero_padding() {
+        let mut tr = Transcript::new(&[1; 32], &[9; 32]);
+        let digits: Vec<_> = (0..256)
+            .flat_map(|i| (0..8).map(move |k| (((i >> (2 * (k % 4))) + k / 4) % 4) as i8 - 2))
+            .collect();
+        let items: Vec<_> = (0..257)
+            .map(|_| Item {
+                l: tr.draw_e4(b"l"),
+                eq: tr.draw_e4(b"eq"),
+                w: E4::ZERO,
+            })
+            .collect();
+        let (_, quads) = buckets(&digits, &items);
+        let r = tr.draw_e4(b"r");
+        let values = extend_table::<16>(&alphabet(), r);
+        let v = Vanish::draw(&mut tr, 3, true);
+        for shift in [E4::ZERO, p2(r).mul(tr.draw_e4(b"q"))] {
+            let grid = prefix(&quads, &values, &v, &[r], shift, E4::ZERO, 5);
+            for (t, &y) in grid[..=5].iter().enumerate() {
+                let x = E4::from_scalar(t as u64);
+                let mut dense = E4::ZERO;
+                for (i, row) in items.iter().enumerate() {
+                    let d = digits.get(8 * i..8 * i + 8).unwrap_or(&[0; 8]);
+                    for (j, quad) in d.chunks_exact(4).enumerate() {
+                        let at = |i: usize| E4::from_scalar(signed60(quad[i].into()));
+                        let w = lerp(lerp(at(0), at(1), r), lerp(at(2), at(3), r), x).add(shift);
+                        let (l, a, b) = factors(&v, &[r, x, E4::from_scalar(j as u64)]);
+                        dense = dense
+                            .add(row.l.mul(l).mul(w))
+                            .add(row.eq.mul(a.mul(p4(w)).add(b.mul(p2(w)))));
+                    }
+                }
+                assert_eq!(y, dense);
+            }
+        }
+    }
+
     #[test]
     fn xor_and_quaternary_buckets_match_dense_with_endpoint_pad() {
         let digits: Vec<i8> = (-2..=1)
@@ -358,9 +452,10 @@ mod tests {
             beta: E4([2, 0, 5, 3]),
             sign: E4([3, 7, 13, 17]),
         };
-        for q in [E4::ZERO, E4([7, 5, 3, 1])] {
-            let grid = prefix(&digits, &items, &v, &[], E4::ZERO, q, 9);
-            for (t, &value) in grid.iter().enumerate() {
+        let (pairs, _) = buckets(&digits, &items);
+        for (q, degree) in [(E4::ZERO, 5), (E4([7, 5, 3, 1]), 9)] {
+            let grid = prefix(&pairs, &alphabet(), &v, &[], E4::ZERO, q, degree);
+            for (t, &value) in grid[..=degree].iter().enumerate() {
                 let x = E4::from_scalar(t as u64);
                 let mut dense = E4::ZERO;
                 for (row, d) in items.iter().zip(digits.chunks_exact(8)) {

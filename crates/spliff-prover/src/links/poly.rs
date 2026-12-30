@@ -1,5 +1,4 @@
 use super::*;
-use spliff_core::field::sub60;
 use spliff_verify::links::protocol::{row_log, Factor, Index, Target, Term};
 
 // Delayed binding on the original indicator planes. For the first
@@ -18,9 +17,13 @@ impl Plane {
         let mut table = [F::ZERO; 256];
         partials::subset_sums(&mut table, eq.iter().map(|&e| self.weight.mul(e)));
         for (out, &byte) in dst.chunks_exact_mut(8 / width).zip(&self.bytes) {
-            for (i, v) in out.iter_mut().enumerate() {
-                let idx = (usize::from(byte) >> (i * width)) & ((1 << width) - 1);
-                *v = v.add(table[idx]);
+            let mut bits = usize::from(byte);
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize / width;
+                let shift = i * width;
+                let idx = (bits >> shift) & ((1 << width) - 1);
+                out[i] = out[i].add(table[idx]);
+                bits ^= idx << shift;
             }
         }
     }
@@ -31,7 +34,8 @@ pub(super) struct Product {
     pub coeff: F,
     pub cols: Vec<Vec<F>>,
     planes: Vec<Vec<Plane>>,
-    prefix: Vec<F>,
+    prefix: [F; 8],
+    width: usize,
 }
 impl Product {
     pub fn pair(x: Vec<F>, y: Vec<F>) -> Self {
@@ -45,18 +49,24 @@ impl Product {
         if self.cols[0].len() == 1 {
             self.coeff = self.coeff.mul(F::ONE.sub(x));
         } else {
-            let prefix = if self.planes.is_empty() {
-                Vec::new()
-            } else {
-                self.prefix.push(x);
-                eq_table(&self.prefix)
-            };
+            if !self.planes.is_empty() {
+                if self.width == 0 {
+                    self.prefix[0] = F::ONE;
+                    self.width = 1;
+                }
+                for i in 0..self.width {
+                    let hi = self.prefix[i].mul(x);
+                    self.prefix[i + self.width] = hi;
+                    self.prefix[i] = self.prefix[i].sub(hi);
+                }
+                self.width *= 2;
+            }
             for (j, col) in self.cols.iter_mut().enumerate() {
                 if let Some(planes) = self.planes.get(j).filter(|p| !p.is_empty()) {
                     col.truncate(col.len() / 2);
                     col.fill(F::ZERO);
                     for plane in planes {
-                        plane.add_prefix(col, &prefix);
+                        plane.add_prefix(col, &self.prefix[..self.width]);
                     }
                     continue;
                 }
@@ -67,86 +77,28 @@ impl Product {
                 }
                 col.truncate(col.len() / 2);
             }
-            if self.prefix.len() == 3 {
+            if self.width == 8 {
                 self.planes.clear();
             }
         }
     }
-    // Evaluation grid 0,1,..,degree. In the initial rounds keep the
-    // small factors in the base field, extrapolate by additions, and
-    // defer multiplication by large coefficients until after summing.
-    pub fn round(&self, degree: usize) -> Vec<F> {
-        let n = self.cols[0].len();
-        if n == 1 {
-            let z = self.cols.iter().fold(self.coeff, |x, c| x.mul(c[0]));
-            return (0..=degree).map(|i| z.scale(sub60(1, i as u64))).collect();
-        }
-        let d = self.cols.len();
-        let eval = |range: core::ops::Range<usize>| {
-            if let [a, b] = self.cols.as_slice() {
-                let rows = 2 * range.start..2 * range.end;
-                return super::quadratic_grid(&a[rows.clone()], &b[rows], 2);
-            }
-            let mut sum = vec![F::ZERO; d + 1];
-            let mut prod = vec![F::ONE; d + 1];
-            for h in range {
-                let mut used = false;
-                for c in &self.cols {
-                    let mut y = c[2 * h];
-                    let slope = c[2 * h + 1].sub(y);
-                    if slope == F::ZERO && y == F::ONE {
-                        continue;
-                    }
-                    let small = y.0[1..] == [0; 3] && slope.0[1..] == [0; 3];
-                    for v in &mut prod {
-                        *v = if !used {
-                            y
-                        } else if small {
-                            v.scale(y.0[0])
-                        } else {
-                            v.mul(y)
-                        };
-                        y = y.add(slope);
-                    }
-                    used = true;
-                }
-                for (v, &p) in sum.iter_mut().zip(&prod) {
-                    *v = v.add(if used { p } else { F::ONE });
-                }
-            }
-            sum
-        };
-        let mut y = if n <= 4096 {
-            eval(0..n / 2)
-        } else {
-            (0..(n / 2).div_ceil(1024))
-                .into_par_iter()
-                .map(|i| eval(i * 1024..((i + 1) * 1024).min(n / 2)))
-                .reduce_with(plus)
-                .unwrap()
-        };
-        // Continue the degree-d finite differences when other terms in
-        // this round have larger individual degree.
-        if d < degree {
-            let mut tail = y.clone();
-            for i in 1..=d {
-                for k in 0..=d - i {
-                    tail[k] = tail[k + 1].sub(tail[k]);
-                }
-            }
-            while y.len() <= degree {
-                for k in 1..=d {
-                    tail[k] = tail[k].add(tail[k - 1]);
-                }
-                y.push(tail[d]);
-            }
-        }
-        for v in &mut y {
-            *v = v.mul(self.coeff);
-        }
-        y
+}
+
+impl grid::Factors<()> for Product {
+    fn rows(&self, _: &()) -> usize {
+        self.cols[0].len()
+    }
+    fn coeff(&self) -> F {
+        self.coeff
+    }
+    fn degree(&self) -> usize {
+        self.cols.len()
+    }
+    fn at(&self, _: &(), factor: usize, row: usize) -> F {
+        self.cols[factor][row]
     }
 }
+
 pub fn plus(mut x: Vec<F>, y: Vec<F>) -> Vec<F> {
     for (a, b) in x.iter_mut().zip(y) {
         *a = a.add(b);
@@ -241,20 +193,23 @@ impl Matrix<'_> {
                     if let Factor::W(weights) = f {
                         if self.l.k >= 8 && n >= 4096 && weights.len() <= 8 {
                             for &(w, weight) in weights {
-                                let bytes = self.plane(term.t, w, n);
-                                planes.push(Plane { weight, bytes });
+                                if weight != F::ZERO {
+                                    let bytes = self.plane(term.t, w, n);
+                                    if bytes.iter().any(|&v| v != 0) {
+                                        planes.push(Plane { weight, bytes });
+                                    }
+                                }
                             }
+                            let mut table = vec![F::ZERO; n];
+                            for p in &planes {
+                                p.add_prefix(&mut table, &[F::ONE]);
+                            }
+                            product.cols.push(table);
+                            product.planes.push(planes);
+                            continue;
                         }
                     }
-                    if planes.is_empty() {
-                        product.cols.push(self.factor(term.t, f));
-                    } else {
-                        let mut table = vec![F::ZERO; n];
-                        for p in &planes {
-                            p.add_prefix(&mut table, &[F::ONE]);
-                        }
-                        product.cols.push(table);
-                    }
+                    product.cols.push(self.factor(term.t, f));
                     product.planes.push(planes);
                 }
                 if product.planes.iter().all(Vec::is_empty) {
@@ -334,9 +289,13 @@ mod tests {
         let mut reference = Product::pair(dense.clone(), right.clone());
         let mut packed = Product::pair(dense, right);
         packed.planes = vec![planes, vec![]];
+        let mut rounds = grid::Rounds::default();
+        let mut grid = Vec::new();
         for _ in 0..8 {
-            let grid = packed.round(7);
-            for (i, y) in grid.into_iter().enumerate() {
+            rounds
+                .evaluate(&mut grid, 7, std::slice::from_ref(&packed), &())
+                .unwrap();
+            for (i, &y) in grid.iter().enumerate() {
                 let at =
                     |c: &[F], h: usize| c[2 * h].add(c[2 * h + 1].sub(c[2 * h]).scale(i as u64));
                 let expected = (0..reference.cols[0].len() / 2).fold(F::ZERO, |a, h| {

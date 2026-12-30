@@ -13,6 +13,8 @@ use spliff_prover::{
 };
 
 const BLOCK: usize = 2048;
+#[cfg(test)]
+const _: () = assert!(BLOCK == spliff_verify::pcs::PCS_BLOCK);
 const STRIPE: usize = 64 * BLOCK;
 const KEY: usize = BLOCK * S1_RANK;
 const INPUT: u32 = (KEY * 256) as u32;
@@ -109,7 +111,7 @@ impl<'a> Cache<'a> {
             }
             gpu.store(&d.storage, (d.written * 32) as u32, INPUT..end);
         }
-        let mode = u32::from(gpu.privacy == PrivacyMode::ZkStructuralZeroSkip);
+        let mode = gpu.zero_skip();
         let blocks = (n / BLOCK) as u32;
         for first in (0..blocks).step_by(TILE as usize) {
             let count = (blocks - first).min(TILE);
@@ -118,7 +120,13 @@ impl<'a> Cache<'a> {
             if first != 0 {
                 gpu.barrier();
             }
-            gpu.dispatch(device::SPECTRUM, &[src, 0, SPECTRUM, 0, mode], BLOCK as u32, count);
+            // Each workgroup transforms four rings in independent waves.
+            gpu.dispatch(
+                device::SPECTRUM,
+                &[src, 0, SPECTRUM, 0, mode],
+                BLOCK as u32 / 4,
+                count,
+            );
             gpu.barrier();
             gpu.dispatch(
                 device::TREE_DOT,
@@ -189,7 +197,7 @@ impl Drop for Pending<'_> {
 impl W0Contraction for Pending<'_> {
     fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
         let mut gpu = Lease::new(&self.engine.gpu, self.privacy).map_err(failure)?;
-        let mode = u32::from(self.privacy == PrivacyMode::ZkStructuralZeroSkip);
+        let mode = gpu.zero_skip();
         let result = (|| {
             gpu.upload(0, &encode(weights.iter().flat_map(|v| v.0)));
             let mut result = W0Projection::default();
@@ -203,7 +211,7 @@ impl W0Contraction for Pending<'_> {
                 if d.written != d.len.next_multiple_of(BLOCK) {
                     return Err(Layout);
                 }
-                gpu.bind(1, Some(&d.storage));
+                gpu.bind_aux(Some(&d.storage));
                 out.reserve_exact(d.len);
                 for first in (0..d.len).step_by(1 << 20) {
                     let n = (d.len - first).min(1 << 20) as u32;
@@ -226,7 +234,7 @@ impl W0Contraction for Pending<'_> {
             }
             Ok(result)
         })();
-        gpu.bind(1, None);
+        gpu.bind_aux(None);
         gpu.release_all(self.cache.take_storages()).map_err(failure)?;
         result
     }

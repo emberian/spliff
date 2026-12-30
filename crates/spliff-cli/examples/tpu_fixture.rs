@@ -21,7 +21,7 @@ fn main() -> Result<()> {
         let mut stmt = fs::read("statement.bin")?;
         let mut proof = fs::read("proof.bin")?;
         let parsed = SpliffProof::from_bytes(&proof).ok_or("malformed receipt")?;
-        if parsed.needs_replay() || !vk.verify(&stmt, &proof) {
+        if !vk.verify_hiding(&stmt, &proof, parsed.profile) {
             return Err("expected a valid standalone receipt".into());
         }
         let start = Instant::now();

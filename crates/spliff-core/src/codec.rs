@@ -87,6 +87,7 @@ pub fn compress_root(mut slots: Ring60) -> Ring60 {
     slots.map(|x| high_bits(x, DROP_T))
 }
 
+/// Expand the 42-bit coefficient indices produced by `compress_root` or the wire reader.
 pub fn expand_root(high: &Ring60) -> Ring60 {
     let mut coeff = high.map(|x| x << DROP_T);
     transform_ring60(&mut coeff, false);
@@ -134,11 +135,15 @@ pub fn unpack_lift<'a>(
     Some((c, rest))
 }
 
-/// Given the unrounded verifier image, the common cases are its nearest
-/// bin and its runner-up. A sorted list of exceptional carries handles
-/// larger Gaussian errors without silently clipping or restarting.
-fn adjacent(x: u64, high: u64, drop: u32) -> i64 {
-    1 | (centered(crate::field::sub60(x, high << drop)) >> 63)
+// Rounding up gives a negative residual, even when the index wraps to
+// zero. For a single bin the sign is determined by the field midpoint.
+fn adjacent(x: u64, drop: u32) -> i64 {
+    let negative = if drop == 60 {
+        x > P60 / 2
+    } else {
+        (x >> (drop - 1)) & 1 != 0
+    };
+    1 - 2 * i64::from(negative)
 }
 
 fn hint_delta(w: u64, h: u64, bins: i64) -> i64 {
@@ -168,7 +173,7 @@ pub fn pack_hint(base: &[Ring60], target: &[Ring60], drop: u32) -> Option<Vec<u8
         if d == 0 {
             continue;
         }
-        if d == adjacent(x, h, drop) {
+        if d == adjacent(x, drop) {
             hint[i / 8] |= 1 << (i % 8);
         } else {
             if !(-16..16).contains(&d) {
@@ -203,9 +208,12 @@ pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
         return None;
     }
     let mut exceptions = hint[base.len() * 8 + 2..]
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .peekable();
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes);
+    let mut next = exceptions.next();
     let mut norm = 0u128;
     let mask = (1u64 << (60 - drop)) - 1;
     for (i, x) in base.iter_mut().flatten().enumerate() {
@@ -214,17 +222,15 @@ pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
         }
         let h = high_bits(*x, drop);
         let bit = (hint[i / 8] >> (i % 8)) & 1;
-        let d = if exceptions
-            .peek()
-            .is_some_and(|&v| usize::from(v & 2047) == i)
-        {
-            let d = i64::from((exceptions.next()? as i16) >> 11);
-            if bit != 0 || d == 0 || d == adjacent(*x, h, drop) {
+        let d = if let Some(entry) = next.filter(|&v| usize::from(v & 2047) == i) {
+            next = exceptions.next();
+            let d = i64::from((entry as i16) >> 11);
+            if bit != 0 || d == 0 || d == adjacent(*x, drop) {
                 return None;
             }
             d
         } else {
-            i64::from(bit) * adjacent(*x, h, drop)
+            i64::from(bit) * adjacent(*x, drop)
         };
         let w = (h as i64 + d) as u64 & mask;
         // With fewer than 32 bins, distinct signed five-bit deltas can
@@ -236,17 +242,24 @@ pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
         norm = norm.checked_add(crate::field::wide_mul(z.unsigned_abs(), z.unsigned_abs()))?;
         *x = w;
     }
-    exceptions.next().is_none().then_some(norm)
+    next.is_none().then_some(norm)
 }
 
 pub const MAX_UNARY_Q: u32 = 24;
+
+// The byte count can fit on a 32-bit target even when the bit count does not.
+fn rice_bytes(count: usize, bits: u32) -> Option<usize> {
+    let n = (count as u64).checked_mul(u64::from(bits))?;
+    usize::try_from(n.div_ceil(8)).ok()
+}
 
 /// ZigZag + `k`-bit remainder + unary quotient Rice encoder with strict zero tail padding.
 pub fn rice_pack(coords: &[i64], k: u32) -> Option<Vec<u8>> {
     if k >= 64 {
         return None;
     }
-    let mut out = Vec::with_capacity(coords.len().checked_mul(k as usize + 2)?.div_ceil(8));
+    let mut out = Vec::new();
+    out.try_reserve_exact(rice_bytes(coords.len(), k + 2)?).ok()?;
     let mut acc: u128 = 0;
     let mut bits: u32 = 0;
     let low_mask: u64 = (1u64 << k) - 1;
@@ -291,7 +304,7 @@ pub fn rice_unpack_with_norm(
     max_abs: i64,
     max_norm_sq: u128,
 ) -> Option<(Vec<i64>, u128)> {
-    if k >= 64 || max_abs < 0 || count.checked_mul(k as usize + 1)?.div_ceil(8) > bytes.len() {
+    if k >= 64 || max_abs < 0 || rice_bytes(count, k + 1)? > bytes.len() {
         return None;
     }
     let mut out = Vec::new();
@@ -432,8 +445,9 @@ impl DiscreteGaussian {
             self.stream.fill(&mut self.entropy[..]);
             self.pos = 0;
         }
+        let word = self.entropy.as_chunks::<8>().0[self.pos / 8];
         self.pos += 8;
-        u64::from_le_bytes(self.entropy[self.pos - 8..self.pos].try_into().unwrap())
+        u64::from_le_bytes(word)
     }
     pub fn unit(&mut self) -> f64 {
         (self.word() >> 11) as f64 / (1u64 << 53) as f64
@@ -545,6 +559,29 @@ impl DiscreteGaussian {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_profile_parameters() {
+        for (tag, rank, secret, k) in [
+            (1, 22, 24, 24),
+            (2, 24, 26, 25),
+            (3, 26, 78, 26),
+            (4, 26, 78, 26),
+            (5, 26, 109, 30),
+        ] {
+            let ordinary = TerminalProfile::from_tag(tag);
+            let co = TerminalProfile::from_co_spliff_tag(tag);
+            assert_eq!(ordinary.is_some(), tag < 5);
+            assert_eq!(co.is_some(), tag == 5);
+            let profile = ordinary.or(co).unwrap();
+            assert_eq!(
+                (profile.rank(), profile.secret_rings(), profile.rice(1)),
+                (rank, secret, k)
+            );
+            assert_eq!((profile.rice(3), profile.rice(5)), (26, 26));
+        }
+    }
+
     #[test]
     fn rice_bytes_match_bit_order_at_flush_boundaries() {
         for k in 0..64 {
@@ -728,6 +765,19 @@ mod opening_tests {
     use super::*;
     use crate::field::{sub60, transform_ring60};
     use TerminalProfile::*;
+
+    #[test]
+    fn hint_direction_matches_centered_residual() {
+        for drop in 1..=60 {
+            let half = 1u64 << (drop - 1);
+            for x in [0, half - 1, half, P60 / 2, P60 / 2 + 1, P60 - half, P60 - 1] {
+                let rounded = high_bits(x, drop) << drop;
+                let residual = centered(sub60(x, crate::field::canon60(rounded)));
+                assert_eq!(adjacent(x, drop), if residual < 0 { -1 } else { 1 });
+            }
+        }
+    }
+
     #[test]
     fn reject_invalid_hint_inputs_and_norm_overflow() {
         let mut base = [[0; PM60_D]];

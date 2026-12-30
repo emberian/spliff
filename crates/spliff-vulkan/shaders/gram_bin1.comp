@@ -1,16 +1,19 @@
 #version 460
-layout(local_size_x=16,local_size_y=16) in;
+layout(local_size_x=32,local_size_y=8) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(std430,binding=1) buffer Trace { uint w32[]; };
 layout(push_constant) uniform Params {
     uint w,v,positive,negative,gram,bin,cols,jrows,wWords,vWords,mask,chunks,numChunks,selectors;
     uint resident;
 } p;
-// Each LDS load feeds sixteen outputs. The extra word avoids a bank conflict.
-shared uint lhs[16][33], minusJ[16][33], rhs[16][33];
+// Each half wave writes one row. Adjacent rows use opposite bank
+// halves, and a fixed word across all 16 rows uses 16 distinct banks.
+shared uint lhs[16][32], minusJ[16][32], rhs[16][32];
+uint swizzle(uint row) { return ((row&1u)<<4)|(row>>1); }
 void main() {
-    uint x=gl_LocalInvocationID.x, y=gl_LocalInvocationID.y;
-    uint col=gl_GlobalInvocationID.x, row=gl_GlobalInvocationID.y+(p.vWords==0?p.cols:0);
+    uint x=gl_LocalInvocationIndex&15u, y=gl_LocalInvocationIndex>>4;
+    uint sx=swizzle(x), sy=swizzle(y);
+    uint col=gl_WorkGroupID.x*16+x, row=gl_WorkGroupID.y*16+y+(p.vWords==0?p.cols:0);
     bool bin=row>=p.cols;
     if(!bin && gl_WorkGroupID.y>gl_WorkGroupID.x) return;
     uint i=bin?row-p.cols:row, words=bin?p.wWords:p.vWords;
@@ -20,22 +23,22 @@ void main() {
     for(uint start=0;start<words;start+=32) {
         for(uint k=x;k<32;k+=16) {
             uint t=start+k;
-            lhs[y][k]=t<words && (!bin||i<p.jrows)?a[left+t]:0;
-            if(bin) minusJ[y][k]=i<p.jrows && t<words?a[p.negative+i*words+t]:0;
+            lhs[y][k^sy]=t<words && (!bin||i<p.jrows)?a[left+t]:0;
+            if(bin) minusJ[y][k^sy]=i<p.jrows && t<words?a[p.negative+i*words+t]:0;
             uint keep=bin && p.numChunks!=0 && t<words ? ~a[p.mask+t] : 0xffffffffu;
-            rhs[y][k]=t<words ? (bin && p.resident!=0 ? w32[right+t] : a[right+t])&keep:0;
+            rhs[y][k^sy]=t<words ? (bin && p.resident!=0 ? w32[right+t] : a[right+t])&keep:0;
         }
         barrier();
         for(uint k=0;k<32;k++) {
-            uint b=rhs[x][k];
-            sum+=bitCount(lhs[y][k] & (bin ? b^minusJ[y][k] : b));
+            uint b=rhs[x][k^sx];
+            sum+=bitCount(lhs[y][k^sy] & (bin ? b^minusJ[y][k^sy] : b));
         }
         barrier();
     }
     // The final loop barrier retires every reader of the witness tiles.
     for(uint k=x;k<32;k+=16) {
-        rhs[y][k]=0;
-        if(!bin) lhs[y][k]=0;
+        rhs[y][k^sy]=0;
+        if(!bin) lhs[y][k^sy]=0;
     }
     memoryBarrierShared();
     if(bin) {

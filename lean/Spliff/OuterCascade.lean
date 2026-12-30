@@ -830,10 +830,6 @@ structure CascadeHopData where
   cBase : Vec
   cFork : Nat → Vec
 
-theorem CascadeHopData.fields_spec (nd : CascadeHopData) :
-    CascadeHopData.mk nd.hop nd.W nd.b nd.r nd.t nd.cBase nd.cFork = nd := by
-  cases nd; rfl
-
 namespace CascadeHopData
 
 def response (nd : CascadeHopData) := nd.hop.response (nd.r ++ nd.t) nd.cBase
@@ -1292,8 +1288,7 @@ theorem cascade_verifier_soundness (B_c : Nat) (roots : CascadeRoots) (hops : Li
     | nil =>
       refine ⟨?_,trivial,trivial⟩
       intro x hx
-      have : x = nd := List.mem_singleton.mp hx
-      subst x
+      obtain rfl := List.mem_singleton.mp hx
       exact current delegated
     | cons nxt tail =>
       obtain ⟨eq,links'⟩ := links

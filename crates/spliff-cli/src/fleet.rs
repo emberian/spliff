@@ -70,17 +70,29 @@ pub struct Fleet {
 }
 impl Fleet {
     pub fn validate(name: &str) -> Result<(), String> {
+        Self::devices(name).map(|_| ())
+    }
+
+    fn devices(name: &str) -> Result<[bool; 5], String> {
+        let mut selected = [false; 5];
         if matches!(name, "auto" | "composite") {
-            return Ok(());
+            return Ok(selected);
         }
-        let mut seen = Vec::new();
         for d in name.split('+') {
-            if !matches!(d, "cpu" | "cuda" | "metal" | "vulkan" | "xdna2") || seen.contains(&d) {
+            let [cpu, cuda, metal, vulkan, xdna] = &mut selected;
+            let device = match d {
+                "cpu" => cpu,
+                "cuda" => cuda,
+                "metal" => metal,
+                "vulkan" => vulkan,
+                "xdna2" => xdna,
+                _ => return Err(format!("invalid device {d}")),
+            };
+            if std::mem::replace(device, true) {
                 return Err(format!("invalid or repeated device {d}"));
             }
-            seen.push(d);
         }
-        Ok(())
+        Ok(selected)
     }
     #[cfg(target_family = "wasm")]
     pub fn open(name: &str) -> Result<Self, String> {
@@ -93,7 +105,7 @@ impl Fleet {
     }
     #[cfg(not(target_family = "wasm"))]
     pub fn open(name: &str) -> Result<Self, String> {
-        Self::validate(name)?;
+        let [cpu, use_cuda, use_metal, use_vulkan, use_xdna] = Self::devices(name)?;
         if name == "auto" {
             for device in ["cuda", "metal", "vulkan"] {
                 if let Ok(fleet) = Self::open(device) {
@@ -117,24 +129,23 @@ impl Fleet {
             });
         }
         let auto = name == "composite";
-        let requested = |device: &str| name.split('+').any(|x| x == device);
         // Automatic composites use at most one GPU backend. Explicit selections
         // fail at initialization if the requested driver is unavailable.
-        let cuda = if requested("cuda") {
+        let cuda = if use_cuda {
             Some(spliff_cuda::CudaAmpereEngine::try_new()?)
         } else if auto && !cfg!(target_os = "macos") {
             spliff_cuda::CudaAmpereEngine::try_new().ok()
         } else {
             None
         };
-        let vulkan = if requested("vulkan") {
+        let vulkan = if use_vulkan {
             Some(spliff_vulkan::VulkanRdnaEngine::try_new()?)
         } else if auto && cuda.is_none() && !cfg!(target_os = "macos") {
             spliff_vulkan::VulkanRdnaEngine::try_new().ok()
         } else {
             None
         };
-        let metal = if requested("metal") {
+        let metal = if use_metal {
             Some(spliff_metal::MetalAmxEngine::try_new()?)
         } else if auto && cfg!(target_os = "macos") {
             spliff_metal::MetalAmxEngine::try_new()
@@ -145,7 +156,7 @@ impl Fleet {
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let xdna =
-            if requested("xdna2") || (auto && std::path::Path::new("/dev/accel/accel0").exists()) {
+            if use_xdna || (auto && std::path::Path::new("/dev/accel/accel0").exists()) {
                 match spliff_cpu::xdna2::Xdna2::try_new() {
                     Ok(d) => Some(d),
                     Err(e) if auto => {
@@ -160,7 +171,7 @@ impl Fleet {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let npu = xdna.is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let npu = if requested("xdna2") {
+        let npu = if use_xdna {
             return Err("XDNA requires Linux x86-64".into());
         } else {
             false
@@ -169,7 +180,7 @@ impl Fleet {
             + usize::from(vulkan.is_some())
             + usize::from(metal.is_some())
             + usize::from(npu);
-        let mut engine = if !auto && !requested("cpu") {
+        let mut engine = if !auto && !cpu {
             CompositeEngine::new(0)
         } else if let Some(v) = std::env::var_os("SPLIFF_CPU_WORKERS") {
             let n = v

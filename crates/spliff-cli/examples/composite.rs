@@ -1,10 +1,10 @@
-//! Paired warm SHA comparisons. Run under the host benchmark lock.
-//! Usage: composite cpu cpu+vulkan+xdna2 [65536] [5]
+//! Paired warm SHA comparisons with replay-bound receipts.
+//! Usage: composite cpu cpu+vulkan+xdna2 [65536] [5] [--privacy constant-time]
 use spliff_apps::{
     hashes::{batch, Hash},
     Result,
 };
-use spliff_core::{PrivacyMode, PROOF_MAGIC};
+use spliff_core::PROOF_MAGIC;
 use spliff_cpu::CpuEngine;
 use spliff_ffi::fleet::Fleet;
 use spliff_prover::{cascade, replay_seed, FusedTableEngine};
@@ -12,15 +12,16 @@ use spliff_verify::VerifierKey;
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let (args, privacy) = spliff_ffi::benchmark_args(std::env::args().skip(1))?;
+    let mut args = args.into_iter();
     let names = [
         args.next().ok_or("missing baseline")?,
         args.next().ok_or("missing candidate")?,
     ];
     let rows = args.next().map_or(Ok(65536), |r| r.parse::<usize>())?;
     let trials = args.next().map_or(Ok(5), |r| r.parse::<usize>())?;
-    if trials == 0 || args.next().is_some() {
-        return Err("expected BASE CANDIDATE [ROWS] [TRIALS]".into());
+    if rows == 0 || trials == 0 || args.next().is_some() {
+        return Err("expected BASE CANDIDATE [ROWS] [TRIALS] [--privacy MODE]".into());
     }
     let w = batch(Hash::Sha256, rows, false)?;
     let vk = VerifierKey::from_srel(w.srel.clone());
@@ -31,14 +32,14 @@ fn main() -> Result<()> {
     let spec = &w.srel.tables[0];
     let seed = replay_seed(&vk.vk_digest, blake3::hash(&w.statement).as_bytes(), 0);
     let run = |e: &dyn FusedTableEngine| {
-        e.prove_table_fused(0, spec, input, &seed, PrivacyMode::default())
+        e.prove_table_fused(0, spec, input, &seed, privacy)
     };
     let reference = run(&CpuEngine::new());
     let digest = blake3::Hash::from(reference.panel_commitments_digest);
     let binding = cascade::replay_binding(&vk, &w.statement, std::slice::from_ref(&reference))
         .map_err(|e| format!("CPU reference: {e:?}"))?;
     println!(
-        "sha256 rows={rows} wires={} panels={} digest={digest}",
+        "sha256 rows={rows} wires={} panels={} digest={digest} privacy={privacy:?} transcript=unmasked",
         spec.num_wires, reference.num_panels
     );
     let mut times = [vec![], vec![]];
@@ -66,6 +67,7 @@ fn main() -> Result<()> {
                     && proof.len() < spliff_core::wire::direct_size_limit(1)
             );
             assert!(vk.verify_folded(&w.statement, &proof, &binding));
+            assert!(!vk.masks_transcript(&proof));
             assert!(!vk.verify_folded(&changed, &proof, &binding));
             let pos = proof.len() / 2;
             proof[pos] ^= 1;

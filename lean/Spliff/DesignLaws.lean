@@ -3,42 +3,23 @@ import Spliff.Srel.Weighted
 import PositiveConeGram.Falsifiers
 
 /-!
-# `Spliff.DesignLaws` — Seven Semantic Design Laws, Converses & Falsifiability Teeth (`Tooth 8..12`)
+# Design laws and finite examples for SPLIFF v0.3.0
 
-Crystallizes the seven guiding architectural invariants of SPLIFF v0.3 together with
-constructive counterexamples ("teeth") showing that each design boundary is sharp,
-continuing the falsifiability tradition of `PositiveConeGram.Falsifiers` (`tooth1..tooth7`):
-
-1. **Law 1 & Tooth 8** (`cone_monotone_composition_iff`, `tooth8_finite_char_defect_and_onehot_collapse`):
-   Characteristic-zero exclusivity & cancellation-free additive composition of Boolean defects
-   over `ℤ`, vs. explicit modular cancellation witnesses for every finite modulus `p ≥ 2`
-   (including multi-hot `[1, 1, 1]` collapse at `p = 2`).
-2. **Law 2 & Tooth 9** (`v8_row_independent_headroom_vs_v7_row_ceiling`, `tooth9_quadratic_v7_onehot_epoch_wrap`):
-   Row-height-independent linear `(V8)` integer headroom (`< P60 / 2` for all `N : Nat` up to
-   `w ≤ 16, K ≤ 1024`), vs. the exact quadratic `(V7)` wraparound cliff (`N_max = 8256` at
-   `w = 8, K = 128, B_alpha = 127`, exceeding `P60 / 2` at `N = 8257` with modular wrap ambiguity).
-3. **Law 3** (`scalar_fold_minimal_partial_state`):
-   Scalar integer folding `Z = W * Alpha` updates arbitrary row linear functionals over `Slot.E`
-   with `w_upd = 1` field element per column, whereas any summary `H : R_60 → Fin m → F`
-   recovering monomial constant-term evaluations `(X^s · w)_0` for `s < k` requires `m ≥ k`
-   (`m ≥ 64` for full `R_60`, a `64×` information-theoretic separation).
-4. **Law 4, Tooth 10 & Tooth 11** (`tooth10_r60_zero_divisor_above_unit_horizon`,
-   `tooth11_bimodal_sign_asymmetry_and_chain_ring_roots`):
-   Sharpness of the `||f||_∞ ≤ 63` unit horizon in `R_60` via an explicit 8-term zero-divisor
-   with `||f_zd||_∞ = 132` (`mulRq P60 64 f_zd g_zd = 0` and universal non-invertibility);
-   bimodal revealed-sign posterior asymmetry (Whiteout §4.6); and `2^k > 2` quadratic roots of
-   `X^2 = 0` in the chain ring `ℤ / 2^{2k}ℤ` (`k ≥ 2`).
-5. **Law 5 & Tooth 12** (`minimal_constant_term_ties_iff`, `tooth12_single_tie_2_pow_60_ceiling`):
-   Exact `1 / P60^t` kernel density for `t` independent constant-term projections over `F_{P60}^n`,
-   proving `2^128 ≤ P60^t ↔ 3 ≤ t` (`t = 3` is minimal), while `t = 1` has forgery rate `> 2^{-60}`.
-6. **Law 6** (`heterogeneous_schedule_invariance`):
-   `CompositeEngine` work-stealing schedule & arrival-permutation invariance across `D`
-   heterogeneous devices for both canonical-order transcript digests and associative-commutative
-   folded accumulators `(G_global, Y_global, Z)`.
-7. **Law 7** (`grief_repellent_fault_localization`, `flat_continuation_chain_soundness`):
-   General `(t, N)` linear share-folding grief-repellence (honest shares are never accused;
-   any aggregate mismatch pinpoints a corrupt share in-band) and zero-gap `C`-chunk flat
-   continuation reachability (`Reach C S_0 S_C` or an explicit hash collision).
+* Laws 1–2 and Teeth 8–9 cover integer Boolean defects, modular examples
+  and the headroom of linear rows. The quadratic example evaluates a
+  numerical envelope without claiming a realizable worst-case witness.
+* Law 3 gives a scalar update identity over `Slot.E` and a separate lower
+  bound in base-field coordinates for decoding negacyclic products.
+* Laws 4–5 and Teeth 10–12 cover the unit guarantee through norm 63,
+  a nonunit at 132, normalized weights, chain-ring roots and projection
+  kernel sizes. The interval between 63 and 132 is left open.
+* Law 6 covers canonical digest order, commutative associative folds and
+  the signed accumulator bound for TPU replay.
+* Law 7 concerns modular share checks and abstract reachability given
+  all the transitions and digest equalities.
+* Tooth 13 checks the arithmetic of a single tensor row.
+* Law 8 shows that omitting zero rings in `dotR60` preserves the commitment,
+  any shared byte encoding and the wire distinguisher's advantage.
 -/
 
 namespace Spliff.DesignLaws
@@ -54,7 +35,7 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
-/-! ## Law 1 & Tooth 8: Characteristic-Zero Exclusivity & Monotone Defect Composition -/
+/-! ## Law 1 & Tooth 8: Boolean defects over the integers -/
 
 private theorem tableDefect_nonneg (tbl : List (List Int)) :
     0 ≤ (tbl.map sumBoolDefect).sum := by
@@ -84,11 +65,8 @@ private theorem tableDefect_eq_zero_iff (tbl : List (List Int)) :
       have hrest0 := ih.mpr (fun c hc => hall c (.inr hc))
       omega
 
-/-- **Law 1 (`cone_monotone_composition_iff`)**:
-Over `ℤ`, summing positive-cone Boolean defects `x * (x - 1)` across an arbitrary
-hierarchy of shards, tables, and columns is nonnegative and cancellation-free:
-the total defect vanishes iff every coordinate of every column of every table in
-every shard lies in `{0, 1}`. -/
+/-- Law 1. The total integer Boolean defect is nonnegative and vanishes
+exactly when every entry of every column in every table is a bit. -/
 theorem cone_monotone_composition_iff (shards : List (List (List Int))) :
     0 ≤ (shards.map fun tbl => (tbl.map sumBoolDefect).sum).sum ∧
     ((shards.map fun tbl => (tbl.map sumBoolDefect).sum).sum = 0 ↔
@@ -120,15 +98,10 @@ private theorem sumBoolDefect_replicate (n : Nat) (a : Int) :
     simp only [List.replicate_succ, sumBoolDefect, ih, Int.natCast_add, Int.add_mul]
     omega
 
-/-- **Tooth 8 (`tooth8_finite_char_defect_and_onehot_collapse`)**:
-Positivity-based Boolean defect aggregation fails in **every** finite characteristic `p ≥ 2`:
-1. At `p = 2`: `boolDefect x % 2 = 0` for every integer `x`, AND the multi-hot bit vector
-   `e = [1, 1, 1]` passes the linear mod-2 one-hot check `e.sum % 2 = 1` while failing
-   `IsOneHot e` (`e.sum = 3 ≠ 1`).
-2. For every `p ≥ 3`: the non-empty witness `w = List.replicate p 2` has every entry
-   strictly non-Boolean modulo `p` (`x % p ≠ 0 ∧ x % p ≠ 1`) and strictly positive integer
-   defect `sumBoolDefect w = 2 * p > 0`, yet cancels completely modulo `p`
-   (`(sumBoolDefect w) % p = 0`). -/
+/-- Tooth 8. Integer Boolean defects vanish modulo two, where the
+displayed three-entry list meets the sum congruence but fails one-hotness.
+For every `p ≥ 3` there is a length-`p` list of non-Boolean residues with
+positive total integer defect divisible by `p`. -/
 theorem tooth8_finite_char_defect_and_onehot_collapse (p : Nat) (_hp : 2 ≤ p) :
     -- (a) Characteristic-2 collapse: every integer passes `boolDefect mod 2`, and `[1,1,1]` breaks mod-2 one-hot
     ((∀ x : Int, boolDefect x % 2 = 0) ∧
@@ -164,7 +137,7 @@ theorem tooth8_finite_char_defect_and_onehot_collapse (p : Nat) (_hp : 2 ≤ p) 
       change ((p : Int) * 2) % (p : Int) = 0
       exact Int.mul_emod_right (p : Int) 2
 
-/-! ## Law 2 & Tooth 9: Linear `(V8)` Row-Height Independence vs. Quadratic `(V7)` Wrap Cliff -/
+/-! ## Law 2 and Tooth 9. Linear row bounds and a quadratic envelope -/
 
 private theorem finSum_natAbs_le {n : Nat} (f : Fin n → Int) :
     (finSum f).natAbs ≤ finSum (fun i => ((f i).natAbs : Int)) := by
@@ -210,16 +183,10 @@ private theorem finSum_mul_bound {n : Nat} (a b : Fin n → Int) (B : Nat)
         (Int.natCast_nonneg _)
     omega
 
-/-- **Law 2 (`v8_row_independent_headroom_vs_v7_row_ceiling`)**:
-The table height does not enter this row bound. For any chunk bit-width `w ≤ 16`,
-any column count `K ≤ 1024`, and any fold alphabet bound `B_alpha ≤ 127`:
-1. Placing a width-`w` one-hot or linear port check `O_r W = U_r`
-   (`||O_r||_1 + |U_r| ≤ 2^w + 1`) into `(V8)` yields folded integer residual
-   `|(O_r Z - U_r (1ᵀ α))| ≤ (2^w + 1) * K * B_alpha < P60 / 2` — **strictly independent
-   of `N`**, so congruence modulo `P60` lifts unconditionally to exact equality over `ℤ`.
-2. In the flat `d = 1` `(V8)` regime (`w ≤ 8`), `2^w ≤ 256` fits in a single `B4` ring
-   (`B4_N = 256`). The arithmetic bound at `K = 256` leaves `> 35` bits of linear
-   headroom (`(2^w + 1) * 256 * 127 < 2^24 < P60 / 2`). -/
+/-- Law 2. Under the stated bit, coefficient and row norm bounds, the
+residual lies inside the centered range independently of the number of
+rows. A zero residue therefore implies an integer zero. At `w ≤ 8`,
+the width fits 256 positions and `(2^w + 1) * 256 * 127 < 2^24`. -/
 theorem v8_row_independent_headroom_vs_v7_row_ceiling
     (M K w : Nat) (B_alpha : Nat)
     (hw : w ≤ 16) (hK : K ≤ 1024) (hB : B_alpha ≤ 127)
@@ -281,16 +248,9 @@ theorem v8_row_independent_headroom_vs_v7_row_ceiling
     have hlt24 : (256 + 1) * 256 * 127 < 2 ^ 24 := by decide
     omega
 
-/-- **Tooth 9 (`tooth9_quadratic_v7_onehot_epoch_wrap`)**:
-In sharp contrast to Law 2's row-independent `(V8)` headroom, encoding a width-8 one-hot
-constraint `2 * (∑_{v < 2^8} e_v - 1) ∈ {0, 1}` inside quadratic `(V7)` gives worst-case
-folded row magnitude `B_V = 2 * (2^8 + 1) * 128 * 127 = 8,355,584`, whose `N`-row Gram
-accumulation `N * B_V^2` hits an exact wraparound cliff at `N_max = 8,256`:
-1. `8256 * B_V^2 < P60 / 2` (fits),
-2. `8257 * B_V^2 > P60 / 2` (wraps past the signed half-modulus!),
-3. At `N = 8257`, `g_true = 8257 * B_V^2` and `g_cheat = g_true - P60` are two distinct
-   integers with `g_true % P60 = g_cheat % P60` and `|g_cheat| < P60 / 2 < g_true`, breaking
-   unique centered lifting from `P60` to `ℤ`! -/
+/-- Tooth 9. The numerical envelope `N * B_V²` crosses the signed
+half-modulus between 8256 and 8257 rows. Subtracting `P60` at 8257
+gives a distinct centered representative of the same residue. -/
 theorem tooth9_quadratic_v7_onehot_epoch_wrap :
     let B_V : Nat := 2 * (2 ^ 8 + 1) * 128 * 127
     let gTrue : Int := (8257 : Int) * (B_V : Int) * (B_V : Int)
@@ -304,9 +264,9 @@ theorem tooth9_quadratic_v7_onehot_epoch_wrap :
     (P60 / 2 : Int) < gTrue := by
   decide +kernel
 
-/-! ## Law 3: Scalar-Fold State Minimality (`w_upd = 1` vs. Negacyclic Ring-Fold `w_upd ≥ k`) -/
+/-! ## Law 3: Scalar updates and a base-field summary lower bound -/
 
-/-- Exact base-`q` positional encoding `(Fin n → Fin q) ≃ Fin (q ^ n)` (no list enumeration). -/
+/-- Base-`q` positional encoding into `Fin (q ^ n)`. -/
 private def encodeFin (q : Nat) (hq : 0 < q) : (n : Nat) → (Fin n → Fin q) → Fin (q ^ n)
   | 0, _ => ⟨0, by simp⟩
   | n + 1, f =>
@@ -555,7 +515,7 @@ end ScalarFoldRing
 2. **Negacyclic ring-fold lower bound (`w_upd ≥ k`, `k = 64` for full `R_60`)**: For any
    `k ≤ 64`, any (even nonlinear!) summary map `H : R_60 → (Fin m → F)` from which a decoder
    recovers the constant-term evaluation `(X^s · w)_0` for every monomial challenge `s < k`
-   must satisfy `k ≤ m` (yielding `m ≥ 64` for `k = 64`, a `64×` separation from `w_upd = 1`). -/
+   must satisfy `k ≤ m` (yielding `m ≥ 64` for `k = 64`, measured in `F` elements). -/
 theorem scalar_fold_minimal_partial_state :
     -- (1) Positive law: scalar fold updates any row functional with `w_upd = 1` element per column
     (∀ {M K tau : Nat} (ℓ : Fin M → Slot.E) (W : Fin K → Fin M → Int)
@@ -648,11 +608,9 @@ theorem scalar_fold_minimal_partial_state :
     have hstrict : P60 ^ m < P60 ^ k := Nat.pow_lt_pow_right (by decide : 1 < P60) hlt
     omega
 
-/-! ## Law 4, Tooth 10 & Tooth 11: Sharpness of `R_60` Unit Horizon, Bimodal Sign Leak & Chain-Ring Roots -/
+/-! ## Law 4, Tooth 10 & Tooth 11: Units, normalized weights and chain-ring roots -/
 
-/-- 8D LLL-discovered short zero-divisor coefficients in `ℤ[X^8] ⊂ R_60` (`||f_zd||_∞ = 132`):
-`f_zd(X) = -63 - 132 X^8 - 71 X^{16} + 38 X^{24} - 27 X^{32} - 94 X^{40} - 110 X^{48} + 48 X^{56}`
-satisfies `f_zd(ζ_16) ≡ 0 (mod P60)`, hence `(X^8 - ζ_16) ∣ f_zd(X)` in `F_{P60}[X]`. -/
+/-- The eight coefficients used in the sparse lift `zdPolyInt`. -/
 def zdCoeff8 : Fin 8 → Int
   | ⟨0, _⟩ => -63
   | ⟨1, _⟩ => -132
@@ -670,20 +628,15 @@ def zdPolyInt : Fin 64 → Int :=
 /-- Short zero-divisor `f_zd ∈ R_60`. -/
 def f_zd : R60 := intToRq P60 64 zdPolyInt
 
-/-- Explicit nonzero cofactor `g_zd(X) = (X^{64} + 1) / (X^8 - ζ_16) = ∑_{i < 8} ζ_16^{7 - i} X^{8i} ∈ R_60`. -/
+/-- The cofactor used in the product equality in Tooth 10. -/
 def g_zd : R60 :=
   fun i => if i.val % 8 = 0 then (Fin.ofNat P60 ZETA16 : F) ^ (7 - i.val / 8) else 0
 
-/-- **Law 4 & Tooth 10 (`tooth10_r60_zero_divisor_above_unit_horizon`)**:
-Pairs the positive Lyubashevsky–Seiler unit horizon (`||h||_∞ ≤ 63 → unit in R_60`) with
-a constructive, kernel-checked **short zero-divisor** `f_zd ∈ R_60` of infinity norm
-`||f_zd||_∞ = 132` (just `2.1×` above `63`):
-1. Every nonzero `h : Fin 64 → Int` with `||h||_∞ ≤ 63` is a two-sided unit in `R_60`;
-2. `||zdPolyInt||_∞ = 132` (`∀ i, |zdPolyInt i| ≤ 132` and `|zdPolyInt 8| = 132`);
-3. Both `f_zd` and `g_zd` are nonzero in `R_60`, yet `mulRq P60 64 f_zd g_zd = zeroRq P60 64`;
-4. `f_zd` has NO inverse in `R_60` (`∀ u : R60, mulRq P60 64 f_zd u ≠ oneRq P60 64`). -/
+/-- Law 4 and Tooth 10. Nonzero lifts through norm 63 are units.
+The displayed lift has norm 132 and represents a nonzero element with
+a nonzero annihilator and no right inverse. -/
 theorem tooth10_r60_zero_divisor_above_unit_horizon :
-    -- (1) Positive unit horizon: `||h||_∞ ≤ 63` forces invertibility in `R_60`
+    -- (1) Nonzero integer lifts with `||h||_∞ ≤ 63` give units in `R_60`
     (∀ (h : Fin 64 → Int), (∃ i, h i ≠ 0) → (∀ i, (h i).natAbs ≤ 63) →
       let f := intToRq P60 64 h
       let u := invRq P60 3 ZETA16 f
@@ -750,17 +703,10 @@ private theorem sqNorm_sub_ne_add {n : Nat} (z s : Fin n → Int)
   rw [heq, Int.sub_self] at h
   omega
 
-/-- **Tooth 11 (`tooth11_bimodal_sign_asymmetry_and_chain_ring_roots`)**:
-1. **Bimodal revealed-sign leakage (Whiteout §4.6)**: For any strictly radially decreasing
-   positive density `w : Int → Rat` (`∀ a b, 0 ≤ a → a < b → w b < w a`, e.g. discrete
-   Gaussian `exp(-r / 2σ^2)`) and any response `z` with nonzero inner product `⟨z, s⟩ ≠ 0`
-   against the secret shift `s = c x`, the posterior sign probabilities
-   `p_+ = w(||z - s||^2) / (w(||z - s||^2) + w(||z + s||^2))` and `p_- = 1 - p_+` are
-   **strictly unequal** (`p_+ ≠ p_-`), leaking `sign(⟨z, c x⟩)` whenever `b ∈ {±1}` is revealed.
-2. **Chain-ring quadratic root blowup (`ℤ / 2^{2k}ℤ`, Kosters `2612.08110`)**: For every
-   `k : Nat`, the degree-2 polynomial `X^2 = 0` over `ℤ / 2^{2k}ℤ` has at least `2^k`
-   distinct roots (`m · 2^k` for `m < 2^k`), strictly exceeding `2` for every `k ≥ 2`
-   (contrasting with `≤ 2` roots in `Slot8 = F_{P60^8}`). -/
+/-- Tooth 11. For positive rational weights strictly decreasing on
+nonnegative arguments, a nonzero inner product gives unequal normalized
+weights at the two squared distances. Separately, the displayed multiples
+of `2^k` give at least `2^k` distinct square roots of zero modulo `2^(2k)`. -/
 theorem tooth11_bimodal_sign_asymmetry_and_chain_ring_roots :
     -- (a) Bimodal revealed-sign posterior asymmetry
     (∀ {n : Nat} (w : Int → Rat), (∀ r, 0 ≤ r → 0 < w r) →
@@ -823,7 +769,7 @@ theorem tooth11_bimodal_sign_asymmetry_and_chain_ring_roots :
       have h4 : 2 ^ 2 ≤ 2 ^ k := Nat.pow_le_pow_right (by decide) hk2
       omega
 
-/-! ## Law 5 & Tooth 12: Minimal Constant-Term Projection Multiplicity (`t = 3`) -/
+/-! ## Law 5 and Tooth 12. Three projections for a kernel fraction at most 2⁻¹²⁸ -/
 
 private theorem finDotF_extract_local {n : Nat} (a b : Fin n → F) (i0 : Fin n) :
     finDotF a b = a i0 * b i0 + finDotF a (fun j => if j = i0 then 0 else b j) := by
@@ -920,8 +866,7 @@ For ANY number of constant-term tie rings `t : Nat`, ANY dimension `n ≥ 1`, an
 residual `δ : Fin n → F`:
 1. The kernel `MultiLinearKernel t n δ` of `t` independent projections is in explicit
    two-sided bijection with `Fin t → Fin (n - 1) → F` (exact ratio `1 / P60^t`),
-2. `2^128 ≤ P60^t ↔ 3 ≤ t` — certifying `t = 3` (`TIES = 3` in `spliff-core/src/wire.rs`) as
-   uniquely minimal for 128-bit constant-term projection soundness over `P60`. -/
+2. `2^128 ≤ P60^t ↔ 3 ≤ t` is the exact threshold for this kernel ratio. -/
 theorem minimal_constant_term_ties_iff (t n : Nat) (hn : 1 ≤ n)
     (δ : Fin n → F) (hnz : ∃ i, δ i ≠ 0) :
     (∃ (fwd : MultiLinearKernel t n δ → (Fin t → Fin (n - 1) → F))
@@ -996,11 +941,9 @@ theorem minimal_constant_term_ties_iff (t n : Nat) (hn : 1 ≤ n)
     change fillRow (Y r) (skip j) = Y r j
     simp only [fillRow, hskip_ne j, ↓reduceDIte, hunskip_skip j]
 
-/-- **Tooth 12 (`tooth12_single_tie_2_pow_60_ceiling`)**:
-With a single tie ring (`t = 1`) over 24 base-field `Slot8` equations, ANY nonzero forged
-residual `δ : Fin 24 → F` escapes detection with exact probability `1 / P60 > 2^{-60}`
-(closing Fable §3.1 S-1: `t = 1` falls 68 bits short of 128-bit security, whereas `t = 3`
-achieves `1 / P60^3 < 2^{-179}`). -/
+/-- Tooth 12. For a fixed nonzero residual with 24 coordinates, a
+single uniform linear projection has kernel fraction `1 / P60 > 2⁻⁶⁰`.
+The three-projection fraction is below `2⁻¹⁷⁹`. -/
 theorem tooth12_single_tie_2_pow_60_ceiling (δ : Fin 24 → F) (hnz : ∃ i, δ i ≠ 0) :
     (∃ (fwd : MultiLinearKernel 1 24 δ → (Fin 1 → Fin 23 → F))
        (bwd : (Fin 1 → Fin 23 → F) → MultiLinearKernel 1 24 δ),
@@ -1016,7 +959,7 @@ theorem tooth12_single_tie_2_pow_60_ceiling (δ : Fin 24 → F) (hnz : ∃ i, δ
   dsimp only
   decide
 
-/-! ## Law 6: Heterogeneous Work-Stealing Schedule & Arrival-Permutation Invariance -/
+/-! ## Law 6. Canonical replay and order-independent folds -/
 
 /-- Canonical index-ordered extraction from an arbitrary arrival stream of `(panelIdx, output)` pairs. -/
 def canonicalOrder {PanelOut : Type} (B : Nat) (defaultOut : PanelOut)
@@ -1057,16 +1000,10 @@ private theorem foldr_perm_ac {α : Type} (op : α → α → α) (zero : α)
     rw [← hassoc, hcomm y x, hassoc]
   | trans _ _ ih1 ih2 => exact ih1.trans ih2
 
-/-- **Law 6 (`heterogeneous_schedule_invariance`)**:
-Given `B` panels executed deterministically by `exec : Fin B → PanelOut` across ANY
-assignment `owner₁, owner₂ : Fin B → Fin D` of panels to `D` heterogeneous devices
-(CPU, GPU, NPU, AMX) and ANY two asynchronous work-stealing arrival streams `arr₁, arr₂`
-whose panel indices permute `List.finRange B`:
-1. Canonical-index reduction (`canonicalOrder`) produces the **exact same** ordered list
-   `(List.finRange B).map exec` (guaranteeing identical non-commutative transcript digests
-   `T_table` across every device topology and arrival order);
-2. Any associative-commutative fold `(op, zero)` (covering additive `G_global`, `Y_global`,
-   and `Z`) reduces directly on the raw arrival stream to the exact canonical sum! -/
+/-- Each device must agree with `exec` and each panel must arrive exactly once.
+Canonical ordering then gives the same inputs to the panel digest for every
+assignment. An associative, commutative reduction also agrees in arrival order.
+For replay, each panel digest already includes the Gram and projection data. -/
 theorem heterogeneous_schedule_invariance {PanelOut : Type} (B D : Nat)
     (defaultOut : PanelOut) (exec : Fin B → PanelOut)
     (run : Fin D → Fin B → PanelOut) (owner₁ owner₂ : Fin B → Fin D)
@@ -1112,7 +1049,32 @@ theorem heterogeneous_schedule_invariance {PanelOut : Type} (B D : Nat)
   have hf2 := foldr_perm_ac op zero hcomm hassoc (hsnd arr₂ hperm₂ hexec₂)
   exact ⟨hf1, hf1.trans hf2.symm⟩
 
-/-! ## Law 7: Grief-Repellent `(t, N)` Fault Localization & Zero-Gap Flat Continuation Chain -/
+/-- Any subset of a replay job's columns fits the signed image accumulator.
+The panel sign is included in the weight. The larger B4 prime bounds both
+residue planes, including the previous batch's reduced coordinate. -/
+theorem replay_image_sum_i64 (terms : List (Int × Int)) (prior : Int)
+    (budget : 127 * terms.length < 2^31)
+    (canonical : 0 ≤ prior ∧ prior < 2130706433)
+    (valid : ∀ t ∈ terms, t.1.natAbs ≤ 127 ∧ 0 ≤ t.2 ∧ t.2 < 2130706433) :
+    (prior + (terms.map fun t => t.1 * t.2).sum).natAbs < 2^63 := by
+  have bound (xs : List (Int × Int))
+      (h : ∀ t ∈ xs, t.1.natAbs ≤ 127 ∧ 0 ≤ t.2 ∧ t.2 < 2130706433) :
+      (xs.map fun (t : Int × Int) => t.1 * t.2).sum.natAbs ≤ xs.length * (127 * 2130706432) := by
+    induction xs with
+    | nil => decide
+    | cons x xs ih =>
+      have ⟨weight,lo,hi⟩ := h x (.head _)
+      have head := Nat.mul_le_mul weight (show x.2.natAbs ≤ 2130706432 by omega)
+      have tail := ih (fun t ht => h t (.tail _ ht))
+      rw [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul, Nat.add_comm]
+      apply Nat.le_trans (Int.natAbs_add_le ..)
+      rw [Int.natAbs_mul]
+      exact Nat.add_le_add head tail
+  have := bound terms valid
+  apply Nat.lt_of_le_of_lt (Int.natAbs_add_le ..)
+  omega
+
+/-! ## Law 7. Modular share checks and reachability along a matching chain -/
 
 /-- Linear modular commitment `(A · z) mod q` on `Fin m` rows and `Fin n` columns. -/
 def linCommitMod {m n : Nat} (q : Int) (A : Fin m → Fin n → Int) (z : Fin n → Int)
@@ -1145,21 +1107,10 @@ private theorem finSum_zero_int {n : Nat} : finSum (fun _ : Fin n => (0 : Int)) 
   | zero => rfl
   | succ n ih => rw [finSum, ih]; rfl
 
-/-- **Law 7a (`grief_repellent_fault_localization`)**:
-For arbitrary `(t, N)` threshold quorum `S : List (Fin N)` (`1 ≤ t ≤ S.length`, `S.Nodup`)
-and arbitrary linear weights `λ : Fin N → Int` aggregating shares
-`Z_agg = ∑_{i ∈ S} λ_i Z_i` and commitments `C_agg = (∑_{i ∈ S} λ_i C_i) mod q`:
-1. **`nonempty_bounded_quorum`**: `1 ≤ S.length ∧ S.length ≤ N` (ruling out empty-quorum vacuity
-   and bounding quorum cardinality by the committee size `N`);
-2. **`honest_never_accused`**: Any participant `i : Fin N` who computed an exact integer linear
-   commitment `∀ r, ∑_c A_{r,c} Z_{i,c} = C_{i,r}` over `ℤ` passes `checkShare q A C Z i` modulo `q`
-   regardless of arbitrary Byzantine behavior by other parties;
-3. **`corrupt_always_pinpointed`**: Whenever the aggregate modular opening fails
-   (`∃ r, linCommitMod q A Z_agg r ≠ C_agg r`), there exists an explicitly identifiable
-   corrupt participant `i ∈ S` failing `checkShare q A C Z i` in-band;
-4. **`quorum_honest_survivor`**: Whenever at least `N - t + 1` distinct parties in `Fin N` pass
-   `checkShare` (at most `t - 1` Byzantine faults), pigeonhole overlap on `Fin N` guarantees
-   that `S` also contains at least one honest participant `h ∈ S` passing `checkShare`! -/
+/-- Law 7a. A duplicate-free quorum of size at least `t ≥ 1` has
+size at most `N`. Exact integer shares pass the modular test, and an
+aggregate mismatch implies some quorum member fails that test. The quorum
+intersects any given set of at least `N - t + 1` distinct passing members. -/
 theorem grief_repellent_fault_localization {m n N t : Nat}
     (ht : 1 ≤ t) (q : Int) (A : Fin m → Fin n → Int)
     (S : List (Fin N)) (hS : t ≤ S.length) (hNodup : S.Nodup)
@@ -1241,23 +1192,85 @@ theorem grief_repellent_fault_localization {m n N t : Nat}
     rw [List.length_append] at hBound
     omega
 
+namespace Custody
+
+/-- Compare the computed canonical residue directly with the supplied
+coefficient, without first reducing the latter. -/
+def agrees {m n N : Nat} (A : Fin m → Fin n → Int)
+    (C : Fin N → Fin m → Int) (Z : Fin N → Fin n → Int) (i : Fin N) : Prop :=
+  ∀ r, linCommitMod P60 A (Z i) r = C i r
+
+def aggregate {m n N : Nat} (S : List (Fin N)) (lam : Fin N → Int)
+    (A : Fin m → Fin n → Int) (C : Fin N → Fin m → Int) (Z : Fin N → Fin n → Int) : Prop :=
+  ∀ r, linCommitMod P60 A (fun c => (S.map fun i => lam i * Z i c).sum) r =
+    (S.map fun i => lam i * C i r).sum % (P60 : Int)
+
+private theorem aggregate_of_agrees {m n N t : Nat} (ht : 1 ≤ t)
+    (S : List (Fin N)) (hS : t ≤ S.length) (nd : S.Nodup) (lam : Fin N → Int)
+    (A : Fin m → Fin n → Int) (C : Fin N → Fin m → Int) (Z : Fin N → Fin n → Int)
+    (ok : ∀ i ∈ S, agrees A C Z i) : aggregate S lam A C Z := by
+  intro r
+  apply Classical.byContradiction
+  intro bad
+  obtain ⟨i,hi,fail⟩ :=
+    (grief_repellent_fault_localization ht P60 A S hS nd lam C Z).2.2.1 ⟨r,bad⟩
+  apply fail
+  intro j
+  rw [← ok i hi j]
+  unfold linCommitMod
+  rw [Int.emod_emod]
+
+/-- In the flattened custody model, individual commitment and
+projection equalities imply the aggregate checks for arbitrary weights.
+The commitment has 26 rows of 64 coefficients each. The projection uses
+only the first 64 witness entries. Committee selection and authentication
+are outside this statement. -/
+theorem accepted_iff {N t masks : Nat} (ht : 1 ≤ t)
+    (S : List (Fin N)) (hS : t ≤ S.length) (nd : S.Nodup) (lam : Fin N → Int)
+    (A : Fin (26*64) → Fin ((1+masks)*64) → Int) (J : Fin 64 → Fin 64 → Int)
+    (C : Fin N → Fin (26*64) → Int) (Y : Fin N → Fin 64 → Int)
+    (Z : Fin N → Fin ((1+masks)*64) → Int) :
+    let W := fun i (j : Fin 64) => Z i ⟨j.val, by omega⟩
+    let clean := ∀ i ∈ S, agrees A C Z i ∧ agrees J Y W i
+    (aggregate S lam A C Z ∧ aggregate S lam J Y W ∧ clean) ↔ clean := by
+  intro W clean
+  exact ⟨fun h => h.2.2, fun ok =>
+    ⟨aggregate_of_agrees ht S hS nd lam A C Z (fun i hi => (ok i hi).1),
+     aggregate_of_agrees ht S hS nd lam J Y W (fun i hi => (ok i hi).2), ok⟩⟩
+
+end Custody
+
+/-- The public delegation example in `contracts.rs` splits each 60-bit
+residue into nine low bits and 51 high bits. Here `missing` counts zeros
+in the high bits. Its 15-bit slack exists exactly for canonical residues. -/
+theorem delegation_slack (lo hi missing : Int) (hl : 0 ≤ lo ∧ lo < 512)
+    (hh : 0 ≤ hi ∧ hi < 2^51) (hm : 0 ≤ missing ∧ missing ≤ 51)
+    (full : missing = 0 ↔ hi = 2^51 - 1) :
+    let slack := 512 * missing + 112 - lo
+    (0 ≤ slack ∧ slack < 2^15) ↔ lo + 512 * hi < (P60 : Int) := by
+  unfold P60
+  dsimp only
+  omega
+
+/-- Recombine the integer residuals of `FieldEquation::constrain`.
+The signed 8-bit quotient and 9-bit carry are decoded before these checks.
+The coefficient 399 comes from the difference between 2^60 and P60. -/
+theorem delegation_limbs (lo hi q carry : Int)
+    (low : lo + 399 * q - 2^30 * carry = 0)
+    (high : hi - 2^30 * q + carry = 0) :
+    lo + 2^30 * hi = (P60 : Int) * q := by
+  unfold P60
+  omega
+
 /-- Inductive `C`-step reachability relation for flat continuation chains. -/
 inductive Reach {State : Type} (Step : State → State → Prop) : Nat → State → State → Prop
   | zero (s : State) : Reach Step 0 s s
   | succ {k : Nat} {s₀ s₁ s₂ : State} :
       Reach Step k s₀ s₁ → Step s₁ s₂ → Reach Step (k + 1) s₀ s₂
 
-/-- **Law 7b (`flat_continuation_chain_soundness`)**:
-In v0.3.0 there is no `ContinuationSpec` wire mode. The split chain in
-`recursion/split/chain.rs` extends the supplied head by one child.
-The verifier checks each extension from genesis. This abstract lemma
-requires all `C` transitions and their matching endpoint digests.
-Given the transitions
-`Step (stStart i) (stEnd i)` and digest chain `dig : Fin (C + 1) → Digest` linking
-`H S_0 = dig 0`, `H (stStart i) = dig i`, `H (stEnd i) = dig (i + 1)`, and
-`H S_C = dig C`:
-EITHER `Reach Step C S_0 S_C` holds globally with zero gaps,
-OR there exists an explicit `H`-collision witness `(u, v)` with `u ≠ v ∧ H u = H v`. -/
+/-- Law 7b. Given `C` transitions, their matching digest chain and
+both endpoint hashes, either there is a `C`-step path or two different
+states have equal hashes. This lemma assumes each transition. -/
 theorem flat_continuation_chain_soundness {State Digest : Type}
     (Step : State → State → Prop) (H : State → Digest)
     (C : Nat) (S_0 S_C : State)
@@ -1293,28 +1306,15 @@ theorem flat_continuation_chain_soundness {State Digest : Type}
         exact Reach.succ hprev (hstep idx)
     exact hpref C (Nat.le_refl C) S_C hfinal
 
-/-! ## Tooth 13 — Why Rademacher Tensor Projections Fail on Half-Integers (`mod 2` Blindspot) -/
+/-! ## Tooth 13. Parity of one Rademacher tensor row -/
 
 /-- Explicit `2 × 2` all-ones half-integer witness `u / 2` (`u i j = 1`, `ν = 2`). -/
 def tooth13Witness : Fin 2 → Fin 2 → Int := fun _ _ => 1
 
-/-- **Tooth 13 (`tooth13_rademacher_tensor_mod2_blindspot`)**:
-Rademacher `{-1, +1}` factors CANNOT be used inside a tensor fractional-clearing projection
-`J = s₁ ⊗ s₂ ⊗ b₃`:
-- For the explicit `2 × 2` witness `u i j = 1` (denominator `ν = 2`, so `¬ (2 ∣ u 0 0)`),
-  the bilinear inner product factors as `(s₁ 0 + s₁ 1) * (s₂ 0 + s₂ 1)`.
-- Because every sum of two `±1` signs is even (`∈ {-2, 0, +2}`), for **EVERY** pair of
-  Rademacher sign vectors `s₁, s₂ : Fin 2 → Int` (`s₁ i ∈ {-1, 1}`, `s₂ j ∈ {-1, 1}`) and
-  **EVERY** `b₃ ∈ {-1, 0, 1}`:
-  1. `4 ∣ (∑ i, ∑ j, s₁ i * s₂ j * u i j) * b₃` (and hence `2 ∣ ...` with probability **100%**!),
-  2. `|((∑ i, ∑ j, s₁ i * s₂ j * u i j) * b₃) / 2| ≤ 2` (passing any `(V1)` norm check `B_proj ≥ 2`
-     with probability **100%** across ANY number `R` of independent rows!), and
-  3. For every odd modulus `q ≥ 5` with `2 * inv2 ≡ 1 (mod q)`, the modular projection
-     `((inner * inv2) % q) = ((inner / 2) % q)` exhibits ZERO modular wraparound!
-
-By contrast, `Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing` proves that replacing
-every factor with `Bin1 ∈ {-1, 0, +1}` (probabilities `1/4, 1/2, 1/4`) restores exponential
-fractional clearing (`≤ (3/4)^R` for 2-tensors and `≤ (7/8)^R` for 3-tensors). -/
+/-- Tooth 13. For the displayed table, each allowed row gives an
+inner product divisible by four. Its half has magnitude at most two and
+agrees modulo `q` with multiplication by the supplied inverse of two.
+The bound is per row and gives no fixed norm cap across multiple rows. -/
 theorem tooth13_rademacher_tensor_mod2_blindspot :
     let u := tooth13Witness
     ¬ ((2 : Int) ∣ u ⟨0, by decide⟩ ⟨0, by decide⟩) ∧
@@ -1360,12 +1360,8 @@ theorem tooth13_rademacher_tensor_mod2_blindspot :
     rw [hmul, Int.mul_emod, hinv, ← Int.mul_emod, Int.mul_one]
     rfl
 
-/-- In the v0.3.0 SREL codec opcode 6 packs a population count of
-1..31 inputs. The maximal 15- and 31-input groups each use one integer
-row with no AND constraint. The largest shift is also the exponent
-of the fourth balanced digit of a 60-bit Gram entry stored in a u64.
-The prover admits entries below P60 / 2. Recomposition works for the
-entire 60-bit range. -/
+/-- Opcode 6 encoding, two population-count widths, the linear
+population-count equivalence and four-digit recomposition below `2^60`. -/
 def V03IntegerLayout : Prop :=
   V03.gramDigits = 4 ∧ Srel.Weighted.MAX_SHIFT = 45 ∧
   Srel.Weighted.MAX_SHIFT = 15 * (V03.gramDigits - 1) ∧
@@ -1394,11 +1390,113 @@ theorem spliff_v03_integer_layout : V03IntegerLayout := by
   intro g hg
   exact gram_four_digits g.toNat (by omega)
 
+/-! ## Law 8. Zero-plane skip byte invariance
+
+Apply the test to the ring presented for multiplication, after any digit
+offsets. Retained indices still select their original key columns.
+-/
+
+/-- A ring is active if any of its 64 coefficients is nonzero. -/
+def activePlane (x : R60) : Bool := (List.finRange 64).any fun j => x j != 0
+
+/-- Sparse evaluation of one PM60 row with the same key stride as `dotR60`. -/
+def skipZeroDotR60 {width : Nat} (row x : Fin width → R60) : R60 :=
+  fun k => ((List.finRange width).filter fun i => activePlane (x i)).foldr
+    (fun i acc => mulRq P60 64 (row i) (x i) k + acc) 0
+
+private theorem inactive_product (a x : R60) (off : activePlane x = false) :
+    mulRq P60 64 a x = zeroRq P60 64 := by
+  have hx (j : Fin 64) : x j = 0 := by
+    apply Classical.byContradiction
+    intro h
+    have on : activePlane x = true :=
+      List.any_eq_true.mpr ⟨j, List.mem_finRange j, by simp [h]⟩
+    exact Bool.noConfusion (on.symm.trans off)
+  have hz (n : Nat) : sumFq P60 n (fun _ => (0 : F)) = 0 := by
+    induction n with
+    | zero => rfl
+    | succ n ih => rw [sumFq, ih]; decide
+  funext k
+  unfold mulRq zeroRq
+  rw [← hz 64]
+  apply sumFq_congr
+  intro i _
+  simp only [hx, Semiring.mul_zero, show -(0 : F) = 0 by decide, ite_self]
+
+/-- Filtering out zero planes preserves every coefficient at every block width. -/
+theorem skipZeroDotR60_eq {width : Nat} (row x : Fin width → R60) :
+    skipZeroDotR60 row x = dotR60 row x := by
+  funext k
+  unfold skipZeroDotR60 dotR60
+  induction List.finRange width with
+  | nil => rfl
+  | cons i rest ih =>
+    cases h : activePlane (x i) with
+    | true => simp only [List.filter_cons, h, ↓reduceIte, List.foldr_cons, ih]
+    | false =>
+      simp only [List.filter_cons, h, Bool.false_eq_true, ↓reduceIte, List.foldr_cons,
+        ih, inactive_product _ _ h, zeroRq]
+      grind only
+
+/-- Model the `root32` payload of a folded PCS cascade block. The high
+part of each canonical residue after dropping 28 bits occupies four bytes,
+least significant byte first. The terminal root has a different codec. -/
+def pcsRoot32Bytes (root : Fin V03.pcsRank → R60) : List UInt8 :=
+  (List.finRange V03.pcsRank).flatMap fun r =>
+    (List.finRange 64).flatMap fun k =>
+      let hi := (root r k).val / 2^28
+      (List.range 4).map fun j => (hi / 256^j).toUInt8
+
+/-- The dense and filtered block commitments agree before compression.
+Every high part fits a u32 and the two rank-12 payloads agree in all
+3072 bytes, including for an empty or all-zero block. -/
+theorem zero_plane_skip_pcs_root32 {width : Nat}
+    (key : Fin V03.pcsRank → Fin width → R60) (x : Fin width → R60) :
+    let dense := fun r => dotR60 (key r) x
+    let sparse := fun r => skipZeroDotR60 (key r) x
+    sparse = dense ∧
+    (∀ r k, (sparse r k).val / 2^28 < 2^32) ∧
+    pcsRoot32Bytes sparse = pcsRoot32Bytes dense ∧
+    (pcsRoot32Bytes sparse).length = 3072 := by
+  intro dense sparse
+  have same : sparse = dense := funext fun r => skipZeroDotR60_eq (key r) x
+  refine ⟨same, ?_, congrArg pcsRoot32Bytes same, ?_⟩
+  · intro r k
+    exact (Nat.div_lt_iff_lt_mul (by decide)).mpr
+      (Nat.lt_trans (sparse r k).isLt (by decide : P60 < 2^32 * 2^28))
+  · simp only [pcsRoot32Bytes, List.length_flatMap, List.length_map,
+      List.length_range, List.map_const', List.length_finRange, List.sum_replicate_nat]
+    rfl
+
+/-- A prover can call this operation at different widths and choose later
+inputs using earlier results. -/
+abbrev PlaneDot := {width : Nat} → (Fin width → R60) → (Fin width → R60) → R60
+
+/-- Law 8. For the same prover continuation (including masks and encoding),
+the two operations give identical bytes on every tape and equal finite
+distinguishing advantage against any fixed simulator. Any wire-only ZK
+bound for the dense prover transfers unchanged. Timing, memory accesses
+and implementation correctness are outside this model. -/
+theorem zero_plane_skip_byte_invariance {Coin : Type}
+    (prove : PlaneDot → Coin → ByteArray) (coins : List Coin)
+    (sim : Coin → ByteArray) (D : ByteArray → Bool) :
+    (∀ c, prove (@skipZeroDotR60) c = prove (@dotR60) c) ∧
+    ZK.distAdv coins (prove (@skipZeroDotR60)) sim D =
+      ZK.distAdv coins (prove (@dotR60)) sim D := by
+  have eq : @skipZeroDotR60 = @dotR60 := by
+    funext width row x
+    exact skipZeroDotR60_eq row x
+  rw [eq]
+  exact ⟨fun _ => rfl, rfl⟩
+
 end Spliff.DesignLaws
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
   Spliff.DesignLaws.spliff_v03_integer_layout
+  Spliff.DesignLaws.skipZeroDotR60_eq
+  Spliff.DesignLaws.zero_plane_skip_pcs_root32
+  Spliff.DesignLaws.zero_plane_skip_byte_invariance
   Spliff.DesignLaws.cone_monotone_composition_iff
   Spliff.DesignLaws.tooth8_finite_char_defect_and_onehot_collapse
   Spliff.DesignLaws.v8_row_independent_headroom_vs_v7_row_ceiling
@@ -1409,6 +1507,10 @@ open PositiveConeGram.AxiomAudit in
   Spliff.DesignLaws.minimal_constant_term_ties_iff
   Spliff.DesignLaws.tooth12_single_tie_2_pow_60_ceiling
   Spliff.DesignLaws.heterogeneous_schedule_invariance
+  Spliff.DesignLaws.replay_image_sum_i64
   Spliff.DesignLaws.grief_repellent_fault_localization
+  Spliff.DesignLaws.Custody.accepted_iff
+  Spliff.DesignLaws.delegation_slack
+  Spliff.DesignLaws.delegation_limbs
   Spliff.DesignLaws.flat_continuation_chain_soundness
   Spliff.DesignLaws.tooth13_rademacher_tensor_mod2_blindspot

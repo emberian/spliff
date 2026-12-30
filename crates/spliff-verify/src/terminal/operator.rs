@@ -58,8 +58,21 @@ fn stage<const N: usize>(x: &mut [Complex; 32]) {
 fn peak_squared(c: &[i8; PM60_D]) -> i64 {
     // X^32 = -i at exp(-pi i k/64), k = 1 mod 4. The other half
     // of the first radix-2 stage is its conjugate, so omit it.
-    let mut x = core::array::from_fn(|i| (i64::from(c[i]) * SCALE, -i64::from(c[i + 32]) * SCALE));
-    stage::<16>(&mut x);
+    // Fuse the next split with the load. Its root is (u, -u),
+    // so two real products suffice. Cancel the Q18 input scale
+    // before rounding the Q30 product to Q18.
+    let mut x = [(0, 0); 32];
+    let rotate = |v: i64| (v * QUARTER[16] + (1 << 11)) >> 12;
+    for i in 0..16 {
+        let ar = i64::from(c[i]) * SCALE;
+        let ai = -i64::from(c[i + 32]) * SCALE;
+        let br = i64::from(c[i + 16]);
+        let bi = -i64::from(c[i + 48]);
+        let re = rotate(br + bi);
+        let im = rotate(bi - br);
+        x[i] = (ar + re, ai + im);
+        x[i + 16] = (ar - re, ai - im);
+    }
     stage::<8>(&mut x);
     stage::<4>(&mut x);
     stage::<2>(&mut x);

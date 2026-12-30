@@ -923,10 +923,12 @@ fn noncanonical_division_witnesses() {
         for (d, q, r, valid) in [
             (3u64, 3u64, 1u64, true),
             (3, 2, 4, false),
+            // The product fits, but the sum would wrap to 10.
+            ((1 << 63) - 1, 2, 12, false),
             (0, !0, 10, true),
             (0, 0, 10, false),
         ] {
-            assert_eq!(d * q + r, 10);
+            assert_eq!(d.wrapping_mul(q).wrapping_add(r), 10);
             let mut h = vec![false; t.num_hints as usize];
             let mut put = |base: u32, x: u64, n: u32| {
                 for b in 0..n {

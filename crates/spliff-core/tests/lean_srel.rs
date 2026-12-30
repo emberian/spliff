@@ -131,10 +131,12 @@ fn rv64im_program_memory_and_retirement_clock() {
     let bundle = SrelBundle::decode(raw).unwrap();
     assert_eq!(bundle.name, "rv64im/sha256");
     let names: Vec<_> = bundle.tables.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(&names[..4], ["retire", "registers", "ram", "byte_ops"]);
+    assert_eq!(&names[..3], ["retire", "registers", "ram"]);
+    assert_eq!(names.len(), 42);
+    assert!(names.contains(&"isa_093_30") && names.contains(&"isa_29b_25"));
     assert_eq!(names.last(), Some(&"exit"));
     assert_eq!(bundle.tables.last().unwrap().public_ties, 328 * 8);
-    assert!(names[4..names.len() - 1]
+    assert!(names[3..names.len() - 1]
         .iter()
         .all(|t| t.starts_with("isa_")));
     assert!(bundle
@@ -175,9 +177,9 @@ fn rv64im_program_memory_and_retirement_clock() {
             .any(|e| matches!(*e,WireLink::Memory(i,_,_) if i as usize==j)));
     }
     assert_eq!(bundle.shout_roms[0].name, "decoded_program");
-    let bytes = &bundle.shout_roms[1].value_cols;
-    let i = 0x0180;
-    assert_eq!([bytes[0][i] >> 24, bytes[1][i] & 255], [64, 192]);
+    assert_eq!(bundle.shout_roms.len(), 1);
+    assert_eq!(bundle.shout_roms[0].value_cols.len(), 5);
+    assert_eq!(bundle.tables[0].num_hints, 62 + 279 + 70);
     for (i, rom) in bundle.shout_roms.iter().enumerate() {
         for j in 0..rom.value_cols.len() {
             assert!(hw
@@ -187,14 +189,14 @@ fn rv64im_program_memory_and_retirement_clock() {
         }
     }
     println!("RV64IM verification key {}", blake3::hash(raw));
-    for t in &bundle.tables[..4] {
+    for t in &bundle.tables[..3] {
         let mut hints = vec![false; t.num_hints as usize];
         for c in &t.onehot_chunks {
             hints[(c.base_wire - 2) as usize] = true;
         }
         if t.name == "retire" {
             // Every destination port is a write, even the discarded x0.
-            hints[t.num_hints as usize - 136] = true;
+            hints[t.num_hints as usize - 70] = true;
         }
         assert!(t.check_forward_satisfies_matrix(&[], &hints));
         hints[(t.onehot_chunks[0].base_wire - 2) as usize] = false;

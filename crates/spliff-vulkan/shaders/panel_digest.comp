@@ -1,4 +1,6 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 // Keyed BLAKE3 over the exact byte stream of spliff_cpu::panel::Session::bind.
 layout(local_size_x=64) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
@@ -8,7 +10,7 @@ layout(push_constant) uniform Params {
     uint key[8];
 } p;
 struct CV { uvec4 lo,hi; };
-shared CV nodes[64];
+shared CV upper;
 
 uint input_word(uint i) {
     if(i<4) return i==0 ? p.index : (i==2?p.rows:0);
@@ -20,7 +22,9 @@ uint input_word(uint i) {
     i-=B4_IMAGE*p.cols;
     uint off=p.gram;
     if(i>=p.cols*p.cols) {off=p.bin; i-=p.cols*p.cols;}
-    return a[off+(i/p.cols)*p.stride+i%p.cols];
+    if(p.cols==p.stride) return a[off+i];
+    uint row=i/p.cols;
+    return a[off+i+row*(p.stride-p.cols)];
 }
 
 uvec4 rotr(uvec4 x,uint r) {return (x>>r)|(x<<(32-r));}
@@ -47,8 +51,18 @@ CV compress(CV cv,uint message[16],uint counter,uint len,uint flags) {
     return CV(x^z,y^w);
 }
 
+CV parent(CV key,CV left,CV right) {
+    uint msg[16];
+    for(uint i=0;i<4;i++) {
+        msg[i]=left.lo[i]; msg[4+i]=left.hi[i];
+        msg[8+i]=right.lo[i]; msg[12+i]=right.hi[i];
+    }
+    return compress(key,msg,0,64,4);
+}
+
 void main() {
-    uint lane=gl_LocalInvocationID.x, group=gl_WorkGroupID.x;
+    uint id=gl_SubgroupInvocationID;
+    uint lane=32*gl_SubgroupID+id, group=gl_WorkGroupID.x;
     uint count=(p.words+255)/256, chunk=group*64+lane;
     bool live=chunk<count;
     CV key;
@@ -71,22 +85,19 @@ void main() {
     uint groups=(count+63)/64;
     uint slot=group==0?lane:64+lane;
     if(group>0 && group+1<groups) {
-        nodes[lane]=cv;
-        for(uint step=1;step<64;step*=2) {
-            barrier();
-            if(lane%(2*step)==0) {
-                CV right=nodes[lane+step];
-                for(uint i=0;i<4;i++) {
-                    msg[i]=cv.lo[i];msg[4+i]=cv.hi[i];
-                    msg[8+i]=right.lo[i];msg[12+i]=right.hi[i];
-                }
-                cv=compress(key,msg,0,64,4);
-                nodes[lane]=cv;
-            }
+        // Each wave reduces 32 consecutive chunks in registers. Only
+        // the upper root crosses a wave boundary through shared memory.
+        for(uint step=1;step<32;step*=2) {
+            CV right=CV(subgroupShuffleXor(cv.lo,step),subgroupShuffleXor(cv.hi,step));
+            if((id&(2*step-1))==0) cv=parent(key,cv,right);
         }
+        if(lane==32) upper=cv;
         barrier();
-        nodes[lane]=CV(uvec4(0),uvec4(0));
-        memoryBarrierShared();
+        if(lane==0) {
+            cv=parent(key,cv,upper);
+            upper=CV(uvec4(0),uvec4(0));
+            memoryBarrierShared();
+        }
         slot=128+group;
         live=lane==0;
     }

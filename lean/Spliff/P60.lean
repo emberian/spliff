@@ -20,6 +20,7 @@ def P60 : Nat := 1152921504606846577
 def ZETA16 : Nat := 155081206635847819
 instance : NeZero P60 := ⟨by decide⟩
 abbrev F := Fin P60
+abbrev R60 := Rq P60 64
 abbrev root := slotRoot P60 ZETA16
 
 private def factors60 : List (Nat × Nat) :=
@@ -217,15 +218,23 @@ open Double
 abbrev z := root 0
 abbrev E2 := Double z
 abbrev E4 := Double (gen z)
-abbrev E := Double (gen (gen z))
+abbrev Slot8 := Double (gen (gen z))
+abbrev E := Slot8
 
 def pack2 (x : E2) : Tower2 P60 1 := (x.a,x.b)
 def pack4 (x : E4) : Tower2 P60 2 := (pack2 x.a,pack2 x.b)
 def pack (x : E) : Tower2 P60 3 := (pack4 x.a,pack4 x.b)
 
-theorem pack4_inj {x y : E4} (h : pack4 x = pack4 y) : x = y := by
-  let unpack4 : Tower2 P60 2 → E4 := fun ⟨⟨a,b⟩,⟨c,d⟩⟩ => ⟨⟨a,b⟩,⟨c,d⟩⟩
-  exact congrArg unpack4 h
+/-- Unpack a 2-level tower tuple back into `E4 = F_{P60}[T]/(T^4 - ZETA16)`. -/
+def unpack4 (u : Tower2 P60 2) : E4 :=
+  ⟨⟨u.1.1, u.1.2⟩, ⟨u.2.1, u.2.2⟩⟩
+
+theorem pack4_unpack4 (u : Tower2 P60 2) : pack4 (unpack4 u) = u := rfl
+
+theorem unpack4_pack4 (x : E4) : unpack4 (pack4 x) = x := rfl
+
+theorem pack4_inj {x y : E4} (h : pack4 x = pack4 y) : x = y :=
+  congrArg unpack4 h
 
 theorem pack_inj {x y : E} (h : pack x = pack y) : x = y := by
   let unpack : Tower2 P60 3 → E := fun ⟨⟨⟨a,b⟩,⟨c,d⟩⟩,⟨⟨e,f⟩,⟨i,j⟩⟩⟩ =>
@@ -257,24 +266,31 @@ theorem pack_mul (x y : E) :
   rw [a4,a4,y4,pack4_mul,pack4_mul,pack4_mul,pack4_mul]
   rfl
 
+/-- Constructive multiplicative inverse in `E4 = F_{P60}[T]/(T^4 - ZETA16)` (`0⁻¹ = 0`). -/
+def invE4 (x : E4) : E4 :=
+  if x = 0 then 0 else unpack4 (towerInv P60 z 2 (pack4 x))
+
+theorem invE4_spec (x : E4) (hx : x ≠ 0) :
+    invE4 x * x = 1 ∧ x * invE4 x = 1 := by
+  have ns (u : F) (nz : u ≠ 0) (e : modPowGen u.val ((P60 - 1) / 2) P60 ≠ 1) :=
+    nonSquare_of_euler_criterion P60 (by decide) (by decide) lucas60.2 u nz (by
+      intro he; apply e; rw [modPowGen_spec (by decide) u _ (by decide), he]; rfl)
+  have hinv := (tower2_field_inv_spec P60 (by decide) (by decide) (by decide)
+    lucas60.2 z (ns z (by decide +kernel) (by decide +kernel))
+    (ns (-z) (by decide +kernel) (by decide +kernel)) 2 (pack4 x)
+    (fun e => hx (pack4_inj (y := 0) e))).2.2
+  have hleft : invE4 x * x = 1 := by
+    unfold invE4
+    rw [ite_eq_right hx]
+    exact pack4_inj (by rw [pack4_mul]; exact hinv)
+  exact ⟨hleft, (CommSemiring.mul_comm x (invE4 x)).trans hleft⟩
+
 instance : Domain E4 where
   distinct := fun h => (by decide : (1 : F) ≠ 0) (congrArg (fun x : E4 => x.a.a) h)
   cancel {x y} hx h := by
-    have ns (u : F) (nz : u ≠ 0) (e : modPowGen u.val ((P60-1)/2) P60 ≠ 1) :=
-      nonSquare_of_euler_criterion P60 (by decide) (by decide) lucas60.2 u nz (by
-        intro he; apply e; rw [modPowGen_spec (by decide) u _ (by decide),he]; rfl)
-    have inv := (tower2_field_inv_spec P60 (by decide) (by decide) (by decide)
-      lucas60.2 z (ns z (by decide +kernel) (by decide +kernel))
-      (ns (-z) (by decide +kernel) (by decide +kernel)) 2 (pack4 x)
-      (fun e => hx (pack4_inj (y := 0) e))).2.2
-    have surj : ∀ u : Tower2 P60 2, ∃ r : E4, pack4 r = u := by
-      rintro ⟨⟨a,b⟩,⟨c,d⟩⟩
-      exact ⟨⟨⟨a,b⟩,⟨c,d⟩⟩,rfl⟩
-    obtain ⟨u,hu⟩ := surj (towerInv P60 z 2 (pack4 x))
-    have e : u*x = 1 := pack4_inj (by rw [pack4_mul,hu,inv]; rfl)
-    have t := congrArg (u * ·) h
-    change u*(x*y) = u*0 at t
-    rwa [← Semiring.mul_assoc,e,Semiring.one_mul,Semiring.mul_zero] at t
+    have t := congrArg (invE4 x * ·) h
+    change invE4 x * (x*y) = invE4 x * 0 at t
+    rwa [← Semiring.mul_assoc, (invE4_spec x hx).1, Semiring.one_mul, Semiring.mul_zero] at t
 
 instance : Domain E where
   distinct := fun h => (by decide : (1 : F) ≠ 0) (congrArg (fun x : E => x.a.a.a) h)
@@ -297,6 +313,38 @@ instance : Domain E where
 
 def embed (a : Int) : E := Int.cast a
 def embedE4 (a : Int) : E4 := Int.cast a
+
+/-- Canonical base-field embedding `F = Fin P60 ↪ E4`. -/
+def embedF4 (x : F) : E4 := ⟨⟨x, 0⟩, ⟨0, 0⟩⟩
+
+theorem embedF4_zero : embedF4 0 = (0 : E4) := rfl
+theorem embedF4_one : embedF4 1 = (1 : E4) := rfl
+
+theorem embedF4_inj {x y : F} : embedF4 x = embedF4 y ↔ x = y :=
+  ⟨fun h => congrArg (fun u : E4 => u.a.a) h, fun h => h ▸ rfl⟩
+
+theorem embedF4_add (x y : F) : embedF4 (x + y) = embedF4 x + embedF4 y := by
+  apply Double.ext <;> apply Double.ext <;>
+    simp only [embedF4, Double.add, Semiring.add_zero]
+
+theorem embedF4_neg (x : F) : embedF4 (-x) = -embedF4 x := by
+  apply Double.ext <;> apply Double.ext <;>
+    simp only [embedF4, Double.neg]
+  · decide
+  · decide
+  · decide
+
+theorem embedF4_sub (x y : F) : embedF4 (x - y) = embedF4 x - embedF4 y := by
+  change embedF4 (x - y) = embedF4 x + -embedF4 y
+  rw [← embedF4_neg, ← embedF4_add]
+  exact congrArg embedF4 (by grind only)
+
+theorem embedF4_mul (x y : F) : embedF4 (x * y) = embedF4 x * embedF4 y := by
+  apply Double.ext <;> apply Double.ext <;>
+    simp only [embedF4, Double.mul, Double.add,
+      Semiring.mul_zero, Semiring.zero_mul, Semiring.add_zero]
+
+theorem embedF4_intCast (v : Int) : embedF4 (Int.cast v) = embedE4 v := rfl
 
 private theorem finP60_cast_zero (x : Int) (eq : Int.cast (R := F) x = 0) :
     x % (P60 : Int) = 0 := by
@@ -326,15 +374,16 @@ theorem inner_cast (n : Nat) (f g : Vec) :
   | zero => exact Ring.intCast_zero.symm
   | succ n ih => rw [Spliff.total,ih,sumR,Ring.intCast_add,Ring.intCast_mul]
 
-/-- Canonical 4-limb coordinate extraction & packing for `E4 = F_{P60^4}`. -/
+/-- Rust stores E4 in increasing powers of T. The outer pair holds the
+even and odd powers respectively, since the inner generator is T². -/
 def componentE4 (x : E4) : Vec
   | 0 => x.a.a.val
-  | 1 => x.a.b.val
-  | 2 => x.b.a.val
+  | 1 => x.b.a.val
+  | 2 => x.a.b.val
   | _ => x.b.b.val
 
 def packVecE4 (v : Vec) : E4 :=
-  ⟨⟨Int.cast (v 0), Int.cast (v 1)⟩, ⟨Int.cast (v 2), Int.cast (v 3)⟩⟩
+  ⟨⟨Int.cast (v 0), Int.cast (v 2)⟩, ⟨Int.cast (v 1), Int.cast (v 3)⟩⟩
 
 theorem component_packE4 (x : E4) : packVecE4 (componentE4 x) = x := by
   apply Double.ext <;> apply Double.ext <;>
@@ -357,20 +406,21 @@ theorem packVecE4_congr (u v : Vec) (h : ∀ k, k < 4 → u k = v k) :
     packVecE4 u = packVecE4 v := by
   simp only [packVecE4, h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide)]
 
-/-- Canonical 8-limb coordinate extraction & packing for `Slot8 = E = F_{P60^8}`. -/
+/-- Slot8 coefficients in increasing powers of X. The tower generators
+from outermost to innermost are X, X² and X⁴. -/
 def componentSlot8 (x : E) : Vec
   | 0 => x.a.a.a.val
-  | 1 => x.a.a.b.val
+  | 1 => x.b.a.a.val
   | 2 => x.a.b.a.val
-  | 3 => x.a.b.b.val
-  | 4 => x.b.a.a.val
+  | 3 => x.b.b.a.val
+  | 4 => x.a.a.b.val
   | 5 => x.b.a.b.val
-  | 6 => x.b.b.a.val
+  | 6 => x.a.b.b.val
   | _ => x.b.b.b.val
 
 def packVecSlot8 (v : Vec) : E :=
-  ⟨⟨⟨Int.cast (v 0), Int.cast (v 1)⟩, ⟨Int.cast (v 2), Int.cast (v 3)⟩⟩,
-   ⟨⟨Int.cast (v 4), Int.cast (v 5)⟩, ⟨Int.cast (v 6), Int.cast (v 7)⟩⟩⟩
+  ⟨⟨⟨Int.cast (v 0), Int.cast (v 4)⟩, ⟨Int.cast (v 2), Int.cast (v 6)⟩⟩,
+   ⟨⟨Int.cast (v 1), Int.cast (v 5)⟩, ⟨Int.cast (v 3), Int.cast (v 7)⟩⟩⟩
 
 theorem component_packSlot8 (x : E) : packVecSlot8 (componentSlot8 x) = x := by
   apply Double.ext <;> apply Double.ext <;> apply Double.ext <;>

@@ -97,7 +97,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Err("expected a positive number of steps".into());
     }
     if let Some(path) = replay {
-        if device != "cpu" || tip.is_some() || seen.contains("--privacy") {
+        if seen.contains("--engine") || tip.is_some() || seen.contains("--privacy") {
             return Err("use --replay with just the profile and, to pin the length, --steps".into());
         }
         let input = BufReader::new(File::open(path)?);

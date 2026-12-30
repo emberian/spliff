@@ -54,23 +54,13 @@ open PositiveConeGram.SchwartzZippel
 def sq (M : Nat) (v : Vec) : Int :=
   sumR M (fun i => v i * v i)
 
-private theorem sumR_zero_const : ∀ n : Nat, sumR n (fun _ => 0) = 0
-  | 0 => rfl
-  | n + 1 => by simp [sumR, sumR_zero_const n]
-
 theorem sumR_congr_ext (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i = g i) :
-    sumR n f = sumR n g := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-    simp only [sumR]
-    rw [ih (fun i hi => h i (by omega)), h n (by omega)]
+    sumR n f = sumR n g :=
+  sumR_congr n f g h
 
 theorem sumR_add_ext (n : Nat) (f g : Nat → Int) :
-    sumR n (fun i => f i + g i) = sumR n f + sumR n g := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp only [sumR, ih]; omega
+    sumR n (fun i => f i + g i) = sumR n f + sumR n g :=
+  sumR_add n f g
 
 theorem sumR_sub_ext (n : Nat) (f g : Nat → Int) :
     sumR n (fun i => f i - g i) = sumR n f - sumR n g := by
@@ -79,22 +69,12 @@ theorem sumR_sub_ext (n : Nat) (f g : Nat → Int) :
   | succ n ih => simp only [sumR, ih]; omega
 
 theorem sumR_mul_left_ext (n : Nat) (c : Int) (f : Nat → Int) :
-    sumR n (fun i => c * f i) = c * sumR n f := by
-  induction n with
-  | zero => simp [sumR]
-  | succ n ih => simp only [sumR, ih, Int.mul_add]
+    sumR n (fun i => c * f i) = c * sumR n f :=
+  sumR_mul_left n c f
 
 theorem sumR_mul_right_ext (n : Nat) (c : Int) (f : Nat → Int) :
-    sumR n (fun i => f i * c) = sumR n f * c := by
-  induction n with
-  | zero => simp [sumR]
-  | succ n ih => simp only [sumR, ih, Int.add_mul]
-
-private theorem sumR_comm_ext (n m : Nat) (f : Nat → Nat → Int) :
-    sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
-  induction n with
-  | zero => simp [sumR, sumR_zero_const]
-  | succ n ih => simp only [sumR, ih, sumR_add_ext]
+    sumR n (fun i => f i * c) = sumR n f * c :=
+  sumR_mul_right n c f
 
 private theorem sumR_nonneg_ext (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
     0 ≤ sumR n f := by
@@ -551,47 +531,58 @@ structure PositiveConeSpec (M : Nat) where
 def energy (M : Nat) (spec : PositiveConeSpec M) (w : Vec) : Int :=
   quadForm M spec.Q w w - ip M spec.ell w
 
+/-- The Gram diagonal and the linear sum agree exactly on Boolean vectors. -/
+theorem ip_self_eq_sum_iff_bits (N : Nat) (v : Vec) :
+    ip N v v = sumR N v ↔ ∀ r, r < N → v r = 0 ∨ v r = 1 := by
+  have hd : ip N v v - sumR N v = sumR N (fun i => boolDefect (v i)) := by
+    unfold ip
+    rw [← sumR_sub_ext]
+    simp only [boolDefect, Int.mul_sub, Int.mul_one]
+  rw [← Int.sub_eq_zero, hd, sumR_eq_zero_iff_of_nonneg N _ (fun _ _ => boolDefect_nonneg _)]
+  simp only [boolDefect_eq_zero_iff]
+
+/-- Expand the Gram quadratic and linear term once, before packaging their nonnegativity. -/
+theorem wireExpansion_energy_eq_sum (M N : Nat) (L : Mat) (w : Vec) :
+  quadForm M (fun i j => sumR N (fun r => L r i * L r j)) w w -
+    ip M (fun i => sumR N (fun r => L r i)) w =
+    sumR N (fun r => boolDefect (ip M (L r) w)) := by
+  unfold quadForm matVec ip
+  have step1 : sumR M (fun i => w i * sumR M (fun j => sumR N (fun r => L r i * L r j) * w j)) =
+      sumR N (fun r => sumR M (fun i => L r i * w i) * sumR M (fun j => L r j * w j)) := by
+    have sA : sumR M (fun i => w i * sumR M (fun j => sumR N (fun r => L r i * L r j) * w j)) =
+        sumR M (fun i => sumR N (fun r => (L r i * w i) * sumR M (fun j => L r j * w j))) := by
+      apply sumR_congr_ext; intro i _
+      have inner : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
+          sumR N (fun r => L r i * sumR M (fun j => L r j * w j)) := by
+        have s1 : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
+            sumR M (fun j => sumR N (fun r => (L r i * L r j) * w j)) :=
+          sumR_congr_ext M _ _ (fun j _ => (sumR_mul_right_ext N (w j) _).symm)
+        rw [s1, sumR_comm]
+        apply sumR_congr_ext; intro r _
+        rw [← sumR_mul_left_ext]
+        exact sumR_congr_ext M _ _ (fun j _ => Int.mul_assoc _ _ _)
+      rw [inner, ← sumR_mul_left_ext]
+      apply sumR_congr_ext; intro r _; ac_rfl
+    rw [sA, sumR_comm]
+    apply sumR_congr_ext; intro r _; rw [← sumR_mul_right_ext]
+  have step2 : sumR M (fun i => sumR N (fun r => L r i) * w i) =
+      sumR N (fun r => sumR M (fun i => L r i * w i)) := by
+    have s1 : sumR M (fun i => sumR N (fun r => L r i) * w i) =
+        sumR M (fun i => sumR N (fun r => L r i * w i)) :=
+      sumR_congr_ext M _ _ (fun i _ => (sumR_mul_right_ext N (w i) _).symm)
+    rw [s1, sumR_comm]
+  rw [step1, step2, ← sumR_sub_ext]
+  apply sumR_congr_ext; intro r _
+  unfold boolDefect; rw [Int.mul_sub, Int.mul_one]
+
 /-- Canonical wire-expansion specialization `Q = L^T L`, `ℓ = L^T 1` (`v = L w ∈ ℤ^N`). -/
 def wireExpansionSpec (M N : Nat) (L : Mat) : PositiveConeSpec M where
   Q := fun i j => sumR N (fun r => L r i * L r j)
   ell := fun i => sumR N (fun r => L r i)
   symm := fun i j _ _ => sumR_congr_ext N _ _ (fun r _ => Int.mul_comm _ _)
   nonneg := fun w => by
-    -- Show `w^T (L^T L) w - (L^T 1)^T w = ∑_{r < N} boolDefect ((L w)_r) ≥ 0`!
-    have h1 : quadForm M (fun i j => sumR N (fun r => L r i * L r j)) w w =
-        sumR N (fun r => ip M (L r) w * ip M (L r) w) := by
-      unfold quadForm matVec ip
-      have step1 : sumR M (fun i => w i * sumR M (fun j => sumR N (fun r => L r i * L r j) * w j)) =
-          sumR M (fun i => sumR N (fun r => (L r i * w i) * sumR M (fun j => L r j * w j))) := by
-        apply sumR_congr_ext; intro i _
-        have inner : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
-            sumR N (fun r => L r i * sumR M (fun j => L r j * w j)) := by
-          have s1 : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
-              sumR M (fun j => sumR N (fun r => (L r i * L r j) * w j)) :=
-            sumR_congr_ext M _ _ (fun j _ => (sumR_mul_right_ext N (w j) _).symm)
-          rw [s1, sumR_comm_ext]
-          apply sumR_congr_ext; intro r _
-          rw [← sumR_mul_left_ext]
-          exact sumR_congr_ext M _ _ (fun j _ => Int.mul_assoc _ _ _)
-        rw [inner, ← sumR_mul_left_ext]
-        apply sumR_congr_ext; intro r _; ac_rfl
-      rw [step1, sumR_comm_ext]
-      apply sumR_congr_ext; intro r _
-      rw [← sumR_mul_right_ext]
-    have h2 : ip M (fun i => sumR N (fun r => L r i)) w =
-        sumR N (fun r => ip M (L r) w) := by
-      unfold ip
-      have s1 : sumR M (fun i => sumR N (fun r => L r i) * w i) =
-          sumR M (fun i => sumR N (fun r => L r i * w i)) :=
-        sumR_congr_ext M _ _ (fun i _ => (sumR_mul_right_ext N (w i) _).symm)
-      rw [s1, sumR_comm_ext]
-    rw [h1, h2, ← sumR_sub_ext]
-    apply sumR_nonneg_ext
-    intro r _
-    have hb : ip M (L r) w * ip M (L r) w - ip M (L r) w = boolDefect (ip M (L r) w) := by
-      unfold boolDefect; rw [Int.mul_sub, Int.mul_one]
-    rw [hb]
-    exact boolDefect_nonneg _
+    rw [wireExpansion_energy_eq_sum]
+    exact sumR_nonneg_ext N _ (fun _ _ => boolDefect_nonneg _)
 
 /-- For `wireExpansionSpec M N L`, `energy = 0` iff **every** expanded wire `(L w)_r ∈ {0, 1}`! -/
 theorem wireExpansion_energy_eq_zero_iff (M N : Nat) (L : Mat) (w : Vec) :
@@ -599,39 +590,7 @@ theorem wireExpansion_energy_eq_zero_iff (M N : Nat) (L : Mat) (w : Vec) :
       ∀ r, r < N → (ip M (L r) w = 0 ∨ ip M (L r) w = 1) := by
   unfold energy wireExpansionSpec
   dsimp only
-  have hid : quadForm M (fun i j => sumR N (fun r => L r i * L r j)) w w -
-      ip M (fun i => sumR N (fun r => L r i)) w =
-      sumR N (fun r => boolDefect (ip M (L r) w)) := by
-    -- Same Fubini identity as in `wireExpansionSpec.nonneg`
-    unfold quadForm matVec ip
-    have step1 : sumR M (fun i => w i * sumR M (fun j => sumR N (fun r => L r i * L r j) * w j)) =
-        sumR N (fun r => sumR M (fun i => L r i * w i) * sumR M (fun j => L r j * w j)) := by
-      have sA : sumR M (fun i => w i * sumR M (fun j => sumR N (fun r => L r i * L r j) * w j)) =
-          sumR M (fun i => sumR N (fun r => (L r i * w i) * sumR M (fun j => L r j * w j))) := by
-        apply sumR_congr_ext; intro i _
-        have inner : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
-            sumR N (fun r => L r i * sumR M (fun j => L r j * w j)) := by
-          have s1 : sumR M (fun j => sumR N (fun r => L r i * L r j) * w j) =
-              sumR M (fun j => sumR N (fun r => (L r i * L r j) * w j)) :=
-            sumR_congr_ext M _ _ (fun j _ => (sumR_mul_right_ext N (w j) _).symm)
-          rw [s1, sumR_comm_ext]
-          apply sumR_congr_ext; intro r _
-          rw [← sumR_mul_left_ext]
-          exact sumR_congr_ext M _ _ (fun j _ => Int.mul_assoc _ _ _)
-        rw [inner, ← sumR_mul_left_ext]
-        apply sumR_congr_ext; intro r _; ac_rfl
-      rw [sA, sumR_comm_ext]
-      apply sumR_congr_ext; intro r _; rw [← sumR_mul_right_ext]
-    have step2 : sumR M (fun i => sumR N (fun r => L r i) * w i) =
-        sumR N (fun r => sumR M (fun i => L r i * w i)) := by
-      have s1 : sumR M (fun i => sumR N (fun r => L r i) * w i) =
-          sumR M (fun i => sumR N (fun r => L r i * w i)) :=
-        sumR_congr_ext M _ _ (fun i _ => (sumR_mul_right_ext N (w i) _).symm)
-      rw [s1, sumR_comm_ext]
-    rw [step1, step2, ← sumR_sub_ext]
-    apply sumR_congr_ext; intro r _
-    unfold boolDefect; rw [Int.mul_sub, Int.mul_one]
-  rw [hid, sumR_eq_zero_iff_of_nonneg N _ (fun r _ => boolDefect_nonneg _)]
+  rw [wireExpansion_energy_eq_sum, sumR_eq_zero_iff_of_nonneg N _ (fun r _ => boolDefect_nonneg _)]
   constructor
   · intro h r hr; exact (boolDefect_eq_zero_iff _).mp (h r hr)
   · intro h r hr; exact (boolDefect_eq_zero_iff _).mpr (h r hr)
@@ -834,7 +793,7 @@ private theorem ip_fold_right (M K : Nat) (u : Vec) (W : Nat → Vec) (α : Vec)
     apply sumR_congr_ext; intro i _
     rw [← sumR_mul_left_ext]
     exact sumR_congr_ext K _ _ (fun a _ => (Int.mul_assoc _ _ _).symm)
-  rw [h1, sumR_comm_ext]
+  rw [h1, sumR_comm]
   exact sumR_congr_ext K _ _ (fun a _ => sumR_mul_right_ext M (α a) (fun i => u i * W a i))
 
 private theorem sumR_mod_congr (q : Int) (K : Nat) (f g : Nat → Int)
@@ -866,9 +825,9 @@ theorem quadForm_honestFold (M K : Nat) (Q : Mat) (W : Nat → Vec) (Alpha : Mat
     apply sumR_congr_ext; intro a _
     rw [← sumR_mul_left_ext]
     apply sumR_congr_ext; intro b _; ac_rfl
-  rw [h1, sumR_comm_ext]
+  rw [h1, sumR_comm]
   apply sumR_congr_ext; intro a _
-  rw [sumR_comm_ext]
+  rw [sumR_comm]
   apply sumR_congr_ext; intro b _
   rw [sumR_mul_left_ext, sumR_mul_right_ext]
 
@@ -894,7 +853,7 @@ theorem honest_gram_fold_complete
     have h2 : sumR p.M (fun c => W b c * sumR p.M (fun r => spec.Q c r * W a r)) =
         sumR p.M (fun c => sumR p.M (fun r => W b c * (spec.Q c r * W a r))) :=
       sumR_congr_ext p.M _ _ (fun c _ => (sumR_mul_left_ext p.M (W b c) _).symm)
-    rw [h1, h2, sumR_comm_ext]
+    rw [h1, h2, sumR_comm]
     apply sumR_congr_ext; intro c hc
     apply sumR_congr_ext; intro r hr
     rw [spec.symm r c hr hc]; ac_rfl
@@ -1444,7 +1403,7 @@ theorem gram_fold_soundness_or_msis
         have s2 : sumR p.M (fun c => Wstar b c * sumR p.M (fun r => spec.Q c r * Wstar a r)) =
             sumR p.M (fun c => sumR p.M (fun r => Wstar b c * (spec.Q c r * Wstar a r))) :=
           sumR_congr_ext p.M _ _ (fun c _ => (sumR_mul_left_ext p.M (Wstar b c) _).symm)
-        rw [s1, s2, sumR_comm_ext]
+        rw [s1, s2, sumR_comm]
         apply sumR_congr_ext; intro c hc
         apply sumR_congr_ext; intro r hr
         rw [spec.symm r c hr hc]; ac_rfl
@@ -1672,7 +1631,7 @@ theorem honest_affine_gram_fold_complete
         (fun j' i => sumR p.K (fun a => W a i * Alpha a j')) j r) =
         sumR N (fun r => sumR p.K (fun a => affineWire p.M L c (W a) r * Alpha a j)) :=
       sumR_congr_ext N _ _ (fun r _ => foldedAffineWire_eq_combine p.M p.K L c W Alpha j r)
-    rw [h1, sumR_comm_ext]
+    rw [h1, sumR_comm]
     apply sumR_congr_ext; intro a ha
     rw [sumR_mul_right_ext]
     congr 1
@@ -1702,9 +1661,9 @@ theorem honest_affine_gram_fold_complete
       apply sumR_congr_ext; intro a _
       rw [← sumR_mul_left_ext]
       apply sumR_congr_ext; intro b _; ac_rfl
-    rw [s1, sumR_comm_ext]
+    rw [s1, sumR_comm]
     apply sumR_congr_ext; intro a _
-    rw [sumR_comm_ext]
+    rw [sumR_comm]
     apply sumR_congr_ext; intro b _
     rw [sumR_mul_left_ext, sumR_mul_right_ext]
 
@@ -1777,7 +1736,7 @@ theorem affine_gram_fold_soundness_or_msis
     rw [sumR_add_ext, sumR_mul_right_ext] at h
     have hL : sumR N (fun r => ip p.M (L r) (W' j)) = ip p.M ellL (W' j) := by
       unfold ip ellL
-      rw [sumR_comm_ext]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro i _
       exact sumR_mul_right_ext N (W' j i) (fun r => L r i)
     rw [hL] at h
@@ -1831,7 +1790,7 @@ theorem affine_gram_fold_soundness_or_msis
       congr 1
       unfold ip specL wireExpansionSpec
       dsimp only
-      rw [sumR_comm_ext]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro i _
       exact sumR_mul_right_ext N (Wstar a i) (fun r => L r i)
     have hcl4 : ip p.M specL.ell (Wstar a) = Gshift a a := hcl.2.2.2
@@ -1871,9 +1830,9 @@ theorem affine_gram_fold_soundness_or_msis
           apply sumR_congr_ext; intro a _
           rw [← sumR_mul_left_ext]
           apply sumR_congr_ext; intro b _; ac_rfl
-        rw [s0, sumR_comm_ext]
+        rw [s0, sumR_comm]
         apply sumR_congr_ext; intro a _
-        rw [sumR_comm_ext]
+        rw [sumR_comm]
         apply sumR_congr_ext; intro b _
         rw [sumR_mul_left_ext, sumR_mul_right_ext]
       rw [hip_eq] at hv7
@@ -1898,18 +1857,7 @@ theorem affine_gram_fold_soundness_or_msis
       dsimp only [D] at hDa0
       obtain ⟨hA_a, hSumV⟩ := hRowClear a ha
       refine ⟨hA_a, hProjSound a ha, ?_⟩
-      -- `ip N (Vstar a) (Vstar a) = Gaff a a = sumR N (Vstar a)` => `sumR N (boolDefect (Vstar a ·)) = 0`!
-      have hcone0 : sumR N (fun r => boolDefect (Vstar a r)) = 0 := by
-        have hsub : sumR N (fun r => boolDefect (Vstar a r)) =
-            ip N (Vstar a) (Vstar a) - sumR N (Vstar a) := by
-          unfold ip
-          rw [← sumR_sub_ext]
-          apply sumR_congr_ext; intro r _
-          unfold boolDefect; rw [Int.mul_sub, Int.mul_one]
-        omega
-      intro r hr
-      have hr0 := (sumR_eq_zero_iff_of_nonneg N _ (fun k _ => boolDefect_nonneg _)).mp hcone0 r hr
-      exact (boolDefect_eq_zero_iff _).mp hr0
+      exact (ip_self_eq_sum_iff_bits N (Vstar a)).mp (by omega)
   · -- Outcome (i): MSIS collision `e_j` of norm `< betaCons p`
     left
     obtain ⟨j, hj_not⟩ := Classical.not_forall.mp hCons
@@ -2071,7 +2019,7 @@ theorem honest_per_column_public_io_gram_complete
         (fun j' i => sumR p.K (fun a => W a i * Alpha a j')) j r) =
         sumR N (fun r => sumR p.K (fun a => perColAffineWire p.M L c_col a (W a) r * Alpha a j)) :=
       sumR_congr_ext N _ _ (fun r _ => foldedPerColAffineWire_eq_combine p.M p.K L c_col W Alpha j r)
-    rw [h1, sumR_comm_ext]
+    rw [h1, sumR_comm]
     apply sumR_congr_ext; intro a ha
     rw [sumR_mul_right_ext]
     congr 1
@@ -2103,9 +2051,9 @@ theorem honest_per_column_public_io_gram_complete
       apply sumR_congr_ext; intro a _
       rw [← sumR_mul_left_ext]
       apply sumR_congr_ext; intro b _; ac_rfl
-    rw [s1, sumR_comm_ext]
+    rw [s1, sumR_comm]
     apply sumR_congr_ext; intro a _
-    rw [sumR_comm_ext]
+    rw [sumR_comm]
     apply sumR_congr_ext; intro b _
     rw [sumR_mul_left_ext, sumR_mul_right_ext]
   · -- (V8)
@@ -2151,106 +2099,14 @@ event by `≤ |S|^{(K - 1) * τ}` (`Frac` probability `≤ 1 / |S|^τ` per port)
 def countMatLinearZero (S : List Int) (K tau : Nat) (v : Vec) : Nat :=
   sumOverMat S K tau (fun M => if allRangeBool tau (fun j => decide (ip K (M j) v = 0)) then 1 else 0)
 
-private theorem allRangeBool_congr_ext : ∀ (n : Nat) (f g : Nat → Bool),
-    (∀ k, k < n → f k = g k) → allRangeBool n f = allRangeBool n g
-  | 0, _, _, _ => rfl
-  | n + 1, f, g, h => by
-    simp only [allRangeBool, allRangeBool_congr_ext n f g (fun k hk => h k (by omega)), h n (by omega)]
-
-private theorem sumOverVec_congr_ext (S : List Int) :
-    ∀ (k : Nat) (f1 f2 : Vec → Nat),
-      (∀ v, f1 v = f2 v) → sumOverVec S k f1 = sumOverVec S k f2
-  | 0, f1, f2, hf => hf _
-  | k + 1, f1, f2, hf => by
-    simp only [sumOverVec]
-    congr 1
-    exact List.map_congr_left (fun x _ => sumOverVec_congr_ext S k _ _ (fun v => hf (updateAt v k x)))
-
-private theorem sumOverMat_congr_ext (S : List Int) (K : Nat) :
-    ∀ (t : Nat) (F G : (Nat → Vec) → Nat),
-      (∀ M, F M = G M) → sumOverMat S K t F = sumOverMat S K t G
-  | 0, F, G, h => h _
-  | t + 1, F, G, h => by
-    simp only [sumOverMat]
-    exact sumOverVec_congr_ext S K _ _ (fun col =>
-      sumOverMat_congr_ext S K t _ _ (fun M => h (updateCol M t col)))
-
-private theorem listSumNat_map_mul_right_ext : ∀ (xs : List Int) (g : Int → Nat) (c : Nat),
-    listSumNat (xs.map (fun x => g x * c)) = listSumNat (xs.map g) * c
-  | [], _, _ => by simp [listSumNat]
-  | x :: xs, g, c => by
-    simp only [List.map_cons, listSumNat, listSumNat_map_mul_right_ext xs g c, Nat.add_mul]
-
-private theorem sumOverVec_mul_right_ext (S : List Int) :
-    ∀ (k : Nat) (F : Vec → Nat) (c : Nat),
-      sumOverVec S k (fun v => F v * c) = sumOverVec S k F * c
-  | 0, _, _ => rfl
-  | k + 1, F, c => by
-    simp only [sumOverVec, sumOverVec_mul_right_ext S k _ c]
-    exact listSumNat_map_mul_right_ext S _ c
-
-private theorem listSumNat_map_zero_ext : ∀ xs : List Int, listSumNat (xs.map (fun _ => 0)) = 0
-  | [] => rfl
-  | _ :: xs => by simp only [List.map_cons, listSumNat, listSumNat_map_zero_ext xs, Nat.zero_add]
-
-private theorem sumOverVec_zero_ext (S : List Int) : ∀ k : Nat, sumOverVec S k (fun _ => 0) = 0
-  | 0 => rfl
-  | k + 1 => by simp only [sumOverVec, sumOverVec_zero_ext S k, listSumNat_map_zero_ext]
-
-private theorem sumOverMat_zero_ext (S : List Int) (K : Nat) : ∀ t : Nat,
-    sumOverMat S K t (fun _ => 0) = 0
-  | 0 => rfl
-  | t + 1 => by simp only [sumOverMat, sumOverMat_zero_ext S K t, sumOverVec_zero_ext]
-
-private theorem countMatLinearZero_eq_pow (S : List Int) (K : Nat) (v : Vec) :
-    ∀ t : Nat, countMatLinearZero S K t v =
-      (countVec S K (fun col => decide (ip K col v = 0))) ^ t
-  | 0 => by simp [countMatLinearZero, sumOverMat, allRangeBool]
-  | t + 1 => by
-    unfold countMatLinearZero
-    simp only [sumOverMat]
-    let P : Vec → Bool := fun col => decide (ip K col v = 0)
-    let tail := countMatLinearZero S K t v
-    have hsplit : ∀ col : Vec,
-        sumOverMat S K t (fun M =>
-          if allRangeBool (t + 1) (fun j => P (updateCol M t col j)) then 1 else 0) =
-        (if P col then 1 else 0) * tail := by
-      intro col
-      by_cases hp : P col = true
-      · simp only [hp, ↓reduceIte, Nat.one_mul]
-        apply sumOverMat_congr_ext S K t
-        intro M
-        have hall : allRangeBool (t + 1) (fun j => P (updateCol M t col j)) =
-            allRangeBool t (fun j => P (M j)) := by
-          simp only [allRangeBool]
-          have hpre : allRangeBool t (fun j => P (updateCol M t col j)) =
-              allRangeBool t (fun j => P (M j)) :=
-            allRangeBool_congr_ext t _ _ (fun j hj => by
-              have hne : j ≠ t := by omega
-              unfold updateCol; simp [hne])
-          have hlast : P (updateCol M t col t) = true := by unfold updateCol; simp [hp]
-          rw [hpre, hlast, Bool.and_true]
-        rw [hall]
-      · have hpf : P col = false := by cases h : P col <;> simp_all
-        simp only [hpf, Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
-        rw [sumOverMat_congr_ext S K t _ (fun _ => 0) (fun M => by
-              have hall : allRangeBool (t + 1) (fun j => P (updateCol M t col j)) = false := by
-                simp only [allRangeBool]
-                have hlast : P (updateCol M t col t) = false := by unfold updateCol; simp [hpf]
-                rw [hlast, Bool.and_false]
-              rw [hall]; simp),
-            sumOverMat_zero_ext]
-    rw [sumOverVec_congr_ext S K _ _ hsplit, sumOverVec_mul_right_ext]
-    change countVec S K P * countMatLinearZero S K t v = (countVec S K P) ^ (t + 1)
-    rw [countMatLinearZero_eq_pow S K v t, Nat.pow_succ, Nat.mul_comm]
-
 theorem countMatLinearZero_le (S : List Int) (hNodup : S.Nodup) (hPos : 1 ≤ S.length)
     (K tau : Nat) (v : Vec) (hNz : IsNonzeroVec K v) :
     countMatLinearZero S K tau v ≤ S.length ^ ((K - 1) * tau) ∧
     Frac.ofDiv (countMatLinearZero S K tau v) (S.length ^ (K * tau)) ≤
       Frac.ofDiv 1 (S.length ^ tau) := by
   have hK1 : 1 ≤ K := by obtain ⟨a, ha, _⟩ := hNz; omega
-  have hprod := countMatLinearZero_eq_pow S K v tau
+  have hprod : countMatLinearZero S K tau v = (countVec S K (fun col => decide (ip K col v = 0))) ^ tau :=
+    sumOverMat_prod_pred S K (fun col => decide (ip K col v = 0)) tau
   have h1col := countVec_linear_zero_le S hNodup K v hNz
   have hcnt : countMatLinearZero S K tau v ≤ S.length ^ ((K - 1) * tau) := by
     rw [hprod, Nat.pow_mul]
@@ -2330,12 +2186,12 @@ theorem per_column_public_io_gram_soundness_or_msis
     have hL : sumR N (fun r => ip p.M (L r) (W' j)) = ip p.M specL.ell (W' j) := by
       unfold ip specL wireExpansionSpec
       dsimp only
-      rw [sumR_comm_ext]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro i _
       exact sumR_mul_right_ext N (W' j i) (fun r => L r i)
     have hC : sumR N (fun r => sumR p.K (fun a => c_col a r * Alpha a j)) =
         sumR p.K (fun a => cColSum a * Alpha a j) := by
-      rw [sumR_comm_ext]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro a _
       exact sumR_mul_right_ext N (Alpha a j) (c_col a)
     rw [hL, hC] at h
@@ -2382,7 +2238,7 @@ theorem per_column_public_io_gram_soundness_or_msis
       congr 1
       unfold ip specL wireExpansionSpec
       dsimp only
-      rw [sumR_comm_ext]
+      rw [sumR_comm]
       apply sumR_congr_ext; intro i _
       exact sumR_mul_right_ext N (Wstar a i) (fun r => L r i)
     have hcl4 : ip p.M specL.ell (Wstar a) = Gshift a a := hcl.2.2.2
@@ -2423,9 +2279,9 @@ theorem per_column_public_io_gram_soundness_or_msis
           apply sumR_congr_ext; intro a _
           rw [← sumR_mul_left_ext]
           apply sumR_congr_ext; intro b _; ac_rfl
-        rw [s0, sumR_comm_ext]
+        rw [s0, sumR_comm]
         apply sumR_congr_ext; intro a _
-        rw [sumR_comm_ext]
+        rw [sumR_comm]
         apply sumR_congr_ext; intro b _
         rw [sumR_mul_left_ext, sumR_mul_right_ext]
       rw [hip_eq] at hv7
@@ -2473,18 +2329,7 @@ theorem per_column_public_io_gram_soundness_or_msis
           · exact False.elim (hDnz ⟨a, ha, a, ha, h⟩)
         dsimp only [D] at hDa0
         obtain ⟨hA_a, _, hSumV⟩ := hRowClear a ha
-        have hcone0 : sumR N (fun r => boolDefect (Vstar a r)) = 0 := by
-          have hsub : sumR N (fun r => boolDefect (Vstar a r)) =
-              ip N (Vstar a) (Vstar a) - sumR N (Vstar a) := by
-            unfold ip
-            rw [← sumR_sub_ext]
-            apply sumR_congr_ext; intro r _
-            unfold boolDefect; rw [Int.mul_sub, Int.mul_one]
-          omega
-        refine ⟨hA_a, hProjSound a ha, ?_, ?_⟩
-        · intro r hr
-          have hr0 := (sumR_eq_zero_iff_of_nonneg N _ (fun k _ => boolDefect_nonneg _)).mp hcone0 r hr
-          exact (boolDefect_eq_zero_iff _).mp hr0
+        refine ⟨hA_a, hProjSound a ha, (ip_self_eq_sum_iff_bits N (Vstar a)).mp (by omega), ?_⟩
         · intro p_idx hp
           by_cases heq_p : ip p.M (L_pub p_idx) (Wstar a) = pubTarget a p_idx
           · exact heq_p
@@ -2584,11 +2429,11 @@ theorem per_column_public_io_v8_fork_soundness_or_msis
       unfold foldedPerColAffineWire at h
       rw [sumR_add_ext] at h
       have hL : sumR N (fun r => ip p.M (L r) (W' j')) = ip p.M specL.ell (W' j') := by
-        unfold ip specL wireExpansionSpec; dsimp only; rw [sumR_comm_ext]
+        unfold ip specL wireExpansionSpec; dsimp only; rw [sumR_comm]
         apply sumR_congr_ext; intro i _; exact sumR_mul_right_ext N (W' j' i) (fun r => L r i)
       have hC : sumR N (fun r => sumR p.K (fun b => c_col b r * Alpha b j')) =
           sumR p.K (fun b => cColSum b * Alpha b j') := by
-        rw [sumR_comm_ext]
+        rw [sumR_comm]
         apply sumR_congr_ext; intro b _; exact sumR_mul_right_ext N (Alpha b j') (c_col b)
       rw [hL, hC] at h
       have hrhs : sumR p.K (fun b => Gshift b b * Alpha b j') =

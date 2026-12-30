@@ -404,6 +404,7 @@ fn parallel_link_histograms_match_row_order() {
             pw,
             sparse: None,
             polys: vec![],
+            rounds: Default::default(),
             columns: vec![],
             registers: vec![],
             partials: vec![],

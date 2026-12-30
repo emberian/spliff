@@ -1,11 +1,25 @@
 import Spliff.UnifiedProtocol
 
 /-!
-# `Spliff.FastHidingPcs` — Unified Zero-GKR Hiding Small-Radix PCS & M4R Vanishing-Range Protocol
+# Small-radix commitments and M4R vanishing checks
 
-Formalizes and proves all four pillars of the **zero-GKR-tree, 1-pass, 100%-zero-knowledge
-small-radix Polynomial Commitment Scheme** over `P60 = 2^{60} - 399`,
-`E4 = F_{P60}[T]/(T^4 - ZETA16)`, and `R_60 = F_{P60}[Y]/(Y^{64} + 1)`:
+The algebra uses `P60 = 2^{60} - 399`, `E4 = F_{P60}[T]/(T^4 - ZETA16)`
+and `R_60 = F_{P60}[Y]/(Y^{64} + 1)`.
+
+The folded prover uses eight radix-four positions, least significant first.
+Only the high position of the initial layer has an additional binary check.
+Its selector is `r₀ r₁ r₂`. The XOR and sparse quartic identities below
+apply before the endpoint shift. On internal layers `q₀ X₀(X₀-1)` raises
+the first round to degree nine. Later rounds have degree five. Leaves use
+degree five throughout, with a final variable for the masked partials.
+`Spliff.ZK.QuaternaryLayer` and `LeafMasking` describe these wires.
+The degree-five then degree-three schedule describes the binary specialization.
+
+Rust draws `radix/tau`, `radix/beta` and, for the initial layer, `radix/sign`.
+Each `radix/sc` challenge follows the values at 0 and 2 through the degree.
+The internal endpoint is absorbed before `radix/endpoint`. The leaf absorbs
+all masked partials before `radix/leaf-fold`. These lemmas fix challenges
+and do not model transcript hashing or the finite-precision terminal sampler.
 
 1. **Pillar 1 — Exact Field Vanishing-Polynomial Range Check (`1`-Bit `{0, 1}` & `2`-Bit `{-2, -1, 0, 1}`)**:
    - Exact root characterizations `vanish1Bit_eq_zero_iff` (`P_2(X) = X(X - 1)`) and
@@ -19,23 +33,22 @@ small-radix Polynomial Commitment Scheme** over `P60 = 2^{60} - 399`,
      linear claim and full-vector digit range up to `1 / P60^4` (`fusedLinearVanish_beta_sound_count_le`,
      `fusedLinearVanish_joint_sound_count_le`), verified in a single degree-`D` (`D ∈ {3, 5}`)
      sumcheck (`degreeDSumcheck_sound_count_le`, `degree_fused_1bit_round`, `degree_fused_2bit_round`).
-   - Exact linear integer recomposition bounds (`spliff_witness_recomposition_bounds`) for
-     `|Y| < 2^{19}`, `|Z| ≤ 127 K`, `|G| < 2^{60}`, `|C| < 2^{60}`, and recursive folds `W_{i+1}`,
-     replacing the 26-level GKR fractional range tree on both `W_0` and every recursive layer.
+   - Binary and quaternary recomposition bounds (`spliff_witness_recomposition_bounds`),
+     the folded radix-1024 Y interval (`folded_y_digits`), and the one- and two-digit
+     Z layouts (`folded_z_single_digit`, `folded_z_balanced_digits`).
 
 2. **Pillar 2 — Method-of-Four-Russians (Dao–Thaler) Small-Value Prefix Bucketing Identity**:
    - Exact Round-0 bucketing (`m4r_round0_bucket_identity`) and general Round-`r` prefix bucketing
      grouping `2^{r+1}` small digits into `|A|^{2^{r+1}}` buckets (`m4r_roundR_bucket_identity`,
      `m4r_roundR_shifted_bucket_identity`, `m4r_bucket_counts`: `4 / 16 / 256` for 1-bit,
      `16 / 256` for 2-bit) with **zero `E4 × E4` witness multiplications** in the accumulation pass.
-   - Exact 1-bit `{0, 1}` Round-0 miracle (`vanish1Bit_interp_exact`, `vanish1Bit_round0_at_two`,
+   - Binary round-zero identity (`vanish1Bit_interp_exact`, `vanish1Bit_round0_at_two`,
      `m4r_1bit_round0_single_xor_bucket`): for all `a, b ∈ {0, 1}` and all `t ∈ E4`,
      `P_2(a + t(b - a)) = if a = b then 0 else t(t - 1)`. In particular at `t = 2`,
-     `P_2(a + 2(b - a)) = 2` holds iff `(a, b) = (0, 1) ∨ (a, b) = (1, 0)` (crucial sign
-     symmetry: `(1, 0)` gives `(-1)(-2) = 2 ≠ 0`!), collapsing the entire Round-0 vanishing
-     sumcheck to **one single XOR bucket** `B_xor = ∑_{a_h ≠ b_h} eq_hi(h)`.
+     `P_2(a + 2(b - a)) = 2` holds iff `(a, b) = (0, 1) ∨ (a, b) = (1, 0)`, so the unshifted binary contribution uses
+     one XOR bucket `B_xor = ∑_{a_h ≠ b_h} eq_hi(h)`.
    - Exact 2-bit Round-0 sparsity at `t = 2` (`m4r_2bit_round0_t2_sparsity`): 8 of 16 pairs vanish
-     identically and the remaining 8 collapse to three constants `{24, 120, 360}`.
+     at this point and the remaining 8 collapse to three constants `{24, 120, 360}`.
 
 3. **Pillar 3 — Degree-`D` (`D ∈ {3, 5}`) Zero-Sum `Libra` Masking Bijection & Top-Of-Tree Root Blinding**:
    - Separable zero-sum masking polynomial `R(X_0, …, X_{n-1}) = ∑_r (u_r (1 - 2 X_r) + ∑_{j=2}^D v_{r,j} X_r (X_r - 1) X_r^{j-2})`
@@ -47,8 +60,8 @@ small-radix Polynomial Commitment Scheme** over `P60 = 2^{60} - 399`,
      witness-free simulator equality (`m3_bijection`, `m5_bijection`,
      `libra3_transcript_exact_bijection`, `libra5_transcript_exact_bijection`).
    - Zero clear `val_i` endpoint leakage:
-     - For linear layers (`zero_sent_val_linear_endpoint`): zero `val_i` sent on the wire;
-       `end_claim_i - R(r_i)` directly defines the linear constraint checked in layer `i + 1`.
+     - Linear layers send no separate endpoint value. The final claim minus the mask
+       defines the next linear constraint (`zero_sent_val_linear_endpoint`).
      - For fused nonlinear vanishing+linear layers (`fused_vanish_zero_clear_val_bijection`):
        adding a single committed pad `q_0 · X_0(X_0 - 1)` leaves `{0, 1}^n` untouched, keeps
        Rounds `1 .. n - 1` strictly degree `D`, makes the masked endpoint `w̃_i` identically
@@ -105,64 +118,10 @@ local macro:max "uprot% " n:ident : term =>
 
 /-! ## Section 0: `E4` Field Primitives, Exact Small Inverses & General Degree-`D` Sumcheck -/
 
-/-- The quartic extension field `E4 = F_{P60}[T]/(T^4 - ZETA16)`, reusing single-source
-`Domain Slot.E4` from `Spliff.P60`. -/
-abbrev E4 := Slot.E4
-
-/-- Canonical base-field embedding `F = Fin P60 ↪ E4`. -/
-def embedF4 (x : F) : E4 := ⟨⟨x, 0⟩, ⟨0, 0⟩⟩
-
-theorem embedF4_zero : embedF4 0 = (0 : E4) := rfl
-theorem embedF4_one : embedF4 1 = (1 : E4) := rfl
-
-theorem embedF4_inj {x y : F} : embedF4 x = embedF4 y ↔ x = y :=
-  ⟨fun h => congrArg (fun u : E4 => u.a.a) h, fun h => h ▸ rfl⟩
-
-theorem embedF4_add (x y : F) : embedF4 (x + y) = embedF4 x + embedF4 y := by
-  apply Slot.Double.ext <;> apply Slot.Double.ext <;>
-    simp only [embedF4, Slot.Double.add, Semiring.add_zero]
-
-theorem embedF4_neg (x : F) : embedF4 (-x) = -embedF4 x := by
-  apply Slot.Double.ext <;> apply Slot.Double.ext <;>
-    simp only [embedF4, Slot.Double.neg]
-  · decide
-  · decide
-  · decide
-
-theorem embedF4_sub (x y : F) : embedF4 (x - y) = embedF4 x - embedF4 y := by
-  change embedF4 (x - y) = embedF4 x + -embedF4 y
-  rw [← embedF4_neg, ← embedF4_add]
-  exact congrArg embedF4 (by grind only)
-
-theorem embedF4_mul (x y : F) : embedF4 (x * y) = embedF4 x * embedF4 y := by
-  apply Slot.Double.ext <;> apply Slot.Double.ext <;>
-    simp only [embedF4, Slot.Double.mul, Slot.Double.add,
-      Semiring.mul_zero, Semiring.zero_mul, Semiring.add_zero]
-
-theorem embedF4_intCast (v : Int) : embedF4 (Int.cast v) = Slot.embedE4 v := rfl
-
-/-- Unpack a 2-level tower tuple back into `E4`. -/
-def unpack4 (u : Tower2 P60 2) : E4 :=
-  ⟨⟨u.1.1, u.1.2⟩, ⟨u.2.1, u.2.2⟩⟩
-
-/-- Constructive multiplicative inverse in `E4 = F_{P60}[T]/(T^4 - ZETA16)` (`0⁻¹ = 0`). -/
-def invE4 (x : E4) : E4 :=
-  if x = 0 then 0 else unpack4 (towerInv P60 Slot.z 2 (Slot.pack4 x))
-
-theorem invE4_spec (x : E4) (hx : x ≠ 0) :
-    invE4 x * x = 1 ∧ x * invE4 x = 1 := by
-  have ns (u : F) (nz : u ≠ 0) (e : modPowGen u.val ((P60 - 1) / 2) P60 ≠ 1) :=
-    nonSquare_of_euler_criterion P60 (by decide) (by decide) lucas60.2 u nz (by
-      intro he; apply e; rw [modPowGen_spec (by decide) u _ (by decide), he]; rfl)
-  have hinv := (tower2_field_inv_spec P60 (by decide) (by decide) (by decide)
-    lucas60.2 Slot.z (ns Slot.z (by decide +kernel) (by decide +kernel))
-    (ns (-Slot.z) (by decide +kernel) (by decide +kernel)) 2 (Slot.pack4 x)
-    (fun e => hx (Slot.pack4_inj (y := 0) e))).2.2
-  have hleft : invE4 x * x = 1 := by
-    unfold invE4
-    rw [ite_eq_right hx]
-    exact Slot.pack4_inj (by rw [Slot.pack4_mul]; exact hinv)
-  exact ⟨hleft, (CommSemiring.mul_comm x (invE4 x)).trans hleft⟩
+-- Preserve the PCS API with the tower and proofs from Spliff.P60.
+export Spliff.SingleRingZeroBridge.Slot
+  (E4 unpack4 invE4 invE4_spec embedF4 embedF4_zero embedF4_one embedF4_inj
+   embedF4_add embedF4_neg embedF4_sub embedF4_mul embedF4_intCast)
 
 /-- Exact inverses of small constants in `E4` (`P60 = 2^{60} - 399` is prime and `> 34560`). -/
 def inv2E4 : E4 := embedF4 ⟨576460752303423289, by decide⟩
@@ -211,11 +170,7 @@ theorem powInv2E4_mul_pow2E4 (n : Nat) : powInv2E4 n * pow2E4 n = 1 := by
 
 /-! ### Multilinear Equality Basis `eqBasisE4`, Boolean-Cube Equivalence & Degree-`D` Sumcheck -/
 
-/-- Little-endian multilinear Lagrange basis `eq(τ, idx)` over any commutative ring `K`. -/
-def eqBasis {K : Type} [CommRing K] : List K → Nat → K
-  | [], idx => if idx = 0 then 1 else 0
-  | r :: rs, idx =>
-    (if idx % 2 = 0 then 1 - r else r) * eqBasis rs (idx / 2)
+export Spliff (eqBasis mle_eq_total_eqBasis mle_zero_count_le)
 
 abbrev eqBasisE4 := @eqBasis E4 _
 
@@ -318,29 +273,6 @@ theorem eqBool_eq_eqBasisE4 :
     · have heq1 : idx % 2 = 1 := by omega
       simp [heq1]
 
-theorem mle_eq_total_eqBasis {K : Type} [CommRing K] (rs : List K) (f : Nat → K) :
-    Spliff.mle f rs = Spliff.total (2 ^ rs.length) (fun idx => eqBasis rs idx * f idx) := by
-  induction rs generalizing f with
-  | nil =>
-    simp only [Spliff.mle, List.length_nil, Nat.pow_zero, Spliff.total, eqBasis, ↓reduceIte]
-    grind only
-  | cons r rs ih =>
-    rw [Spliff.mle, ih (Spliff.restrictBit r f), List.length_cons, Nat.pow_succ]
-    have pairSum : ∀ n : Nat,
-        Spliff.total n (fun j => eqBasis rs j * Spliff.restrictBit r f j) =
-        Spliff.total (n * 2) (fun idx => eqBasis (r :: rs) idx * f idx) := by
-      intro n; induction n with
-      | zero => rfl
-      | succ n ihn =>
-        have hmul : (n + 1) * 2 = n * 2 + 1 + 1 := by omega
-        rw [Spliff.total, ihn, hmul, Spliff.total, Spliff.total]
-        have heven : (n * 2) % 2 = 0 ∧ (n * 2) / 2 = n := by omega
-        have hodd : (n * 2 + 1) % 2 = 1 ∧ (n * 2 + 1) / 2 = n := by omega
-        simp only [eqBasis, heven.1, heven.2, hodd.1, hodd.2, ↓reduceIte,
-          show ¬ (1 = 0) by decide, Spliff.restrictBit]
-        grind only
-    exact pairSum (2 ^ rs.length)
-
 private theorem list_sum_append_K {K : Type} [CommRing K] (l1 l2 : List K) :
     (l1 ++ l2).sum = l1.sum + l2.sum := by
   induction l1 with
@@ -414,11 +346,6 @@ private theorem degree_mul {K : Type} [CommRing K] :
       have hy := eg x
       grind only
 
-private theorem degree_affine {K : Type} [CommRing K] (a b : K) :
-    Spliff.Degree 1 (fun x => a + x * b) := by
-  intro r
-  exact ⟨fun _ => b, Spliff.degree_const 0 b, fun x => by grind only⟩
-
 private theorem degree_total {K : Type} [CommRing K] (d n : Nat) (F : Nat → K → K)
     (hF : ∀ i, i < n → Spliff.Degree d (F i)) :
     Spliff.Degree d (fun x => Spliff.total n (fun i => F i x)) := by
@@ -426,72 +353,6 @@ private theorem degree_total {K : Type} [CommRing K] (d n : Nat) (F : Nat → K 
   | zero => exact Spliff.degree_const d 0
   | succ n ih =>
     exact degree_add (ih fun i hi => hF i (by omega)) (hF n (Nat.lt_succ_self n))
-
-/-- **Schwartz–Zippel Multilinear Zero-Count Bound (`mle_zero_count_le`)**:
-Over any integral domain `K`, a multilinear polynomial `Spliff.mle f` that is nonzero at some
-Boolean vertex `i0 < 2^m` vanishes on at most `m · |S|^{m - 1}` points of `S^m`. -/
-theorem mle_zero_count_le {K : Type} [CommRing K] [DecidableEq K] [Domain K]
-    (S : List K) (nd : S.Nodup) (m : Nat) (f : Nat → K)
-    (hnz : ∃ i, i < 2 ^ m ∧ f i ≠ 0) :
-    ((Spliff.tuples S m).filter (fun rs => decide (Spliff.mle f rs = 0))).length ≤
-      m * S.length ^ (m - 1) := by
-  induction m generalizing f with
-  | zero =>
-    obtain ⟨i, hi, hfi⟩ := hnz
-    have hi0 : i = 0 := by simpa using hi
-    subst hi0
-    simp [Spliff.tuples, Spliff.mle, hfi]
-  | succ m ih =>
-    obtain ⟨i0, hi0, hfi0⟩ := hnz
-    let q : Nat := i0 / 2
-    have hqLt : q < 2 ^ m := by rw [Nat.pow_succ] at hi0; omega
-    let bad (r : K) : Bool := decide (∀ j < 2 ^ m, Spliff.restrictBit r f j = 0)
-    have hbadRoots : (S.filter bad).length ≤ 1 := by
-      let lin (r : K) : K := f (2 * q) + r * (f (2 * q + 1) - f (2 * q))
-      have hdeg : Spliff.Degree 1 lin := degree_affine (f (2 * q)) (f (2 * q + 1) - f (2 * q))
-      apply Spliff.roots_le hdeg _ (nd.filter _)
-      · intro r hr
-        exact (_root_.of_decide_eq_true (List.mem_filter.mp hr).2) q hqLt
-      · by_cases heven : i0 % 2 = 0
-        · refine ⟨0, ?_⟩
-          have h2q : 2 * q = i0 := by omega
-          dsimp only [lin]; rw [h2q]; intro hz; apply hfi0; grind only
-        · refine ⟨1, ?_⟩
-          have h2q1 : 2 * q + 1 = i0 := by omega
-          dsimp only [lin]; rw [h2q1]; intro hz; apply hfi0; grind only
-    let cost (r : K) : Nat :=
-      ((Spliff.tuples S m).filter (fun rs => decide (Spliff.mle (Spliff.restrictBit r f) rs = 0))).length
-    have hexpand :
-        ((Spliff.tuples S (m + 1)).filter (fun rs => decide (Spliff.mle f rs = 0))).length =
-        (S.map cost).sum := by
-      simp only [Spliff.tuples, List.filter_flatMap, List.length_flatMap, List.filter_map,
-        List.length_map, Function.comp_def, Spliff.mle, cost]
-      rfl
-    rw [hexpand]
-    have hcap : ∀ r, cost r ≤ if bad r then S.length ^ m else m * S.length ^ (m - 1) := by
-      intro r
-      split
-      · rw [← Spliff.tuples_size S m]; exact List.length_filter_le ..
-      · next hnb =>
-        have hex : ∃ j, j < 2 ^ m ∧ Spliff.restrictBit r f j ≠ 0 := by
-          apply Classical.byContradiction
-          intro hno; apply hnb
-          exact decide_eq_true (fun j hj => Classical.byContradiction fun ne => hno ⟨j, hj, ne⟩)
-        exact ih (Spliff.restrictBit r f) hex
-    apply Nat.le_trans (Spliff.sum_cap S cost bad _ _ hcap)
-    rw [Nat.add_sub_cancel]
-    cases m with
-    | zero =>
-      simp only [Nat.pow_zero, Nat.zero_mul, Nat.mul_zero, Nat.add_zero, Nat.mul_one]
-      exact hbadRoots
-    | succ k =>
-      have hpow : S.length * ((k + 1) * S.length ^ k) = (k + 1) * S.length ^ (k + 1) := by
-        rw [Nat.pow_succ]; ac_rfl
-      simp only [Nat.add_sub_cancel]
-      rw [hpow, show (k + 1 + 1) * S.length ^ (k + 1) =
-          1 * S.length ^ (k + 1) + (k + 1) * S.length ^ (k + 1) by
-        rw [Nat.add_comm (k + 1) 1, Nat.add_mul]]
-      exact Nat.add_le_add_right (Nat.mul_le_mul_right (S.length ^ (k + 1)) hbadRoots) _
 
 /-- A general univariate polynomial of degree `≤ D` represented as `Fin (D + 1) → K` coefficients. -/
 def evalPolyD {K : Type} [CommRing K] (D : Nat) (coeffs : Fin (D + 1) → K) (x : K) : K :=
@@ -1137,6 +998,66 @@ theorem degree_fused_2bit_round (L W : Nat → E4) (τ : List E4) (β : E4) (pre
     Spliff.degree_scale (degree_mul dE dP4) β
   exact degree_add dLW dEP4
 
+/-- Degree of W in the current variable after adding the endpoint pad.
+The leaf uses a separate masking variable with affine W. -/
+def radixWitnessDegree (leaf : Bool) (i : Nat) : Nat :=
+  if i == 0 && !leaf then 2 else 1
+
+/-- The wire omits the evaluation at one, so this also counts transmitted E4 values. -/
+def radixDegree (leaf : Bool) (i : Nat) : Nat :=
+  1 + 4 * radixWitnessDegree leaf i
+
+theorem radix_schedule (i : Nat) :
+    radixDegree false 0 = 9 ∧ radixDegree false (i+1) = 5 ∧ radixDegree true i = 5 := by
+  simp [radixDegree, radixWitnessDegree]
+
+/-- The two affine weights include the equality and sign selectors from
+`Vanish::at`. In the final leaf variable they include the factor 1-x.
+The independent Libra mask has the same degree budget. -/
+theorem degree_radix_round (leaf : Bool) (i : Nat) (L W beta sign mask : E4 → E4)
+    (hl : Spliff.Degree 1 L) (hw : Spliff.Degree (radixWitnessDegree leaf i) W)
+    (hb : Spliff.Degree 1 beta) (hs : Spliff.Degree 1 sign)
+    (hm : Spliff.Degree (radixDegree leaf i) mask) :
+    Spliff.Degree (radixDegree leaf i) (fun x =>
+      L x * W x + (beta x * vanish2Bit (W x) + sign x * vanish1Bit (W x)) + mask x) := by
+  let d := radixWitnessDegree leaf i
+  have minus := Spliff.degree_sub hw (Spliff.degree_const d 1)
+  have plus := degree_add hw (Spliff.degree_const d 1)
+  have plus2 := degree_add hw (Spliff.degree_const d 2)
+  have quartic := degree_mul (degree_mul (degree_mul plus2 plus) hw) minus
+  apply degree_add _ hm
+  unfold radixDegree vanish2Bit vanish1Bit
+  exact degree_add (degree_le_of_le (by omega) (degree_mul hl hw))
+    (degree_add (degree_le_of_le (by omega) (degree_mul hb quartic))
+      (degree_le_of_le (by omega) (degree_mul hs (degree_mul hw minus))))
+
+/-- In `range::prove` the last variable multiplies the whole summand.
+The constants include the equality and sign selectors at the old point. -/
+def leafRound (L beta sign w q x : E4) : E4 :=
+  let z := w + x*q
+  (1-x) * (L*z + (beta*vanish2Bit z + sign*vanish1Bit z))
+
+/-- The extra variable preserves the old Boolean sum. Each of the
+six interpolated values, including the omitted value at one, lies on
+the same degree-five polynomial even after the Libra shift. -/
+theorem leaf_last_round (L beta sign w q : E4) (mask : E4 → E4)
+    (hm : Degree 5 mask) :
+    leafRound L beta sign w q 0 + leafRound L beta sign w q 1 =
+      L*w + (beta*vanish2Bit w + sign*vanish1Bit w) ∧
+    Degree 5 (fun x => leafRound L beta sign w q x + mask x) := by
+  constructor
+  · unfold leafRound
+    simp only [Semiring.zero_mul, Semiring.add_zero]
+    grind only
+  · have affine (a : E4) : Degree 1 (fun x : E4 => (1-x)*a) := by
+      rw [show (fun x : E4 => (1-x)*a) = (fun x => a + x*(-a)) by funext x; grind only]
+      exact degree_affine _ _
+    have h := degree_radix_round true 0 _ _ _ _ mask (affine L)
+      (degree_affine w q) (affine beta) (affine sign) hm
+    unfold leafRound
+    simp only [Semiring.left_distrib, Semiring.mul_assoc] at h ⊢
+    exact h
+
 /-! ### Exact Integer Recomposition Bounds (`Y`, `Z`, `G`, `C`, and Recursive Folds `W_{i+1}`) -/
 
 /-- Unsigned `b`-bit recomposition `∑_{k < b} 2^k · d_k` from `1`-bit digits `d_k ∈ {0, 1}`. -/
@@ -1160,6 +1081,34 @@ def recomposeSigned2Bit (m : Nat) (d : Nat → Int) : Int :=
 /-- Centered unshifted radix-4 recomposition `∑_{k < m} 4^k · d_k` from `d_k ∈ {-2, -1, 0, 1}`. -/
 def recomposeCentered2Bit (m : Nat) (d : Nat → Int) : Int :=
   sumR m (fun k => ((4 ^ k : Nat) : Int) * d k)
+
+/-- The low two-bit fields of the biased word used by `pcs/layers.rs`.
+The initial layer keeps the high bit unsigned. -/
+def layerDigit (narrow : Bool) (x : Int) (k : Nat) : Int :=
+  let u := x + if narrow then 16384 else 32768
+  (u / 4^k) % 4 - (if narrow && k == 7 then 0 else 2)
+
+/-- The linear target removes the offset once per coefficient, including
+coefficients in the linear pad bank. -/
+theorem layer_digits_exact (narrow : Bool) (x : Int)
+    (hx : let b : Int := if narrow then 16384 else 32768; -b ≤ x ∧ x < b) :
+    let d := layerDigit narrow x
+    (∀ k, k < 8 → IsDigit2Int (d k)) ∧
+    (narrow = true → IsBit1Int (d 7)) ∧
+    recomposeCentered2Bit 8 d + (if narrow then -5462 else 10922) = x := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · intro k hk
+    by_cases h : k = 7
+    · subst k
+      cases narrow <;> simp [layerDigit, IsDigit2Int] at * <;> omega
+    · simp [layerDigit, h, IsDigit2Int]
+      omega
+  · intro h
+    subst narrow
+    simp [layerDigit, IsBit1Int] at *
+    omega
+  · cases narrow <;> simp [recomposeCentered2Bit, sumR, layerDigit] at * <;> omega
 
 theorem recomposeUnsigned1Bit_bound (b : Nat) (d : Nat → Int)
     (hd : ∀ k, k < b → IsBit1Int (d k)) :
@@ -1235,12 +1184,9 @@ theorem recomposeCentered2Bit_bound (m : Nat) (d : Nat → Int)
     rw [h4]
     rcases hdm with h | h | h | h <;> rw [h] <;> omega
 
-/-- **Exact Spliff Witness & Recursive Fold Recomposition Certificate
-(`spliff_witness_recomposition_bounds`)**:
-Verifies that `1`-bit `{0, 1}` and `2`-bit `{-2, -1, 0, 1}` vanishing-checked digits linearly
-recompose to exact bounded integers for ALL Spliff witness planes (`|Y| < 2^{19}`,
-`|Z| ≤ 127 K`, `|G| < 2^{60}`, `|C| < 2^{60}`) AND every recursive fold `W_{i+1}` (`≤ 2^{13}` / `2^{14}`),
-eliminating the 26-level GKR fractional range tree on both `W_0` and every recursive layer! -/
+/-- Binary and quaternary recomposition bounds and the signed Alpha fold.
+The folded prover packs Y in two centered radix-1024 digits and PM60
+images and Gram entries in four centered radix-32768 digits. -/
 theorem spliff_witness_recomposition_bounds :
     -- (1) `|Y| < 2^{19}`: 19 signed 1-bit (`|Y| ≤ 2^{18} < 2^{19}`), 9 centered 2-bit (`|Y| < 2^{19}`),
     --     and 10 signed 2-bit (`-2^{19} ≤ Y < 2^{19}`, covering every integer with `|Y| < 2^{19}`)
@@ -1299,6 +1245,56 @@ theorem spliff_witness_recomposition_bounds :
     simpa using (recomposeSigned2Bit_bound 7 (by decide) d hd).2.2
   · intro d hd
     simpa using (recomposeSigned2Bit_bound 8 (by decide) d hd).2.2
+
+/-- After the signed projection, the host accepts exactly those Y values
+that fit two radix-1024 digits centered in [-512, 511]. -/
+theorem folded_y_digits (y : Int) :
+    let x := y + 512 + 512 * 1024
+    let lo := x % 1024 - 512
+    let hi := x / 1024 - 512
+    (0 ≤ x ∧ x < 1024^2 ↔ -524800 ≤ y ∧ y ≤ 523775) ∧
+    (0 ≤ x ∧ x < 1024^2 → -512 ≤ lo ∧ lo < 512 ∧ -512 ≤ hi ∧ hi < 512 ∧
+      y = lo + 1024 * hi) := by
+  dsimp only
+  omega
+
+/-- Each of the 18 signed responses at K ≤ 128 fits one centered 15-bit
+digit. Its i16 representation can pass directly to the W0 contraction. -/
+theorem folded_z_single_digit (K : Nat) (hk : K ≤ 128) (α w : Nat → Int)
+    (ha : ∀ a, a < K → (α a).natAbs ≤ 127) (hw : ∀ a, a < K → IsBit1Int (w a)) :
+    let z := sumR K (fun a => α a * w a)
+    zPlanes false K = 1 ∧ z.natAbs ≤ 16256 ∧ -16384 ≤ z ∧ z < 16384 := by
+  have bound := spliff_witness_recomposition_bounds.2.2.2.1 K α w ha hw
+  exact ⟨by simp [zPlanes, hk], by omega⟩
+
+/-- Wider PM60 folds require an explicit range check before splitting.
+B4 applies the same acceptance interval and stores the unsplit value. -/
+theorem folded_z_balanced_digits (z : Int) (fit : z.natAbs ≤ 16380) :
+    let x := z + 90 + 90 * 181
+    let lo := x % 181 - 90
+    let hi := x / 181 - 90
+    0 ≤ x ∧ x < 181^2 ∧ lo.natAbs ≤ 90 ∧ hi.natAbs ≤ 90 ∧ z = lo + 181 * hi := by
+  have codec := z_base181_codec_iff (fun _ => z) 0
+  obtain ⟨lo, hi⟩ := codec.1.mpr fit
+  exact ⟨lo, hi, codec.2.1.mp fit⟩
+
+/-- The resident B4 fold returns one signed i16 per wire and challenge.
+At K ≤ 128 the binary fold bound implies the host acceptance test.
+For wider panels the host checks that bound separately after narrowing. -/
+theorem b4_resident_z (K : Nat) (α w : Nat → Int)
+    (ha : ∀ a, a < K → (α a).natAbs ≤ 127) (hw : ∀ a, a < K → IsBit1Int (w a))
+    (wide : 128 < K → (sumR K (fun a => α a * w a)).natAbs ≤ 16380) :
+    let z := sumR K (fun a => α a * w a)
+    zPlanes true K = 1 ∧ z.natAbs ≤ 16380 ∧ -32768 ≤ z ∧ z < 32768 := by
+  intro z
+  refine ⟨by simp [zPlanes], ?_⟩
+  by_cases hk : K ≤ 128
+  · have bound := (folded_z_single_digit K hk α w ha hw).2.1
+    unfold z
+    omega
+  · have bound := wide (by omega)
+    unfold z
+    omega
 
 /-! ## Section 2 (Pillar 2): Method-of-Four-Russians (Dao–Thaler) Small-Value Prefix Bucketing -/
 
@@ -1875,18 +1871,7 @@ theorem libraMaskR_boolean_sum_zero (n D : Nat) (u : Fin n → E4) (v : Fin n �
         maskTerm D (u r) (v r) (if (idx / 2 ^ r.val) % 2 = 1 then 1 else 0)) = 0 := by
     intro r _
     exact total_bit_zero_sum n r (maskTerm D (u r) (v r)) (maskTerm_sum01 D (u r) (v r))
-  have aux : ∀ l : List (Fin n),
-      (∀ r ∈ l, Spliff.total (2 ^ n) (fun idx =>
-        maskTerm D (u r) (v r) (if (idx / 2 ^ r.val) % 2 = 1 then 1 else 0)) = 0) →
-      (l.map fun r => Spliff.total (2 ^ n) (fun idx =>
-        maskTerm D (u r) (v r) (if (idx / 2 ^ r.val) % 2 = 1 then 1 else 0))).sum = 0 := by
-    intro l hl; induction l with
-    | nil => rfl
-    | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, hl x (.head _),
-        ih (fun y hy => hl y (.tail _ hy))]
-      grind only
-  exact aux (List.finRange n) hz
+  exact (congrArg List.sum (List.map_congr_left hz)).trans (list_sum_zero_E4 _)
 
 /-- Prefix evaluation `∑_{i < r} T_i(c_i)` of the Libra mask before round `r`. -/
 def libraPrefixSum (n D : Nat) (u : Fin n → E4) (v : Fin n → Fin (D - 1) → E4)
@@ -2690,14 +2675,8 @@ theorem lagrangeDeg5_exact (c0 c1 c2 c3 c4 c5 x : E4) :
           (c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * c5))))) := by grind only
     _ = _ := by rw [h120]; grind only
 
-/-- **Zero Clear `val_i` Endpoint Leakage for Masked Linear Layer Sumchecks
-(`zero_sent_val_linear_endpoint`)**:
-At the end of layer `i`'s `n`-round masked sumcheck at random point `r_i`, the prover sends
-**ZERO `val_i` evaluation on the wire**. Instead, the verifier's public running claim `endClaim`
-equals `L_i(r_i) · W_i(r_i) + R_i(r_i)`, so checking the purely linear constraint
-`L_i(r_i) · W_i(r_i) + R_i(r_i) = endClaim` inside layer `i + 1` (reading `R_i`'s pad digits
-from the top block of layer `i`'s commitment tree) is algebraically equivalent to
-`L_i(r_i) · W_i(r_i) = endClaim - R_i(r_i)`! -/
+/-- The last masked claim determines the linear constraint in the
+next layer without transmitting a separate clear endpoint. -/
 theorem zero_sent_val_linear_endpoint (n D : Nat) (hn : 0 < n)
     (u : Fin n → E4) (v : Fin n → Fin (D - 1) → E4) (cs : Fin n → E4)
     (L_at_r W_at_r endClaim : E4) :
@@ -2708,59 +2687,51 @@ theorem zero_sent_val_linear_endpoint (n D : Nat) (hn : 0 < n)
   rw [libraRoundPoly_terminal n D hn u v cs]
   constructor <;> intro h <;> grind only
 
-/-- **Zero Clear `val_i` Endpoint Bijection for Single-Pass Fused Nonlinear Vanishing+Linear
-Sumcheck (`fused_vanish_zero_clear_val_bijection`)**:
-Adding a single committed pad `q_0 · X_0(X_0 - 1)` to `W(X)`:
-1. Leaves `W` **identically unchanged on `{0, 1}^n`** (`Ŵ(x) = W(x)`),
-2. Keeps `Ŵ(c_0, X_1, …, X_{n-1})` multilinear (degree 1) in all remaining variables `X_1, …, X_{n-1}`,
-3. Makes the masked endpoint `w̃_i := W_i(r_i) + c_0(c_0 - 1) · q_0` an **exact bijection
-   (`OnePreimage`) in `q_0`** whenever `c_0 ∉ {0, 1}` (**zero clear `val_i` leakage!**),
-4. Reduces the nonlinear terminal check `L(r_i) Ŵ(r_i) + β eq(τ, r_i) P(Ŵ(r_i)) + R(r_i) = endClaim`
-   to **two purely linear equations** in `(W_i, q_0, R_pads)` verified inside layer `i + 1`,
-5. For `1`-bit `P_2` (`Round 0` degree 5 via `Pad5`, `Rounds 1..n-1` degree 3 via `Pad3`),
-   the **entire joint map `(q_0, mask_0 ∈ Pad5, mask_{1..n-1} ∈ Pad3) ↦ (w̃_i, wire_0 ∈ Eval5, wire_{1..n-1} ∈ (E4^3)^{n-1})`**
-   is an **exact `OnePreimage` bijection** (`0` TV distance on the complete fused transcript!)! -/
-theorem fused_vanish_zero_clear_val_bijection (n : Nat) (_hn : 1 ≤ n)
+/-- For the binary specialization, one quintic round precedes `tail`
+cubic rounds. At fixed challenges the endpoint pad and all round pads
+are uniquely determined by their transmitted values. The two linear
+endpoint equations suffice for the nonlinear check. -/
+theorem fused_vanish_zero_clear_val_bijection (tail : Nat)
     (c0 : E4) (hc0 : c0 ≠ 0 ∧ c0 ≠ 1) (W_at_r L_at_r β_eq endClaim : E4) (P : E4 → E4)
     (wit0 : E4 → Eval5)
-    (witRest : E4 → Fin (n - 1) → E4 × E4 × E4)
-    (csRest : Fin (n - 1) → E4) :
+    (witRest : E4 → Fin tail → E4 × E4 × E4)
+    (csRest : Fin tail → E4) :
     let factor := c0 * (c0 - 1)
     -- (1) Vanishes identically on Boolean `x_0 ∈ {0, 1}`
     (∀ q0 x0 : E4, IsBit1E4 x0 → q0 * (x0 * (x0 - 1)) = 0) ∧
     -- (2) Masked endpoint `w̃ = W(r) + factor · q_0` is an exact bijection in `q_0`
     OnePreimage (fun q0 : E4 => W_at_r + factor * q0) ∧
-    -- (3) Two linear equations in `(W(r), q_0, R(r))` are exact iff the nonlinear terminal check holds
+    -- (3) Two linear equations in `(W(r), q_0, R(r))` imply the nonlinear terminal check
     (∀ q0 R_at_r wTilde : E4,
       (W_at_r + factor * q0 = wTilde ∧
        R_at_r = endClaim - L_at_r * wTilde - β_eq * P wTilde) →
       L_at_r * (W_at_r + factor * q0) + β_eq * P (W_at_r + factor * q0) + R_at_r = endClaim) ∧
-    -- (4) Full joint `(q_0, m_0 ∈ Pad5, m_{1..n-1} ∈ Pad3)` wire map is an exact `Bijective` bijection!
-    Bijective (fun st : E4 × Pad5 × (Fin (n - 1) → Pad3) =>
+    -- (4) Full joint `(q_0, m_0 ∈ Pad5, m_{1..tail} ∈ Pad3)` wire map is an exact `Bijective` bijection!
+    Bijective (fun st : E4 × Pad5 × (Fin tail → Pad3) =>
       let q0 := st.1
       let m0 := st.2.1
       let mRest := st.2.2
       let wTilde := W_at_r + factor * q0
-      let sc0 := pow2E4 (n - 1)
+      let sc0 := pow2E4 tail
       let fm0 := fwdM5 m0
       let w0 := wit0 q0
       let wire0 : Eval5 :=
         (w0.1 + sc0 * fm0.1, w0.2.1 + sc0 * fm0.2.1, w0.2.2.1 + sc0 * fm0.2.2.1,
          w0.2.2.2.1 + sc0 * fm0.2.2.2.1, w0.2.2.2.2 + sc0 * fm0.2.2.2.2)
       let shift0 := evalPad5 m0 c0
-      let shiftedWitRest : Fin (n - 1) → E4 × E4 × E4 := fun r =>
-        let sc := pow2E4 (n - 1 - 1 - r.val)
+      let shiftedWitRest : Fin tail → E4 × E4 × E4 := fun r =>
+        let sc := pow2E4 (tail - 1 - r.val)
         let wr := witRest q0 r
         (wr.1 + sc * shift0, wr.2.1 + sc * shift0, wr.2.2 + sc * shift0)
-      (wTilde, wire0, maskedWire3 (n - 1) shiftedWitRest csRest mRest)) := by
+      (wTilde, wire0, maskedWire3 tail shiftedWitRest csRest mRest)) := by
   dsimp only
   have hfacNe : c0 * (c0 - 1) ≠ 0 := by
     intro hz
     have hsub : c0 - 1 = 0 := Domain.cancel hc0.1 hz
     apply hc0.2; grind only
   have hfacInv := invE4_spec (c0 * (c0 - 1)) hfacNe
-  have hsc0Inv := powInv2E4_mul_pow2E4 (n - 1)
-  have hsc0InvR := pow2E4_mul_powInv2E4 (n - 1)
+  have hsc0Inv := powInv2E4_mul_pow2E4 tail
+  have hsc0InvR := pow2E4_mul_powInv2E4 tail
   generalize hinvF : invE4 (c0 * (c0 - 1)) = iv at hfacInv
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro q0 x0 hx0
@@ -2781,38 +2752,38 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (_hn : 1 ≤ n)
   · rintro ⟨wTilde, wire0, wireRest⟩
     let q0 := iv * (wTilde - W_at_r)
     let w0 := wit0 q0
-    let invSc0 := powInv2E4 (n - 1)
+    let invSc0 := powInv2E4 tail
     let m0 := invM5 (invSc0 * (wire0.1 - w0.1),
                      invSc0 * (wire0.2.1 - w0.2.1),
                      invSc0 * (wire0.2.2.1 - w0.2.2.1),
                      invSc0 * (wire0.2.2.2.1 - w0.2.2.2.1),
                      invSc0 * (wire0.2.2.2.2 - w0.2.2.2.2))
     let shift0 := evalPad5 m0 c0
-    let shiftedWitRest : Fin (n - 1) → E4 × E4 × E4 := fun r =>
-      let sc := pow2E4 (n - 1 - 1 - r.val)
+    let shiftedWitRest : Fin tail → E4 × E4 × E4 := fun r =>
+      let sc := pow2E4 (tail - 1 - r.val)
       let wr := witRest q0 r
       (wr.1 + sc * shift0, wr.2.1 + sc * shift0, wr.2.2 + sc * shift0)
-    let mRest := solveMask3 (n - 1) shiftedWitRest csRest wireRest
+    let mRest := solveMask3 tail shiftedWitRest csRest wireRest
     refine ⟨(q0, m0, mRest), ?_, ?_⟩
     · dsimp only
       have hqEq : W_at_r + c0 * (c0 - 1) * q0 = wTilde := by
         dsimp only [q0]
         calc _ = W_at_r + (c0 * (c0 - 1) * iv) * (wTilde - W_at_r) := by grind only
           _ = wTilde := by rw [hfacInv.2]; grind only
-      have hw0Eq : (w0.1 + pow2E4 (n - 1) * (fwdM5 m0).1,
-                    w0.2.1 + pow2E4 (n - 1) * (fwdM5 m0).2.1,
-                    w0.2.2.1 + pow2E4 (n - 1) * (fwdM5 m0).2.2.1,
-                    w0.2.2.2.1 + pow2E4 (n - 1) * (fwdM5 m0).2.2.2.1,
-                    w0.2.2.2.2 + pow2E4 (n - 1) * (fwdM5 m0).2.2.2.2) = wire0 := by
+      have hw0Eq : (w0.1 + pow2E4 tail * (fwdM5 m0).1,
+                    w0.2.1 + pow2E4 tail * (fwdM5 m0).2.1,
+                    w0.2.2.1 + pow2E4 tail * (fwdM5 m0).2.2.1,
+                    w0.2.2.2.1 + pow2E4 tail * (fwdM5 m0).2.2.2.1,
+                    w0.2.2.2.2 + pow2E4 tail * (fwdM5 m0).2.2.2.2) = wire0 := by
         dsimp only [m0]
         rw [m5_bijection.2.1]
-        have hr (a b : E4) : a + pow2E4 (n - 1) * (invSc0 * (b - a)) = b := by
+        have hr (a b : E4) : a + pow2E4 tail * (invSc0 * (b - a)) = b := by
           dsimp only [invSc0]
-          calc _ = a + (pow2E4 (n - 1) * powInv2E4 (n - 1)) * (b - a) := by grind only
+          calc _ = a + (pow2E4 tail * powInv2E4 tail) * (b - a) := by grind only
             _ = b := by rw [hsc0InvR]; grind only
         refine Prod.ext (hr _ _) (Prod.ext (hr _ _) (Prod.ext (hr _ _) (Prod.ext (hr _ _) (hr _ _))))
-      have hrestEq : maskedWire3 (n - 1) shiftedWitRest csRest mRest = wireRest :=
-        (libra3_transcript_exact_bijection (n - 1) shiftedWitRest csRest).2.1 wireRest
+      have hrestEq : maskedWire3 tail shiftedWitRest csRest mRest = wireRest :=
+        (libra3_transcript_exact_bijection tail shiftedWitRest csRest).2.1 wireRest
       exact Prod.ext hqEq (Prod.ext hw0Eq hrestEq)
     · rintro ⟨q0', m0', mRest'⟩ hEq
       have h1 : W_at_r + c0 * (c0 - 1) * q0' = wTilde := congrArg Prod.fst hEq
@@ -2826,8 +2797,8 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (_hn : 1 ≤ n)
       dsimp only at h2
       have hm0' : m0' = m0 := by
         dsimp only [m0, invSc0]
-        have hre (a b : E4) : powInv2E4 (n - 1) * ((a + pow2E4 (n - 1) * b) - a) = b := by
-          calc _ = (powInv2E4 (n - 1) * pow2E4 (n - 1)) * b := by grind only
+        have hre (a b : E4) : powInv2E4 tail * ((a + pow2E4 tail * b) - a) = b := by
+          calc _ = (powInv2E4 tail * pow2E4 tail) * b := by grind only
             _ = b := by rw [hsc0Inv]; grind only
         rw [← h2]
         dsimp only [w0]
@@ -2839,7 +2810,7 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (_hn : 1 ≤ n)
       have hmRest' : mRest' = mRest := by
         dsimp only [mRest]
         rw [← h3]
-        exact ((libra3_transcript_exact_bijection (n - 1) shiftedWitRest csRest).1 mRest').symm
+        exact ((libra3_transcript_exact_bijection tail shiftedWitRest csRest).1 mRest').symm
       subst hmRest'
       rfl
 
@@ -2856,16 +2827,7 @@ theorem blinding_rings_zero_functional_weight (dataLen bBlind : Nat) (L W Wblind
   induction bBlind with
   | zero =>
     simp only [Nat.add_zero]
-    have aux : ∀ m, m ≤ dataLen →
-        Spliff.total m (fun idx => L idx * (if idx < dataLen then W idx else Wblind idx)) =
-        Spliff.total m (fun idx => L idx * W idx) := by
-      intro m hm; induction m with
-      | zero => rfl
-      | succ m ihm =>
-        rw [Spliff.total, Spliff.total, ihm (by omega)]
-        have hlt : m < dataLen := by omega
-        simp only [hlt, ↓reduceIte]
-    exact aux dataLen (Nat.le_refl dataLen)
+    exact Spliff.total_congr fun i hi => by rw [ite_eq_left hi]
   | succ b ih =>
     rw [Nat.add_succ, Spliff.total,
       hZero (dataLen + b) (by omega) (by omega), Semiring.zero_mul,
@@ -2887,12 +2849,13 @@ theorem mlwe_block_root_hiding_bijection (pcsRank : Nat) (commitData : Fin pcsRa
     have h := congrFun (congrFun hz r) k
     grind only
 
-/-- **255-CRT-Slot Statistical LHL Root Entropy Surplus (`lhl_root_entropy_surplus_255_slots`)**:
+/-- **Root entropy budget for the 255 nonempty supports of eight CRT slots**.
 At `PCS_RANK = 12` (`8 * s * 60 * 12` capacity bits across ANY non-empty CRT slot subset of
 size `s ∈ {1, …, 8}`), verifies by `decide` that EVERY non-empty subset `s ∈ {1..8}` (including
 single-slot characters `s = 1`, which require `8 * b * B_blind ≥ 8 * 12 * 60 + 264 = 6024`!)
-achieves entropy surplus `≥ 264` bits (`> 256 + log₂ 255`, unconditional statistical distance
-`< 2^{-128}`!) for:
+achieves entropy surplus `≥ 264` bits (`> 256 + log₂ 255`). The distance
+bound in `Spliff.ZK.FoldedStatisticalRoot` also requires the source and
+key collision hypotheses. The budgets below use
 - `753` `1`-bit rings (`b = 1`),
 - `377` `2`-bit rings (`b = 2`),
 - `63` `12`-bit rings (`b = 12`),
@@ -2927,14 +2890,51 @@ theorem dual_mlwe_blinding_dimension_certified :
 
 /-! ## Section 4 (Pillar 4): Bottom-Up `L → 0` Extracted Module-SIS Floor & 1-Column Whiteout Leaf -/
 
-/-- Fast zero-GKR PCS universal inner commitment rank (`12` `R_60` rings = `768` coords over `P60`). -/
+/-- The inner PCS commitment contains 12 PM60 rings, or 768 field elements. -/
 def PCS_RANK_FAST : Nat := 12
 /-- Maximum block count per recursive layer (`8,192` blocks). -/
 def MAX_BLOCKS_FAST : Nat := 8192
 /-- Maximum block width in rings (`2,048` rings = `131,072` coords). -/
 def R_BLK_FAST : Nat := 2048
-/-- Direct 1-column Whiteout terminal payload ceiling (`≤ 256` data rings, zero 16-column tail). -/
+/-- Each folded leaf column has 256 rings including 12 low remainders.
+The layer switches to leaf processing at 131072 digit rings, in groups
+of 64 data rings per column. -/
 def LEAF_MAX_RINGS_FAST : Nat := 256
+
+/-- The final column images use a 32-bit low word and a 20-bit high word.
+Discarding eight bits of a canonical coefficient leaves the all-ones
+index unused. Decode the midpoint modulo the field, even in the last bin. -/
+def decodeLeafWord (lo hi : Nat) : Option Nat :=
+  let index := lo + hi * 2^32
+  if lo < 2^32 ∧ hi < 2^20 ∧ index ≤ (P60 - 1) / 256 then
+    some ((index * 256 + 128) % P60)
+  else none
+
+theorem leaf_image_limits :
+    (P60 - 1) / 256 = 2^52 - 2 ∧
+    decodeLeafWord (2^32 - 2) (2^20 - 1) = some 15 ∧
+    decodeLeafWord (2^32 - 1) (2^20 - 1) = none ∧
+    decodeLeafWord (2^32) 0 = none ∧ decodeLeafWord 0 (2^20) = none := by decide
+
+/-- Prover sampling budget in two-bit rings. Tree layouts reserve the
+larger bank in either case. The leaf packs up to three digits per ring
+between its 64 data and 24 partial rings and its final 30 mask rings. -/
+def rootBlindRings (statistical : Bool) : Nat :=
+  if statistical then (8 * PCS_RANK_FAST * 60 + 264 + 15) / 16 else 64
+
+theorem root_blind_layout :
+    rootBlindRings false = 64 ∧ rootBlindRings true = 377 ∧
+    3 * (LEAF_MAX_RINGS_FAST - PCS_RANK_FAST - 64 - 24 - 30) ≥ rootBlindRings true := by
+  decide
+
+/-- The prepared matrix uses the seed `spliff/pm60/universal-pcs/v3....`
+and domain `spliff/pm60/pcs-inner/v2`. Stage one reads its 512-ring
+prefix. Each frequency dot accumulates 256 canonical products per
+wide reduction, then sums at most eight reduced chunks in a word. -/
+theorem frequency_dot_bounds :
+    256 * (P60 - 1) ^ 2 < 2^128 ∧ 512 = 2 * 256 ∧
+    R_BLK_FAST = 8 * 256 ∧ 8 * (P60 - 1) < 2^64 ∧
+    LEAF_MAX_RINGS_FAST - PCS_RANK_FAST = 244 ∧ 131072 / 64 = R_BLK_FAST := by decide
 
 /-- `8σ` quinary fold bound up to `8,192` blocks for `1`-bit digits (`8 * √(128 * 8192) * 1 = 2^{13}`). -/
 def FOLD_BOUND_1BIT : Nat := 8192
@@ -3673,8 +3673,8 @@ theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
       exact hne0 hW_eq
     exact ⟨⟨v, hNz, hInf, hSq, hKer⟩⟩
 
-/-- Depth-`L` recursive zero-GKR hiding PCS transcript chain from layer `0` down to the direct
-1-column `≤ 256`-ring Whiteout terminal leaf at layer `L`. -/
+/-- The recursive hiding PCS chain runs from layer 0 to a single
+Whiteout terminal column of at most 256 rings at layer L. -/
 inductive FastPcsChain (mode : DigitMode) (pcsRank m rBlk termRank termWidth dataRings B_term : Nat)
     (A_inner : Fin pcsRank → Fin rBlk → R60)
     (A_term : Fin termRank → Fin termWidth → R60)
@@ -3771,12 +3771,20 @@ open PositiveConeGram.AxiomAudit in
   Spliff.FastHidingPcs.fusedLinearVanish_joint_sound_count_le
   Spliff.FastHidingPcs.degree_fused_1bit_round
   Spliff.FastHidingPcs.degree_fused_2bit_round
+  Spliff.FastHidingPcs.degree_radix_round
+  Spliff.FastHidingPcs.leaf_last_round
   Spliff.FastHidingPcs.recomposeUnsigned1Bit_bound
   Spliff.FastHidingPcs.recomposeSigned1Bit_bound
   Spliff.FastHidingPcs.recomposeUnsigned2Bit_bound
   Spliff.FastHidingPcs.recomposeSigned2Bit_bound
   Spliff.FastHidingPcs.recomposeCentered2Bit_bound
+  Spliff.FastHidingPcs.layer_digits_exact
   Spliff.FastHidingPcs.spliff_witness_recomposition_bounds
+  Spliff.FastHidingPcs.folded_y_digits
+  Spliff.FastHidingPcs.folded_z_single_digit
+  Spliff.FastHidingPcs.folded_z_balanced_digits
+  Spliff.FastHidingPcs.b4_resident_z
+  Spliff.FastHidingPcs.frequency_dot_bounds
   Spliff.FastHidingPcs.m4r_round0_bucket_identity
   Spliff.FastHidingPcs.m4r_roundR_bucket_identity
   Spliff.FastHidingPcs.m4r_roundR_shifted_bucket_identity

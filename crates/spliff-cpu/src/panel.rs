@@ -9,6 +9,8 @@ use std::sync::{
 };
 
 pub const K: usize = 128;
+/// Replay binds 256 signed rows as i32. Folded receipts use TensorBin1
+/// and the global u64 Gram in spliff-prover.
 pub const PROJECTIONS: usize = 256;
 pub const MAX_WIDTH: usize = 524_288;
 
@@ -22,6 +24,130 @@ pub fn panel_cols(width: usize) -> usize {
 struct SignedMasks {
     diff: Vec<u32>,
     bias: Vec<i32>,
+}
+
+// Keep only potentially occupied words outside wide selectors. A partial
+// word keeps its dense complement. The fold reuses the compact columns.
+pub(super) struct CompactProjection {
+    source_stride: usize,
+    words: Vec<(usize, u32)>,
+    pub gather: bool,
+    masks: OnceLock<(SignedMasks, Vec<u32>)>,
+}
+
+impl CompactProjection {
+    fn new(live: &[bool], hot: &spliff_core::b4::OneHotPlan) -> Option<Self> {
+        // Tiny selectors are cheaper as packed popcounts. Use the original
+        // SIMD or Accelerate path when compaction would save little work.
+        let gather = !hot.chunks.is_empty()
+            && hot.chunks.iter().map(|c| c[1] as usize).sum::<usize>() >= 128 * hot.chunks.len();
+        let exclude = if gather { &hot.mask[..] } else { &[] };
+        let plan = Self::from_mask(live.len(), exclude, |i| live[i]);
+        (plan.words.len() * 4 <= live.len() * 3).then_some(plan)
+    }
+
+    pub(super) fn from_mask(
+        source_stride: usize,
+        exclude: &[u32],
+        live: impl Fn(usize) -> bool,
+    ) -> Self {
+        let gather = !exclude.is_empty();
+        let words = (0..source_stride)
+            .filter_map(|i| {
+                let keep = if gather { !exclude[i] } else { u32::MAX };
+                (keep != 0 && live(i)).then_some((i, keep))
+            })
+            .collect();
+        Self {
+            source_stride,
+            words,
+            gather,
+            masks: OnceLock::new(),
+        }
+    }
+
+    pub fn project(
+        &self,
+        isa: crate::Isa,
+        masks: &[u32],
+        w: &[u32],
+        selected: &[(usize, usize)],
+        packed: &mut Vec<u32>,
+        y: &mut Vec<i32>,
+    ) {
+        let source = self.source_stride;
+        let cols = w.len() / source;
+        let stride = self.words.len();
+        let (pos, neg) = masks.split_at(masks.len() / 2);
+        let rows = pos.len() / source;
+        packed.clear();
+        if stride == 0 {
+            y.clear();
+            y.resize(cols.checked_mul(rows).expect("projection size"), 0);
+        } else {
+            let (signed, minus) = self.masks.get_or_init(|| {
+                let mut diff = Vec::with_capacity(stride * rows);
+                let mut minus = Vec::with_capacity(stride * rows);
+                let mut bias = Vec::with_capacity(rows);
+                for (a, b) in pos.chunks_exact(source).zip(neg.chunks_exact(source)) {
+                    let mut count = 0;
+                    for &(j, mask) in &self.words {
+                        let d = (a[j] ^ b[j]) & mask;
+                        diff.push(d);
+                        minus.push(b[j]);
+                        count += (d & b[j]).count_ones() as i32;
+                    }
+                    bias.push(count);
+                }
+                (SignedMasks { diff, bias }, minus)
+            });
+            packed.reserve(cols * stride);
+            for col in w.chunks_exact(source) {
+                packed.extend(self.words.iter().map(|&(j, mask)| col[j] & mask));
+            }
+            crate::product::signed_counts_into(
+                isa,
+                &signed.diff,
+                minus,
+                &signed.bias,
+                packed,
+                stride,
+                y,
+            );
+        }
+        if self.gather {
+            for ((row, a), b) in y
+                .chunks_exact_mut(cols)
+                .zip(pos.chunks_exact(source))
+                .zip(neg.chunks_exact(source))
+            {
+                for &(col, bit) in selected {
+                    row[col] += crate::b4::sign_at(a, b, bit);
+                }
+            }
+        }
+    }
+
+    pub fn fold(
+        &self,
+        isa: crate::Isa,
+        packed: &[u32],
+        selected: &[(usize, usize)],
+        alpha: &[i8],
+        partial: &mut Vec<i32>,
+        z: &mut [i32],
+    ) {
+        z.fill(0);
+        if !self.words.is_empty() {
+            crate::product::fold_into(isa, packed, self.words.len(), alpha, partial);
+            for (&(j, _), block) in self.words.iter().zip(partial.chunks_exact(32)) {
+                z[j * 32..][..32].copy_from_slice(block);
+            }
+        }
+        for &(col, bit) in selected {
+            z[bit] += i32::from(alpha[col]);
+        }
+    }
 }
 
 pub struct Session<'a> {
@@ -40,7 +166,10 @@ pub struct Session<'a> {
     pub j: Vec<u32>,
     pub count: usize,
     pub seed: [u8; 32],
-    occupancy: Vec<u64>,
+    occupancy: Vec<u32>,
+    pub(super) plane_runs: Vec<std::ops::Range<usize>>,
+    pub(super) compact: Option<CompactProjection>,
+    pub(super) gram_words: Vec<usize>,
     pub privacy: PrivacyMode,
     traced_rows: AtomicU64,
 }
@@ -65,38 +194,59 @@ pub struct Products {
     pub trace_ms: f64,
 }
 
-// Only public schedule facts can eliminate an entire ring. In particular
-// an all-zero hint plane remains potentially occupied.
-fn possible(spec: &TableSpec) -> Vec<bool> {
-    let mut w = vec![false; spec.num_wires as usize];
-    w[1..2 + spec.public_ties as usize].fill(true);
+// Lower and upper bounds on a wire in live rows. Padding is always zero.
+// A hint can be either value, even when a particular batch is all zero.
+fn possible(spec: &TableSpec) -> Vec<[bool; 2]> {
+    let mut w = vec![[false; 2]; spec.num_wires as usize];
+    w[1] = [true; 2];
+    w[2..2 + spec.public_ties as usize].fill([false, true]);
+    // A bit can change only at a multiple of its place value.
+    let digit = |lo: usize, hi: usize, j: usize| {
+        if lo >> j == hi >> j {
+            [(lo >> j) & 1 != 0; 2]
+        } else {
+            [false, true]
+        }
+    };
     for op in &spec.forward_schedule {
         use BitSliceOp::*;
-        let set = |w: &mut Vec<bool>, dst: u32, v| {
+        let set = |w: &mut [[bool; 2]], dst: u32, v| {
             assert!(dst >= 2 + spec.public_ties);
             w[dst as usize] = v;
         };
         let bit = |i: u32| w[i as usize];
+        let bounds = |inputs: &[u32]| {
+            inputs.iter().fold((0, 0), |(lo, hi), &i| {
+                let [l, h] = bit(i);
+                (lo + usize::from(l), hi + usize::from(h))
+            })
+        };
         let (dst, v) = match *op {
             Hint { dst, hint_idx } => {
                 assert!(hint_idx < spec.num_hints);
-                (dst, true)
+                (dst, [false, true])
             }
-            Not { dst, a } => {
-                let _ = bit(a);
-                (dst, true)
+            Not { dst, a } => (dst, [!bit(a)[1], !bit(a)[0]]),
+            And { dst, a, b } => (dst, [0, 1].map(|j| bit(a)[j] & bit(b)[j])),
+            Xor { dst, a, b } => {
+                let [al, ah] = bit(a);
+                let [bl, bh] = bit(b);
+                (
+                    dst,
+                    [(al & !bh) | (bl & !ah), a != b && ((ah & !bl) | (bh & !al))],
+                )
             }
-            And { dst, a, b } => (dst, bit(a) & bit(b)),
-            Xor { dst, a, b } => (dst, (bit(a) | bit(b)) && a != b),
-            Maj3 { dst, a, b, c } => {
-                let [x, y, z] = [a, b, c].map(bit);
-                (dst, (x & y) | (y & z) | (z & x))
-            }
+            Maj3 { dst, a, b, c } => (
+                dst,
+                [0, 1].map(|j| {
+                    let [x, y, z] = [a, b, c].map(|i| bit(i)[j]);
+                    (x & y) | (y & z) | (z & x)
+                }),
+            ),
             PopCount { dst, ref inputs } => {
-                let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
-                let possible = inputs.iter().filter(|&&i| bit(i)).count();
-                for j in 0..n {
-                    set(&mut w, dst + j as u32, possible >= 1 << j);
+                let (lo, hi) = bounds(inputs);
+                for j in 0..spliff_core::srel::popcount_width(inputs.len()).unwrap() {
+                    set(&mut w, dst + j as u32, digit(lo, hi, j));
                 }
                 continue;
             }
@@ -106,14 +256,49 @@ fn possible(spec: &TableSpec) -> Vec<bool> {
                 inputs,
             } => {
                 assert_ne!(dst_lo, dst_hi);
-                let n = inputs.map(bit).into_iter().filter(|&x| x).count();
-                set(&mut w, dst_hi, n >= 4);
-                (dst_lo, n >= 2)
+                let (lo, hi) = bounds(&inputs);
+                set(&mut w, dst_hi, digit(lo, hi, 2));
+                (dst_lo, digit(lo, hi, 1))
             }
         };
         set(&mut w, dst, v);
     }
     w
+}
+
+// A transpose kernel takes whole 64-wire blocks. Coalesce neighbors so
+// dense schedules still issue a single call per tile.
+fn plane_runs(w: &[[bool; 2]]) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, block) in w.chunks(64).enumerate() {
+        if block.iter().any(|x| x[1]) {
+            let start = i * 64;
+            match runs.last_mut() {
+                Some(last) if last.end == start => last.end += 64,
+                _ => runs.push(start..start + 64),
+            }
+        }
+    }
+    if runs.len() == 1 && runs[0].end == w.len().next_multiple_of(64) {
+        runs.clear();
+    }
+    runs
+}
+
+// Concatenated rows can straddle a word. Include all virtual coordinates
+// even when the physical prefix ends in the same word as a cone form.
+fn occupied_words(w: &[[bool; 2]], width: usize, pack: usize, stride: usize) -> Vec<bool> {
+    let mut live = vec![false; stride];
+    for row in 0..pack {
+        let start = row * width;
+        for (i, x) in w.iter().enumerate() {
+            live[(start + i) / 32] |= x[1];
+        }
+        if width > w.len() {
+            live[(start + w.len()) / 32..(start + width).div_ceil(32)].fill(true);
+        }
+    }
+    live
 }
 
 fn xof(seed: &[u8; 32], label: &[u8], idx: usize) -> blake3::OutputReader {
@@ -236,19 +421,6 @@ pub(crate) fn encode(
 
 impl<'a> Session<'a> {
     pub fn new(spec: &'a TableSpec, rows: u64, seed: &[u8; 32], privacy: PrivacyMode) -> Self {
-        let mut session = Self::for_cpu_replay(spec, rows, seed, privacy);
-        session.hot = spliff_core::b4::OneHotPlan::new(spec, session.pack);
-        session
-    }
-
-    // Dense CPU commitments validate selectors directly. Only device
-    // sessions need the split descriptors, mask and powers for gathering.
-    pub(crate) fn for_cpu_replay(
-        spec: &'a TableSpec,
-        rows: u64,
-        seed: &[u8; 32],
-        privacy: PrivacyMode,
-    ) -> Self {
         Self::build(spec, rows, Some(seed), privacy, true)
     }
 
@@ -273,6 +445,10 @@ impl<'a> Session<'a> {
     ) -> Self {
         let width = spec.num_wires as usize;
         let (pack, capacity) = spliff_core::b4::layout(width).expect("unsupported table width");
+        // The render-only CPU caller checks this before returning a Result.
+        if include_cone {
+            assert!(spec.check_schedule(), "invalid table schedule");
+        }
         assert!(spec.public_ties as usize <= width - 2);
         assert!(
             seed.is_none() || rows.div_ceil(pack as u64) <= i32::MAX as u64 / 127,
@@ -289,13 +465,39 @@ impl<'a> Session<'a> {
         assert!(vbits <= i32::MAX as usize, "Gram entry exceeds i32");
         let vstride = vbits.div_ceil(32);
         let mut occupancy = Vec::new();
-        if include_cone {
+        let mut runs = Vec::new();
+        let mut hot = spliff_core::b4::OneHotPlan::default();
+        let mut compact = None;
+        let mut gram_words = Vec::new();
+        if privacy == PrivacyMode::ZkStructuralZeroSkip {
             let w = possible(spec);
-            if privacy == PrivacyMode::ZkStructuralZeroSkip {
-                occupancy.resize(rings.div_ceil(64), 0u64);
-                for (i, &live) in w.iter().cycle().take(pack * width).enumerate() {
-                    if live {
-                        occupancy[i / 16384] |= 1 << (i / 256 % 64);
+            runs = plane_runs(&w);
+            if include_cone {
+                let live = occupied_words(&w, width, pack, stride);
+                occupancy.extend(
+                    live.chunks_exact(8)
+                        .enumerate()
+                        .filter_map(|(r, words)| words.contains(&true).then_some(r as u32)),
+                );
+                if seed.is_some() {
+                    hot = spliff_core::b4::OneHotPlan::new(spec, pack);
+                    compact = CompactProjection::new(&live, &hot);
+                    if !runs.is_empty() && cone.rows.len() < 2 * width {
+                        let virtual_live;
+                        let words = if cone.rows.len() == width {
+                            &live[..vstride]
+                        } else {
+                            virtual_live = occupied_words(&w, cone.rows.len(), pack, vstride);
+                            &virtual_live[..]
+                        };
+                        if words.iter().filter(|&&x| x).count() * 4 <= vstride * 3 {
+                            gram_words.extend(
+                                words
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, &x)| x.then_some(i)),
+                            );
+                        }
                     }
                 }
             }
@@ -323,7 +525,10 @@ impl<'a> Session<'a> {
             pack,
             stride,
             cone,
-            hot: Default::default(),
+            hot,
+            compact,
+            gram_words,
+            plane_runs: runs,
             vstride,
             plan,
             capacity,
@@ -391,11 +596,10 @@ impl<'a> Session<'a> {
         if self.privacy == PrivacyMode::ZkConstantTime || self.occupancy.is_empty() {
             panel.active.extend(0..(self.stride / 8) as u32);
         } else {
-            panel.active.extend(
-                (0..live)
-                    .filter(|&r| self.occupancy[r / 64] >> (r % 64) & 1 != 0)
-                    .map(|r| r as u32),
-            );
+            let end = self
+                .occupancy
+                .partition_point(|&ring| (ring as usize) < live);
+            panel.active.extend_from_slice(&self.occupancy[..end]);
         }
     }
 

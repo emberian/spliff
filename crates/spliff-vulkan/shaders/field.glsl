@@ -1,5 +1,5 @@
-// Canonical residues modulo 2^60 - 399. A wide accumulator fits 64
-// products. Split each operand into two 32-bit limbs for umulExtended.
+// A canonical product is strictly below 2^120, so 256 fit in 128 bits.
+const uint DOT_CHUNK=256u;
 const uint64_t P=(1ul<<60)-399ul, MASK=(1ul<<60)-1ul;
 const uint64_t ZETA=155081206635847819ul;
 const uint64_t FWD[8]=uint64_t[8](
@@ -7,7 +7,7 @@ const uint64_t FWD[8]=uint64_t[8](
     872261493031242214ul,
     151337635773726158ul,
     582166539818422453ul,
-    155081206635847819ul,
+    ZETA,
     136539538064529846ul,
     436103518399324564ul,
     67384750828413190ul

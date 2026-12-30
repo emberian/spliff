@@ -3,6 +3,7 @@ import Spliff.CoSpliff
 import Spliff.FastHidingPcs
 import Spliff.ConfidenceTheorems
 import Spliff.ZeroKnowledge.Grid
+import Spliff.ZeroKnowledge.Leaf
 
 /-! # v0.3.0 transcript masking, by receipt and terminal profile
 
@@ -24,6 +25,33 @@ open Spliff.UnifiedProtocol Spliff.FastHidingPcs Spliff.V03
 open Spliff.ConfidenceTheorems
 set_option autoImplicit false
 set_option maxRecDepth 8192
+
+/-! The finite sampler compares the upper 100 bits of each independent
+128-bit draw with a signed threshold. These lemmas describe the comparison
+given the computed thresholds. The ideal law below makes no claim about
+the approximation error of the fixed-point series. -/
+namespace Q100
+
+/-- Scaled excesses M − 1 and M′ − 1 used by the line and dummy tests. -/
+def margins (compact : Bool) : Nat × Nat :=
+  if compact then ((1099739136083 - 2^40) * 2^60, (1099511639543 - 2^40) * 2^60)
+  else (5 * 2^80, 2^39)
+
+/-- Both arguments to the reciprocal series lie strictly below 2⁻¹². -/
+theorem margins_bound (compact : Bool) :
+    (margins compact).1 < 2^100 / 2^12 ∧ (margins compact).2 < 2^100 / 2^12 := by
+  cases compact <;> decide
+
+def reject (line dummy : Fin (2^128)) (abort dummyThreshold : Int) : Bool :=
+  decide ((line.val / 2^28 : Nat) < abort) || decide ((dummy.val / 2^28 : Nat) < dummyThreshold)
+
+theorem reject_iff (line dummy : Fin (2^128)) (abort dummyThreshold : Int) :
+    reject line dummy abort dummyThreshold = true ↔
+    (line.val : Int) < abort * 2^28 ∨ (dummy.val : Int) < dummyThreshold * 2^28 := by
+  simp only [reject, Bool.or_eq_true, decide_eq_true_eq]
+  omega
+
+end Q100
 
 /-- A uniform image still has a unique preimage after adding the data.
 The preceding computational replacement is an external assumption. -/
@@ -72,24 +100,41 @@ private theorem terminal_laws (p : Ordinary) : TerminalLaws p := by
   | compact | zeroAbort => exact mlwe_block_root_hiding_bijection _
   | statistical | statistical72 => exact statistical_root
 
-/-- The wire values in `links/protocol/mask.rs`. The first round uses
-one additional constant pad. In later rounds the value at 1 follows
-from the public sum. The final challenge must be nonzero to hide v. -/
+/-- The wire values in `links/protocol/mask.rs`. In a first round with
+n remaining variables the constant contributes 2^n times its value.
+Later rounds send the value at 1 too, fixed by the public sum.
+The final challenge must be nonzero to hide v. -/
 structure LinkLaws : Prop where
   claim : ∀ v : E4, OnePreimage (fun q => v + q)
   endpoint : ∀ v x : E4, x ≠ 0 → OnePreimage (fun q => (1-x)*v + x*q)
   first : ∀ nodes, Grid.Valid nodes → ∀ (clear wire : E4 → E4) (n : Nat),
     let fits := fun p : E4 × E4 × List E4 =>
-      clear 0 + clear 1 + pow2E4 n * p.1 = wire 0 + wire 1 ∧
-      Grid.Sends nodes (fun x => clear x + pow2E4 (n-1)*p.1) wire 1 p.2
+      clear 1 + pow2E4 n * p.1 - p.2.1 = wire 1 ∧
+      Grid.Sends nodes (fun x => clear x + pow2E4 n*p.1) wire 1 p.2
     ∃ p, fits p ∧ ∀ q, fits q → q = p
-  later : ∀ nodes, Grid.Valid nodes → ∀ clear wire,
-    ∃ p, Grid.Sends nodes clear wire 1 p ∧ ∀ q, Grid.Sends nodes clear wire 1 q → q = p
+  later : ∀ nodes, Grid.Valid nodes → ∀ clear wire : E4 → E4,
+    clear 0 + clear 1 = wire 0 + wire 1 →
+    let fits := fun p : E4 × List E4 => clear 1 - p.1 = wire 1 ∧ Grid.Sends nodes clear wire 1 p
+    ∃ p, fits p ∧ ∀ q, fits q → q = p
 
 private theorem link_laws : LinkLaws := by
-  refine ⟨fun v => ?_, fun v x hx => Grid.affine _ x hx, Grid.link_first,
-    fun nodes h c w => Grid.recover nodes h c w 1 (by decide +kernel)⟩
-  simpa only [Semiring.one_mul] using Grid.affine v 1 (by decide +kernel)
+  refine ⟨fun v => ?_, fun v x hx => Grid.affine _ x hx, ?_, ?_⟩
+  · simpa only [Semiring.one_mul] using Grid.affine v 1 (by decide +kernel)
+  · intro nodes h c w n fits
+    obtain ⟨p,⟨sum,sent⟩,unique⟩ := Grid.link_first nodes h c w (n+1)
+    rw [pow2E4] at sum
+    change Grid.Sends nodes (fun x => c x + pow2E4 n * p.1) w 1 p.2 at sent
+    have zero := sent.2.1
+    refine ⟨p, ⟨by grind only, sent⟩, ?_⟩
+    rintro q ⟨one,other⟩
+    refine unique q ⟨?_,other⟩
+    have := other.2.1
+    rw [pow2E4]
+    grind only
+  · intro nodes h c w sum fits
+    obtain ⟨p,sent,unique⟩ := Grid.recover nodes h c w 1 (by decide +kernel)
+    have := sent.2.1
+    exact ⟨p, ⟨by grind only, sent⟩, fun q hq => unique q hq.2⟩
 
 /-- Rust draws these pads before committing. The direct sumcheck's
 fixed-challenge transcript has exactly equal test counts for any two
@@ -109,6 +154,31 @@ def blindRings (bits : Nat) : Nat := (8 * pcsRank * 60 + 264 + 8*bits - 1) / (8*
 
 def SlotSurplus (S : V4.Support) (bits rings : Nat) : Prop :=
   V4.slots S * 8 * pcsRank * 60 + 264 ≤ V4.slots S * 8 * rings * bits
+
+/-- For any positive digit width the ceiling is necessary on a
+singleton support and sufficient simultaneously on all 255 supports. -/
+theorem blindRings_le_iff (bits rings : Nat) (hb : 0 < bits) :
+    blindRings bits ≤ rings ↔
+      ∀ S : V4.Support, (∃ i, S i) → SlotSurplus S bits rings := by
+  have ceiling : blindRings bits ≤ rings ↔ 8 * pcsRank * 60 + 264 ≤ 8 * rings * bits := by
+    unfold blindRings
+    rw [← Nat.lt_succ_iff, Nat.div_lt_iff_lt_mul (by omega : 0 < 8 * bits),
+      Nat.succ_mul rings (8 * bits), ← Nat.mul_assoc rings, Nat.mul_comm rings 8]
+    omega
+  rw [ceiling]
+  constructor
+  · intro h S hn
+    have lo : 1 ≤ V4.slots S := (stat_lhl_v4_all_255_slot_characters_bound S hn).2.2.1
+    have scaled := Nat.mul_le_mul_left (V4.slots S) h
+    rw [Nat.mul_add] at scaled
+    simp only [← Nat.mul_assoc] at scaled
+    exact Nat.le_trans (Nat.add_le_add_left (Nat.le_mul_of_pos_left 264 lo) _) scaled
+  · intro h
+    let one : V4.Support := fun i => decide (i.val = 0)
+    have hs := h one ⟨0, rfl⟩
+    unfold SlotSurplus at hs
+    rw [show V4.slots one = 1 by decide +kernel, Nat.one_mul] at hs
+    exact hs
 
 /-- Every nonempty support, including singletons. This is an entropy
 budget, independent of the distributional assumptions of leftover hashing. -/
@@ -132,14 +202,15 @@ def foldedBlindRings : Ordinary → Nat
   | .statistical | .statistical72 => blindRings 2
 
 /-- The ordinary tree stores one two-bit digit per coefficient. At the
-leaf, the column bank has 76 rings with room for five digits each. The
-mask bank uses the remaining 50 rings with room for eight digits each. -/
+leaf, data and mask images use independent blind vectors in the same
+126 key columns. Each vector packs up to three digits per coefficient. -/
 def FoldedPacking (p : Ordinary) : Prop :=
   let n := foldedBlindRings p
-  let maskStart := 64 + 24 + 76
+  let blindStart := 64 + 24
+  let maskStart := LEAF_MAX_RINGS_FAST - pcsRank - 30
   PCS_RANK_FAST = pcsRank ∧ R_BLK_FAST = 2048 ∧ MAX_BLOCKS_FAST = 8192 ∧
-  LEAF_MAX_RINGS_FAST = 256 ∧ n ≤ blindRings 2 ∧ n ≤ 76 * 5 ∧
-  n ≤ (LEAF_MAX_RINGS_FAST - pcsRank - maskStart - 30) * 8
+  LEAF_MAX_RINGS_FAST = 256 ∧ maskStart - blindStart = 126 ∧
+  n ≤ blindRings 2 ∧ n ≤ (maskStart - blindStart) * 3
 
 open V4 in
 /-- LHL for a single folded root. The projection law is a hypothesis
@@ -169,6 +240,20 @@ private theorem folded_statistical_root : FoldedStatisticalRoot 377 := by
   rw [show 264 = 8 + (128 + 128) by decide, Nat.pow_add, Nat.pow_add 2 8, Nat.pow_add 2 128,
     Rat.natCast_mul, Rat.natCast_mul, Rat.natCast_mul] at gap
   exact gap
+
+open V4 in
+/-- With a uniform tape of 377 independent two-bit rings, the packed
+column bank supplies the source bound. The key family still has to
+satisfy the stated collision law. This applies to either fresh bank. -/
+theorem packed_leaf_statistical_root {K Y : Type}
+    (keys : Sample K) (ys : Sample Y) (salts : Sample Leaf.Blind)
+    (nd : salts.data.Nodup) (full : 2^(377*64*2) ≤ salts.data.length)
+    (m : Rat) (root : K → Leaf.Blind → Y) (uniform : ∀ y, m * ys.E (hit y) = 1)
+    (collision : ∀ x z, m * keys.E (fun k => hit (root k x) (root k z)) ≤
+      size (slots (agree Leaf.project x z) * 8 * pcsRank * 60)) :
+    distance keys ys salts m root < 1 / size 128 :=
+  folded_statistical_root keys ys salts m root Leaf.project uniform
+    (Leaf.packed_projection_entropy salts nd full) collision
 
 def FoldedRoot (p : Ordinary) : Prop :=
   match p with
@@ -263,40 +348,87 @@ theorem leaf_masking_exact : LeafMasking := by
     (pointwise (fun i q => w i + x*q) (fun i => Grid.affine (w i) x hx))
     (fun a => (libra5_transcript_exact_bijection n (evals a) cs).2.2.1)
 
+/-- The independent coins here are the accepted E4 samples, before
+centering, packing and transposition. Later round values may depend on
+every sample. The last challenge must be nonzero to hide the partials. -/
+def PackedLeafMasking : Prop :=
+  ∀ (k n : Nat) (x : E4), x ≠ 0 →
+  ∀ (w : Fin k → E4) (evals : (Fin k → E4) → Fin n → Eval5) (cs : Fin n → E4),
+  Bijective (paired (onEach (fun i q => w i + x * Leaf.value (Leaf.digit q)))
+    (fun a => maskedWire5 n (evals a) cs))
+
+theorem packed_leaf_masking_exact : PackedLeafMasking := by
+  intro k n x hx w evals cs
+  have eq : (fun i q => w i + x * Leaf.value (Leaf.digit q)) =
+      (fun i q => (w i - x*Leaf.bias) + x*q) := by
+    funext i q
+    rw [Leaf.partial_codec.2.1]
+    grind only
+  rw [eq]
+  exact leaf_masking_exact k n x hx (fun i => w i - x*Leaf.bias) evals cs
+
 /-- The binary specialization in FastHidingPcs. The degree-five first
 round contributes its evaluated pad to every later cubic round. -/
-def binaryWire (n : Nat) (x W : E4) (first : E4 → Eval5)
-    (rest : E4 → Fin (n-1) → E4 × E4 × E4) (cs : Fin (n-1) → E4)
-    (p : E4 × Pad5 × (Fin (n-1) → Pad3)) :=
+def binaryWire (tail : Nat) (x W : E4) (first : E4 → Eval5)
+    (rest : E4 → Fin tail → E4 × E4 × E4) (cs : Fin tail → E4)
+    (p : E4 × Pad5 × (Fin tail → Pad3)) :=
   let w := first p.1
   let a := fwdM5 p.2.1
-  let s := pow2E4 (n-1)
+  let s := pow2E4 tail
   let sent : Eval5 := (w.1 + s*a.1, w.2.1 + s*a.2.1, w.2.2.1 + s*a.2.2.1,
     w.2.2.2.1 + s*a.2.2.2.1, w.2.2.2.2 + s*a.2.2.2.2)
-  let shifted := fun i : Fin (n-1) =>
+  let shifted := fun i : Fin tail =>
     let v := rest p.1 i
-    let shift := pow2E4 (n-1-1-i.val) * evalPad5 p.2.1 x
+    let shift := pow2E4 (tail-1-i.val) * evalPad5 p.2.1 x
     (v.1 + shift, v.2.1 + shift, v.2.2 + shift)
-  (W + x*(x-1)*p.1, sent, maskedWire3 (n-1) shifted cs p.2.2)
+  (W + x*(x-1)*p.1, sent, maskedWire3 tail shifted cs p.2.2)
+
+open LibraSlot in
+/-- `Masker::send` and `bind` store half of the running mask. Each
+two-message quadratic round uses two pads. There is no final pair of
+dummy-row openings in this linear reduction. -/
+def LinearMasking : Prop :=
+  (∀ zero two m a b x : E4,
+    msgZero inv2E4 zero m a = zero + inv2E4*m + a ∧
+    msgTwo inv2E4 two m a b = two + inv2E4*m - 3*a + (b+b) ∧
+    inv2E4 * nextMask inv2E4 m a b x =
+      (inv2E4*m + (a*(1-2*x) + b*(x*(x-1)))) * inv2E4) ∧
+  ∀ (r : Nat → E4) (w : Witness E4) (i : Nat) (m : E4),
+    Bijective (messages inv2E4 r w 0 0 i m)
+
+open LibraSlot in
+private theorem linear_masking : LinearMasking := by
+  refine ⟨?_, ?_⟩
+  · intro zero two m a b x
+    unfold msgZero msgTwo nextMask
+    grind only
+  · intro r w i m wire
+    have half : (1+1 : E4) * inv2E4 = 1 := by decide +kernel
+    refine ⟨unmask inv2E4 r w 0 0 i m wire,
+      messages_unmask inv2E4 half r w 0 0 wire i m, ?_⟩
+    intro coins h
+    rw [← h, unmask_messages inv2E4 half]
 
 /-- Fixed-challenge hiding laws for the masked PCS. Degree and column tag
 are different indices. Both folded families use the same PCS. -/
 structure FoldedLaws (p : Ordinary) : Prop where
   cubic : ∀ n w cs, Bijective (maskedWire3 n w cs)
   quintic : ∀ n w cs, Bijective (maskedWire5 n w cs)
+  quadratic : LinearMasking
   linear : ∀ (n D : Nat) (hn : 0 < n) (u : Fin n → E4)
       (v : Fin n → Fin (D - 1) → E4) (cs : Fin n → E4) (L W claim : E4),
     let last : Fin n := ⟨n - 1, by omega⟩
     L * W + libraRoundPoly n D u v cs last (cs last) = claim ↔
       L * W = claim - libraMaskR n D u v cs
-  fused : ∀ (n : Nat), 1 ≤ n → ∀ (x : E4), x ≠ 0 ∧ x ≠ 1 →
+  fused : ∀ (tail : Nat) (x : E4), x ≠ 0 ∧ x ≠ 1 →
     ∀ (W L β claim : E4) (P : E4 → E4) first rest cs,
       OnePreimage (fun q : E4 => W + x*(x-1)*q) ∧
       (∀ q R sent : E4, (W + x*(x-1)*q = sent ∧ R = claim - L*sent - β*P sent) →
         L*(W + x*(x-1)*q) + β*P (W + x*(x-1)*q) + R = claim) ∧
-      Bijective (binaryWire n x W first rest cs)
+      Bijective (binaryWire tail x W first rest cs)
   quaternary : QuaternaryLayer
   leaf : LeafMasking
+  packedLeaf : PackedLeafMasking
   gram : LinkLaws
   packing : FoldedPacking p
   root : FoldedRoot p
@@ -304,10 +436,10 @@ structure FoldedLaws (p : Ordinary) : Prop where
 private theorem folded_laws (p : Ordinary) : FoldedLaws p := by
   refine ⟨fun n w cs => (libra3_transcript_exact_bijection n w cs).2.2.1,
     fun n w cs => (libra5_transcript_exact_bijection n w cs).2.2.1,
-    zero_sent_val_linear_endpoint, ?_, quaternary_layer_exact, leaf_masking_exact,
-    link_laws, by unfold FoldedPacking; cases p <;> decide, folded_root p⟩
-  intro n hn x hx W L β claim P first rest cs
-  exact (fused_vanish_zero_clear_val_bijection n hn x hx W L β claim P first rest cs).2
+    linear_masking, zero_sent_val_linear_endpoint, ?_, quaternary_layer_exact, leaf_masking_exact,
+    packed_leaf_masking_exact, link_laws, by unfold FoldedPacking; cases p <;> decide, folded_root p⟩
+  intro tail x hx W L β claim P first rest cs
+  exact (fused_vanish_zero_clear_val_bijection tail x hx W L β claim P first rest cs).2
 
 open CoSpliff CoSpliff.Tag5 V4 in
 /-- CoSpliff uses its own rejection experiment. The public coupling
@@ -359,12 +491,14 @@ simulation, or the 267-bit quantum cost estimate for 64 two-bit rings. -/
 theorem spliff_v03_zk_everywhere :
     V03Parameters ∧
     (∀ r : Receipt, ReceiptLayout r ∧ ReceiptLaws r) ∧
+    (∀ bits rings, 0 < bits → (blindRings bits ≤ rings ↔
+      ∀ S : V4.Support, (∃ i, S i) → SlotSurplus S bits rings)) ∧
     [1, 2, 12, 15, 18].map blindRings = [753, 377, 63, 51, 42] ∧
     ∀ S : V4.Support, (∃ i, S i) →
       SlotSurplus S 1 753 ∧ SlotSurplus S 2 377 ∧ SlotSurplus S 12 63 ∧
       SlotSurplus S 15 51 ∧ SlotSurplus S 18 42 := by
   refine ⟨spliff_v03_deployed_parameters, fun r => ⟨spliff_v03_receipt_layout.1 r, ?_⟩,
-    folded_root_budget⟩
+    blindRings_le_iff, folded_root_budget⟩
   cases r with
   | direct p linked => exact ⟨terminal_laws p, direct_laws linked⟩
   | foldedPm60 p _ => exact ⟨terminal_laws p, folded_laws p, fun _ => link_laws⟩
@@ -375,6 +509,7 @@ end Spliff.ZK
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.ZK.blindRings_le_iff
   Spliff.ZK.folded_root_budget
   Spliff.ZK.quaternary_layer_exact
   Spliff.ZK.leaf_masking_exact

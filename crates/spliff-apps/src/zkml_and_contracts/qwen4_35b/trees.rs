@@ -29,7 +29,7 @@ pub(super) struct Trees {
 
 pub(super) struct Span {
     first: u32,
-    bytes: usize,
+    pub(super) bytes: usize,
     pub root: P,
 }
 
@@ -116,18 +116,33 @@ impl Trees {
     pub fn derived(&mut self, material: &[u8], context: &[u8]) -> Span {
         // BLAKE3 DERIVE_KEY_CONTEXT, followed by DERIVE_KEY_MATERIAL.
         let iv = Block::new(IV, context, 32 | START | END | ROOT).blake();
-        self.tree(material, iv, 64)
+        self.tree(material.len(), material.chunks(1024), iv, 64)
     }
 
     pub fn hash(&mut self, bytes: &[u8]) -> Span {
-        self.tree(bytes, IV, 0)
+        self.tree(bytes.len(), bytes.chunks(1024), IV, 0)
     }
 
-    fn tree(&mut self, bytes: &[u8], iv: [u32; 8], mode: u32) -> Span {
-        assert!(!bytes.is_empty());
+    // Reuse a single chunk for shape-only trees. No weight or score
+    // bytes enter the verification key, including the partial final block.
+    pub fn hash_shape(&mut self, len: usize) -> Span {
+        assert!(self.shape_rows.is_some());
+        const CHUNK: [u8; 1024] = [0; 1024];
+        let chunks = (0..len).step_by(1024).map(|i| &CHUNK[..(len - i).min(1024)]);
+        self.tree(len, chunks, IV, 0)
+    }
+
+    fn tree<'a>(
+        &mut self,
+        len: usize,
+        chunks: impl Iterator<Item = &'a [u8]>,
+        iv: [u32; 8],
+        mode: u32,
+    ) -> Span {
+        assert!(len > 0);
         let first = self.next_row();
-        let mut level = Vec::with_capacity(bytes.len().div_ceil(1024));
-        for (counter, chunk) in bytes.chunks(1024).enumerate() {
+        let mut level = Vec::with_capacity(len.div_ceil(1024));
+        for (counter, chunk) in chunks.enumerate() {
             let mut cv = iv;
             let mut previous = None;
             for (i, part) in chunk.chunks(64).enumerate() {
@@ -137,7 +152,7 @@ impl Trees {
                 }
                 if (i + 1) * 64 >= chunk.len() {
                     flags |= END;
-                    if bytes.len() <= 1024 {
+                    if len <= 1024 {
                         flags |= ROOT;
                     }
                 }
@@ -172,7 +187,7 @@ impl Trees {
         }
         Span {
             first,
-            bytes: bytes.len(),
+            bytes: len,
             root: P(0, level[0].0, OUT),
         }
     }
@@ -232,7 +247,7 @@ mod tests {
                 blake3::derive_key("Q4/expert/v1", &data)
             );
             let mut shape = Trees::new(true);
-            shape.hash(&data);
+            shape.hash_shape(data.len());
             let other = shape.derived(&data, b"Q4/expert/v1");
             assert_eq!(span.root, other.root);
             assert_eq!(trees.links, shape.links);

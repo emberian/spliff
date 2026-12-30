@@ -23,8 +23,7 @@ pub(crate) fn dot(x: Slot8, y: Slot8) -> u64 {
     red128_p60(x.0.into_iter().zip(y.0).map(|(a, b)| wide_mul(a, b)).sum())
 }
 
-/// Four short limbs per field element. Reserve separate ring positions for
-/// the diagonal masks so each of the two cross terms has its own mask too.
+/// Each of the three independent tie masks uses four radix-2^15 limbs.
 pub const LIMBS: usize = 4;
 pub const DIGITS: [u64; LIMBS] = [1, 1 << 15, 1 << 30, 1 << 45];
 pub const MASK_RINGS: usize = TIES * LIMBS;
@@ -134,42 +133,36 @@ fn transpose_product(mut m: Slot8, x: Slot8) -> Slot8 {
     p
 }
 
-/// Transpose the Libra evaluation into the *same* short opening as the
-/// witness. The prover cannot choose a correction after the last challenge.
-pub(crate) fn masked_row(
-    data: Vec<u64>,
+/// A scalar ring has the same constant in all eight slots.
+pub(crate) fn set_tie_mask(bank: &mut [Ring60], index: usize) {
+    for (ring, d) in bank[index * LIMBS..][..LIMBS].iter_mut().zip(DIGITS) {
+        for a in ring.iter_mut().step_by(8) {
+            *a = d;
+        }
+    }
+}
+
+/// Transpose the Libra evaluation into the same opening as the witness.
+fn masked_row(
+    data: &[u64],
     point: &[Slot8],
     mix: Slot8,
     endpoints: [(Slot8, Slot8); 2],
-    p: &SpliffProof,
+    profile: TerminalProfile,
     index: usize,
 ) -> Option<Vec<Ring60>> {
-    let two = p.columns == 2 || p.columns == 4;
-    let columns = 1 + usize::from(two);
-    let width = data.len().div_ceil(columns * PM60_D);
-    let bank_len = bank_width(p.profile, point.len(), two);
-    let stride = width + bank_len;
-    let mut row = vec![[0; PM60_D]; stride * columns];
-    for (ring, src) in data.chunks(PM60_D).enumerate() {
-        row[ring / width * stride + ring % width] = crate::terminal::adjoint_ring(src);
+    let width = data.len().div_ceil(PM60_D);
+    let mut row = vec![[0; PM60_D]; width + bank_width(profile, point.len(), false)];
+    let (witness, bank) = row.split_at_mut(width);
+    for (dst, src) in witness.iter_mut().zip(data.chunks(PM60_D)) {
+        *dst = crate::terminal::adjoint_ring(src);
     }
-    for column in 0..columns {
-        let bank = column * stride + width;
-        let start = bank + column * MASK_RINGS + index * LIMBS;
-        for (ring, d) in row.get_mut(start..start + LIMBS)?.iter_mut().zip(DIGITS) {
-            for a in ring.iter_mut().step_by(8) {
-                *a = d;
-            }
-        }
-    }
+    set_tie_mask(bank, index);
 
     // Two Slot8 projections fill one ring. Transform each pair directly
     // into the bank, including the last pair of endpoint projections.
     const _: () = assert!(2 * 8 * LIMBS == PM60_D);
-    let capacity = pad_rings(point.len(), two);
-    if point.len() + 1 > capacity * columns {
-        return None;
-    }
+    let pads = bank.get_mut(MASK_RINGS..MASK_RINGS + point.len() + 1)?;
     let mut assign = |i: usize, pair: [(Slot8, Slot8); 2]| {
         let mut coeff = [0; PM60_D];
         for (dst, (weight, mix)) in coeff.chunks_exact_mut(PM60_D / 2).zip(pair) {
@@ -177,8 +170,7 @@ pub(crate) fn masked_row(
                 limbs.copy_from_slice(&DIGITS.map(|d| mul60(k, d)));
             }
         }
-        let offset = i / capacity * stride + width + columns * MASK_RINGS + i % capacity;
-        row[offset] = crate::terminal::adjoint_ring(&coeff);
+        pads[i] = crate::terminal::adjoint_ring(&coeff);
     };
     let mut scale = pow60(P60.div_ceil(2), point.len().saturating_sub(1) as u64);
     for (i, &x) in point.iter().enumerate() {
@@ -240,13 +232,11 @@ fn project<'a>(
                 let r = dot(mix[1], e);
                 let c = &mut constants[j];
                 match row {
-                    #[cfg(not(target_family = "wasm"))]
                     Row::Bit(at) => {
                         // (x - 1) * x = 0
                         coeff[j][at] = add60(coeff[j][at], add60(l, r));
                         *c = sub60(*c, l);
                     }
-                    #[cfg(not(target_family = "wasm"))]
                     Row::Equal(at, bit) => {
                         // x * 1 = bit
                         coeff[j][at] = add60(coeff[j][at], l);
@@ -292,7 +282,7 @@ pub(crate) fn linear_rows<'a>(
 ) -> Option<(Rows, Targets)> {
     let n = rows.1.checked_add(2)?.checked_next_power_of_two()?;
     let (&(a, b), rounds) = p.sumcheck_rounds.split_last()?;
-    if rounds.len() != n.ilog2() as usize {
+    if p.columns != 1 || rounds.len() != n.ilog2() as usize {
         return None;
     }
     let gamma = tr.draw_slot8(b"rows");
@@ -317,7 +307,7 @@ pub(crate) fn linear_rows<'a>(
         let rhs = add60(dot(mix[0], a), add60(dot(mix[1], b), dot(mix[2], c)));
         targets[j] = sub60(rhs, constants[j]);
         let endpoints = [(pads[0], mix[0]), (pads[1], mix[1])];
-        rows[j] = masked_row(data, &point, Slot8::ZERO.sub(mix[2]), endpoints, p, j)?;
+        rows[j] = masked_row(&data, &point, Slot8::ZERO.sub(mix[2]), endpoints, p.profile, j)?;
     }
     Some((rows, targets))
 }
@@ -381,7 +371,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn prepared_projection_rebinds_rows_and_bits() {
         use crate::relation::{compile_mode, RelationKey};
@@ -436,10 +425,10 @@ mod tests {
             };
             for raw in [[0, 0], [0xad, 0x52], [255, 255]] {
                 let raw_bits = [raw[0], raw[1] & hi_mask];
-                assert!(plan.bind(&tables, &raw_bits, true).is_none());
+                assert!(plan.bind(&tables, &raw_bits).is_none());
                 let bits = with_trailer(&raw_bits, n);
                 let sys = compile_mode(&plan, &tables, &bits, true).unwrap();
-                let rows = plan.bind(&tables, &bits, true).unwrap();
+                let rows = plan.bind(&tables, &bits).unwrap();
                 assert_eq!((rows.0, rows.1), (sys.coords, sys.equations.len()));
                 let log = (rows.1 + 2).next_power_of_two().ilog2();
                 let point: Vec<_> = (0..log).map(|_| tr.draw_slot8(b"point")).collect();
@@ -461,25 +450,25 @@ mod tests {
             }
             if hi_mask != 0xff {
                 let bad = with_trailer(&[0, !hi_mask], n);
-                assert!(plan.bind(&tables, &bad, true).is_none());
+                assert!(plan.bind(&tables, &bad).is_none());
             }
         }
-        assert!(plan.bind(&tables, &[0], true).is_none());
-        assert!(plan.bind(&tables, &[0, 0, 0], true).is_none());
-        assert!(plan.bind(&tables, b"aaSPLIFF-APP\x01", true).is_none());
+        assert!(plan.bind(&tables, &[0]).is_none());
+        assert!(plan.bind(&tables, &[0, 0, 0]).is_none());
+        assert!(plan.bind(&tables, b"aaSPLIFF-APP\x01").is_none());
         let ok = with_trailer(&[0; 2], 3);
         tables[0].active_rows = u64::MAX;
-        assert!(plan.bind(&tables, &ok, true).is_none());
+        assert!(plan.bind(&tables, &ok).is_none());
         tables[0].active_rows = 2;
         tables[1].table_idx = 0;
-        assert!(plan.bind(&tables, &ok, true).is_none());
+        assert!(plan.bind(&tables, &ok).is_none());
         tables[1].table_idx = 1;
         // A mutable borrow must invalidate the row-local gates.
         plan.tables[1]
             .constraints
             .push(SparseRow::linear(vec![(7, 1)]));
-        assert!(plan.bind(&tables, &ok, true).is_none());
+        assert!(plan.bind(&tables, &ok).is_none());
         plan.tables[1].constraints.pop();
-        assert!(plan.bind(&tables, &ok, true).is_some());
+        assert!(plan.bind(&tables, &ok).is_some());
     }
 }

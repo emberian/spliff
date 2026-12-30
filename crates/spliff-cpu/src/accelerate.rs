@@ -7,6 +7,11 @@ pub use spliff_prover::accelerate::{fold, Projection};
 mod tests {
     use super::*;
     #[test]
+    fn tensor_signs_match_verifier() {
+        crate::tests::check_tensor_projection(|stride, j, w| Projection::new(stride, j).project(w));
+    }
+
+    #[test]
     fn exact_at_bounds_and_across_stripes() {
         for (k, m) in [(1, 2048), (1024, 1), (19, 77), (128, 1904), (65, 257)] {
             let mut w = vec![!0u32; k * m];

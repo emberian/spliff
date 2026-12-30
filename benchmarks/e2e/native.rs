@@ -15,7 +15,7 @@ fn main() {
         let vk = VerifierKey::from_srel(srel);
         let parsed = SpliffProof::from_bytes(&proof).unwrap();
         assert!(!parsed.needs_replay());
-        assert!(vk.verify(&stmt, &proof));
+        assert!(vk.verify_hiding(&stmt, &proof, parsed.profile));
         for i in 0..25 {
             let at = (proof.len() - 1) * i / 24;
             proof[at] ^= 1 << (i % 8);

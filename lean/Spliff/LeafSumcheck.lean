@@ -6,18 +6,7 @@ namespace Spliff
 open Lean.Grind PositiveConeGram.SchwartzZippel
 variable {F : Type} [CommRing F]
 
-def total : Nat → (Nat → F) → F
-  | 0, _ => 0
-  | n+1, f => total n f + f n
-
 def inner (m : Nat) (f g : Nat → F) := total (2^m) (fun i => f i * g i)
-
-def restrictBit (r : F) (f : Nat → F) (i : Nat) :=
-  f (2*i) + r * (f (2*i+1) - f (2*i))
-
-def mle (f : Nat → F) : List F → F
-  | [] => f 0
-  | r :: rs => mle (restrictBit r f) rs
 
 def roundTrue (m : Nat) (f g : Nat → F) (x : F) :=
   inner m (restrictBit x f) (restrictBit x g)
@@ -196,6 +185,72 @@ theorem quadSumcheck_sound_frac (S : List F) (nd : S.Nodup) (pos : 0 < S.length)
     rw [Nat.succ_sub_one] at h
     rw [Nat.pow_succ,← Nat.mul_assoc]
     exact Nat.mul_le_mul_right _ h
+
+/-- **Schwartz–Zippel Multilinear Zero-Count Bound (`mle_zero_count_le`)**:
+Over any integral domain `K`, a multilinear polynomial `mle f` that is nonzero at some
+Boolean vertex `i0 < 2^m` vanishes on at most `m · |S|^{m - 1}` points of `S^m`. -/
+theorem mle_zero_count_le {K : Type} [CommRing K] [DecidableEq K] [Domain K]
+    (S : List K) (nd : S.Nodup) (m : Nat) (f : Nat → K)
+    (hnz : ∃ i, i < 2 ^ m ∧ f i ≠ 0) :
+    ((tuples S m).filter (fun rs => decide (mle f rs = 0))).length ≤
+      m * S.length ^ (m - 1) := by
+  induction m generalizing f with
+  | zero =>
+    obtain ⟨i, hi, hfi⟩ := hnz
+    have hi0 : i = 0 := by simpa using hi
+    subst hi0
+    simp [tuples, mle, hfi]
+  | succ m ih =>
+    obtain ⟨i0, hi0, hfi0⟩ := hnz
+    let q : Nat := i0 / 2
+    have hqLt : q < 2 ^ m := by rw [Nat.pow_succ] at hi0; omega
+    let bad (r : K) : Bool := decide (∀ j < 2 ^ m, restrictBit r f j = 0)
+    have hbadRoots : (S.filter bad).length ≤ 1 := by
+      let lin (r : K) : K := f (2 * q) + r * (f (2 * q + 1) - f (2 * q))
+      have hdeg : Degree 1 lin := degree_affine (f (2 * q)) (f (2 * q + 1) - f (2 * q))
+      apply roots_le hdeg _ (nd.filter _)
+      · intro r hr
+        exact (_root_.of_decide_eq_true (List.mem_filter.mp hr).2) q hqLt
+      · by_cases heven : i0 % 2 = 0
+        · refine ⟨0, ?_⟩
+          have h2q : 2 * q = i0 := by omega
+          dsimp only [lin]; rw [h2q]; intro hz; apply hfi0; grind only
+        · refine ⟨1, ?_⟩
+          have h2q1 : 2 * q + 1 = i0 := by omega
+          dsimp only [lin]; rw [h2q1]; intro hz; apply hfi0; grind only
+    let cost (r : K) : Nat :=
+      ((tuples S m).filter (fun rs => decide (mle (restrictBit r f) rs = 0))).length
+    have hexpand :
+        ((tuples S (m + 1)).filter (fun rs => decide (mle f rs = 0))).length =
+        (S.map cost).sum := by
+      simp only [tuples, List.filter_flatMap, List.length_flatMap, List.filter_map,
+        List.length_map, Function.comp_def, mle, cost]
+      rfl
+    rw [hexpand]
+    have hcap : ∀ r, cost r ≤ if bad r then S.length ^ m else m * S.length ^ (m - 1) := by
+      intro r
+      split
+      · rw [← tuples_size S m]; exact List.length_filter_le ..
+      · next hnb =>
+        have hex : ∃ j, j < 2 ^ m ∧ restrictBit r f j ≠ 0 := by
+          apply Classical.byContradiction
+          intro hno; apply hnb
+          exact decide_eq_true (fun j hj => Classical.byContradiction fun ne => hno ⟨j, hj, ne⟩)
+        exact ih (restrictBit r f) hex
+    apply Nat.le_trans (sum_cap S cost bad _ _ hcap)
+    rw [Nat.add_sub_cancel]
+    cases m with
+    | zero =>
+      simp only [Nat.pow_zero, Nat.zero_mul, Nat.mul_zero, Nat.add_zero, Nat.mul_one]
+      exact hbadRoots
+    | succ k =>
+      have hpow : S.length * ((k + 1) * S.length ^ k) = (k + 1) * S.length ^ (k + 1) := by
+        rw [Nat.pow_succ]; ac_rfl
+      simp only [Nat.add_sub_cancel]
+      rw [hpow, show (k + 1 + 1) * S.length ^ (k + 1) =
+          1 * S.length ^ (k + 1) + (k + 1) * S.length ^ (k + 1) by
+        rw [Nat.add_comm (k + 1) 1, Nat.add_mul]]
+      exact Nat.add_le_add_right (Nat.mul_le_mul_right (S.length ^ (k + 1)) hbadRoots) _
 end Spliff
 
 namespace Spliff.Leaf
@@ -217,22 +272,24 @@ def weight : List Fp3 → Nat → Fp3
   | [], _ => 1
   | r::rs, i => weight rs (i/2) * (if i%2 = 0 then 1-r else r)
 
+/-- Leaf weights ignore high bits. On the Boolean cube they agree with the
+zero-extended basis used for PCS and link queries. -/
+theorem weight_eq_basis (rs : List Fp3) (i : Nat) (hi : i < 2^rs.length) :
+    weight rs i = eqBasis rs i := by
+  induction rs generalizing i with
+  | nil =>
+    have : i = 0 := by simpa using hi
+    simp [weight, eqBasis, this]
+  | cons r rs ih =>
+    rw [List.length_cons, Nat.pow_succ] at hi
+    rw [weight, eqBasis, ih _ (by omega), CommSemiring.mul_comm]
+
 theorem expand_mle (f : Nat → Fp3) (rs : List Fp3) :
     mle f rs = total (2^rs.length) (fun i => weight rs i * f i) := by
-  induction rs generalizing f with
-  | nil => simp only [mle,List.length_nil,Nat.pow_zero,total,weight]; grind only
-  | cons r rs ih =>
-    rw [mle,ih,List.length_cons,Nat.pow_succ,Nat.mul_comm _ 2]
-    generalize 2^rs.length = n
-    induction n with
-    | zero => rfl
-    | succ n hn =>
-      simp only [Nat.mul_succ,total]
-      rw [← hn]
-      rw [weight,weight]
-      simp only [show 2*n/2=n by omega,show (2*n+1)/2=n by omega,show 2*n%2=0 by omega,
-        show (2*n+1)%2=1 by omega,Nat.one_ne_zero,↓reduceIte,restrictBit]
-      grind only
+  rw [mle_eq_total_eqBasis]
+  apply total_congr
+  intro i hi
+  rw [weight_eq_basis rs i hi]
 
 def component (x : Fp3) : Vec
   | 0 => x.a.val

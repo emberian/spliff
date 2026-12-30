@@ -114,6 +114,7 @@ api! {
     cuEventCreate(*mut Handle, c_uint);
     cuEventDestroy_v2(Handle);
     cuEventRecord(Handle, Handle);
+    cuEventSynchronize(Handle);
     cuEventElapsedTime(*mut f32, Handle, Handle);
     cuStreamWaitEvent(Handle, Handle, c_uint);
     cuGetErrorName(Status, *mut *const c_char);
@@ -393,6 +394,9 @@ impl Driver {
     }
     pub fn sync(&self, s: Stream) -> Result<()> {
         call!(self.api, cuStreamSynchronize(s.0))
+    }
+    pub fn sync_event(&self, e: Event) -> Result<()> {
+        call!(self.api, cuEventSynchronize(e.0))
     }
     pub fn drain(&self) -> Result<()> {
         let mut status = Ok(());

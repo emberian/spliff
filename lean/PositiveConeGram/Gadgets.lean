@@ -12,27 +12,6 @@ namespace PositiveConeGram.Gadgets
 open PositiveConeGram.SchwartzZippel PositiveConeGram.Extraction
 set_option autoImplicit false
 
-private theorem sum_zero (n : Nat) : sumR n (fun _ => 0) = 0 := by
-  induction n <;> simp_all [sumR]
-
-private theorem sum_mono {n : Nat} {f g : Vec}
-    (h : ∀ i, i < n → f i ≤ g i) : sumR n f ≤ sumR n g := by
-  induction n with
-  | zero => exact Int.le_refl _
-  | succ n ih =>
-    exact Int.add_le_add (ih fun i hi => h i (by omega)) (h n (by omega))
-
-private theorem sum_swap (n m : Nat) (f : Mat) :
-    sumR n (fun i => sumR m (f i)) = sumR m (fun j => sumR n (fun i => f i j)) := by
-  induction n with
-  | zero => simp [sumR, sum_zero]
-  | succ n ih => simp only [sumR, ih, sumR_add_ext]
-
-private theorem sum_const (n : Nat) (d : Int) : sumR n (fun _ => d) = n * d := by
-  induction n with
-  | zero => simp [sumR]
-  | succ n ih => simp [sumR, ih, Int.add_mul]
-
 private def unitAt (i : Nat) (v : Int) (k : Nat) := if k = i then v else 0
 
 private theorem sum_unit (n i : Nat) (hi : i < n) (v : Int) :
@@ -44,7 +23,7 @@ private theorem sum_unit (n i : Nat) (hi : i < n) (v : Int) :
     by_cases h : n = i
     · subst i
       have e : sumR n (unitAt n v) = 0 := by
-        conv => rhs; rw [← sum_zero n]
+        conv => rhs; rw [← sumR_zero_const n]
         apply sumR_congr_ext
         intro k hk
         exact ite_eq_right (by omega)
@@ -93,7 +72,7 @@ private theorem eval_mul (X : Int) (L : Nat) (a b : Vec) :
     evalPoly X (2*L) (convolution L a b) = evalPoly X L a * evalPoly X L b := by
   unfold evalPoly convolution
   simp only [← sumR_mul_right_ext]
-  rw [sum_swap]
+  rw [sumR_comm]
   apply sumR_congr_ext
   intro i hi
   rw [← sumR_mul_left_ext, ← sum_window i L (2*L) (fun j => a i * X^i * (b j * X^j)) (by omega)]
@@ -163,7 +142,7 @@ theorem polyCarryMul_expansion (B : Int) (L : Nat) (a b c κ : Vec) (X : Int) :
 
 theorem polyCarryMul_polynomial_identity {B : Int} {L : Nat} {a b c κ : Vec}
     (h : PolyCarry B L a b c κ) (X : Int) : residual B L a b c κ X = 0 := by
-  rw [polyCarryMul_expansion, evalPoly, ← sum_zero (2*L)]
+  rw [polyCarryMul_expansion, evalPoly, ← sumR_zero_const (2*L)]
   apply sumR_congr_ext
   intro i hi
   rw [h i hi, Int.zero_mul]
@@ -181,14 +160,14 @@ private theorem convolution_bound {B : Int} {L : Nat} {a b : Vec}
     0 ≤ convolution L a b k ∧ convolution L a b k ≤ L * ((B-1)*(B-1)) := by
   unfold convolution
   constructor
-  · conv => lhs; rw [← sum_zero L]
-    apply sum_mono
+  · conv => lhs; rw [← sumR_zero_const L]
+    apply sumR_mono
     intro i hi
     split
     · next h => exact Int.mul_nonneg (ha i hi).1 (hb _ h.2).1
     · exact Int.le_refl _
-  · rw [← sum_const]
-    apply sum_mono
+  · rw [← sumR_const]
+    apply sumR_mono
     intro i hi
     split
     · next h =>
@@ -200,7 +179,7 @@ private theorem convolution_bound {B : Int} {L : Nat} {a b : Vec}
 private theorem last_diagonal {L : Nat} (a b : Vec) :
     convolution L a b (2*L-1) = 0 := by
   rw [convolution]
-  conv => rhs; rw [← sum_zero L]
+  conv => rhs; rw [← sumR_zero_const L]
   apply sumR_congr_ext
   intro i hi
   rw [ite_eq_right (by omega)]
@@ -674,7 +653,7 @@ theorem kkt_sufficient {A : Auction} {x : Vec} (h : A.Certified x) : A.Optimal x
   refine ⟨hx, ?_⟩
   intro y hy
   rw [← reduced_total hy P, ← reduced_total hx P]
-  exact sum_mono fun i hi => regime_best (hr i hi) (hy.1 i hi)
+  exact sumR_mono fun i hi => regime_best (hr i hi) (hy.1 i hi)
 
 /-- Admissible orders for a one-unit increase or decrease in signed volume. -/
 def up (A : Auction) (x : Vec) (i : Nat) : Prop :=
@@ -900,7 +879,7 @@ private theorem weighted_rows (m n : Nat) (A : Mat) (u x : Vec) :
     sumR m (fun r => u r * sumR n (fun j => A r j * x j)) := by
   unfold weightedColumn
   simp only [← sumR_mul_right_ext, ← sumR_mul_left_ext, Int.mul_assoc]
-  rw [sum_swap]
+  rw [sumR_comm]
 
 /-- Column remainders may be dropped because x is nonnegative.
 The RHS can then be rounded down because the new left side is integral. -/
@@ -915,13 +894,13 @@ theorem chvatal_gomory_cut_valid_over_Z {m n : Nat} {A : Mat} {u b x q rem : Vec
     rw [← sumR_mul_left_ext, ← rhs.1]
     calc
       _ ≤ sumR n (fun j => weightedColumn m A u j * x j) := by
-        apply sum_mono
+        apply sumR_mono
         intro j hj
         obtain ⟨e,lo,_⟩ := cols j hj
         rw [← Int.mul_assoc, e]
         exact Int.mul_le_mul_of_nonneg_right (by omega) (hx j hj)
       _ = _ := weighted_rows m n A u x
-      _ ≤ _ := sum_mono fun r hr => Int.mul_le_mul_of_nonneg_left (rows r hr) (hu r hr)
+      _ ≤ _ := sumR_mono fun r hr => Int.mul_le_mul_of_nonneg_left (rows r hr) (hu r hr)
   have hrem := rhs.2.2
   by_cases h : sumR n (fun j => q j * x j) ≤ qrhs
   · exact h
@@ -1043,7 +1022,7 @@ theorem replicated_single_worker_uniform {p : Int} (hp : 0 < p) (w : Int)
     rw [and_iff_right hi'] at he
     simp only [he]
   · rw [ite_eq_right hi']
-    conv => rhs; rw [← sum_zero p.toNat]
+    conv => rhs; rw [← sumR_zero_const p.toNat]
     apply sumR_congr_ext
     intro j hj
     exact ite_eq_right fun he => hi' ((h j hj).mp he).1
@@ -1126,11 +1105,11 @@ theorem replicated_binary_gram_exact {p : Int} {N : Nat} {X Y Z V : Mat}
   have ht (r : Nat) (hr : r < N) : 0 ≤ V j r * V k r ∧ V j r * V k r ≤ 1 := by
     rcases bits j r hr with h | h <;> rcases bits k r hr with g | g <;> rw [h,g] <;> decide
   apply Int.emod_eq_of_lt
-  · rw [← sum_zero N]
-    exact sum_mono fun r hr => (ht r hr).1
+  · rw [← sumR_zero_const N]
+    exact sumR_mono fun r hr => (ht r hr).1
   · have hu : ip N (V j) (V k) ≤ sumR N (fun _ => 1) :=
-      sum_mono fun r hr => (ht r hr).2
-    rw [sum_const, Int.mul_one] at hu
+      sumR_mono fun r hr => (ht r hr).2
+    rw [sumR_const, Int.mul_one] at hu
     omega
 
 /-- The actual three shares, with the third drawn from the BC view. -/

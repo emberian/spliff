@@ -82,6 +82,27 @@ pub(super) fn signed_counts_into(
     }
 }
 
+// Compact each column once. Both operands alias so the SIMD kernel
+// computes only the upper triangle, including on the compact path.
+pub(super) fn gram_into(
+    isa: Isa,
+    v: &[u32],
+    stride: usize,
+    words: &[usize],
+    packed: &mut Vec<u32>,
+    out: &mut Vec<i32>,
+) {
+    if words.is_empty() {
+        return counts_into(isa, v, v, stride, out);
+    }
+    packed.clear();
+    packed.reserve(v.len() / stride * words.len());
+    for col in v.chunks_exact(stride) {
+        packed.extend(words.iter().map(|&i| col[i]));
+    }
+    counts_into(isa, packed, packed, words.len(), out);
+}
+
 pub(super) fn counts_into(isa: Isa, a: &[u32], b: &[u32], stride: usize, out: &mut Vec<i32>) {
     assert!(stride > 0 && a.len().is_multiple_of(stride) && b.len().is_multiple_of(stride));
     let (m, n) = (a.len() / stride, b.len() / stride);
@@ -185,6 +206,24 @@ macro_rules! signed_tiles {
     }};
 }
 
+// Load the last one to three words without touching the next column.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_tail(p: *const u32, len: usize) -> uint8x16_t {
+    let zero = vdupq_n_u32(0);
+    let v = if len == 1 {
+        vld1q_lane_u32::<0>(p, zero)
+    } else {
+        let pair = vcombine_u32(vld1_u32(p), vget_high_u32(zero));
+        if len == 3 {
+            vld1q_lane_u32::<2>(p.add(2), pair)
+        } else {
+            pair
+        }
+    };
+    vreinterpretq_u8_u32(v)
+}
+
 // Both NEON paths accumulate directly into sixteen 32-bit vectors.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
@@ -226,15 +265,18 @@ unsafe fn neon_tile<const DOT: bool>(
             }
         }
     }
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let mut s = vaddvq_u32(sums[r][c]);
-            for k in full..stride {
-                s += (*x[r].add(k) & *y[c].add(k)).count_ones();
+    if full != stride {
+        let load = |p: *const u32| neon_tail(p.add(full), stride - full);
+        let right = y.map(load);
+        for r in 0..4 {
+            let left = load(x[r]);
+            for c in 0..4 {
+                let counts = vcntq_u8(vandq_u8(left, right[c]));
+                sums[r][c] = vpadalq_u16(sums[r][c], vpaddlq_u8(counts));
             }
-            s as i32
-        })
-    })
+        }
+    }
+    sums.map(|row| row.map(|v| vaddvq_u32(v) as i32))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -292,19 +334,40 @@ unsafe fn neon_signed_tile<const DOT: bool>(
             }
         }
     }
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let mut s = vaddvq_u32(sums[r][c]);
-            for k in full..stride {
-                s += ((*y[c].add(k) ^ *n[r].add(k)) & *d[r].add(k)).count_ones();
+    if full != stride {
+        let load = |p: *const u32| neon_tail(p.add(full), stride - full);
+        let right = y.map(load);
+        for r in 0..4 {
+            let (diff, neg) = (load(d[r]), load(n[r]));
+            for c in 0..4 {
+                let counts = vcntq_u8(vandq_u8(veorq_u8(right[c], neg), diff));
+                sums[r][c] = vpadalq_u16(sums[r][c], vpaddlq_u8(counts));
             }
-            s as i32
-        })
-    })
+        }
+    }
+    sums.map(|row| row.map(|v| vaddvq_u32(v) as i32))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
+#[inline(always)]
+unsafe fn avx2_tail_mask(len: usize) -> __m256i {
+    _mm256_cmpgt_epi32(
+        _mm256_set1_epi32(len as i32),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_tail_count(v: __m256i, lut: __m256i) -> __m256i {
+    let mask = _mm256_set1_epi8(15);
+    let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, mask));
+    let hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask));
+    _mm256_sad_epu8(_mm256_add_epi8(lo, hi), _mm256_setzero_si256())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn avx2(a: &[u32], b: &[u32], stride: usize, out: &mut [i32]) {
     tiles!(a, b, stride, out, 3, 3, |x, y| { avx2_tile(x, y, stride) });
 }
@@ -312,7 +375,7 @@ unsafe fn avx2(a: &[u32], b: &[u32], stride: usize, out: &mut [i32]) {
 // Separate x86 tile functions keep row clamping and address generation
 // out of the word loop, even with a full set of live accumulators.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
+#[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn avx2_tile(x: [*const u32; 3], y: [*const u32; 3], stride: usize) -> [[i32; 3]; 3] {
     let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
@@ -365,20 +428,29 @@ unsafe fn avx2_tile(x: [*const u32; 3], y: [*const u32; 3], stride: usize) -> [[
             }
         }
     }
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let lanes = std::mem::transmute::<__m256i, [u64; 4]>(total[r][c]);
-            let mut sum = lanes.into_iter().sum::<u64>() as i32;
-            for k in full..stride {
-                sum += (*x[r].add(k) & *y[c].add(k)).count_ones() as i32;
+    if full != stride {
+        let mask = avx2_tail_mask(stride - full);
+        let load = |p: *const u32| _mm256_maskload_epi32(p.add(full).cast(), mask);
+        let right = y.map(load);
+        for r in 0..3 {
+            let left = load(x[r]);
+            for c in 0..3 {
+                let tail = avx2_tail_count(_mm256_and_si256(left, right[c]), lut);
+                total[r][c] = _mm256_add_epi64(total[r][c], tail);
             }
-            sum
+        }
+    }
+    total.map(|row| {
+        row.map(|v| {
+            std::mem::transmute::<__m256i, [u64; 4]>(v)
+                .into_iter()
+                .sum::<u64>() as i32
         })
     })
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
+#[target_feature(enable = "avx2")]
 unsafe fn avx2_signed(
     diff: &[u32],
     neg: &[u32],
@@ -393,7 +465,7 @@ unsafe fn avx2_signed(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
+#[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn avx2_signed_tile(
     d: [*const u32; 2],
@@ -433,14 +505,23 @@ unsafe fn avx2_signed_tile(
             }
         }
     }
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let lanes = std::mem::transmute::<__m256i, [u64; 4]>(total[r][c]);
-            let mut sum = lanes.into_iter().sum::<u64>() as i32;
-            for k in full..stride {
-                sum += ((*y[c].add(k) ^ *n[r].add(k)) & *d[r].add(k)).count_ones() as i32;
+    if full != stride {
+        let mask = avx2_tail_mask(stride - full);
+        let load = |p: *const u32| _mm256_maskload_epi32(p.add(full).cast(), mask);
+        let right = y.map(load);
+        for r in 0..2 {
+            let (diff, neg) = (load(d[r]), load(n[r]));
+            for c in 0..3 {
+                let v = _mm256_and_si256(_mm256_xor_si256(right[c], neg), diff);
+                total[r][c] = _mm256_add_epi64(total[r][c], avx2_tail_count(v, lut));
             }
-            sum
+        }
+    }
+    total.map(|row| {
+        row.map(|v| {
+            std::mem::transmute::<__m256i, [u64; 4]>(v)
+                .into_iter()
+                .sum::<u64>() as i32
         })
     })
 }
@@ -780,7 +861,9 @@ fn packed_product_tiles_and_byte_overflow_boundary() {
     let variants = crate::tests::isas();
     // Straddle 31 AVX2 vectors, the NEON and AVX-512 tails,
     // and the right-hand block boundary with a non-square tile.
-    for stride in [3, 15, 16, 17, 123, 124, 125, 128, 247, 248, 249, 256, 1904] {
+    for stride in [
+        1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 123, 124, 125, 128, 247, 248, 249, 256, 1904,
+    ] {
         let mut data = vec![u32::MAX; (7 + 33) * stride];
         for varied in [false, true] {
             if varied {

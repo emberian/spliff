@@ -6,6 +6,11 @@ use std::{env, fs, path::PathBuf, time::Instant};
 
 fn main() {
     let dir = PathBuf::from(env::args_os().nth(1).unwrap());
+    let privacy = match env::args().nth(2).as_deref() {
+        None | Some("structural") => PrivacyMode::default(),
+        Some("constant-time") => PrivacyMode::ZkConstantTime,
+        _ => panic!("expected structural or constant-time"),
+    };
     let w = spliff_apps::contract("spl", 1).unwrap();
     let key = VerifierKey::from_srel(w.srel.clone());
     let engine = spliff_cpu::CpuEngine::new();
@@ -18,11 +23,12 @@ fn main() {
             &w.srel,
             &w.statement,
             &w.streams(),
-            PrivacyMode::ZkConstantTime,
+            privacy,
             profile,
         )
         .unwrap();
         fs::write(dir.join(format!("{profile:?}.bin")), &proof).unwrap();
+        assert!(key.verify_hiding(&w.statement, &proof, profile));
         let verify = || assert!(key.verify(&w.statement, &proof));
         for _ in 0..20 {
             verify()

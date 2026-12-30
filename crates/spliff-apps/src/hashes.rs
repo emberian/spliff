@@ -284,36 +284,16 @@ fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Resu
                 .collect();
             compression_table(&mut w, hash, blocks, fast_bool, Some(stmt), chaining)?;
         }
-        Hash::Simon128 | Hash::Keccak => {
-            let len = if hash == Hash::Keccak { 200 } else { 16 };
-            let mut stmt = vec![0; n * len];
-            let states = stmt
-                .par_chunks_exact_mut(len)
-                .with_min_len(128)
-                .enumerate()
-                .map_init(
-                    || seed.finalize_xof(),
-                    |inputs, (i, dst)| {
-                        let mut bytes = [0; 200];
-                        inputs.set_position((i * len) as u64);
-                        inputs.fill(&mut bytes[..len]);
-                        let mut words: [u64; 25] =
-                            from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()));
-                        let input = words;
-                        if hash == Hash::Keccak {
-                            keccak::f1600(&mut words)
-                        } else {
-                            let out = simon([words[0], words[1]]);
-                            words[..2].copy_from_slice(&out);
-                        }
-                        for (bytes, x) in dst.chunks_exact_mut(8).zip(words) {
-                            bytes.copy_from_slice(&x.to_le_bytes());
-                        }
-                        input
-                    },
-                )
-                .collect();
-            permutation_table(&mut w, hash, states, fast_bool, Some(stmt))?;
+        Hash::Simon128 => {
+            let (states, stmt) = permutation_inputs(&seed, n, simon);
+            simon_table(&mut w, states, fast_bool, Some(stmt))?;
+        }
+        Hash::Keccak => {
+            let (states, stmt) = permutation_inputs(&seed, n, |mut words| {
+                keccak::f1600(&mut words);
+                words
+            });
+            keccak_table(&mut w, states, fast_bool, Some(stmt))?;
         }
     }
     Ok(w)
@@ -434,54 +414,85 @@ fn compression_table(
     Ok(())
 }
 
-#[cfg(test)]
-fn permutations(w: &mut Witness, hash: Hash, states: Vec<[u64; 25]>, fast: bool) -> Result<()> {
-    permutation_table(w, hash, states, fast, None)
+// Fill the output buffer in place, retaining exactly the input lanes
+// needed by the witness. Each row has its own absolute XOF offset.
+fn permutation_inputs<const N: usize>(
+    seed: &blake3::Hasher,
+    n: usize,
+    permute: impl Fn([u64; N]) -> [u64; N] + Sync,
+) -> (Vec<[u64; N]>, Vec<u8>) {
+    use rayon::prelude::*;
+    let len = N * 8;
+    let mut stmt = vec![0; n * len];
+    let states = stmt
+        .par_chunks_exact_mut(len)
+        .with_min_len(128)
+        .enumerate()
+        .map_init(
+            || seed.finalize_xof(),
+            |inputs, (i, dst)| {
+                inputs.set_position((i * len) as u64);
+                inputs.fill(dst);
+                let words = dst.as_chunks_mut::<8>().0;
+                let input = from_fn(|j| u64::from_le_bytes(words[j]));
+                for (bytes, x) in words.iter_mut().zip(permute(input)) {
+                    *bytes = x.to_le_bytes();
+                }
+                input
+            },
+        )
+        .collect();
+    (states, stmt)
 }
-fn permutation_table(
+
+fn simon_table(
     w: &mut Witness,
-    hash: Hash,
+    states: Vec<[u64; 2]>,
+    fast: bool,
+    outputs: Option<Vec<u8>>,
+) -> Result<()> {
+    let spec = relation(Hash::Simon128, fast, outputs.is_some())?;
+    let output = spec.num_hints == 256;
+    let source = Packed::new(states.len(), &spec, move |out| {
+        out.generated(|i| states[i]);
+        if output {
+            out.generated(|i| simon(states[i]));
+        }
+    });
+    w.with_outputs(spec, source, outputs, 1);
+    Ok(())
+}
+
+fn keccak_table(
+    w: &mut Witness,
     states: Vec<[u64; 25]>,
     fast: bool,
     outputs: Option<Vec<u8>>,
 ) -> Result<()> {
-    if hash == Hash::Keccak && fast {
+    if fast {
         let (spec, links) = circuit::chain_rounds(true, outputs.is_some());
         return round_table(w, states, outputs, spec, links, true);
     }
-    if hash == Hash::Keccak {
-        // An explicitly selected public fixture can use the original
-        // Lean round ABI. Private sponge wiring always uses full states.
-        let spec = if outputs.is_some() && std::env::var_os("SPLIFF_SREL_DIR").is_some() {
-            let mut bundle = emitted(hash)?.ok_or("missing Keccak fixture")?;
-            let spec = bundle.tables.remove(0);
-            if let Some(links) = bundle.hotwire {
-                if spec.num_hints != 3234 || spec.public_ties != 1600 || links.regions.len() != 1 {
-                    return Err("Keccak round ABI".into());
-                }
-                return round_table(w, states, outputs, spec, links, true);
+    // An explicitly selected public fixture can use the original
+    // Lean round ABI. Private sponge wiring always uses full states.
+    let spec = if outputs.is_some() && std::env::var_os("SPLIFF_SREL_DIR").is_some() {
+        let mut bundle = emitted(Hash::Keccak)?.ok_or("missing Keccak fixture")?;
+        let spec = bundle.tables.remove(0);
+        if let Some(links) = bundle.hotwire {
+            if spec.num_hints != 3234 || spec.public_ties != 1600 || links.regions.len() != 1 {
+                return Err("Keccak round ABI".into());
             }
-            if spec.num_hints != 1600 || spec.public_ties != 1600 {
-                return Err("Keccak permutation ABI".into());
-            }
-            spec
-        } else {
-            compact::keccak(outputs.is_some())
-        };
-        let source = Packed::new(states.len(), &spec, move |out| out.generated(|i| states[i]));
-        w.with_outputs(spec, source, outputs, 1);
+            return round_table(w, states, outputs, spec, links, true);
+        }
+        if spec.num_hints != 1600 || spec.public_ties != 1600 {
+            return Err("Keccak permutation ABI".into());
+        }
+        spec
     } else {
-        let spec = relation(hash, fast, outputs.is_some())?;
-        let output = spec.num_hints == 256;
-        let source = Packed::new(states.len(), &spec, move |out| {
-            let input = |i: usize| [states[i][0], states[i][1]];
-            out.generated(input);
-            if output {
-                out.generated(|i| simon(input(i)));
-            }
-        });
-        w.with_outputs(spec, source, outputs, 1);
-    }
+        compact::keccak(outputs.is_some())
+    };
+    let source = Packed::new(states.len(), &spec, move |out| out.generated(|i| states[i]));
+    w.with_outputs(spec, source, outputs, 1);
     Ok(())
 }
 
@@ -610,18 +621,18 @@ mod tests {
 
     #[test]
     fn simon_packed_tail_matches_scalar() -> Result<()> {
-        let states: Vec<[u64; 25]> = (0..70u64)
+        let states: Vec<[u64; 2]> = (0..70u64)
             .map(|i| from_fn(|j| (!i).rotate_left(13 * j as u32)))
             .collect();
         for fast in [false, true] {
             let mut w = Witness::new("simon", &[]);
-            permutations(&mut w, Hash::Simon128, states.clone(), fast)?;
+            simon_table(&mut w, states.clone(), fast, None)?;
             let width = w.srel.tables[0].num_hints as usize;
             let reference = Inputs {
                 rows: states.len(),
                 width,
                 write: |i: usize, r: &mut Row| {
-                    let pair = [states[i][0], states[i][1]];
+                    let pair = states[i];
                     for v in pair {
                         r.put(v, 64);
                     }
@@ -968,7 +979,7 @@ fn compact_keccak_known_answers_and_links() -> Result<()> {
                 .flat_map(|x| x.to_le_bytes())
                 .collect()
         });
-        permutation_table(&mut w, Hash::Keccak, states.clone(), false, data)?;
+        keccak_table(&mut w, states.clone(), false, data)?;
         let t = &w.srel.tables[0];
         assert_eq!(w.streams[0].total_rows(), states.len() as u64);
         assert!(w.srel.hotwire.is_none());
@@ -1060,7 +1071,7 @@ fn keccak_stage1_comparison() -> Result<()> {
     let (table, links) = circuit::chain_rounds(false, false);
     round_table(&mut rounds, states.clone(), None, table, links, false)?;
     let mut compact = Witness::new("compact", &[]);
-    permutations(&mut compact, Hash::Keccak, states, false)?;
+    keccak_table(&mut compact, states, false, None)?;
     let engine = spliff_cpu::composite::CompositeEngine::new(4);
     for w in [&rounds, &compact, &compact, &rounds] {
         let t = &w.srel.tables[0];

@@ -4,15 +4,16 @@ use crate::{
     CompactHash, MetalAmxEngine,
 };
 use rayon::prelude::*;
-use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, TableSpec};
+use spliff_core::{
+    b4::{simd_twiddles, OneHotPlan, ROOTS},
+    B4Ring, PrivacyMode, TableSpec, B4_RANK,
+};
 use spliff_cpu::{
     b4::{check_selectors, SLOTS},
-    panel::{Panel, Products, Reduction, Session},
+    panel::{Panel, Products, Reduction, Session, PROJECTIONS},
 };
 use spliff_prover::{FoldedTableState, FusedTableEngine, TableInputStream};
 use std::time::Instant;
-
-use spliff_core::b4::{simd_twiddles, OneHotPlan, ROOTS};
 
 // K is a transcript parameter. Only the physical grid grows.
 const MAX_PANELS: usize = 8;
@@ -93,7 +94,11 @@ impl TracePlan {
                 &[shape, &self.program, inputs, scratch],
                 [rows.div_ceil(32), 1, 1],
             );
-            cmd.dispatch(Kernel::pack_columns, &[shape, scratch, w], [stride, cols, 1]);
+            cmd.dispatch(
+                Kernel::pack_columns,
+                &[shape, scratch, w],
+                [stride, cols, 1],
+            );
         } else {
             cmd.dispatch(
                 Kernel::unpack_hints,
@@ -115,15 +120,32 @@ fn batch_limit(largest: usize) -> usize {
 }
 
 fn max_cols(s: &Session, panels: usize) -> usize {
-    s.rows.div_ceil(s.pack as u64).min((s.capacity * panels) as u64) as usize
+    s.rows
+        .div_ceil(s.pack as u64)
+        .min((s.capacity * panels) as u64) as usize
 }
 
 // More columns already supply independent groups. Recycle the same
 // partial-sum budget instead of multiplying it by the batch length.
-fn splits(s: &Session, panels: usize) -> usize {
-    (s.stride / 8)
-        .div_ceil(32)
-        .min(8usize.div_ceil(panels).max(2))
+fn splits(rings: usize, panels: usize) -> usize {
+    rings.div_ceil(32).min(MAX_PANELS.div_ceil(panels).max(2))
+}
+
+// Native writers fill W without a forward schedule. The empty descriptor
+// supplies geometry only and cannot establish that any wire is zero.
+fn dense_rings(s: &Session, direct: bool, hot: &OneHotPlan) -> Vec<u32> {
+    if direct {
+        return (0..(s.stride / 8) as u32).collect();
+    }
+    let mut rings = s.panel(0).active;
+    if !hot.mask.is_empty() {
+        rings.retain(|&r| {
+            hot.mask[r as usize * 8..][..8]
+                .iter()
+                .any(|&x| x != u32::MAX)
+        });
+    }
+    rings
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +155,9 @@ enum Source<'a> {
 }
 
 struct Static {
+    rings: Vec<u32>,
+    active: Buffer,
+    max_splits: usize,
     j: Buffer,
     bias: Buffer,
     trace: Option<TracePlan>,
@@ -163,7 +188,6 @@ struct Slot {
     direct: bool,
     check: Buffer,
     shape: Buffer,
-    active: Buffer,
     inputs: Buffer,
     planes: Buffer,
     w: Buffer,
@@ -184,14 +208,13 @@ impl Slot {
         let in_words = direct.map_or(input_words(s.spec, rows), |hash| rows * hash.input_words());
         assert!(in_words <= u32::MAX as usize && cols * s.vstride <= u32::MAX as usize);
         Self {
-            bin1: d.buffer(256 * cols),
+            bin1: d.buffer(PROJECTIONS * cols),
             z: d.buffer(panels * s.stride * 32),
-            shape: d.buffer(14),
+            shape: d.buffer(15),
             direct: direct.is_some(),
-            selectors: d.buffer(a.nchunks * cols),
-            splits: splits(s, panels),
+            selectors: d.buffer((a.nchunks * cols).div_ceil(2)),
+            splits: 0,
             check: d.buffer(50),
-            active: d.buffer(s.stride / 8),
             inputs: d.buffer(in_words),
             planes: a
                 .trace
@@ -203,23 +226,16 @@ impl Slot {
             gram: d.buffer(cols * s.capacity),
         }
     }
-    fn setup(&mut self, s: &Session, p: &Panel, grid: Grid, a: &Static, kind: u32) {
+    fn setup(&mut self, s: &Session, grid: Grid, a: &Static, kind: u32) {
         let t = s.spec;
-        let active = if a.nchunks == 0 {
-            self.active.write(&p.active);
-            p.active.len()
+        let skip = s.privacy == PrivacyMode::ZkStructuralZeroSkip;
+        let active = if skip && grid.rows < s.pack {
+            let live = (grid.rows * t.num_wires as usize).div_ceil(256);
+            a.rings.partition_point(|&r| (r as usize) < live)
         } else {
-            let dst = self.active.cleared(p.active.len());
-            let mut n = 0;
-            for &r in &p.active {
-                let start = r as usize * 8;
-                if s.hot.mask[start..start + 8].iter().any(|&x| x != u32::MAX) {
-                    dst[n] = r;
-                    n += 1;
-                }
-            }
-            n
+            a.rings.len()
         };
+        self.splits = active.div_ceil(32).min(a.max_splits);
         self.shape.write(&[
             t.num_wires,
             t.public_ties,
@@ -235,22 +251,21 @@ impl Slot {
             kind,
             a.nchunks as u32,
             s.capacity as u32,
+            skip as u32,
         ]);
         self.check.write(&[0]);
     }
     fn fill(&mut self, s: &Session, panels: &[Panel], a: &Static, source: Source<'_>) -> Grid {
         let grid = Grid::new(panels);
-        // Only the last panel can be short. The first active list is
-        // a superset for the final, zero-padded column.
         let p = &panels[0];
         match source {
             Source::Table(stream) => {
                 let trace = a.trace.as_ref().unwrap();
-                self.setup(s, p, grid, a, trace.kind);
+                self.setup(s, grid, a, trace.kind);
                 fill_inputs(&mut self.inputs, s.spec, stream, p.start, grid.rows);
             }
             Source::Direct(hash, input) => {
-                self.setup(s, p, grid, a, hash as u32);
+                self.setup(s, grid, a, hash as u32);
                 let width = hash.input_words();
                 let offset = p.start as usize * width;
                 self.inputs
@@ -319,7 +334,7 @@ impl Slot {
                     [
                         &self.shape,
                         &self.w,
-                        &self.active,
+                        &a.active,
                         &a.tw,
                         &a.key,
                         &a.partial,
@@ -334,7 +349,7 @@ impl Slot {
             cmd.dispatch(
                 Kernel::bin1_packed,
                 &[&self.shape, &self.w, &a.j, &self.bin1, &a.bias],
-                [grid.cols.div_ceil(8), 64, 1],
+                [grid.cols.div_ceil(8), PROJECTIONS / 4, 1],
             );
             cmd.dispatch(
                 Kernel::gram_popcount_simd,
@@ -347,22 +362,16 @@ impl Slot {
     // SAFETY: full dense grid only. Each 16-ring stripe fits the
     // shared scratch. The same serial queue orders the two slots.
     unsafe fn encode_wide<'a>(&'a self, cmd: &mut crate::runtime::Commands<'a>, a: &'a Static) {
-        for start in &a.starts {
+        for (i, start) in a.starts.iter().enumerate() {
+            let count = STRIPE_RINGS.min(a.rings.len() - i * STRIPE_RINGS);
             cmd.dispatch(
                 Kernel::b4_ntt_stripe,
-                &[&self.shape, &self.w, &self.active, &a.tw, &a.stripe, start],
-                [WIDE_COLS / 16, 2, STRIPE_RINGS],
+                &[&self.shape, &self.w, &a.active, &a.tw, &a.stripe, start],
+                [WIDE_COLS / 16, 2, count],
             );
             cmd.dispatch(
                 Kernel::b4_rank_stripe,
-                &[
-                    &self.shape,
-                    &a.stripe,
-                    &self.active,
-                    &a.key,
-                    &a.partial,
-                    start,
-                ],
+                &[&self.shape, &a.stripe, &a.active, &a.key, &a.partial, start],
                 [512, 1, 1],
             );
         }
@@ -398,7 +407,7 @@ impl Slot {
         let images = unsafe { self.cm.read(grid.cols * SLOTS * 2) };
         let gram_words = panels.iter().map(|p| p.cols * p.cols).sum();
         let gram = unsafe { self.gram.read_signed(gram_words) };
-        let bin1 = unsafe { self.bin1.read_signed(256 * grid.cols) };
+        let bin1 = unsafe { self.bin1.read_signed(PROJECTIONS * grid.cols) };
         // Only the completed shared slices cross threads. Panel XOFs
         // are independent, and indexed collection restores their order.
         let bind = |(i, mut p): (usize, Panel)| {
@@ -414,7 +423,7 @@ impl Slot {
                 .collect();
             let offset = base * s.capacity;
             let gram = &gram[offset..offset + p.cols * p.cols];
-            let bin1 = &bin1[base * 256..(base + p.cols) * 256];
+            let bin1 = &bin1[base * PROJECTIONS..(base + p.cols) * PROJECTIONS];
             s.bind(&mut p, &cm, gram, bin1);
             // The trace timer covers the batch once.
             let trace_ms = if i == 0 { trace_ms } else { 0. };
@@ -510,7 +519,8 @@ impl<'a> Pipeline<'a> {
             PrivacyMode::ZkStructuralZeroSkip => &s.hot,
         };
         let largest = input_words(s.spec, s.capacity * s.pack)
-            .max(s.capacity * s.vstride.max(hot.chunks.len()));
+            .max(s.capacity * s.vstride)
+            .max((s.capacity * hot.chunks.len()).div_ceil(2));
         let limit = batch_limit(largest).min(s.count);
         let plan = Static::new(d, s, limit, direct.is_some(), hot);
         let n = s.count.div_ceil(limit).min(2);
@@ -645,20 +655,29 @@ impl Static {
         j.write_at(diff.len(), neg);
         let mut key = d.buffer(s.stride / 8 * SLOTS * 4);
         plan::prepared_key(&mut key, &s.plan.key[..s.stride / 8 * SLOTS * 2]);
+        let rings = dense_rings(s, direct, hot);
         let wide = hot.chunks.is_empty()
             && s.capacity * limit == WIDE_COLS
             && s.rows.div_ceil(s.pack as u64) >= WIDE_COLS as u64;
         let starts = if wide {
-            (0..s.stride / 8)
+            (0..rings.len())
                 .step_by(STRIPE_RINGS)
                 .map(|first| d.upload(&[first as u32]))
                 .collect()
         } else {
             Vec::new()
         };
+        let parts = splits(rings.len(), limit);
         Self {
+            active: d.upload(&rings),
+            max_splits: parts,
+            rings,
             starts,
-            partial: d.buffer(splits(s, limit) * max_cols(s, limit) * SLOTS * 2),
+            partial: d.buffer(if parts > 1 || wide {
+                parts * max_cols(s, limit) * SLOTS * 2
+            } else {
+                0
+            }),
             stripe: d.buffer(if wide {
                 STRIPE_RINGS * WIDE_COLS * 512
             } else {
@@ -772,6 +791,32 @@ impl MetalAmxEngine {
     }
 }
 
+// A single partition writes the canonical image directly. A selector-only
+// tile needs no partial buffer or initialization pass.
+pub(super) unsafe fn encode_dense<'a>(
+    cmd: &mut Commands<'a>,
+    cols: usize,
+    splits: usize,
+    [shape, w, active, tw, key, partial, mask, cm]: [&'a Buffer; 8],
+) {
+    if splits == 0 {
+        return;
+    }
+    let dst = if splits == 1 { cm } else { partial };
+    cmd.dispatch(
+        Kernel::b4_ntt_commit_1pass,
+        &[shape, w, active, tw, key, dst, mask],
+        [cols.div_ceil(16), 2, splits],
+    );
+    if splits > 1 {
+        cmd.dispatch(
+            Kernel::b4_reduce,
+            &[shape, partial, cm],
+            [cols * B4_RANK, 1, 1],
+        );
+    }
+}
+
 // SAFETY: callers size buffers for the same shape, public key and split count.
 unsafe fn encode_b4<'a>(
     cmd: &mut crate::runtime::Commands<'a>,
@@ -780,15 +825,12 @@ unsafe fn encode_b4<'a>(
     nchunks: usize,
     [shape, w, active, tw, key, partial, mask, cm, chunks, selectors, powers]: [&'a Buffer; 11],
 ) {
-    cmd.dispatch(
-        Kernel::b4_ntt_commit_1pass,
-        &[shape, w, active, tw, key, partial, mask],
-        [cols.div_ceil(16), 2, splits],
-    );
-    cmd.dispatch(
-        Kernel::b4_reduce,
-        &[shape, partial, cm],
-        [cols * B4_RANK, 1, 1],
+    assert!(splits != 0 || nchunks != 0);
+    encode_dense(
+        cmd,
+        cols,
+        splits,
+        [shape, w, active, tw, key, partial, mask, cm],
     );
     if nchunks != 0 {
         cmd.dispatch(
@@ -834,7 +876,7 @@ impl MetalAmxEngine {
         let _pool = Pool::new();
         let d = &self.device.job(privacy);
         let plan = TracePlan::new(d, spec);
-        let mut shape = d.buffer(14);
+        let mut shape = d.buffer(15);
         let mut inputs = d.buffer(size);
         let scratch = plan.scratch(d, spec, max_rows);
         let w = d.buffer(max_rows.div_ceil(pack) * stride);
@@ -857,13 +899,18 @@ impl MetalAmxEngine {
                 plan.kind,
                 0,
                 capacity as u32,
+                (privacy == PrivacyMode::ZkStructuralZeroSkip) as u32,
             ]);
             // Bound autoreleased encoders and command buffers to this grid.
             let pool = Pool::new();
             let mut cmd = d.commands(&pool);
             // SAFETY: rows <= max_rows, with identical strides for all grids.
             unsafe {
-                plan.encode(&mut cmd, [&shape, &inputs, &scratch, &w], [rows, cols, stride]);
+                plan.encode(
+                    &mut cmd,
+                    [&shape, &inputs, &scratch, &w],
+                    [rows, cols, stride],
+                );
             }
             cmd.commit().wait();
             // SAFETY: trace completed, and each callback finishes before reuse.
@@ -936,13 +983,29 @@ impl MetalAmxEngine {
             PrivacyMode::ZkConstantTime => OneHotPlan::default(),
             PrivacyMode::ZkStructuralZeroSkip => OneHotPlan::new(&t.spec, 1),
         };
+        let skip = privacy == PrivacyMode::ZkStructuralZeroSkip;
         let active: Vec<_> = (0..t.stride / 8)
             .filter(|&i| {
-                hot.mask.is_empty() || hot.mask[i * 8..][..8].iter().any(|&m| m != u32::MAX)
+                if !skip {
+                    return true;
+                }
+                let mask = hot.mask.get(i * 8..i * 8 + 8).unwrap_or(&[0; 8]);
+                if mask == [u32::MAX; 8] {
+                    return false;
+                }
+                t.w.chunks_exact(t.stride).any(|col| {
+                    col[i * 8..i * 8 + 8]
+                        .iter()
+                        .zip(mask)
+                        .any(|(&w, &m)| w & !m != 0)
+                })
             })
             .map(|i| i as u32)
             .collect();
-        let splits = (t.stride / 8).div_ceil(32);
+        if active.is_empty() && hot.chunks.is_empty() {
+            return Ok(vec![0; cols * SLOTS * 2]);
+        }
+        let splits = active.len().div_ceil(32);
         let shape = BinaryTileScratch::upload(
             &mut scratch.shape,
             d,
@@ -961,18 +1024,27 @@ impl MetalAmxEngine {
                 0,
                 hot.chunks.len() as u32,
                 cols as u32,
+                skip as u32,
             ],
         );
         let w = BinaryTileScratch::upload(&mut scratch.w, d, &t.w);
         let rings = BinaryTileScratch::upload(&mut scratch.rings, d, &active);
         let key = BinaryTileScratch::buffer(&mut scratch.key, d, t.stride / 8 * SLOTS * 4);
         plan::native_key(key, 0, t.key);
-        let partial = BinaryTileScratch::buffer(&mut scratch.partial, d, splits * cols * SLOTS * 2);
+        let words = if splits > 1 {
+            splits * cols * SLOTS * 2
+        } else {
+            0
+        };
+        let partial = BinaryTileScratch::buffer(&mut scratch.partial, d, words);
         let mask = BinaryTileScratch::upload(&mut scratch.mask, d, &hot.mask);
         let cm = BinaryTileScratch::buffer(&mut scratch.cm, d, cols * SLOTS * 2);
         let chunks = BinaryTileScratch::upload(&mut scratch.chunks, d, hot.chunks.as_flattened());
-        let selectors =
-            BinaryTileScratch::buffer(&mut scratch.selectors, d, cols * hot.chunks.len());
+        let selectors = BinaryTileScratch::buffer(
+            &mut scratch.selectors,
+            d,
+            (cols * hot.chunks.len()).div_ceil(2),
+        );
         let powers = BinaryTileScratch::upload(&mut scratch.powers, d, &hot.powers);
         let mut cmd = d.commands(&pool);
         // SAFETY: buffers above use the exact packed global tile dimensions.

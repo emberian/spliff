@@ -47,13 +47,13 @@ fn compare(engine: &dyn FusedTableEngine) {
     let a = builder.popcount(&(2..17).collect::<Vec<_>>());
     let b = builder.popcount(&(2..33).collect::<Vec<_>>());
     let c = builder.popcount(&a.clone().chain(b.clone()).collect::<Vec<_>>());
-    let render = |e: &dyn FusedTableEngine| {
+    let render = |e: &dyn FusedTableEngine, privacy| {
         let mut out = vec![];
         let mut start = 0u32;
         e.trace_table(
             &t,
             &Patterns,
-            PrivacyMode::ZkConstantTime,
+            privacy,
             &mut |n, pack, words| {
                 let width = t.num_wires as usize;
                 let stride = (pack * width).div_ceil(256) * 8;
@@ -82,9 +82,11 @@ fn compare(engine: &dyn FusedTableEngine) {
         assert_eq!(u64::from(start), Patterns.total_rows());
         out
     };
-    let expected = render(&CpuEngine::scalar());
+    let expected = render(&CpuEngine::scalar(), PrivacyMode::default());
     assert!(!expected.is_empty());
-    assert_eq!(expected, render(engine), "{}", engine.name());
+    for mode in [PrivacyMode::default(), PrivacyMode::ZkConstantTime] {
+        assert_eq!(expected, render(engine, mode), "{} {mode:?}", engine.name());
+    }
 }
 
 #[test]

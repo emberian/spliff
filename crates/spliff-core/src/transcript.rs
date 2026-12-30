@@ -26,16 +26,20 @@ impl Transcript {
     // All lengths are byte counts, independent of the target word size.
     #[inline]
     fn frame(&mut self, kind: u8, label: &[u8], n: usize) {
-        let mut header = [0; 17];
+        // A single hasher update covers the protocol's short labels.
+        let mut header = [0; 9 + 32 + 8];
         header[0] = kind;
         header[1..9].copy_from_slice(&(label.len() as u64).to_le_bytes());
-        header[9..].copy_from_slice(&(n as u64).to_le_bytes());
-        if label.is_empty() {
-            self.hasher.update(&header);
+        let count = (n as u64).to_le_bytes();
+        if label.len() <= 32 {
+            let end = 9 + label.len();
+            header[9..end].copy_from_slice(label);
+            header[end..end + 8].copy_from_slice(&count);
+            self.hasher.update(&header[..end + 8]);
         } else {
             self.hasher.update(&header[..9]);
             self.hasher.update(label);
-            self.hasher.update(&header[9..]);
+            self.hasher.update(&count);
         }
     }
 
@@ -170,10 +174,14 @@ mod tests {
         tr.absorb_slot8(&slot);
         tr.absorb_e4(&e);
         tr.absorb_rings(b"r", &rings);
+        tr.absorb_rings(&[1; 32], &rings);
+        tr.absorb_rings(&[2; 33], &rings);
         for (kind, label, words) in [
             (3, &b""[..], &slot.0[..]),
             (7, &b""[..], &e.0[..]),
             (4, &b"r"[..], rings.as_flattened()),
+            (4, &[1; 32][..], rings.as_flattened()),
+            (4, &[2; 33][..], rings.as_flattened()),
         ] {
             reference.hasher.update(&[kind]);
             reference.hasher.update(&(label.len() as u64).to_le_bytes());

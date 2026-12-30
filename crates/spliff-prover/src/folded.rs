@@ -257,11 +257,7 @@ impl M4rTile<'_> {
         let mut table = Vec::new();
         for (c, a) in self.a_coeff.iter().enumerate() {
             let column = |r: usize| self.row_words[r * self.row_stride + self.start_col + c];
-            if (0..self.out.len()).all(|r| column(r) == 0) {
-                continue;
-            }
-            table.resize(256, [0; PM60_D]);
-            build_m4r_byte_table(a, &mut table);
+            let mut built = false;
             for (r, dst) in self.out.iter_mut().enumerate() {
                 let word = column(r);
                 if word == 0 {
@@ -269,6 +265,21 @@ impl M4rTile<'_> {
                 }
                 #[cfg(test)]
                 crate::pcs::ops::add(&crate::pcs::ops::IMAGE_WORDS, 1);
+                if !built {
+                    // One-hot columns need only a signed rotation of the key.
+                    if word.is_power_of_two() {
+                        for (x, y) in dst
+                            .iter_mut()
+                            .zip(mul_x_pow(a, word.trailing_zeros() as usize))
+                        {
+                            *x = add60(*x, y);
+                        }
+                        continue;
+                    }
+                    table.resize(256, [0; PM60_D]);
+                    build_m4r_byte_table(a, &mut table);
+                    built = true;
+                }
                 // Accumulate X^(8g) times a byte product in one contiguous
                 // 64-lane range. Defer X^64 = -1 until all eight additions.
                 let mut sum = [0u64; 2 * PM60_D];
@@ -813,7 +824,7 @@ impl<'a> PackedWitness<'a> {
                                 }
                             }
 
-                            // Verify one-hot chunks, windows, and constraints on all `len` rows!
+                            // Verify one-hot chunks, windows, and constraints on all `len` rows.
                             for c in &l.chunks[t] {
                                 let base = c.base_wire as usize;
                                 let width = 1usize << c.log_width;
@@ -985,7 +996,7 @@ impl<'a> PackedWitness<'a> {
             .collect()
     }
 
-    /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u64`s)!
+    /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u64`s).
     fn compute_gram(&self) -> Option<Vec<u64>> {
         // Bound total concurrent packed-cone scratch across worker threads while
         // creating enough bands to saturate all cores even when `K / 64 <= 2`.
@@ -1282,11 +1293,46 @@ fn bind_pairs(v: &mut [[E4; 2]], x: E4) {
     }
 }
 
-/// Self-contained link prover channel over `PackedWitness` (supports `Hotwire`, `Shout`, `Twist`!).
+type Pairs = Vec<[E4; 2]>;
+
+// Extremely large witnesses replay panels until the folded table fits
+// in memory. Keep the panel and wire buffers across all replay rounds.
+#[derive(Default)]
+struct ReplayScratch {
+    rows: Pairs,
+    wires: Pairs,
+}
+
+fn replay_grid(
+    workers: &mut Vec<ReplayScratch>,
+    count: usize,
+    point: &[E4],
+    fill: impl Fn(usize, &mut Pairs, &mut Pairs) + Sync,
+) -> ProductGrid {
+    let n = count.min(rayon::current_num_threads());
+    workers.resize_with(n, ReplayScratch::default);
+    workers
+        .par_iter_mut()
+        .enumerate()
+        .map(|(id, scratch)| {
+            let mut total = ProductGrid::default();
+            for i in (id..count).step_by(n) {
+                fill(i, &mut scratch.rows, &mut scratch.wires);
+                for &x in point {
+                    bind_prefix(&mut scratch.rows, x);
+                }
+                total = total.add(prefix_grid(&scratch.rows));
+            }
+            total
+        })
+        .reduce(ProductGrid::default, ProductGrid::add)
+}
+
 struct LinkProver<'a> {
     pw: &'a PackedWitness<'a>,
     sparse: Option<SparseTwist>,
     polys: Vec<LinkPoly>,
+    rounds: crate::links::grid::Rounds,
     columns: Vec<LinkColumn>,
     // Multiple regions may request the same single-register operand.
     registers: Vec<Option<Vec<u64>>>,
@@ -1344,17 +1390,20 @@ impl LinkColumn {
             }
             Self::Indexed(v, lookup) => {
                 let width = lookup.len();
-                let mut pairs = Vec::with_capacity(width * width);
-                for &hi in lookup.iter() {
-                    for &lo in lookup.iter() {
-                        pairs.push(fold(lo, hi));
+                // Each code has at most four bits. Reuse the lookup
+                // allocation for the first dense column.
+                let mut pairs = [E4::ZERO; 256];
+                for (row, &hi) in pairs.chunks_exact_mut(width).zip(lookup.iter()) {
+                    for (dst, &lo) in row.iter_mut().zip(lookup.iter()) {
+                        *dst = fold(lo, hi);
                     }
                 }
-                let values = v
-                    .chunks_exact(2)
-                    .map(|p| pairs[usize::from(p[0]) + width * usize::from(p[1])])
-                    .collect();
-                *self = Self::Dense(values);
+                lookup.clear();
+                lookup.extend(
+                    v.chunks_exact(2)
+                        .map(|p| pairs[usize::from(p[0]) + width * usize::from(p[1])]),
+                );
+                *self = Self::Dense(std::mem::take(lookup));
             }
         }
     }
@@ -1364,113 +1413,18 @@ struct LinkPoly {
     coeff: E4,
     cols: Vec<usize>,
 }
-impl LinkPoly {
-    fn round(&self, degree: usize, columns: &[LinkColumn]) -> Vec<E4> {
-        let n = columns[self.cols[0]].len();
-        if n == 1 {
-            let z = self
-                .cols
-                .iter()
-                .fold(self.coeff, |x, &c| x.mul(columns[c].at(0)));
-            return (0..=degree).map(|i| z.scale(sub60(1, i as u64))).collect();
-        }
-        let d = self.cols.len();
-        let eval = |range: core::ops::Range<usize>| {
-            if let &[a, b] = self.cols.as_slice() {
-                if let (LinkColumn::Dense(x), LinkColumn::Dense(y)) = (&columns[a], &columns[b]) {
-                    let rows = 2 * range.start..2 * range.end;
-                    return crate::links::quadratic_grid(&x[rows.clone()], &y[rows], degree);
-                }
-            }
-            // Long one-hot pointers often agree on most high chunks in
-            // adjacent rows. A constant factor needs one multiplication,
-            // and only the varying factors determine the polynomial degree.
-            let mut sums: Vec<Vec<_>> = (0..=d).map(|i| vec![E4::ZERO; i + 1]).collect();
-            let mut varying = Vec::with_capacity(d);
-            let mut prod = vec![E4::ONE; d + 1];
-            'row: for h in range {
-                let mut constant = E4::ONE;
-                varying.clear();
-                for &id in &self.cols {
-                    let c = &columns[id];
-                    let a = c.at(2 * h);
-                    let b = c.at(2 * h + 1);
-                    if a != b {
-                        varying.push((a, b.sub(a)));
-                    } else if a == E4::ZERO {
-                        continue 'row;
-                    } else if a != E4::ONE {
-                        constant = if constant == E4::ONE {
-                            a
-                        } else {
-                            constant.mul(a)
-                        };
-                    }
-                }
-                let width = varying.len() + 1;
-                let mut init = constant != E4::ONE || varying.is_empty();
-                if init {
-                    prod[..width].fill(constant);
-                }
-                for &(mut y, slope) in &varying {
-                    for dst in &mut prod[..width] {
-                        *dst = if init { dst.mul(y) } else { y };
-                        y = y.add(slope);
-                    }
-                    init = true;
-                }
-                for (sum, &value) in sums[width - 1].iter_mut().zip(&prod) {
-                    *sum = sum.add(value);
-                }
-            }
-            let mut sum = vec![E4::ZERO; degree + 1];
-            for mut grid in sums {
-                if grid.iter().all(|&x| x == E4::ZERO) {
-                    continue;
-                }
-                // Extend this degree's grid by forward differences. The
-                // last difference is constant, including degree zero.
-                let k = grid.len() - 1;
-                for (dst, &x) in sum.iter_mut().zip(&grid) {
-                    *dst = dst.add(x);
-                }
-                if k == degree {
-                    continue;
-                }
-                for i in 1..=k {
-                    for j in 0..=k - i {
-                        grid[j] = grid[j + 1].sub(grid[j]);
-                    }
-                }
-                for dst in &mut sum[k + 1..] {
-                    for j in 1..=k {
-                        grid[j] = grid[j].add(grid[j - 1]);
-                    }
-                    *dst = dst.add(grid[k]);
-                }
-            }
-            sum
-        };
-        let mut y = if n <= 4096 {
-            eval(0..n / 2)
-        } else {
-            (0..(n / 2).div_ceil(1024))
-                .into_par_iter()
-                .map(|i| eval(i * 1024..((i + 1) * 1024).min(n / 2)))
-                .reduce(
-                    || vec![E4::ZERO; degree + 1],
-                    |mut a, b| {
-                        for (x, y) in a.iter_mut().zip(b) {
-                            *x = x.add(y);
-                        }
-                        a
-                    },
-                )
-        };
-        for v in &mut y {
-            *v = v.mul(self.coeff);
-        }
-        y
+impl crate::links::grid::Factors<[LinkColumn]> for LinkPoly {
+    fn rows(&self, columns: &[LinkColumn]) -> usize {
+        columns[self.cols[0]].len()
+    }
+    fn coeff(&self) -> E4 {
+        self.coeff
+    }
+    fn degree(&self) -> usize {
+        self.cols.len()
+    }
+    fn at(&self, columns: &[LinkColumn], factor: usize, row: usize) -> E4 {
+        columns[self.cols[factor]].at(row)
     }
 }
 
@@ -1697,7 +1651,8 @@ impl<'a> LinkProver<'a> {
                 let n = 1 << protocol::row_log(self.pw.l, t);
                 if let Factor::W(weights) = f {
                     if n >= 4096 && weights.len() <= 4 {
-                        let mut lookup = vec![E4::ZERO; 1 << weights.len()];
+                        let mut lookup = Vec::with_capacity(n / 2);
+                        lookup.resize(1 << weights.len(), E4::ZERO);
                         let mut codes = vec![0u8; n];
                         for (b, &(_, weight)) in weights.iter().enumerate() {
                             for i in 0..1 << b {
@@ -1839,15 +1794,9 @@ impl Channel for LinkProver<'_> {
             grid.extend(st.round());
             grid
         } else {
-            self.polys
-                .par_iter()
-                .map(|term| term.round(d, &self.columns))
-                .reduce_with(|mut a, b| {
-                    for (x, y) in a.iter_mut().zip(b) {
-                        *x = x.add(y);
-                    }
-                    a
-                })?
+            self.rounds
+                .evaluate(&mut grid, d, &self.polys, self.columns.as_slice())?;
+            grid
         };
         Some(y)
     }
@@ -1909,6 +1858,7 @@ impl Weight {
 fn weighted_rings(
     entries: impl Iterator<Item = (usize, E4)>,
     read: &crate::pcs::RingReader<'_>,
+    privacy: PrivacyMode,
 ) -> [E4; PM60_D] {
     let mut sums = [[0i64; 8]; PM60_D];
     let mut out = [E4::ZERO; PM60_D];
@@ -1919,8 +1869,15 @@ fn weighted_rings(
             }
             sums.fill([0; 8]);
         }
+        if weight == E4::ZERO {
+            continue;
+        }
+        let ring = read(i);
+        if privacy == PrivacyMode::ZkStructuralZeroSkip && ring == [0; PM60_D] {
+            continue;
+        }
         let w = Weight::new(weight);
-        for (acc, v) in sums.iter_mut().zip(read(i)) {
+        for (acc, v) in sums.iter_mut().zip(ring) {
             w.add(acc, v);
         }
     }
@@ -1953,7 +1910,7 @@ pub(crate) enum RingOp {
         tau_w: [E4; TAU],
         scale: E4,
     },
-    /// `A_inner` matrix LHS: `base[rho][c] = sum_k eta[k] * (M(A_{k,rho})^T u)[c]`, repeated over blocks!
+    /// `A_inner` matrix LHS: `base[rho][c] = sum_k eta[k] * (M(A_{k,rho})^T u)[c]`, repeated over blocks.
     MatrixBlocks {
         seg_off: usize,
         cols: usize,
@@ -2172,7 +2129,7 @@ pub(crate) fn prove_with_width(
     let mut extra_roots: Vec<Ring60> = Vec::new();
     let mut sink = E4Sink::default();
 
-    // 1. Stage-1 `X_C` committed under `U_C` BEFORE `J`!
+    // Commit X_C before drawing J.
     let pcs_key = vk.pcs_key();
     let (images, columns_b4) = if let Some(shape) = &b4 {
         let cm = match &mut resident {
@@ -2228,14 +2185,14 @@ pub(crate) fn prove_with_width(
     if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.c_total)) {
         gpu.retain_w0(W0Source::C);
     }
-    let mut tree_c = PcsTree::commit_source(
+    let levels = PcsTree::source_levels(
         pcs_key,
         fl.c_total,
         &get_c,
         resident.as_deref_mut(),
         privacy,
     )?;
-    layers::hide_tree(&mut tree_c, pcs_key, &[], profile, privacy)?;
+    let tree_c = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
     let stage1 = tr.squeeze_digest(b"folded/stage1");
@@ -2244,7 +2201,7 @@ pub(crate) fn prove_with_width(
     }
 
     mark("commit_c");
-    // 2. Draw 3-way Tensor `Bin1` `J` and run link sumchecks (if non-linear).
+    // Draw the three-factor Bin1 projection and run the nonlinear links.
     let j_mat = TensorBin1::new(&mut tr, fl.log_j).ok_or(ProveError::Layout)?;
     let mut link_ledger = Ledger::default();
     let link_op = if fl.non_linear {
@@ -2252,6 +2209,7 @@ pub(crate) fn prove_with_width(
             pw: &pw,
             sparse: None,
             polys: Vec::new(),
+            rounds: Default::default(),
             columns: Vec::new(),
             registers: s
                 .twist_memories
@@ -2296,7 +2254,7 @@ pub(crate) fn prove_with_width(
     };
 
     mark("links");
-    // 3. Compute `Y`, global positive-cone `G`, pack `X_YGZ`, commit under `U_YGZ` BEFORE `Alpha`!
+    // Commit the projection, global Gram matrix and Gram pads before alpha.
     let rounds = engine.and_then(|e| e.column_rounds());
     let (y_vals, g_vals) = match (&mut resident, rounds) {
         (Some(state), _) => state.project(&j_mat)?,
@@ -2353,12 +2311,12 @@ pub(crate) fn prove_with_width(
     }
     let (gram_bank, gram_values) = layers::pads(7 + 2 * fl.gram_vars())?;
     x_ygz[fl.mask_seg.offset..][..fl.mask_seg.len].copy_from_slice(&gram_bank);
-    let mut tree_ygz = PcsTree::commit_with(pcs_key, x_ygz, privacy);
-    layers::hide_tree(&mut tree_ygz, pcs_key, &[], profile, privacy)?;
+    let levels = PcsTree::build_levels(pcs_key, x_ygz, privacy);
+    let tree_ygz = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
     extra_roots.extend_from_slice(&tree_ygz.root);
     tr.absorb_rings(b"folded/u-ygz", &tree_ygz.root);
 
-    // 4. Draw `Alpha` and compute `Z` + `X_Z` -> commit under `U_Z`!
+    // Fold at alpha. Only B4 commits Z under a separate root.
     mark("commit_yg");
     let alpha = draw_alpha(&mut tr, fl.k);
     let z_tables = Zeroizing::new(match (&mut resident, rounds) {
@@ -2382,12 +2340,13 @@ pub(crate) fn prove_with_width(
     }
     let responses = match (&b4, &columns_b4) {
         (Some(shape), Some(cm)) => {
-            let response = b4_folded::Responses::new(shape, cm, &z_tables[0], &alpha, || {
-                resident
-                    .as_deref_mut()
-                    .ok_or(ProveError::Unsupported)?
-                    .b4_contractions(&z_tables[0])
-            })?;
+            let response =
+                b4_folded::Responses::new(shape, cm, &z_tables[0], &alpha, privacy, || {
+                    resident
+                        .as_deref_mut()
+                        .ok_or(ProveError::Unsupported)?
+                        .b4_contractions(&z_tables[0])
+                })?;
             mark("b4_quotients");
             Some((shape, response))
         }
@@ -2417,29 +2376,26 @@ pub(crate) fn prove_with_width(
         Some((shape, values)) => values.ring(shape, &fl, &b4_rows[0], i),
         None => z_ring(&fl, &z_planes, i),
     };
-    // PM60 binds Z directly in W0. Only run the bottom stripes when
-    // the device needs to retain Z for the delayed projection.
-    let retain_z = resident.is_some() && retain(fl.z_total);
-    if let Some(gpu) = resident.as_mut().filter(|_| retain_z) {
-        gpu.retain_w0(W0Source::Z);
-    }
-    let tree_z = if use_b4 || retain_z {
-        let mut tree = PcsTree::commit_source(
+    let tree_z = if use_b4 {
+        let levels = PcsTree::source_levels(
             pcs_key,
             fl.z_total,
             &get_z,
             resident.as_deref_mut(),
             privacy,
         )?;
-        if use_b4 {
-            layers::hide_tree(&mut tree, pcs_key, &[], profile, privacy)?;
-            extra_roots.extend_from_slice(&tree.root);
-            tr.absorb_rings(b"folded/u-z", &tree.root);
-            Some(tree)
-        } else {
-            None
-        }
+        let tree = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
+        extra_roots.extend_from_slice(&tree.root);
+        tr.absorb_rings(b"folded/u-z", &tree.root);
+        Some(tree)
     } else {
+        // PM60 binds Z directly in W0. A device may retain the bottom
+        // stripes for projection. There is no Z tree to finish on the host.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(gpu) = resident.as_deref_mut().filter(|_| retain(fl.z_total)) {
+            gpu.retain_w0(W0Source::Z);
+            PcsTree::device_level(pcs_key, fl.z_total, &get_z, gpu, None)?;
+        }
         None
     };
     let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
@@ -2484,12 +2440,12 @@ pub(crate) fn prove_with_width(
     tr.absorb_rings(b"folded/u-0", &w0.roots);
     mark("commit_w0");
 
-    // 6. Stage-2 `(V6)+(V7)` Gram sumcheck in `E4`!
+    // Gram sumcheck for (V6) and (V7) over E4.
     let lambda: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-lam"));
     let mu: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-mu"));
     let gamma_diag = tr.draw_e4(b"folded/gram-diag");
 
-    // Compute `alpha_lam`, `alpha_mu`, and exact `v_gram_start` from `G`!
+    // Compute `alpha_lam`, `alpha_mu`, and `v_gram_start` from `G`.
     let alpha_lam: Vec<E4> = alpha
         .iter()
         .map(|row| {
@@ -2548,9 +2504,7 @@ pub(crate) fn prove_with_width(
     let mut round = |grid: ProductGrid| -> Result<E4, ProveError> {
         let [zero, two] = grid.message(claim).ok_or(ProveError::Sumcheck)?;
         let x = gram
-            .step(&mut tr, &mut state, 2, |_| {
-                Some(vec![zero, claim.sub(zero), two])
-            })
+            .prove_step(&mut tr, &mut state, &mut [zero, claim.sub(zero), two])
             .ok_or(ProveError::Sumcheck)?;
         claim = e4_sc_next(claim, zero, two, x);
         Ok(x)
@@ -2560,12 +2514,18 @@ pub(crate) fn prove_with_width(
         .collect();
     let wl = lambda.map(Weight::new);
     let wm = mu.map(Weight::new);
-    let panel = |&(t, p): &(usize, usize)| {
+    let panel = |i: usize, v: &mut Pairs, wire_fg: &mut Pairs| {
+        let (t, p) = panels[i];
         let spec = &s.tables[t];
         let nw = spec.num_wires as usize;
         let z = &z_tables[t][p * nw..(p + 1) * nw];
-        let mut wire_fg = Vec::with_capacity(nw);
+        wire_fg.clear();
+        wire_fg.reserve(nw);
         for wire in z {
+            if privacy == PrivacyMode::ZkStructuralZeroSkip && *wire == [0; TAU] {
+                wire_fg.push([E4::ZERO; 2]);
+                continue;
+            }
             let mut acc_l = [0i64; 8];
             let mut acc_m = [0i64; 8];
             for j in 0..TAU {
@@ -2606,9 +2566,10 @@ pub(crate) fn prove_with_width(
                 acc[1] = acc[1].sub(term[1].scale(s));
             }
         };
-        let mut v = Vec::with_capacity(fl.v_cnt[t]);
+        v.clear();
+        v.reserve(fl.v_cnt[t]);
         let [f1, g1] = wire_fg[1];
-        for &[f, g] in &wire_fg {
+        for &[f, g] in wire_fg.iter() {
             v.push([f, g.sub(gamma_diag)]);
             if fl.has_partial[t] {
                 v.push([f1.sub(f), g1.sub(g).sub(gamma_diag)]);
@@ -2638,33 +2599,26 @@ pub(crate) fn prove_with_width(
                 v.push([fa.add(fb).sub(f2), ga.add(gb).sub(g2).sub(gamma_diag)]);
             }
         }
-        v
     };
     // For large cones stream early rounds, keeping the persistent table
     // below 2^26 pairs. Each worker needs just one panel of scratch.
-    let mut early = Vec::new();
+    let mut early = Vec::with_capacity(fl.v_bits);
+    let mut workers = Vec::new();
     while early.len() < fl.v_bits
         && (0..s.tables.len())
             .map(|t| fl.v_cnt[t].div_ceil(1 << early.len()) * fl.p_cnt[t])
             .sum::<usize>()
             > 1 << 26
     {
-        let grid = panels
-            .par_iter()
-            .map(|tp| {
-                let mut v = panel(tp);
-                for &x in &early {
-                    bind_prefix(&mut v, x);
-                }
-                prefix_grid(&v)
-            })
-            .reduce(ProductGrid::default, ProductGrid::add);
+        let grid = replay_grid(&mut workers, panels.len(), &early, panel);
         early.push(round(grid)?);
     }
-    let mut groups: Vec<_> = panels
-        .par_iter()
-        .map(|tp| {
-            let mut v = panel(tp);
+    drop(workers);
+    let mut groups: Vec<_> = (0..panels.len())
+        .into_par_iter()
+        .map_init(Vec::new, |wires, i| {
+            let mut v = Vec::new();
+            panel(i, &mut v, wires);
             for &x in &early {
                 bind_prefix(&mut v, x);
             }
@@ -2693,7 +2647,7 @@ pub(crate) fn prove_with_width(
                 .iter()
                 .map(|&n| values.by_ref().take(n).collect())
                 .collect();
-        } else {
+        } else if axis == 1 {
             groups = vec![groups.into_iter().map(|v| v[0]).collect()];
         }
     }
@@ -2719,7 +2673,7 @@ pub(crate) fn prove_with_width(
     let val_g = val_g.add_public(gamma_diag.mul(ind_valid));
 
     mark("gram_sumcheck");
-    // 7. Draw Stage-2 linear-check challenges (EXACT same order as verifier!).
+    // Draw the linear-check challenges in verifier order.
     let r_lin_p: Vec<Vec<E4>> = (0..s.tables.len())
         .map(|t| {
             let lp = fl.p_pad[t].ilog2() as usize;
@@ -2806,7 +2760,7 @@ pub(crate) fn prove_with_width(
         pub_off += l.n[t] * spec.public_ties as usize;
     }
 
-    // Compute exact `target_0` and build `ops: Vec<RingOp>` for streaming 6-round coeff collapse!
+    // Build the target and ring operators for the six coefficient rounds.
     let mut target_0 = gram.ledger.rhs.mul(gram_coin);
     let mut g_pow = E4::ONE;
     let mut ops: Vec<RingOp> = Vec::new();
@@ -2982,7 +2936,7 @@ pub(crate) fn prove_with_width(
                 scale: g_pow,
             });
 
-            // RHS on `X_C` (negative sign!):
+            // Subtract the X_C contribution.
             let c_plane_stride = fl.c_stride(t);
             // All k columns share one panel weight. Keep the column
             // factors in the basis instead of expanding every ring.
@@ -3015,7 +2969,7 @@ pub(crate) fn prove_with_width(
     // contraction and a single set of column weights.
     let j_weights = beta_j.map(|w| w.mul(g_pow));
     {
-        // RHS on `Y` inside `X_YGZ` (negative!):
+        // Subtract the Y contribution in X_YGZ.
         let mut y_base = vec![[E4::ZERO; PM60_D]; BIN1_R / PM60_D];
         for ki in 0..BIN1_R {
             y_base[ki / PM60_D][ki % PM60_D] = E4::ZERO.sub(g_pow.mul(eta_j[ki]));
@@ -3046,7 +3000,7 @@ pub(crate) fn prove_with_width(
         g_pow = g_pow.mul(gamma_0);
     }
 
-    // Eq (V8-pad): padded wires & padded panels are 0 in `X_Z` (contributes 0 to honest `W_0`!)
+    // Equation (V8-pad) enforces zero wires and panels in the padding of X_Z.
     {
         for (t, spec) in s.tables.iter().enumerate() {
             let nw = spec.num_wires as usize;
@@ -3225,7 +3179,7 @@ pub(crate) fn prove_with_width(
             RingOp::Sparse { entries, b } => {
                 let sums = entries
                     .par_chunks(chunk_size)
-                    .map(|v| weighted_rings(v.iter().copied(), &get_w0))
+                    .map(|v| weighted_rings(v.iter().copied(), &get_w0, privacy))
                     .reduce(
                         || [E4::ZERO; PM60_D],
                         |a, b| core::array::from_fn(|i| a[i].add(b[i])),
@@ -3245,7 +3199,7 @@ pub(crate) fn prove_with_width(
             } => {
                 terms.par_extend((0..cols).into_par_iter().map(|rho| {
                     let entries = blocks.iter().map(|&(i, w)| (seg_off + i + rho, w));
-                    let sums = weighted_rings(entries, &get_w0);
+                    let sums = weighted_rings(entries, &get_w0, privacy);
                     core::array::from_fn(|i| [base[rho][i], sums[i]])
                 }));
                 for (rel, weight) in blocks {
@@ -3286,6 +3240,11 @@ pub(crate) fn prove_with_width(
                                 }
                                 let z = &z_tables[t][p * nw + first..(p + 1) * nw];
                                 for (acc, v) in sums.iter_mut().zip(z) {
+                                    if privacy == PrivacyMode::ZkStructuralZeroSkip
+                                        && *v == [0; TAU]
+                                    {
+                                        continue;
+                                    }
                                     for (&d, &w) in v.iter().zip(&digits[p]) {
                                         w.add(acc, i32::from(d));
                                     }
@@ -3316,12 +3275,14 @@ pub(crate) fn prove_with_width(
         }
     }
     let projection = Projection::new(&j_mat, &eta_j);
-    let mut j_terms = projection.coefficients(&fl, z_tables, &j_weights);
+    let mut j_terms = projection.coefficients(&fl, z_tables, &j_weights, privacy);
     drop(pm_rows);
     let mut w0_claim = target_0;
     let mut public_claim = target_0;
     let mut mask = layers::LinearMask::new(&w0.linear, &mut public_claim);
-    let mut r_0 = Vec::with_capacity(6 + s_pad.ilog2() as usize);
+    let w0_rounds = 6 + s_pad.ilog2() as usize;
+    sink.reserve(2 * w0_rounds);
+    let mut r_0 = Vec::with_capacity(w0_rounds);
     let mut bind_round = |grid: ProductGrid, r_0: &mut Vec<E4>| -> Result<E4, ProveError> {
         let [zero, two] = grid.message(w0_claim).ok_or(ProveError::Sumcheck)?;
         let x = mask
@@ -3368,6 +3329,7 @@ pub(crate) fn prove_with_width(
     // equations on these rings and uses the ordinary scatter.
     let z_table = |t: usize| z_window::ZTable {
         digits: &z_planes[t],
+        privacy,
         projected: (!projected.z.is_empty()).then(|| {
             let seg = fl.z_segs[t];
             &projected.z[seg.offset..seg.offset + seg.len]
@@ -3415,21 +3377,21 @@ pub(crate) fn prove_with_width(
             }
         }
     }
-    let chunk = |ci: usize| {
+    let chunk = |ci: usize, values: &mut Pairs| {
+        values.clear();
         if !occupied[ci] {
-            return Vec::new();
+            return;
         }
         if let Some(t) = compact[ci] {
             let first = ci * chunk_size - (z0_off + fl.z_segs[t].offset);
-            return if first < j_cur[t].len() {
-                z_table(t).pairs(first, &j_cur[t], &left, &eq_digits)
-            } else {
-                Vec::new()
-            };
+            if first < j_cur[t].len() {
+                z_table(t).pairs(first, &j_cur[t], &left, &eq_digits, values);
+            }
+            return;
         }
         let start = ci * chunk_size;
         let end = (start + chunk_size).min(fl.w0_total);
-        let mut values = vec![[E4::ZERO; 2]; end - start];
+        values.resize(end - start, [E4::ZERO; 2]);
         for &(i, term, w) in &sparse_by_chunk[ci] {
             let dst = &mut values[i - start][0];
             *dst = dst.add(w.mul(left[term]));
@@ -3482,32 +3444,30 @@ pub(crate) fn prove_with_width(
                 continue;
             }
             let poly = get_w0(index);
+            if privacy == PrivacyMode::ZkStructuralZeroSkip && poly == [0; PM60_D] {
+                continue;
+            }
             let mut acc = [0; 8];
             for (v, &e) in poly.into_iter().zip(&eq_digits) {
                 e.add(&mut acc, v);
             }
             pair[1] = Weight::finish(acc);
         }
-        values
     };
-    let mut early = Vec::new();
+    let mut early = Vec::with_capacity(chunk_size.ilog2() as usize);
+    let mut workers = Vec::new();
     while active.div_ceil(1 << early.len()) > 1 << 27 {
-        let grid = (0..n_chunks)
-            .into_par_iter()
-            .map(|ci| {
-                let mut v = chunk(ci);
-                for &x in &early {
-                    bind_prefix(&mut v, x);
-                }
-                prefix_grid(&v)
-            })
-            .reduce(ProductGrid::default, ProductGrid::add);
+        let grid = replay_grid(&mut workers, n_chunks, &early, |ci, values, _| {
+            chunk(ci, values)
+        });
         early.push(bind_round(grid, &mut r_0)?);
     }
+    drop(workers);
     let mut chunks: Vec<_> = (0..n_chunks)
         .into_par_iter()
         .map(|ci| {
-            let mut v = chunk(ci);
+            let mut v = Vec::new();
+            chunk(ci, &mut v);
             for &x in &early {
                 bind_prefix(&mut v, x);
             }
@@ -3586,7 +3546,7 @@ pub(crate) fn prove_with_width(
     )?;
     debug_assert_eq!(opening.leaf.weights.len(), leaf_rings);
     mark("layers");
-    // 10. Bind Stage-1/PCS transcript anchor into the terminal opening and emit 3-tie-ring Whiteout/SHUTTLE/StatLhlZk!
+    // Bind the folded transcript to the three-tie terminal opening.
     let folded_anchor = tr.squeeze_digest(b"folded/terminal-bind");
     let mut rng = crate::entropy()?;
     let sumcheck_rounds = sink.finish();
@@ -3660,7 +3620,10 @@ mod tests {
                 coeff: tr.draw_e4(b"mix"),
                 cols: (0..count).collect(),
             };
-            let grid = term.round(19, &cols);
+            let mut grid = Vec::new();
+            crate::links::grid::Rounds::default()
+                .evaluate(&mut grid, 19, std::slice::from_ref(&term), cols.as_slice())
+                .unwrap();
             for (i, &y) in grid.iter().enumerate() {
                 let want = (0..20).fold(E4::ZERO, |sum, h| {
                     sum.add(cols[..count].iter().fold(term.coeff, |prod, c| {
@@ -3744,7 +3707,12 @@ mod tests {
             a_coeff.push(p);
         }
         let words: Vec<u64> = (0..rows * cols)
-            .map(|i| (i as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x55aa_ff00_1234_5678)
+            .map(|i| match i % cols {
+                1 => 0,
+                2 => 1 << [0, 1, 31, 32, 63][i / cols],
+                3 if i / cols < 3 => 1 << 63,
+                _ => (i as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x55aa_ff00_1234_5678,
+            })
             .collect();
         let mut got = vec![[0; PM60_D]; rows];
         m4r_commit_tile(&a_coeff, &words, cols, 0, &mut got);
@@ -3842,14 +3810,14 @@ mod tests {
             acc
         };
 
-        // 1. Honest identical columns -> energy == 0 and L_0 Eq 2b evaluates to exact 0 (G_OFFSET cancels!).
+        // Identical columns have zero energy. The Gram offset cancels in Eq. 2b.
         let pw_ok = PackedWitness::build(&s, &l, &fl, &[&LocalStream(None)], &stmt).unwrap();
         let g_ok = pw_ok.compute_gram().unwrap();
         assert_eq!(offdiag_chain_energy(&g_ok, fl.uniform_chain), 0);
         assert_eq!(eval_chain_on_packed_g(&g_ok), E4::ZERO);
 
-        // 2. Tampered column 7 (locally valid under TableSpec!) -> strictly positive integer energy
-        // and non-zero L_0 discrepancy in F_{P60} matching exact integer energy!
+        // Changing column 7 preserves local validity. The discrepancy in the field
+        // agrees with the positive integer energy.
         let pw_bad = PackedWitness::build(&s, &l, &fl, &[&LocalStream(Some(7))], &stmt).unwrap();
         let g_bad = pw_bad.compute_gram().unwrap();
         let energy = offdiag_chain_energy(&g_bad, fl.uniform_chain);

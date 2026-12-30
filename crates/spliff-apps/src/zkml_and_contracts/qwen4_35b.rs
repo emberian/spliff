@@ -28,17 +28,17 @@ fn fresh_salt() -> Result<[u8; 32]> {
     Ok(salt)
 }
 
-fn is_legacy_statement(stmt: &[u8], digests: usize, legacy_name: &str) -> bool {
+fn has_statement_name(stmt: &[u8], digests: usize, name: &str) -> bool {
     let Some(rest) = stmt
         .get(digests * 32..)
-        .and_then(|trailer| trailer.strip_prefix(b"SPLIFF-APP\x01"))
+        .and_then(|trailer| trailer.strip_prefix(crate::APP_DOMAIN))
     else {
         return false;
     };
-    let len_bytes = (legacy_name.len() as u32).to_le_bytes();
-    rest.len() >= 4 + legacy_name.len()
+    let len_bytes = (name.len() as u32).to_le_bytes();
+    rest.len() >= 4 + name.len()
         && rest[..4] == len_bytes
-        && &rest[4..4 + legacy_name.len()] == legacy_name.as_bytes()
+        && &rest[4..4 + name.len()] == name.as_bytes()
 }
 
 fn capture(root: &Path, g: &layout::Geometry) -> Result<File> {
@@ -214,18 +214,25 @@ impl Projections {
         statement: &[u8],
     ) -> Result<(VerifierKey, Vec<u8>)> {
         let count = self.digest_count()?;
-        let legacy = if matches!(self.scope, Scope::Moe) {
-            MOE_LEGACY_NAME
+        let (legacy, current) = if matches!(self.scope, Scope::Moe) {
+            (MOE_LEGACY_NAME, MOE_SALTED_NAME)
         } else {
-            ROUTED_LEGACY_NAME
+            (ROUTED_LEGACY_NAME, ROUTED_SALTED_NAME)
         };
         let digests = statement
             .get(..count * 32)
             .ok_or("short digest list")?
             .as_chunks::<32>()
             .0;
-        let salted = !is_legacy_statement(statement, count, legacy);
-        self.verifier_with_mode(model, request, digests, salted)
+        let salted = has_statement_name(statement, count, current);
+        if !salted && !has_statement_name(statement, count, legacy) {
+            return Err("unexpected projection statement domain".into());
+        }
+        let result = self.verifier_with_mode(model, request, digests, salted)?;
+        if result.1 != statement {
+            return Err("unexpected projection statement metadata".into());
+        }
+        Ok(result)
     }
 
     fn verifier_with_mode(
@@ -244,7 +251,7 @@ impl Projections {
         for _ in ranks.clone() {
             for which in self.matrices() {
                 let (width, channels) = [(2048, 1024), (512, 2048)][which];
-                dots.push(Mat::shape(width, channels, 2));
+                dots.push(Mat::shape(width, channels));
             }
         }
         let mut shape = self.build(
@@ -337,7 +344,7 @@ impl Projections {
             for which in self.matrices() {
                 let mat = matrices.next().ok_or("missing matrix")?;
                 let at = &fields[2 * which];
-                let matrix = trees.hash(&mat.weights);
+                let matrix = mat.weight_tree(&mut trees, 2);
                 leaf.bind(&mut trees.links, at.0 + at.1.len() + 1, matrix.root, 32);
                 mat.bind(
                     &mut trees, matrix, &mut roots, public_id, &mut ends, DOT, direct, salted,
@@ -392,14 +399,22 @@ impl Drop for Mat {
 }
 
 impl Mat {
-    fn shape(width: usize, channels: usize, pack: usize) -> Self {
+    fn shape(width: usize, channels: usize) -> Self {
         Self {
-            weights: vec![0; width * channels / pack],
+            weights: Vec::new(),
             x: vec![128; width],
             y: vec![0; channels * 4],
             x_salt: [0; 32],
             y_salt: [0; 32],
             prefixes: vec![],
+        }
+    }
+
+    fn weight_tree(&self, trees: &mut Trees, pack: usize) -> trees::Span {
+        if self.weights.is_empty() {
+            trees.hash_shape(self.x.len() / pack * (self.y.len() / 4))
+        } else {
+            trees.hash(&self.weights)
         }
     }
 
@@ -422,18 +437,28 @@ impl Mat {
         {
             return Err("invalid projection dimensions".into());
         }
+        use rayon::prelude::*;
         let product = if pack == 1 { dense::dot8 } else { dot };
-        m.prefixes.reserve_exact(m.weights.len() / (WIDTH / pack));
-        for (row, out) in m.weights.chunks_exact(width / pack).zip(m.y.chunks_exact(4)) {
-            let mut sum = 0i32;
-            for (part, input) in row.chunks_exact(WIDTH / pack).zip(m.x.chunks_exact(WIDTH)) {
-                sum += product(part, input);
-                m.prefixes.push(sum);
-            }
-            if sum.to_le_bytes() != out {
-                return Err("captured product disagrees with checkpoint".into());
-            }
-        }
+        let parts = width / WIDTH;
+        m.prefixes.resize(m.y.len() / 4 * parts, 0);
+        m.prefixes.par_chunks_exact_mut(parts)
+            .zip_eq(m.weights.par_chunks_exact(width / pack))
+            .zip_eq(m.y.par_chunks_exact(4))
+            .with_min_len(32)
+            .try_for_each(|((prefixes, row), out)| -> Result<()> {
+                let mut sum = 0i32;
+                for ((part, input), dst) in row.chunks_exact(WIDTH / pack)
+                    .zip(m.x.chunks_exact(WIDTH))
+                    .zip(prefixes)
+                {
+                    sum += product(part, input);
+                    *dst = sum;
+                }
+                if sum.to_le_bytes() != out {
+                    return Err("captured product disagrees with checkpoint".into());
+                }
+                Ok(())
+            })?;
         Ok(m)
     }
 
@@ -474,7 +499,7 @@ impl Mat {
         }
         let base = *ends.last().unwrap();
         let parts = self.x.len() / WIDTH;
-        let n = self.weights.len() / stride;
+        let n = matrix.bytes / stride;
         let input = |r| P(table, r, 2 + WIDTH as u32 * bits);
         for i in 0..n {
             let row = (base + i) as u32;
@@ -602,8 +627,8 @@ mod tests {
             .all(|(a, b)| b == a + 1 && b < 4096 && b % 4 != 0));
         let (vk_legacy, expected_legacy) =
             spec.verifier_unsalted(router::KEY, REQUEST, &[[23; 32]; 5])?;
-        assert!(is_legacy_statement(&expected_legacy, 5, ROUTED_LEGACY_NAME));
-        assert!(!is_legacy_statement(&expected, 5, ROUTED_LEGACY_NAME));
+        assert!(has_statement_name(&expected_legacy, 5, ROUTED_LEGACY_NAME));
+        assert!(!has_statement_name(&expected, 5, ROUTED_LEGACY_NAME));
         assert_ne!(vk.srel.vk_digest(), vk_legacy.srel.vk_digest());
         Ok(())
     }

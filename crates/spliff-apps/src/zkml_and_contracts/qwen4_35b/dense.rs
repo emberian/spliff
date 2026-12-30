@@ -80,7 +80,7 @@ impl Dense {
                     )?;
                     Mat::checked(weights, x, y, 1)?
                 }
-                None => Mat::shape(width, channels, 1),
+                None => Mat::shape(width, channels),
             };
             matrices.push((offset, matrix));
         }
@@ -113,7 +113,7 @@ impl Dense {
         let mut ends = vec![0];
         let mut mats = Vec::new();
         for (offset, mat) in self.matrices {
-            let matrix = trees.hash(&mat.weights);
+            let matrix = mat.weight_tree(trees, 1);
             span.bind(&mut trees.links, offset, matrix.root, 32);
             // All inputs of width 2048 share the first routed gate/up row.
             mat.bind(trees, matrix, roots, public, &mut ends, TABLE, false, salted);

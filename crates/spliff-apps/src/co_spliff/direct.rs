@@ -154,7 +154,7 @@ impl Row {
 }
 
 fn contribution([a, b]: Pair<Row>) -> Slot8 {
-    a.l.mul(a.r).add(a.l.mul(b.r)).add(b.l.mul(a.r)).sub(a.o)
+    a.l.mul(a.r.add(b.r)).add(b.l.mul(a.r)).sub(a.o)
 }
 
 fn pad(src: &[i64]) -> Slot8 {
@@ -196,6 +196,9 @@ pub(super) fn norm_sq(x: &[i64]) -> u128 {
 pub(super) fn negacyclic(c: &[i8; PM60_D], s: &[i64]) -> [i64; PM60_D] {
     let mut out = [0; PM60_D];
     for (j, &k) in c.iter().enumerate() {
+        if k == 0 {
+            continue;
+        }
         let k = i64::from(k);
         for i in 0..PM60_D - j {
             out[i + j] += k * s[i];
@@ -682,22 +685,15 @@ impl Prover {
         self.y.extend(y.chunks_exact(PM60_D).map(slots60));
         self.mask.zeroize();
         self.mask = d.bits;
-        let image = vk
+        let mut image = vk
             .terminal_key_slots
             .map(&self.y, RANK)
             .ok_or("terminal width")?;
         let ties = rows
             .each_ref()
             .map(|row| inner60(row, &self.y[..row.len()]));
-        Ok(self.state.masked(
-            image
-                .as_flattened()
-                .iter()
-                .chain(ties.as_flattened())
-                .copied()
-                .collect::<Vec<_>>()
-                .into_iter(),
-        ))
+        image.extend_from_slice(&ties);
+        Ok(self.state.masked(image.as_flattened().iter().copied()))
     }
 
     /// The rejection test on this party's own short vector, error block
@@ -767,12 +763,11 @@ fn sumcheck_rounds(
 ) -> Result<()> {
     let mut tr = terminal::begin(proof);
     let gamma = tr.draw_slot8(b"rows");
-    for p in &mut *parties {
-        p.prepare(sys, gamma, n);
-    }
+    map_parties(parties.each_mut(), n >= 256, |p| p.prepare(sys, gamma, n));
     let mut claim = Slot8::ZERO;
     for i in 0..n.ilog2() as usize {
-        let values = open(channel, parties.each_mut().map(|p| p.round(i)));
+        let parallel = n >> i >= 256;
+        let values = open(channel, map_parties(parties.each_mut(), parallel, |p| p.round(i)));
         let [zero, one, two] = array::from_fn(|j| Slot8(values.as_chunks::<8>().0[j]));
         if zero.add(one) != claim {
             return Err("inconsistent shared row claim".into());
@@ -781,9 +776,7 @@ fn sumcheck_rounds(
         proof.sumcheck_rounds.push((zero, two));
         let r = sumcheck::challenge(&mut tr, zero, two);
         claim = sumcheck::next(claim, zero, two, r);
-        for p in &mut *parties {
-            p.bind(i, r);
-        }
+        map_parties(parties.each_mut(), parallel, |p| p.bind(i, r));
     }
     let final_values = open(channel, parties.each_mut().map(Prover::finish));
     let ab = final_values.as_chunks::<8>().0;
@@ -819,10 +812,11 @@ fn opening(
             start * DATA_BITS,
             &mut traffic.setup,
         );
-        let mut d = d.into_iter();
-        let [a, b, c] = parties
-            .each_mut()
-            .map(|p| p.mask(d.next().unwrap(), vk, &rows));
+        let [a, b, c] = parties.each_mut();
+        let [x, y, z] = d;
+        let [a, b, c] = map_parties([(a, x), (b, y), (c, z)], true, |(p, mask)| {
+            p.mask(mask, vk, &rows)
+        });
         let images = open(&mut traffic.proof, [a?, b?, c?]);
         let (w, nonce_ties) = images.as_chunks::<PM60_D>().0.split_at(RANK);
         let high: Vec<_> = w
@@ -840,11 +834,10 @@ fn opening(
             continue;
         }
         attempts.local += 1;
-        // Each bit is a coin of bias 1/M whatever the party holds, so the
-        // three bits are sent as they are.
+        // In the ideal unclamped test each bit has probability 1/M.
         let bits = traffic
             .proof
-            .broadcast(parties.each_mut().map(|p| vec![p.local(&lift)]));
+            .broadcast(map_parties(parties.each_mut(), true, |p| vec![p.local(&lift)]));
         for (n, b) in attempts.accepts.iter_mut().zip(&bits) {
             *n += usize::from(b[0]);
         }
@@ -937,12 +930,9 @@ pub fn prove_rep3(vk: &VerifierKey, statement: &[u8], hints: Three<HintShare>) -
     let arithmetic = trace::convert(binary, sys.coords, &mut traffic);
     let [a, b, c] = arithmetic.map(|p| Prover::new(p, rounds));
     let mut parties = [a?, b?, c?];
-    let [a, b, c] = parties.each_mut().map(|p| p.commit(vk));
-    // The participants see the exact image T = A x, the receipt only its
-    // rounding. The free salt and error block of the other two parties
-    // enter T and no published relation, and their budget
-    // (`tests::rep3_statistical_budget_for_root_and_mask_images`) makes T
-    // statistically uniform given everything else, so T needs no mask.
+    let [a, b, c] = map_parties(parties.each_mut(), true, |p| p.commit(vk));
+    // Participants see the exact image. The receipt contains its rounding.
+    // The conditional root bound credits one honest party's salt and errors.
     let images = open(&mut traffic.proof, [a?, b?, c?]);
     let mut proof = SpliffProof {
         vk_digest: vk.vk_digest,

@@ -28,8 +28,7 @@ fn main() -> Result<()> {
     let read = |name| fs::read(Path::new(dir).join(name));
     let mut statement = read("statement.bin")?;
     let mut proof = read("proof.bin")?;
-    let p = SpliffProof::from_bytes(&proof).ok_or("malformed SPLF60")?;
-    if p.needs_replay() || p.profile != TerminalProfile::CompactZk {
+    if SpliffProof::profile_from_bytes(&proof) != Some(TerminalProfile::CompactZk) {
         return Err("expected standalone compact receipt".into());
     }
     let bytes = read("relation.srel")?;
@@ -49,14 +48,7 @@ fn main() -> Result<()> {
             .iter()
             .map(|s| s.parse())
             .collect::<std::result::Result<_, _>>()?;
-        let n = scope.schedule_len(tokens.len())?;
-        let ids = statement
-            .get(..344 * n)
-            .ok_or("missing public schedule")?
-            .chunks_exact(344)
-            .map(|row| row[16..24].try_into().unwrap())
-            .collect::<Vec<_>>();
-        let vk = ud::verifier(Path::new(&rest[0]), scope, &tokens, &ids)?;
+        let vk = ud::verifier_for_statement(Path::new(&rest[0]), scope, &tokens, &statement)?;
         if vk.srel.encode() != bytes {
             return Err("public key mismatch".into());
         }
@@ -64,8 +56,11 @@ fn main() -> Result<()> {
     } else {
         VerifierKey::from_srel(SrelBundle::decode(&bytes).ok_or("invalid relation")?)
     };
+    let verify = |statement: &[u8], proof: &[u8]| {
+        vk.verify_hiding(statement, proof, TerminalProfile::CompactZk)
+    };
     let start = Instant::now();
-    if !vk.verify(&statement, &proof) {
+    if !verify(&statement, &proof) {
         return Err("receipt rejected".into());
     }
     let cold = start.elapsed().as_secs_f64() * 1000.;
@@ -80,12 +75,12 @@ fn main() -> Result<()> {
         for i in 0..25 {
             let at = ((proof.len() - 1) as u128 * i / 24) as usize;
             proof[at] ^= 1 << (i % 8);
-            assert!(!vk.verify(&statement, &proof));
+            assert!(!verify(&statement, &proof));
             proof[at] ^= 1 << (i % 8);
         }
         for at in [0, 16, 56] {
             statement[at] ^= 1;
-            assert!(!vk.verify(&statement, &proof));
+            assert!(!verify(&statement, &proof));
             statement[at] ^= 1;
         }
         println!("25/25 rejected, wrong token, expert and leaf rejected");
@@ -93,7 +88,7 @@ fn main() -> Result<()> {
         let mut samples = [0.; 3];
         for ms in &mut samples {
             let start = Instant::now();
-            assert!(vk.verify(&statement, &proof));
+            assert!(verify(&statement, &proof));
             *ms = start.elapsed().as_secs_f64() * 1000.;
         }
         samples.sort_by(f64::total_cmp);

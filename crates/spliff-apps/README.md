@@ -102,9 +102,9 @@ run the standalone test. The CLI reports one verification per invocation.
 SPLIFF_MEASURE_VERIFY=1 cargo test --release -p spliff-apps --test showcase -- --nocapture
 ```
 
-Set `BATCH_DIR` to the directory with the three native `.batch` files,
-`SOLCAP_DIR` to the Solana recording root and `CAPTURES` to the mainnet
-ethcap directory. The second command also constructs the deterministic
+Set `BATCH_DIR` to the directory with the three native `.batch` files
+and `SOLCAP_DIR` to the Solana recording root.
+The second command also constructs the deterministic
 1,024-record ML-DSA batch and streams 2²⁴ Fibonacci retirements.
 
 ```sh
@@ -295,14 +295,6 @@ exercise the local fixtures only. For a separate codec and schedule
 check, run `lake env lean --run CheckSrel.lean ../transfer.srel`
 in the Lean project after building `Spliff.Srel.Codec`.
 
-## Osaka
-
-`osaka_evm::capture` runs a native REVM replay of an ethcap-1 recording
-and returns its checked boundary. `fixture` also supports offline pins.
-These are host checks. The Rust frontend exposes no Osaka proof or chain
-receipt. Historical timings for the former table streams do not establish
-a block transition.
-
 ## Application metadata
 
 The `SPLIFF-APP` payload is bound by the statement digest. Applications
@@ -323,9 +315,12 @@ proves the 27 active integer projections and stable top eight for a
 public schedule. `unsloth-q4km-routers` covers all positions and layers.
 The [GGUF benchmark](../../benchmarks/e2e/unsloth_qwen4_35b_q4km.md) includes
 the pinned download, catalog setup and public input fixture. Use
-`unsloth_gguf::verifier` to derive the expected relation from the public
-model, token IDs and schedule. The receipts expose intermediate values
-and leave floating-point operations outside the relation.
+`unsloth_gguf::verifier` with an independently chosen schedule.
+`unsloth_gguf::verifier_for_statement` takes the claimed schedule from
+the statement and checks the headers and trailer against the requested
+scope, tokens and catalog. Verify the proof against that same statement.
+The receipts expose intermediate values and leave floating-point
+operations outside the relation.
 
 ### Q4TEXT02 checkpoint
 
@@ -430,7 +425,9 @@ receipts with deterministic tree roots allow candidate-witness tests.
 * `heterogeneous-dag` uses the seven original wide-profile Lean cones.
   The public inputs are 136 source bits per execution. The public
   results are the BLS canonicality bit and the 64-bit RV result.
-  Seven private Hotwire copies connect the tables on every row.
+  Seven private Hotwire copies connect the tables on every row, and
+  eleven pins fix constant operands. At 65,536 executions each link
+  splits into two runs of 32,768 rows.
   The example uses deterministic fixtures, so their values can be
   recomputed independently.
 

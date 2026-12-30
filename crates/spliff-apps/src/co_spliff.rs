@@ -11,16 +11,17 @@
 //! `lean/Spliff/CoSpliff.lean` what is proved. The Gram experiment (`gram`)
 //! keeps `G` shared and opens nothing about it.
 //!
-//! Outside any argument made here:
-//! * The tag names the parameter set a receipt was checked against, not
-//!   how its producer sampled. The verifier has only upper bounds on the
+//! Scope and assumptions
+//!
+//! * The tag identifies the checked parameters. It cannot certify how
+//!   the producer sampled. The verifier has only upper bounds on the
 //!   response, so anyone holding the witness can emit a valid tag-5
 //!   receipt whose response leaks it.
-//! * The participants see the exact images `A x` and `A y` and the mask
-//!   ties of every attempt, rejected ones included. That these are
-//!   statistically uniform is argued from the budgets the tests check,
-//!   under the slot collision law of the terminal key. It is not
-//!   mechanized.
+//! * Participants see the exact root, mask images and ties. Lean bounds
+//!   the root and rejected image distances averaged over keys, assuming
+//!   coordinate entropy, slot collisions and key-independent rejection
+//!   with probability at least 2^-128. The hash-dependent retry loop and
+//!   simulation of the disclosed ties remain outside that theorem.
 //! * Masks, zero sharings and shared bits are BLAKE3 expansions of
 //!   256-bit seeds, so privacy between the parties is computational in
 //!   that expansion.
@@ -50,6 +51,21 @@ pub use trace::trace_rep3;
 
 type Pair<T> = [T; 2];
 type Three<T> = [T; 3];
+
+// Each party owns its edge streams. Join in roster order before exchanging
+// messages so worker scheduling cannot change the transcript.
+fn map_parties<T: Send, U: Send>(
+    parties: Three<T>,
+    parallel: bool,
+    f: impl Fn(T) -> U + Sync,
+) -> Three<U> {
+    if !parallel || rayon::current_num_threads() == 1 {
+        return parties.map(f);
+    }
+    let [a, b, c] = parties;
+    let (a, (b, c)) = rayon::join(|| f(a), || rayon::join(|| f(b), || f(c)));
+    [a, b, c]
+}
 
 /// Sent bytes per participant. A broadcast costs one payload on a broadcast
 /// channel, two payloads when sent separately to the other participants.

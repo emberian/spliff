@@ -231,7 +231,7 @@ def countGramZero (S : List Int) (K tau : Nat) (D : Mat) : Nat :=
 
 /-! ### Basic `sumR`, `listSumNat`, `sumOverVec`, and `sumOverMat` Lemmas -/
 
-private theorem sumR_congr (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i = g i) :
+theorem sumR_congr (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i = g i) :
     sumR n f = sumR n g := by
   induction n with
   | zero => rfl
@@ -239,37 +239,54 @@ private theorem sumR_congr (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f
     simp only [sumR]
     rw [ih (fun i hi => h i (by omega)), h n (by omega)]
 
-private theorem sumR_add (n : Nat) (f g : Nat → Int) :
+theorem sumR_add (n : Nat) (f g : Nat → Int) :
     sumR n (fun i => f i + g i) = sumR n f + sumR n g := by
   induction n with
   | zero => rfl
   | succ n ih => simp only [sumR, ih]; omega
 
-private theorem sumR_mul_left (n : Nat) (c : Int) (f : Nat → Int) :
+theorem sumR_mul_left (n : Nat) (c : Int) (f : Nat → Int) :
     sumR n (fun i => c * f i) = c * sumR n f := by
   induction n with
   | zero => simp [sumR]
   | succ n ih => simp only [sumR, ih, Int.mul_add]
 
-private theorem sumR_mul_right (n : Nat) (c : Int) (f : Nat → Int) :
+theorem sumR_mul_right (n : Nat) (c : Int) (f : Nat → Int) :
     sumR n (fun i => f i * c) = sumR n f * c := by
   induction n with
   | zero => simp [sumR]
   | succ n ih => simp only [sumR, ih, Int.add_mul]
 
-private theorem sumR_comm (n m : Nat) (f : Nat → Nat → Int) :
+theorem sumR_const (n : Nat) (d : Int) : sumR n (fun _ => d) = n * d := by
+  induction n with
+  | zero => simp [sumR]
+  | succ n ih => simp [sumR, ih, Int.add_mul]
+
+theorem sumR_zero_const (n : Nat) : sumR n (fun _ => 0) = 0 := by
+  rw [sumR_const, Int.mul_zero]
+
+theorem sumR_mono {n : Nat} {f g : Vec} (h : ∀ i, i < n → f i ≤ g i) :
+    sumR n f ≤ sumR n g := by
+  induction n with
+  | zero => exact Int.le_refl _
+  | succ n ih =>
+    exact Int.add_le_add (ih fun i hi => h i (Nat.lt_succ_of_lt hi)) (h n (Nat.lt_succ_self n))
+
+theorem sumR_le_const (n : Nat) (f : Vec) (C : Int) (h : ∀ i, i < n → f i ≤ C) :
+    sumR n f ≤ (n : Int) * C := by
+  rw [← sumR_const]
+  exact sumR_mono h
+
+theorem sumR_comm (n m : Nat) (f : Nat → Nat → Int) :
     sumR n (fun i => sumR m (fun j => f i j)) = sumR m (fun j => sumR n (fun i => f i j)) := by
   induction n with
-  | zero =>
-    have hz : ∀ k, sumR k (fun _ => (0 : Int)) = 0 := by
-      intro k; induction k with | zero => rfl | succ k ihk => simp [sumR, ihk]
-    simp [sumR, hz]
+  | zero => simp [sumR, sumR_zero_const]
   | succ n ih =>
     simp only [sumR]
     rw [ih, sumR_add]
 
 /-- Isolate coordinate `a < K` from a finite sum `sumR K f`. -/
-private theorem sumR_extract_one (K a : Nat) (ha : a < K) (f : Nat → Int) :
+theorem sumR_extract_one (K a : Nat) (ha : a < K) (f : Nat → Int) :
     sumR K f = f a + sumR K (fun i => if i = a then 0 else f i) := by
   induction K with
   | zero => omega
@@ -322,7 +339,7 @@ private theorem quadForm_symm (K : Nat) (D : Mat) (hSymm : IsSymm K D) (u v : Ve
   rw [hSymm r c hr hc]
   ac_rfl
 
-private theorem listSumNat_const : ∀ (xs : List Int) (c : Nat),
+theorem listSumNat_const : ∀ (xs : List Int) (c : Nat),
     listSumNat (xs.map (fun _ => c)) = xs.length * c
   | [], _ => by simp [listSumNat]
   | _ :: xs, c => by
@@ -330,14 +347,14 @@ private theorem listSumNat_const : ∀ (xs : List Int) (c : Nat),
       Nat.one_mul]
     omega
 
-private theorem listSumNat_le : ∀ {α : Type} (xs : List α) (f g : α → Nat),
+theorem listSumNat_le : ∀ {α : Type} (xs : List α) (f g : α → Nat),
     (∀ x ∈ xs, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g)
   | _, [], _, _, _ => Nat.le_refl 0
   | _, x :: xs, f, g, h =>
     Nat.add_le_add (h x (List.Mem.head xs))
       (listSumNat_le xs f g (fun y hy => h y (List.Mem.tail x hy)))
 
-private theorem listSumNat_add : ∀ {α : Type} (xs : List α) (f g : α → Nat),
+theorem listSumNat_add : ∀ {α : Type} (xs : List α) (f g : α → Nat),
     listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g)
   | _, [], _, _ => rfl
   | _, x :: xs, f, g => by
@@ -350,7 +367,7 @@ private theorem listSumNat_mul_right : ∀ {α : Type} (xs : List α) (f : α �
   | _, x :: xs, f, c => by
     simp only [List.map_cons, listSumNat, listSumNat_mul_right xs f c, Nat.add_mul]
 
-private theorem sumOverVec_const (S : List Int) : ∀ (K c : Nat),
+theorem sumOverVec_const (S : List Int) : ∀ (K c : Nat),
     sumOverVec S K (fun _ => c) = c * (S.length ^ K)
   | 0, c => by simp [sumOverVec]
   | k + 1, c => by
@@ -368,25 +385,25 @@ theorem sumOverMat_total (S : List Int) (K : Nat) : ∀ (tau : Nat),
   | t + 1 => by
     simp only [sumOverMat, sumOverMat_total S K t, sumOverVec_const, Nat.mul_succ, Nat.pow_add]
 
-private theorem sumOverVec_le (S : List Int) : ∀ (K : Nat) (_F _G : Vec → Nat),
+theorem sumOverVec_le (S : List Int) : ∀ (K : Nat) (_F _G : Vec → Nat),
     (∀ v, _F v ≤ _G v) → sumOverVec S K _F ≤ sumOverVec S K _G
   | 0, _, _, h => h _
   | k + 1, _, _, h =>
     listSumNat_le S _ _ (fun x _ => sumOverVec_le S k _ _ (fun v => h (updateAt v k x)))
 
-private theorem sumOverVec_add (S : List Int) : ∀ (K : Nat) (_F _G : Vec → Nat),
+theorem sumOverVec_add (S : List Int) : ∀ (K : Nat) (_F _G : Vec → Nat),
     sumOverVec S K (fun v => _F v + _G v) = sumOverVec S K _F + sumOverVec S K _G
   | 0, _, _ => rfl
   | k + 1, F, G => by
     simp only [sumOverVec, sumOverVec_add S k, listSumNat_add]
 
-private theorem sumOverVec_mul_right (S : List Int) : ∀ (K : Nat) (_F : Vec → Nat) (_c : Nat),
+theorem sumOverVec_mul_right (S : List Int) : ∀ (K : Nat) (_F : Vec → Nat) (_c : Nat),
     sumOverVec S K (fun v => _F v * _c) = sumOverVec S K _F * _c
   | 0, _, _ => rfl
   | k + 1, F, c => by
     simp only [sumOverVec, sumOverVec_mul_right S k _ c, listSumNat_mul_right]
 
-private theorem sumOverVec_comm_listSum (S : List Int) :
+theorem sumOverVec_comm_listSum (S : List Int) :
     ∀ (K : Nat) (xs : List Int) (_H : Int → Vec → Nat),
     listSumNat (xs.map (fun y => sumOverVec S K (fun v => _H y v))) =
     sumOverVec S K (fun v => listSumNat (xs.map (fun y => _H y v)))
@@ -404,15 +421,26 @@ private theorem updateAt_comm (v : Vec) {a b : Nat} (hab : a ≠ b) (x y : Int) 
   have hba : b ≠ a := fun h => hab h.symm
   by_cases hia : i = a <;> by_cases hib : i = b <;> simp [hia, hib, hab, hba]
 
-private theorem sumOverVec_congr (S : List Int) : ∀ (K : Nat) (F G : Vec → Nat),
-    (∀ v, F v = G v) → sumOverVec S K F = sumOverVec S K G
-  | 0, F, G, h => h _
-  | k + 1, F, G, h => by
-    simp only [sumOverVec]
-    congr 1
-    apply List.map_congr_left
-    intro x _
-    exact sumOverVec_congr S k _ _ (fun v => h (updateAt v k x))
+theorem sumOverVec_congr (S : List Int) (K : Nat) (F G : Vec → Nat)
+    (h : ∀ v, F v = G v) : sumOverVec S K F = sumOverVec S K G :=
+  congrArg (sumOverVec S K) (funext h)
+
+theorem sumOverMat_congr (S : List Int) (K t : Nat) (F G : (Nat → Vec) → Nat)
+    (h : ∀ M, F M = G M) : sumOverMat S K t F = sumOverMat S K t G :=
+  congrArg (sumOverMat S K t) (funext h)
+
+theorem sumOverMat_add (S : List Int) (K : Nat) : ∀ (t : Nat) (F G : (Nat → Vec) → Nat),
+    sumOverMat S K t (fun M => F M + G M) = sumOverMat S K t F + sumOverMat S K t G
+  | 0, _, _ => rfl
+  | t + 1, F, G => by
+    simp only [sumOverMat, sumOverMat_add S K t, sumOverVec_add]
+
+theorem sumOverMat_const (S : List Int) (K : Nat) : ∀ t c : Nat,
+    sumOverMat S K t (fun _ => c) = S.length ^ (K * t) * c
+  | 0, c => by simp [sumOverMat]
+  | t + 1, c => by
+    simp only [sumOverMat, sumOverMat_const S K t, sumOverVec_const, Nat.mul_succ, Nat.pow_add]
+    ac_rfl
 
 /-- **1-Coordinate Fiber Bound on `S^K`**:
 If fixing every coordinate except `a < K` leaves inner sum `∑_{x ∈ S} F(v[a := x]) ≤ C`, then
@@ -928,210 +956,145 @@ theorem countVec_quad_symm_nonzero_le (S : List Int) (hNodup : S.Nodup) (K : Nat
           have : (K - 2).succ = K - 1 := by omega
           rw [this]
 
-/-- **Rank-`≥ 2` Kernel Bound via Cramer's `2 × 2` Minor Elimination over `ℤ`**:
-When `D` has a nonzero `2 × 2` minor (`HasNonzero2x2Minor K D`) and `S.Nodup`, at most
-`|S|^{K - 2}` vectors `α ∈ S^K` satisfy `∀ r < K, (D α)_r = 0`. -/
+theorem allRangeBool_spec : ∀ (n : Nat) (f : Nat → Bool),
+    allRangeBool n f = true ↔ (∀ k, k < n → f k = true)
+  | 0, _ => by
+    simp only [allRangeBool, true_iff]
+    intro k hk; omega
+  | n + 1, f => by
+    simp only [allRangeBool, Bool.and_eq_true, allRangeBool_spec n f]
+    constructor
+    · rintro ⟨hpre, hn⟩ k hk
+      by_cases hkn : k = n
+      · subst hkn; exact hn
+      · exact hpre k (by omega)
+    · intro hall
+      exact ⟨fun k hk => hall k (by omega), hall n (by omega)⟩
+
+/-- Two rows of a nonsingular minor determine both missing coordinates over ℤ.
+The other coordinates need only agree on the active prefix. -/
+theorem matVec_minor2_pinning_iff {K r s i j : Nat} {D : Mat} (hi : i < K) (hj : j < K)
+    (hdet : D r i * D s j - D r j * D s i ≠ 0) (u v : Vec)
+    (hrest : ∀ k, k < K → k ≠ i → k ≠ j → u k = v k) :
+    (matVec K D u r = matVec K D v r ∧ matVec K D u s = matVec K D v s) ↔
+    (u i = v i ∧ u j = v j) := by
+  have hij : i ≠ j := by rintro rfl; exact hdet (Int.sub_self _)
+  have row (t : Nat) :
+      matVec K D u t = matVec K D v t ↔
+        D t i * (u i - v i) + D t j * (u j - v j) = 0 := by
+    unfold matVec
+    rw [sumR_extract_two K i j hi hj hij, sumR_extract_two K i j hi hj hij (fun k => D t k * v k)]
+    have rest : sumR K (fun k => if k = i ∨ k = j then 0 else D t k * u k) =
+        sumR K (fun k => if k = i ∨ k = j then 0 else D t k * v k) := by
+      apply sumR_congr
+      intro k hk
+      split
+      · rfl
+      · rw [hrest k hk (by omega) (by omega)]
+    rw [rest, Int.mul_sub, Int.mul_sub]
+    omega
+  rw [row, row]
+  constructor
+  · rintro ⟨h₁,h₂⟩
+    have pinX : (D r i * D s j - D r j * D s i) * (u i - v i) = 0 := by grind => ring
+    have pinY : (D r i * D s j - D r j * D s i) * (u j - v j) = 0 := by grind => ring
+    exact ⟨Int.sub_eq_zero.mp ((Int.mul_eq_zero.mp pinX).resolve_left hdet),
+      Int.sub_eq_zero.mp ((Int.mul_eq_zero.mp pinY).resolve_left hdet)⟩
+  · rintro ⟨hi', hj'⟩
+    simp [hi', hj']
+
+/-- A single nonzero coupling and one zero diagonal entry suffice. -/
+theorem offdiag_nonzero_minor {K i j : Nat} {D : Mat} (hs : IsSymm K D)
+    (hi : i < K) (hj : j < K) (hii : D i i = 0) (hij : D i j ≠ 0) :
+    HasNonzero2x2Minor K D := by
+  refine ⟨i, j, i, j, hi, hj, hi, hj, ?_⟩
+  rw [hii, hs j i hj hi, Int.zero_mul, Int.zero_sub]
+  simp [Int.mul_eq_zero, hij]
+
+private theorem countPair_le_one (S : List Int) (hS : S.Nodup) (P : Int → Int → Bool)
+    (pin : ∀ x y a b, P x y → P a b → x = a ∧ y = b) :
+    listSumNat (S.map fun x => listSumNat (S.map fun y => if P x y then 1 else 0)) ≤ 1 := by
+  by_cases h : ∃ a b, P a b = true
+  · obtain ⟨a, b, hab⟩ := h
+    refine Nat.le_trans (listSumNat_le S _ (fun x => if decide (x = a) then 1 else 0) ?_)
+      (nodup_count_at_most_one S _ hS (by simp))
+    intro x _
+    by_cases hx : x = a
+    · simp only [hx, decide_true, ↓reduceIte]
+      exact nodup_count_at_most_one S (P a) hS (fun y z hy hz => (pin a y a z hy hz).2)
+    · have no (y : Int) : P x y ≠ true := fun hy => hx (pin x y a b hy hab).1
+      simp [no, hx, listSumNat_const]
+  · have no (x y : Int) : P x y ≠ true := fun hy => h ⟨x,y,hy⟩
+    simp [no, listSumNat_const]
+
+/-- Each affine fiber of a matrix with a nonsingular minor costs two coordinates.
+No symmetry, zero target or divisibility assumption is needed. -/
+theorem countVec_matVec_eq_minor2_le (S : List Int) (hS : S.Nodup) (K : Nat) (D : Mat)
+    (hMinor : HasNonzero2x2Minor K D) (target : Vec) :
+    countVec S K (fun v => allRangeBool K (fun r => decide (matVec K D v r = target r))) ≤
+      S.length ^ (K - 2) := by
+  obtain ⟨r,s,i,j,hr,hs,hi,hj,hdet⟩ := hMinor
+  have hij : i ≠ j := by rintro rfl; exact hdet (Int.sub_self _)
+  unfold countVec
+  rw [← Nat.one_mul (S.length ^ (K - 2))]
+  apply sumOverVec_fiber_bound_2 S K i j hi hj hij
+  intro v
+  apply countPair_le_one S hS
+  intro x y a b hxy hab
+  simp only [allRangeBool_spec, decide_eq_true_eq] at hxy hab
+  have pin := (matVec_minor2_pinning_iff hi hj hdet
+    (updateAt (updateAt v i x) j y) (updateAt (updateAt v i a) j b)
+    (fun k _ hki hkj => by simp [updateAt, hki, hkj])).mp
+    ⟨(hxy r hr).trans (hab r hr).symm, (hxy s hs).trans (hab s hs).symm⟩
+  simpa [updateAt, hij] using pin
+
 theorem countVec_kernel_minor2_le (S : List Int) (hNodup : S.Nodup) (K : Nat) (D : Mat)
     (hMinor : HasNonzero2x2Minor K D) :
     countVec S K (fun α => allRangeBool K (fun r => decide (matVec K D α r = 0))) ≤
-      S.length ^ (K - 2) := by
-  obtain ⟨r1, r2, c1, c2, hr1, hr2, hc1, hc2, hdet⟩ := hMinor
-  have hc12 : c1 ≠ c2 := by
-    intro heq; subst heq
-    have : D r1 c1 * D r2 c1 - D r1 c1 * D r2 c1 = 0 := by omega
-    exact hdet this
-  unfold countVec
-  have h := sumOverVec_fiber_bound_2 S K c1 c2 hc1 hc2 hc12
-    (fun α => if allRangeBool K (fun r => decide (matVec K D α r = 0)) then 1 else 0) 1 ?_
-  · simpa using h
-  · intro α
-    -- Helper: `allRangeBool K p = true` implies `p r = true` for every `r < K`
-    have hall_get : ∀ (n r : Nat) (p : Nat → Bool), r < n → allRangeBool n p = true → p r = true := by
-      intro n
-      induction n with
-      | zero => intro r _ hr; omega
-      | succ n ihn =>
-        intro r p hr hall
-        simp only [allRangeBool, Bool.and_eq_true] at hall
-        by_cases hrn : r = n
-        · subst hrn; exact hall.2
-        · exact ihn r p (by omega) hall.1
-    let R1 := sumR K (fun j => if j = c1 ∨ j = c2 then 0 else D r1 j * α j)
-    let R2 := sumR K (fun j => if j = c1 ∨ j = c2 then 0 else D r2 j * α j)
-    let det := D r1 c1 * D r2 c2 - D r1 c2 * D r2 c1
-    -- For any `(x, y)` making `matVec r1 = 0` and `matVec r2 = 0`:
-    -- `det * x + (D r2 c2 * R1 - D r1 c2 * R2) = 0` and `det * y + (D r1 c1 * R2 - D r2 c1 * R1) = 0`!
-    have hcramer : ∀ x y : Int,
-        allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) = true →
-        det * x + (D r2 c2 * R1 - D r1 c2 * R2) = 0 ∧
-        det * y + (D r1 c1 * R2 - D r2 c1 * R1) = 0 := by
-      intro x y hall
-      let u := updateAt (updateAt α c1 x) c2 y
-      have h1 : matVec K D u r1 = 0 :=
-        of_decide_eq_true (hall_get K r1 _ hr1 hall)
-      have h2 : matVec K D u r2 = 0 :=
-        of_decide_eq_true (hall_get K r2 _ hr2 hall)
-      have hexp1 : matVec K D u r1 = D r1 c1 * x + D r1 c2 * y + R1 := by
-        unfold matVec
-        rw [sumR_extract_two K c1 c2 hc1 hc2 hc12]
-        have hu1 : u c1 = x := by simp [u, updateAt, hc12]
-        have hu2 : u c2 = y := by simp [u, updateAt]
-        have hur : sumR K (fun j => if j = c1 ∨ j = c2 then 0 else D r1 j * u j) = R1 := by
-          apply sumR_congr; intro j _
-          by_cases hj1 : j = c1
-          · simp [hj1]
-          · by_cases hj2 : j = c2
-            · simp [hj2]
-            · simp [u, updateAt, hj1, hj2]
-        rw [hu1, hu2, hur]
-      have hexp2 : matVec K D u r2 = D r2 c1 * x + D r2 c2 * y + R2 := by
-        unfold matVec
-        rw [sumR_extract_two K c1 c2 hc1 hc2 hc12]
-        have hu1 : u c1 = x := by simp [u, updateAt, hc12]
-        have hu2 : u c2 = y := by simp [u, updateAt]
-        have hur : sumR K (fun j => if j = c1 ∨ j = c2 then 0 else D r2 j * u j) = R2 := by
-          apply sumR_congr; intro j _
-          by_cases hj1 : j = c1
-          · simp [hj1]
-          · by_cases hj2 : j = c2
-            · simp [hj2]
-            · simp [u, updateAt, hj1, hj2]
-        rw [hu1, hu2, hur]
-      rw [hexp1] at h1
-      rw [hexp2] at h2
-      dsimp only [det]
-      constructor
-      · have eid : D r2 c2 * (D r1 c1 * x + D r1 c2 * y + R1) -
-            D r1 c2 * (D r2 c1 * x + D r2 c2 * y + R2) =
-            (D r1 c1 * D r2 c2 - D r1 c2 * D r2 c1) * x + (D r2 c2 * R1 - D r1 c2 * R2) := by
-          rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_add, Int.sub_mul]
-          have cA : D r2 c2 * (D r1 c1 * x) = D r1 c1 * D r2 c2 * x := by ac_rfl
-          have cB : D r2 c2 * (D r1 c2 * y) = D r1 c2 * (D r2 c2 * y) := by ac_rfl
-          have cC : D r1 c2 * (D r2 c1 * x) = D r1 c2 * D r2 c1 * x := by ac_rfl
-          rw [cA, cB, cC]
-          omega
-        have h0 : D r2 c2 * (D r1 c1 * x + D r1 c2 * y + R1) -
-            D r1 c2 * (D r2 c1 * x + D r2 c2 * y + R2) = 0 := by rw [h1, h2]; simp
-        omega
-      · have eid : D r1 c1 * (D r2 c1 * x + D r2 c2 * y + R2) -
-            D r2 c1 * (D r1 c1 * x + D r1 c2 * y + R1) =
-            (D r1 c1 * D r2 c2 - D r1 c2 * D r2 c1) * y + (D r1 c1 * R2 - D r2 c1 * R1) := by
-          rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_add, Int.sub_mul]
-          have cA : D r1 c1 * (D r2 c1 * x) = D r2 c1 * (D r1 c1 * x) := by ac_rfl
-          have cB : D r1 c1 * (D r2 c2 * y) = D r1 c1 * D r2 c2 * y := by ac_rfl
-          have cC : D r2 c1 * (D r1 c2 * y) = D r1 c2 * D r2 c1 * y := by ac_rfl
-          rw [cA, cB, cC]
-          omega
-        have h0 : D r1 c1 * (D r2 c1 * x + D r2 c2 * y + R2) -
-            D r2 c1 * (D r1 c1 * x + D r1 c2 * y + R1) = 0 := by rw [h1, h2]; simp
-        omega
-    -- Bound inner sum over `y`, then outer sum over `x`
-    have hpt : ∀ x ∈ S,
-        listSumNat (S.map (fun y =>
-          if allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) then 1 else 0)) ≤
-        (if decide (det * x + (D r2 c2 * R1 - D r1 c2 * R2) = 0) then 1 else 0) := by
-      intro x _
-      by_cases hx : det * x + (D r2 c2 * R1 - D r1 c2 * R2) = 0
-      · simp only [hx, decide_true, ↓reduceIte]
-        have hy_le : listSumNat (S.map (fun y =>
-            if allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) then 1 else 0)) ≤
-            listSumNat (S.map (fun y =>
-            if decide (det * y + (D r1 c1 * R2 - D r2 c1 * R1) = 0) then 1 else 0)) := by
-          apply listSumNat_le
-          intro y _
-          by_cases hcond : allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) = true
-          · have hcy := (hcramer x y hcond).2
-            simp [hcond, hcy]
-          · simp [hcond]
-        exact Nat.le_trans hy_le (linear_roots_le_one S hNodup det _ hdet)
-      · simp only [hx, decide_false]
-        have hzero : listSumNat (S.map (fun y =>
-            if allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) then 1 else 0)) ≤
-            listSumNat (S.map (fun _ => 0)) := by
-          apply listSumNat_le
-          intro y _
-          by_cases hcond : allRangeBool K (fun r => decide (matVec K D (updateAt (updateAt α c1 x) c2 y) r = 0)) = true
-          · exact False.elim (hx (hcramer x y hcond).1)
-          · simp [hcond]
-        rw [listSumNat_const, Nat.mul_zero] at hzero
-        exact hzero
-    exact Nat.le_trans (listSumNat_le S _ _ hpt) (linear_roots_le_one S hNodup det _ hdet)
+      S.length ^ (K - 2) :=
+  countVec_matVec_eq_minor2_le S hNodup K D hMinor (fun _ => 0)
+
+theorem countVec_kernel_offdiag_le (S : List Int) (hS : S.Nodup) {K i j : Nat} {D : Mat}
+    (hs : IsSymm K D) (hi : i < K) (hj : j < K) (hii : D i i = 0) (hij : D i j ≠ 0) :
+    countVec S K (fun v => allRangeBool K (fun r => decide (matVec K D v r = 0))) ≤
+      S.length ^ (K - 2) :=
+  countVec_kernel_minor2_le S hS K D (offdiag_nonzero_minor hs hi hj hii hij)
 
 /-! ## 6. Matrix Induction Across `τ` Columns & Theorem 2.1 -/
 
-private theorem allRangeBool_get : ∀ (n i : Nat) (p : Nat → Bool),
-    i < n → allRangeBool n p = true → p i = true
-  | 0, _, _, hi, _ => by omega
-  | n + 1, i, p, hi, h => by
-    simp only [allRangeBool, Bool.and_eq_true] at h
-    by_cases hin : i = n
-    · subst hin; exact h.2
-    · exact allRangeBool_get n i p (by omega) h.1
-
-private theorem sumOverMat_le (S : List Int) (K : Nat) :
+theorem sumOverMat_le (S : List Int) (K : Nat) :
     ∀ (tau : Nat) (_F _G : (Nat → Vec) → Nat),
     (∀ M, _F M ≤ _G M) → sumOverMat S K tau _F ≤ sumOverMat S K tau _G
   | 0, _, _, h => h _
   | t + 1, _, _, h =>
     sumOverVec_le S K _ _ (fun col => sumOverMat_le S K t _ _ (fun M => h (updateCol M t col)))
 
-private theorem sumOverMat_prod_pred (S : List Int) (K : Nat) (P : Vec → Bool) :
+theorem sumOverMat_prod_pred (S : List Int) (K : Nat) (P : Vec → Bool) :
     ∀ (tau : Nat),
     sumOverMat S K tau (fun M => if allRangeBool tau (fun j => P (M j)) then 1 else 0) =
       (countVec S K P) ^ tau
   | 0 => by simp [sumOverMat, allRangeBool]
   | t + 1 => by
-    simp only [sumOverMat]
-    have hstep : ∀ col : Vec,
-        sumOverMat S K t (fun M =>
-          if allRangeBool (t + 1) (fun j => P (updateCol M t col j)) then 1 else 0) =
-        (if P col then 1 else 0) * ((countVec S K P) ^ t) := by
-      intro col
-      have hcongr : ∀ M : Nat → Vec,
-          allRangeBool (t + 1) (fun j => P (updateCol M t col j)) =
+    have step (col : Vec) (M : Nat → Vec) :
+        allRangeBool (t+1) (fun j => P (updateCol M t col j)) =
           (allRangeBool t (fun j => P (M j)) && P col) := by
-        intro M
-        simp only [allRangeBool]
-        have hprefix : allRangeBool t (fun j => P (updateCol M t col j)) =
-            allRangeBool t (fun j => P (M j)) := by
-          have haux : ∀ m, m ≤ t →
-              allRangeBool m (fun j => P (updateCol M t col j)) = allRangeBool m (fun j => P (M j)) := by
-            intro m hm
-            induction m with
-            | zero => rfl
-            | succ m ihm =>
-              simp only [allRangeBool, ihm (by omega)]
-              have hmt : m ≠ t := by omega
-              simp [updateCol, hmt]
-          exact haux t (Nat.le_refl t)
-        rw [hprefix]
-        simp [updateCol]
-      by_cases hp : P col = true
-      · have heq : sumOverMat S K t (fun M =>
-            if allRangeBool (t + 1) (fun j => P (updateCol M t col j)) then 1 else 0) =
-            sumOverMat S K t (fun M => if allRangeBool t (fun j => P (M j)) then 1 else 0) := by
-          have h0 := sumOverMat_le S K t
-          -- exact equality by funext
-          congr; funext M; rw [hcongr M, hp, Bool.and_true]
-        rw [heq, sumOverMat_prod_pred S K P t]
-        simp [hp]
-      · have heq : sumOverMat S K t (fun M =>
-            if allRangeBool (t + 1) (fun j => P (updateCol M t col j)) then 1 else 0) =
-            sumOverMat S K t (fun _ => 0) := by
-          congr; funext M; rw [hcongr M]
-          cases hpc : P col
-          · simp
-          · exact False.elim (hp hpc)
-        have hzero_mat : ∀ m, sumOverMat S K m (fun _ => 0) = 0 := by
-          intro m
-          induction m with
-          | zero => rfl
-          | succ m ihm => simp [sumOverMat, ihm, sumOverVec_const]
-        rw [heq, hzero_mat]
-        simp [hp]
-    rw [sumOverVec_congr S K _ _ hstep, sumOverVec_mul_right]
-    unfold countVec
-    rw [Nat.pow_succ, Nat.mul_comm]
+      rw [Bool.eq_iff_iff, allRangeBool_spec, Bool.and_eq_true, allRangeBool_spec]
+      constructor
+      · intro h
+        refine ⟨fun i hi => ?_, by simpa [updateCol] using h t (Nat.lt_succ_self t)⟩
+        simpa [updateCol, Nat.ne_of_lt hi] using h i (Nat.lt_succ_of_lt hi)
+      · rintro ⟨h, hc⟩ i hi
+        by_cases hit : i = t
+        · simpa [updateCol, hit] using hc
+        · simpa [updateCol, hit] using h i (by omega)
+    have inner (col : Vec) :
+        sumOverMat S K t (fun M =>
+          if allRangeBool (t+1) (fun j => P (updateCol M t col j)) then 1 else 0) =
+          (if P col then 1 else 0) * (countVec S K P)^t := by
+      cases hc : P col <;> simp [step, hc, sumOverMat_prod_pred S K P t, sumOverMat_const]
+    rw [sumOverMat, sumOverVec_congr S K _ _ inner, sumOverVec_mul_right, Nat.pow_succ,
+      Nat.mul_comm]
+    rfl
 
 /-- **Theorem 2.1 Case A (Rank 1 — All `2 × 2` Minors Zero)**:
 When every `2 × 2` minor of symmetric nonzero `D` vanishes, `α^T D α = 0 ↔ (D α)_p = 0` for
@@ -1196,8 +1159,8 @@ theorem countGramZero_rank1_le (S : List Int) (hNodup : S.Nodup) (K tau : Nat) (
             simp only [allRangeBool, Bool.and_eq_true, decide_eq_true_eq]
             refine ⟨ihm (by omega), ?_⟩
             unfold gramZeroBool at hg
-            have hrow := allRangeBool_get tau m _ (by omega) hg
-            have hdiag := of_decide_eq_true (allRangeBool_get tau m _ (by omega) hrow)
+            have hrow := (allRangeBool_spec tau _).mp hg m (by omega)
+            have hdiag := of_decide_eq_true ((allRangeBool_spec tau _).mp hrow m (by omega))
             have hm0 := hquad_iff (M m) hdiag
             unfold matVec at hm0
             unfold ip
@@ -1341,7 +1304,7 @@ theorem countGramZero_rank2_nat_bound (S : List Int) (hNodup : S.Nodup) (hLen : 
                       simp only [allRangeBool, Bool.and_eq_true, decide_eq_true_eq]
                       refine ⟨ihb (by omega), ?_⟩
                       have hbt : b ≠ t := by omega
-                      have hrow := allRangeBool_get t b _ (by omega) hg1.1
+                      have hrow := (allRangeBool_spec t _).mp hg1.1 b (by omega)
                       simp only [Bool.and_eq_true] at hrow
                       have hval := of_decide_eq_true hrow.2
                       simpa [updateCol, hbt, quadForm_eq_ip_matVec] using hval
@@ -1541,6 +1504,94 @@ private theorem nodup_count_eq_zero : ∀ (S : List Int),
       rw [hf, Nat.zero_add]
       exact nodup_count_eq_zero xs hnd_xs htail
 
+private theorem countVec_both_zero (S : List Int) (hNodup : S.Nodup) (hZero : 0 ∈ S) :
+    countVec S 2 (fun v => decide (v 0 = 0) && decide (v 1 = 0)) = 1 := by
+  unfold countVec
+  change listSumNat (S.map (fun x1 => listSumNat (S.map (fun x0 =>
+      if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
+          decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0)))) = 1
+  have hinner : ∀ x1 : Int,
+      listSumNat (S.map (fun x0 =>
+        if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
+            decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0)) =
+      if decide (x1 = 0) then 1 else 0 := by
+    intro x1
+    by_cases hx1 : x1 = 0
+    · subst hx1
+      simpa [updateAt] using nodup_count_eq_zero S hNodup hZero
+    · have hmap : S.map (fun x0 =>
+          if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
+              decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0) =
+          S.map (fun _ => 0) :=
+        List.map_congr_left (fun x0 _ => by simp [updateAt, hx1])
+      rw [hmap, listSumNat_const, Nat.mul_zero]
+      simp [hx1]
+  have hmap : S.map (fun x1 => listSumNat (S.map (fun x0 =>
+      if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
+          decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0))) =
+      S.map (fun x1 => if decide (x1 = 0) then 1 else 0) :=
+    List.map_congr_left (fun x1 _ => hinner x1)
+  rw [hmap]
+  exact nodup_count_eq_zero S hNodup hZero
+
+/-- The off-diagonal block pins precisely coordinates 0 and 1, even with free padding. -/
+theorem kernel_offDiag2_iff (n : Nat) (v : Vec) :
+    allRangeBool (n+2) (fun r => decide (matVec (n+2) offDiag2 v r = 0)) = true ↔
+      v 0 = 0 ∧ v 1 = 0 := by
+  have row (r : Nat) : matVec (n+2) offDiag2 v r =
+      (if r = 1 then v 0 else 0) + (if r = 0 then v 1 else 0) := by
+    induction n with
+    | zero => simp [matVec, sumR, offDiag2]; split <;> split <;> simp
+    | succ n ih =>
+      change matVec (n+2) offDiag2 v r + offDiag2 r (n+2) * v (n+2) = _
+      rw [ih, show offDiag2 r (n+2) = 0 by simp [offDiag2, Nat.succ_ne_zero]]
+      simp
+  simp only [allRangeBool_spec, decide_eq_true_eq, row]
+  constructor
+  · intro h
+    exact ⟨by simpa using h 1 (by omega), by simpa using h 0 (by omega)⟩
+  · rintro ⟨h0,h1⟩ r _
+    simp [h0,h1]
+
+/-- Sharpness in every dimension, including the case of a singleton alphabet. -/
+theorem countVec_kernel_offDiag2_eq (S : List Int) (hS : S.Nodup) (h0 : 0 ∈ S) (n : Nat) :
+    countVec S (n+2) (fun v => allRangeBool (n+2)
+      (fun r => decide (matVec (n+2) offDiag2 v r = 0))) = S.length ^ n := by
+  have eq (v : Vec) : allRangeBool (n+2) (fun r => decide (matVec (n+2) offDiag2 v r = 0)) =
+      (decide (v 0 = 0) && decide (v 1 = 0)) := by
+    rw [Bool.eq_iff_iff, kernel_offDiag2_iff, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq]
+  simp only [eq]
+  clear eq
+  induction n with
+  | zero => exact countVec_both_zero S hS h0
+  | succ n ih =>
+    unfold countVec at *
+    rw [sumOverVec]
+    have hne : 1 ≠ n + 2 := by omega
+    simp only [updateAt, Nat.zero_ne_add_one, hne, ↓reduceIte, ih, listSumNat_const]
+    rw [Nat.pow_succ, Nat.mul_comm]
+
+/-- Coupling all pairs of columns forces a common zero row. -/
+theorem gram_zero_offdiag2_iff (t : Nat) (M : Nat → Vec) :
+    gramZeroBool 2 t offDiag2 M = true ↔
+      (∀ j, j < t → M j 0 = 0) ∨ (∀ j, j < t → M j 1 = 0) := by
+  simp only [gramZeroBool, allRangeBool_spec, decide_eq_true_eq, quadForm_offDiag2]
+  constructor
+  · intro h
+    by_cases h0 : ∀ j, j < t → M j 0 = 0
+    · exact .inl h0
+    obtain ⟨i, hi⟩ := Classical.not_forall.mp h0
+    obtain ⟨hi, hne⟩ := Classical.not_imp.mp hi
+    have diag := h i hi i hi
+    rw [Int.mul_comm (M i 1)] at diag
+    have hiz := (Int.mul_eq_zero.mp (show M i 0 * M i 1 = 0 by omega)).resolve_left hne
+    right
+    intro j hj
+    have hij := h i hi j hj
+    rw [hiz, Int.zero_mul, Int.add_zero] at hij
+    exact (Int.mul_eq_zero.mp hij).resolve_left hne
+  · rintro (h | h) i hi j hj <;> simp [h i hi, h j hj]
+
 /-- **Exact Tightness of Theorem 2.1 on `D = [[0, 1], [1, 0]]`**:
 Whenever `S.Nodup` and `0 ∈ S`, `Alpha^T D Alpha = 0` holds iff row 0 of `Alpha` is identically `0`
 or row 1 of `Alpha` is identically `0`, giving the **exact** count `2 * |S|^tau - 1` out of `|S|^{2 * tau}`! -/
@@ -1550,84 +1601,10 @@ theorem gram_zero_tight_offdiag_2x2 (S : List Int) (hNodup : S.Nodup) (hZero : 0
   refine ⟨?_, sumOverMat_total S 2 tau⟩
   let row0Zero (t : Nat) (M : Nat → Vec) : Bool := allRangeBool t (fun j => decide (M j 0 = 0))
   let row1Zero (t : Nat) (M : Nat → Vec) : Bool := allRangeBool t (fun j => decide (M j 1 = 0))
-  have hiff : ∀ (t : Nat) (M : Nat → Vec),
+  have hiff (t : Nat) (M : Nat → Vec) :
       gramZeroBool 2 t offDiag2 M = (row0Zero t M || row1Zero t M) := by
-    intro t M
-    apply Bool.eq_iff_iff.mpr
-    constructor
-    · intro hg
-      unfold gramZeroBool at hg
-      by_cases hr0 : row0Zero t M = true
-      · simp [hr0]
-      · have hex0 : ∃ i, i < t ∧ M i 0 ≠ 0 := by
-          have hnot : ∀ n, allRangeBool n (fun j => decide (M j 0 = 0)) ≠ true →
-              ∃ i, i < n ∧ M i 0 ≠ 0 := by
-            intro n
-            induction n with
-            | zero => intro h; exact False.elim (h rfl)
-            | succ n ihn =>
-              intro h
-              by_cases hn : decide (M n 0 = 0) = true
-              · obtain ⟨i, hi, hne⟩ := ihn (fun h1 => h (by simp [allRangeBool, h1, hn]))
-                exact ⟨i, by omega, hne⟩
-              · exact ⟨n, by omega, fun hz => hn (decide_eq_true hz)⟩
-          exact hnot t hr0
-        obtain ⟨i0, hi0, hne0⟩ := hex0
-        have hr1 : row1Zero t M = true := by
-          have hii := of_decide_eq_true
-            (allRangeBool_get t i0 _ hi0 (allRangeBool_get t i0 _ hi0 hg))
-          rw [quadForm_offDiag2] at hii
-          have hi0_1 : M i0 1 = 0 := by
-            have h2 : M i0 0 * (2 * M i0 1) = 0 := by
-              rw [Int.two_mul, Int.mul_add]
-              rw [Int.mul_comm (M i0 1) (M i0 0)] at hii
-              exact hii
-            rcases Int.mul_eq_zero.mp h2 with h00 | h10
-            · exact False.elim (hne0 h00)
-            · omega
-          have haux : ∀ n, n ≤ t → allRangeBool n (fun j => decide (M j 1 = 0)) = true := by
-            intro n hn
-            induction n with
-            | zero => rfl
-            | succ n ihn =>
-              simp only [allRangeBool, Bool.and_eq_true, decide_eq_true_eq]
-              refine ⟨ihn (by omega), ?_⟩
-              have hij := of_decide_eq_true
-                (allRangeBool_get t n _ (by omega) (allRangeBool_get t i0 _ hi0 hg))
-              rw [quadForm_offDiag2, hi0_1, Int.zero_mul, Int.add_zero] at hij
-              exact (Int.mul_eq_zero.mp hij).elim (fun h => False.elim (hne0 h)) id
-          exact haux t (Nat.le_refl t)
-        simp [hr1]
-    · intro hor
-      simp only [Bool.or_eq_true] at hor
-      unfold gramZeroBool
-      have haux : ∀ a, a ≤ t →
-          allRangeBool a (fun i => allRangeBool t (fun j =>
-            decide (quadForm 2 offDiag2 (M i) (M j) = 0))) = true := by
-        intro a ha
-        induction a with
-        | zero => rfl
-        | succ a iha =>
-          simp only [allRangeBool, Bool.and_eq_true]
-          refine ⟨iha (by omega), ?_⟩
-          have haux2 : ∀ b, b ≤ t →
-              allRangeBool b (fun j => decide (quadForm 2 offDiag2 (M a) (M j) = 0)) = true := by
-            intro b hb
-            induction b with
-            | zero => rfl
-            | succ b ihb =>
-              simp only [allRangeBool, Bool.and_eq_true, decide_eq_true_eq]
-              refine ⟨ihb (by omega), ?_⟩
-              rw [quadForm_offDiag2]
-              rcases hor with hr0 | hr1
-              · have ha0 := of_decide_eq_true (allRangeBool_get t a _ (by omega) hr0)
-                have hb0 := of_decide_eq_true (allRangeBool_get t b _ (by omega) hr0)
-                rw [ha0, hb0]; simp
-              · have ha1 := of_decide_eq_true (allRangeBool_get t a _ (by omega) hr1)
-                have hb1 := of_decide_eq_true (allRangeBool_get t b _ (by omega) hr1)
-                rw [ha1, hb1]; simp
-          exact haux2 t (Nat.le_refl t)
-      exact haux t (Nat.le_refl t)
+    rw [Bool.eq_iff_iff, gram_zero_offdiag2_iff]
+    simp only [Bool.or_eq_true, row0Zero, row1Zero, allRangeBool_spec, decide_eq_true_eq]
   have h1col_r0 : countVec S 2 (fun v => decide (v 0 = 0)) = S.length := by
     unfold countVec
     change listSumNat (S.map (fun x1 => listSumNat (S.map (fun x0 =>
@@ -1659,71 +1636,22 @@ theorem gram_zero_tight_offdiag_2x2 (S : List Int) (hNodup : S.Nodup) (hZero : 0
         S.map (fun _ => 1) :=
       List.map_congr_left (fun x0 _ => hinner x0)
     rw [hmap, listSumNat_const, Nat.mul_one]
-  have h1col_both : countVec S 2 (fun v => decide (v 0 = 0) && decide (v 1 = 0)) = 1 := by
-    unfold countVec
-    change listSumNat (S.map (fun x1 => listSumNat (S.map (fun x0 =>
-        if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
-            decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0)))) = 1
-    have hinner : ∀ x1 : Int,
-        listSumNat (S.map (fun x0 =>
-          if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
-              decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0)) =
-        if decide (x1 = 0) then 1 else 0 := by
-      intro x1
-      by_cases hx1 : x1 = 0
-      · subst hx1
-        simpa [updateAt] using nodup_count_eq_zero S hNodup hZero
-      · have hmap : S.map (fun x0 =>
-            if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
-                decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0) =
-            S.map (fun _ => 0) :=
-          List.map_congr_left (fun x0 _ => by simp [updateAt, hx1])
-        rw [hmap, listSumNat_const, Nat.mul_zero]
-        simp [hx1]
-    have hmap : S.map (fun x1 => listSumNat (S.map (fun x0 =>
-        if (decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 0 = 0) &&
-            decide (updateAt (updateAt (fun _ => 0) 1 x1) 0 x0 1 = 0)) then 1 else 0))) =
-        S.map (fun x1 => if decide (x1 = 0) then 1 else 0) :=
-      List.map_congr_left (fun x1 _ => hinner x1)
-    rw [hmap]
-    exact nodup_count_eq_zero S hNodup hZero
-  have sumOverMat_add_eq : ∀ (n : Nat) (F G : (Nat → Vec) → Nat),
-      sumOverMat S 2 n (fun M => F M + G M) = sumOverMat S 2 n F + sumOverMat S 2 n G := by
-    intro n
-    induction n with
-    | zero => intros; rfl
-    | succ n ihn =>
-      intro F G
-      simp only [sumOverMat]
-      have h1 : (fun col => sumOverMat S 2 n (fun M => F (updateCol M n col) + G (updateCol M n col))) =
-          (fun col => sumOverMat S 2 n (fun M => F (updateCol M n col)) +
-                      sumOverMat S 2 n (fun M => G (updateCol M n col))) := by
-        funext col; exact ihn _ _
-      rw [h1, sumOverVec_add]
+  have h1col_both := countVec_both_zero S hNodup hZero
   have hboth_eq : ∀ M : Nat → Vec,
       (row0Zero tau M && row1Zero tau M) =
       allRangeBool tau (fun j => decide (M j 0 = 0) && decide (M j 1 = 0)) := by
     intro M
-    have haux : ∀ n, (allRangeBool n (fun j => decide (M j 0 = 0)) &&
-        allRangeBool n (fun j => decide (M j 1 = 0))) =
-        allRangeBool n (fun j => decide (M j 0 = 0) && decide (M j 1 = 0)) := by
-      intro n
-      induction n with
-      | zero => rfl
-      | succ n ihn =>
-        simp only [allRangeBool, ← ihn]
-        cases allRangeBool n (fun j => decide (M j 0 = 0)) <;>
-        cases allRangeBool n (fun j => decide (M j 1 = 0)) <;>
-        cases decide (M n 0 = 0) <;>
-        cases decide (M n 1 = 0) <;> rfl
-    exact haux tau
+    rw [Bool.eq_iff_iff]
+    simp only [Bool.and_eq_true, row0Zero, row1Zero, allRangeBool_spec]
+    exact ⟨fun ⟨h,g⟩ j hj => ⟨h j hj, g j hj⟩, fun h =>
+      ⟨fun j hj => (h j hj).1, fun j hj => (h j hj).2⟩⟩
   have hinc_exc : countGramZero S 2 tau offDiag2 +
       sumOverMat S 2 tau (fun M =>
         if allRangeBool tau (fun j => decide (M j 0 = 0) && decide (M j 1 = 0)) then 1 else 0) =
       sumOverMat S 2 tau (fun M => if row0Zero tau M then 1 else 0) +
       sumOverMat S 2 tau (fun M => if row1Zero tau M then 1 else 0) := by
     unfold countGramZero
-    rw [← sumOverMat_add_eq, ← sumOverMat_add_eq]
+    rw [← sumOverMat_add, ← sumOverMat_add]
     congr; funext M
     rw [hiff tau M, ← hboth_eq M]
     cases row0Zero tau M <;> cases row1Zero tau M <;> rfl

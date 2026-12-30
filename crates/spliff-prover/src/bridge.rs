@@ -59,9 +59,13 @@ pub(crate) fn centered(a: u32, b: u32) -> i64 {
 }
 
 fn dot(key: &[B4Ring], z: &[B4Ring], rank: usize) -> B4Ring {
+    dot_pairs(key[rank..].iter().step_by(R).zip(z))
+}
+
+fn dot_pairs<'a>(pairs: impl Iterator<Item = (&'a B4Ring, &'a B4Ring)>) -> B4Ring {
     let mut a = [0u128; N];
     let mut b = [0u128; N];
-    for (k, w) in key[rank..].iter().step_by(R).zip(z) {
+    for (k, w) in pairs {
         for i in 0..N {
             a[i] += u128::from(u64::from(k.p1[i]) * u64::from(w.p1[i]));
             b[i] += u128::from(u64::from(k.p2[i]) * u64::from(w.p2[i]));

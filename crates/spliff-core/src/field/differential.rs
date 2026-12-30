@@ -83,6 +83,22 @@ fn inner60_rejects_unpaired_rings() {
 }
 
 #[test]
+fn normalize_at_lane_boundaries() {
+    let mut values = [0, 1, P60 - 1, P60, P60 + 1, 2 * P60, 8 * P60, u64::MAX];
+    let expected = values.map(|x| x % P60);
+    ntt16::normalize::<false, _>(&mut values);
+    assert_eq!(values, expected);
+
+    for base in [0, P60 - 4, 4 * P60, 8 * P60 - 8] {
+        let mut values: [u64; 8] = core::array::from_fn(|i| base + i as u64);
+        let expected = values.map(|x| x % P60);
+        ntt16::normalize::<true, _>(&mut values);
+        assert!(values.iter().all(|&x| x < P60));
+        assert_eq!(values.map(|x| (x * 8) % P60), expected);
+    }
+}
+
+#[test]
 fn slots_reduce_all_signed_digits() {
     let p = P60 as i64;
     let edges = [i64::MIN, -p - 1, -p, -1, 0, p, p + 1, i64::MAX];
@@ -111,9 +127,29 @@ fn inner60_and_transforms_1000() {
     }
     let max = [P60 - 1; PM60_D];
     check_transform(max);
-    for n in [1, 31, 32, 33, 64, 96, 255, 256, 257, 384] {
+    for n in [1, 31, 32, 33, 64, 96, 255, 256, 257, 384, 512, 513] {
         let v = alloc::vec![max; n];
         check(&v, &v);
+    }
+    // Constant polynomials make every pointwise product (P-1)^2.
+    let constant = core::array::from_fn(|j| if j % 8 == 0 { P60 - 1 } else { 0 });
+    let v = alloc::vec![constant; 513];
+    check(&v, &v);
+}
+
+#[test]
+fn relative_norm_inverses() {
+    let mut tr = crate::Transcript::cascade();
+    assert_eq!(E4::ZERO.inv(), None);
+    for twist in TWISTS {
+        assert_eq!(Slot8::ZERO.inv_twisted(twist), None);
+        for _ in 0..32 {
+            let a = tr.draw_slot8(b"inverse");
+            let b = a.inv_twisted(twist).unwrap();
+            assert_eq!(a.mul_twisted(b, twist), Slot8::ONE);
+            let e = tr.draw_e4(b"inverse");
+            assert_eq!(e.mul(e.inv().unwrap()), E4::ONE);
+        }
     }
 }
 

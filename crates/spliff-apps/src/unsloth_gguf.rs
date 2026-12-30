@@ -18,7 +18,7 @@ mod catalog;
 mod circuit;
 mod trace;
 pub use catalog::setup;
-pub use circuit::{verifier, witness, Scope};
+pub use circuit::{verifier, verifier_for_statement, witness, Scope};
 pub use trace::audit;
 
 pub const REVISION: &str = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda";

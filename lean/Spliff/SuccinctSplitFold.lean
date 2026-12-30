@@ -978,14 +978,7 @@ private theorem sumBin1MatNat_add_split (m : Nat) : ∀ (r : Nat) (F G : Mat →
     sumBin1MatNat m r (fun J => F J + G J) = sumBin1MatNat m r F + sumBin1MatNat m r G
   | 0, _, _ => rfl
   | r + 1, F, G => by
-    simp only [sumBin1MatNat]
-    have hcongr : ∀ (n : Nat) (A B : Vec → Nat), (∀ j, A j = B j) →
-        sumBin1RowNat n A = sumBin1RowNat n B := by
-      intro n A B hAB
-      exact Nat.le_antisymm
-        (sumBin1RowNat_le_split n A B (fun j => by rw [hAB j]; exact Nat.le_refl _))
-        (sumBin1RowNat_le_split n B A (fun j => by rw [hAB j]; exact Nat.le_refl _))
-    rw [hcongr m _ _ (fun row => sumBin1MatNat_add_split m r _ _), sumBin1RowNat_add_split]
+    simp only [sumBin1MatNat, sumBin1MatNat_add_split m r, sumBin1RowNat_add_split]
 
 private theorem sumBin1MatNat_le_split (m : Nat) : ∀ (r : Nat) (F G : Mat → Nat),
     (∀ J, F J ≤ G J) → sumBin1MatNat m r F ≤ sumBin1MatNat m r G
@@ -999,14 +992,7 @@ private theorem sumBin1MatNat_const_split (m : Nat) : ∀ (r c : Nat),
     sumBin1MatNat m r (fun _ => c) = (4 ^ (r * m)) * c
   | 0, c => by simp [sumBin1MatNat]
   | r + 1, c => by
-    simp only [sumBin1MatNat]
-    have hcongr : ∀ (n : Nat) (A B : Vec → Nat), (∀ j, A j = B j) →
-        sumBin1RowNat n A = sumBin1RowNat n B := by
-      intro n A B hAB
-      exact Nat.le_antisymm
-        (sumBin1RowNat_le_split n A B (fun j => by rw [hAB j]; exact Nat.le_refl _))
-        (sumBin1RowNat_le_split n B A (fun j => by rw [hAB j]; exact Nat.le_refl _))
-    rw [hcongr m _ _ (fun _ => sumBin1MatNat_const_split m r c), sumBin1RowNat_const_split]
+    simp only [sumBin1MatNat, sumBin1MatNat_const_split m r, sumBin1RowNat_const_split]
     rw [Nat.add_mul, Nat.one_mul, Nat.pow_add, Nat.mul_comm (4 ^ (r * m)) (4 ^ m), Nat.mul_assoc]
 
 /-- **Shared-Block `I_B ⊗ J_blk` Disjoint-Coset Fractional-Clearing Union Bound (`B * K * 2^{-R}`)**:
