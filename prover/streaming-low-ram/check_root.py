@@ -11,19 +11,31 @@ import tempfile
 import time
 
 
+def file_bytes(path):
+    flag = "-f%z" if sys.platform == "darwin" else "-c%s"
+    return int(subprocess.check_output(["stat", flag, str(path)]))
+
+
 def measure(name, cmd, timeout):
+    time_flag = "-l" if sys.platform == "darwin" else "-v"
     start = time.perf_counter_ns()
-    proc = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(["/usr/bin/time", time_flag, *cmd], capture_output=True, text=True, timeout=timeout)
     wall = round((time.perf_counter_ns() - start) / 1e6, 3)
     print(proc.stdout, end="", flush=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
+    if sys.platform == "darwin":
+        rss = int(re.search(r"(\d+)\s+maximum resident set size", proc.stderr)[1])
+        footprint = int(re.search(r"(\d+)\s+peak memory footprint", proc.stderr)[1])
+    else:
+        rss = int(re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", proc.stderr)[1]) * 1024
+        footprint = rss
     stats = {
         name + "_ms": float(re.search(rf"\b{name}_ms=([\d.]+)", proc.stdout)[1]),
         name + "_wall_ms": wall,
-        name + "_peak_rss_bytes": int(re.search(r"(\d+)\s+maximum resident set size", proc.stderr)[1]),
-        name + "_peak_footprint_bytes": int(re.search(r"(\d+)\s+peak memory footprint", proc.stderr)[1]),
+        name + "_peak_rss_bytes": rss,
+        name + "_peak_footprint_bytes": footprint,
     }
     print(json.dumps(stats), flush=True)
     return proc.stdout, stats
@@ -45,7 +57,7 @@ with (nullcontext(tempfile.mkdtemp(dir="tmp")) if args.keep else tempfile.Tempor
     timeout = None if args.large else 300
     load = os.getloadavg()[0]
     prover, stats = measure("prove", ["./stream", "prove-zk", "sha", count, public, proof], timeout)
-    length = int(subprocess.check_output(["stat", "-f%z", proof]))
+    length = file_bytes(proof)
     stats["load_average_at_start"] = round(load, 1)
     stats["metal"] = "metal=1" in prover
     for name in ("trace", "commit", "proj", "gram", "fold", "sumcheck", "tie", "outer_cap"):

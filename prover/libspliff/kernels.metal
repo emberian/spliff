@@ -398,6 +398,40 @@ kernel void leaf_fold(device const Dual61 *a [[buffer(0)]], device Dual61 *b [[b
     b[j] = {addf(x.x, mulf(subf(y.x, x.x), r)), addf(x.y, mulf(subf(y.y, x.y), r))};
 }
 
+// Accumulate `mat[i * k_grp + j] += sum_{c < chunks} rows[c * k_grp + i].x * rows[c * k_grp + j].y`
+// for `k_grp in {8, 16, 32, 64, 128, 256}` (`cfg.x = live_rows`, `cfg.y = k_grp`, `cfg.z = pitch`, `cfg.w = lanes`).
+kernel void leaf_gram_tile(device const Dual61 *rows [[buffer(0)]], device Ext61 *mat [[buffer(1)]],
+                           PARAM, IDS) {
+    uint live = cfg.x, k_grp = cfg.y, pitch = cfg.z, lanes = cfg.w;
+    uint i = g.x, j = t;
+    if (i >= k_grp || j >= k_grp)
+        return;
+    Ext61 acc = {0ul, 0ul, 0ul};
+    if (pitch == lanes) {
+        uint total_slots = ((live + k_grp - 1u) / k_grp) * k_grp;
+        for (uint base = 0; base < total_slots; base += k_grp) {
+            uint ri = base + i, rj = base + j;
+            if (ri >= live || rj >= live)
+                continue;
+            acc = addf(acc, mulf(rows[ri].x, rows[rj].y));
+        }
+    } else {
+        uint live_gates = live / lanes;
+        uint total_vslots = live_gates * pitch;
+        uint groups = (total_vslots + k_grp - 1u) / k_grp;
+        for (uint c = 0; c < groups; ++c) {
+            uint si = c * k_grp + i, sj = c * k_grp + j;
+            uint gi = si / pitch, li = si % pitch;
+            uint gj = sj / pitch, lj = sj % pitch;
+            if (gi >= live_gates || gj >= live_gates || li >= lanes || lj >= lanes)
+                continue;
+            acc = addf(acc, mulf(rows[gi * lanes + li].x, rows[gj * lanes + lj].y));
+        }
+    }
+    uint idx = i * k_grp + j;
+    mat[idx] = addf(mat[idx], acc);
+}
+
 // ============================================================================
 // 6. FastBool ZeroCheck (`eq(tau, x) * V(x) * (V(x) - 1) == 0`, [P1-3 FIX]!)
 // ============================================================================

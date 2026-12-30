@@ -2,11 +2,13 @@
 #include <spliff/zk_prover_verifier.hpp>
 #include <span>
 #include <stdexcept>
+#ifdef __APPLE__
 #include <CommonCrypto/CommonHMAC.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#endif
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -28,6 +30,12 @@
 #include <vector>
 #include "../../third_party/blake3/blake3.h"
 #include "../../prover/wire_domains.h"
+
+#ifdef __OBJC__
+#define SPLIFF_AUTORELEASEPOOL @autoreleasepool
+#else
+#define SPLIFF_AUTORELEASEPOOL
+#endif
 
 using std::array, std::vector, std::string;
 using u8 = uint8_t;
@@ -62,7 +70,11 @@ static inline void require(bool ok, const char *error) {
 static inline double peakRssGiB() {
     struct rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
         return double(ru.ru_maxrss) / double(1ull << 30);
+#else
+        return double(ru.ru_maxrss) / double(1ull << 20);
+#endif
     }
     return 0.0;
 }

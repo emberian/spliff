@@ -1,7 +1,84 @@
 #pragma once
+#include <cstdint>
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
+#else
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#include <wmmintrin.h>
+#endif
+using uint32x4_t = uint32_t __attribute__((vector_size(16)));
+using uint8x16_t = uint8_t __attribute__((vector_size(16)));
+using uint64x2_t = uint64_t __attribute__((vector_size(16)));
+using int32x4_t = int32_t __attribute__((vector_size(16)));
+inline uint32x4_t vdupq_n_u32(uint32_t v) { return uint32x4_t{v, v, v, v}; }
+inline uint8x16_t vdupq_n_u8(uint8_t v) {
+    return uint8x16_t{v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v};
+}
+inline int32x4_t vdupq_n_s32(int32_t v) { return int32x4_t{v, v, v, v}; }
+inline uint32x4_t vld1q_u32(const uint32_t *p) {
+    uint32x4_t r;
+    __builtin_memcpy(&r, p, 16);
+    return r;
+}
+inline void vst1q_u32(uint32_t *p, uint32x4_t v) { __builtin_memcpy(p, &v, 16); }
+inline uint8x16_t vld1q_u8(const uint8_t *p) {
+    uint8x16_t r;
+    __builtin_memcpy(&r, p, 16);
+    return r;
+}
+inline uint64x2_t vld1q_u64(const uint64_t *p) {
+    uint64x2_t r;
+    __builtin_memcpy(&r, p, 16);
+    return r;
+}
+inline void vst1q_u64(uint64_t *p, uint64x2_t v) { __builtin_memcpy(p, &v, 16); }
+inline uint64x2_t vreinterpretq_u64_u8(uint8x16_t v) {
+    uint64x2_t r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+inline uint8x16_t vreinterpretq_u8_u64(uint64x2_t v) {
+    uint8x16_t r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+inline uint8x16_t vreinterpretq_u8_u32(uint32x4_t v) {
+    uint8x16_t r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+inline uint32x4_t vreinterpretq_u32_u8(uint8x16_t v) {
+    uint32x4_t r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+inline uint32x4_t vreinterpretq_u32_u64(uint64x2_t v) {
+    uint32x4_t r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+#define vshrq_n_u32(a, d) ((a) >> (d))
+#define vshlq_n_u32(a, d) ((a) << (d))
+#endif
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#else
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <thread>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#endif
 #include <algorithm>
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
+#include <immintrin.h>
+#include <wmmintrin.h>
+#endif
 #include <array>
 #include <atomic>
 #include <bit>
@@ -63,13 +140,152 @@ inline double now_ms() {
         .count();
 }
 
-inline int g_max_threads = 12;
+inline int default_max_threads() {
+    if (const char *s = getenv("SPLIFF_THREADS")) {
+        int v = atoi(s);
+        if (v >= 1) return std::min(v, 128);
+    }
+    if (const char *s = getenv("OMP_NUM_THREADS")) {
+        int v = atoi(s);
+        if (v >= 1) return std::min(v, 128);
+    }
+#ifdef __APPLE__
+    return 12;
+#else
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        int cnt = CPU_COUNT(&cpuset);
+        if (cnt >= 1) return std::clamp(cnt, 1, 64);
+    }
+    unsigned hc = std::thread::hardware_concurrency();
+    return hc ? std::clamp<int>(int(hc), 1, 64) : 12;
+#endif
+}
+
+inline int g_max_threads = default_max_threads();
 inline thread_local size_t parallel_worker = 0;
+
+#ifndef __APPLE__
+#ifdef __GLIBC__
+inline const bool g_glibc_low_ram_init = [] {
+    ::mallopt(M_ARENA_MAX, 2);
+    ::mallopt(M_MMAP_THRESHOLD, 131072);
+    return true;
+}();
+#endif
+
+inline thread_local bool g_in_par_for = false;
+
+struct LinuxThreadPool {
+    std::mutex call_mtx;
+    vector<pthread_t> threads;
+    const std::function<void(size_t)> *cur_fn = nullptr;
+    int active_workers = 0;
+    alignas(64) std::atomic<int> remaining{0};
+    alignas(64) std::atomic<u64> gen{0};
+    std::atomic<bool> stop{false};
+
+    struct WorkerArg {
+        LinuxThreadPool *pool;
+        size_t wid;
+    };
+    vector<std::unique_ptr<WorkerArg>> args;
+
+    static void *worker_entry(void * raw) {
+        auto *arg = static_cast<WorkerArg *>(raw);
+        LinuxThreadPool *self = arg->pool;
+        const size_t wid = arg->wid;
+        u64 seen = 0;
+        for (;;) {
+            u64 g = self->gen.load(std::memory_order_acquire);
+            while (g == seen) {
+                if (self->stop.load(std::memory_order_acquire)) return nullptr;
+                self->gen.wait(seen, std::memory_order_acquire);
+                if (self->stop.load(std::memory_order_acquire)) return nullptr;
+                g = self->gen.load(std::memory_order_acquire);
+            }
+            if (self->stop.load(std::memory_order_acquire)) return nullptr;
+            seen = g;
+            if (int(wid) < self->active_workers) {
+                const auto *fn_local = self->cur_fn;
+                size_t prev_w = parallel_worker;
+                bool prev_in = g_in_par_for;
+                parallel_worker = wid;
+                g_in_par_for = true;
+                (*fn_local)(wid);
+                g_in_par_for = prev_in;
+                parallel_worker = prev_w;
+                if (self->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    self->remaining.notify_one();
+            }
+        }
+    }
+
+    explicit LinuxThreadPool(int n_threads) {
+        int n_bg = std::max(0, n_threads - 1);
+        threads.resize(n_bg);
+        args.reserve(n_bg);
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 512 * 1024);
+        for (int i = 0; i < n_bg; ++i) {
+            args.push_back(std::make_unique<WorkerArg>(WorkerArg{this, size_t(i + 1)}));
+            SPLIFF_CHECK(pthread_create(&threads[i], &attr, &LinuxThreadPool::worker_entry, args.back().get()) == 0);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    ~LinuxThreadPool() {
+        stop.store(true, std::memory_order_release);
+        gen.fetch_add(1, std::memory_order_acq_rel);
+        gen.notify_all();
+        for (pthread_t t : threads)
+            pthread_join(t, nullptr);
+    }
+    void run(int workers, const std::function<void(size_t)> &fn) {
+        std::lock_guard<std::mutex> call_lk(call_mtx);
+        int bg = std::min(workers - 1, int(threads.size()));
+        if (bg > 0) {
+            cur_fn = &fn;
+            active_workers = bg + 1;
+            remaining.store(bg, std::memory_order_relaxed);
+            gen.fetch_add(1, std::memory_order_release);
+            gen.notify_all();
+        }
+        {
+            size_t prev_w = parallel_worker;
+            bool prev_in = g_in_par_for;
+            parallel_worker = 0;
+            g_in_par_for = true;
+            fn(0);
+            g_in_par_for = prev_in;
+            parallel_worker = prev_w;
+        }
+        if (bg > 0) {
+            int rem = remaining.load(std::memory_order_acquire);
+            while (rem != 0) {
+                remaining.wait(rem, std::memory_order_acquire);
+                rem = remaining.load(std::memory_order_acquire);
+            }
+            cur_fn = nullptr;
+        }
+    }
+};
+
+inline LinuxThreadPool &linux_pool() {
+    static LinuxThreadPool pool(std::max(1, g_max_threads));
+    return pool;
+}
+#endif
 
 template <class Fn> inline void par_for(int n, Fn fn) {
     if (n <= 0)
         return;
     int workers = std::min(n, g_max_threads);
+#ifndef __APPLE__
+    if (g_in_par_for)
+        workers = 1;
+#endif
     if (workers <= 1) {
         for (int i = 0; i < n; ++i)
             fn(i);
@@ -87,6 +303,7 @@ template <class Fn> inline void par_for(int n, Fn fn) {
                 fn(i);
         }
     };
+#ifdef __APPLE__
     dispatch_apply_f(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &work,
                      [](void *p, size_t id) {
                          size_t prev = parallel_worker;
@@ -94,6 +311,10 @@ template <class Fn> inline void par_for(int n, Fn fn) {
                          (*static_cast<decltype(work) *>(p))();
                          parallel_worker = prev;
                      });
+#else
+    std::function<void(size_t)> wrapped = [&](size_t) { work(); };
+    linux_pool().run(workers, wrapped);
+#endif
 }
 
 inline void verify_bench_lock_if_set() {
@@ -215,9 +436,10 @@ inline array<u8, 32> sha256_file_bytes(const u8 *msg, size_t len) {
 }
 
 // ============================================================================
-// ARMv8 Hardware AES-CTR Deterministic Matrix Streamer (`vaeseq_u8`, < 0.4 ms)
+// Hardware AES-CTR Deterministic Matrix Streamer (ARMv8 Crypto & x86_64 AES-NI, bit-exact!)
 // ============================================================================
 struct AesCtr128 {
+#if defined(__aarch64__) || defined(_M_ARM64)
     array<uint8x16_t, 11> rk;
     explicit AesCtr128(const array<u8, 32> &seed) {
         Hash h(PC_WIRE_PREFIX "/aes_rk/v2");
@@ -247,6 +469,40 @@ struct AesCtr128 {
         b2 = veorq_u8(vaeseq_u8(b2, rk[9]), rk[10]);
         b3 = veorq_u8(vaeseq_u8(b3, rk[9]), rk[10]);
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__)
+    __m128i rk[11];
+    explicit AesCtr128(const array<u8, 32> &seed) {
+        Hash h(PC_WIRE_PREFIX "/aes_rk/v2");
+        h.bytes(seed.data(), 32);
+        u8 raw[176];
+        h.get(raw, sizeof(raw), 0);
+        for (int i = 0; i < 11; ++i)
+            rk[i] = _mm_loadu_si128(reinterpret_cast<const __m128i *>(raw + 16 * i));
+    }
+    inline void blocks4(u64 ctr, u64 dom, uint8x16_t &b0, uint8x16_t &b1, uint8x16_t &b2,
+                        uint8x16_t &b3) const {
+        __m128i x0 = _mm_xor_si128(_mm_set_epi64x(i64(dom), i64(ctr + 0)), rk[0]);
+        __m128i x1 = _mm_xor_si128(_mm_set_epi64x(i64(dom), i64(ctr + 1)), rk[0]);
+        __m128i x2 = _mm_xor_si128(_mm_set_epi64x(i64(dom), i64(ctr + 2)), rk[0]);
+        __m128i x3 = _mm_xor_si128(_mm_set_epi64x(i64(dom), i64(ctr + 3)), rk[0]);
+        for (int r = 1; r < 10; ++r) {
+            x0 = _mm_aesenc_si128(x0, rk[r]);
+            x1 = _mm_aesenc_si128(x1, rk[r]);
+            x2 = _mm_aesenc_si128(x2, rk[r]);
+            x3 = _mm_aesenc_si128(x3, rk[r]);
+        }
+        x0 = _mm_aesenclast_si128(x0, rk[10]);
+        x1 = _mm_aesenclast_si128(x1, rk[10]);
+        x2 = _mm_aesenclast_si128(x2, rk[10]);
+        x3 = _mm_aesenclast_si128(x3, rk[10]);
+        __builtin_memcpy(&b0, &x0, 16);
+        __builtin_memcpy(&b1, &x1, 16);
+        __builtin_memcpy(&b2, &x2, 16);
+        __builtin_memcpy(&b3, &x3, 16);
+    }
+#else
+#error "Hardware AES (ARMv8 Crypto or x86_64 -maes) is required"
+#endif
 };
 
 // ============================================================================
@@ -847,8 +1103,13 @@ inline void unpack_bits_to_fp32_neon(const u32 *words, int n_words, float *dst) 
     int n_bytes = n_words * 4;
     for (int i = 0; i < n_bytes; ++i) {
         u8 b = bytes[i];
+#if defined(__aarch64__) || defined(_M_ARM64)
         vst1q_f32(dst + 8 * i + 0, vld1q_f32(BIT_NIBBLE_FP32[b & 0x0fu]));
         vst1q_f32(dst + 8 * i + 4, vld1q_f32(BIT_NIBBLE_FP32[b >> 4]));
+#else
+        std::memcpy(dst + 8 * i + 0, BIT_NIBBLE_FP32[b & 0x0fu], 16);
+        std::memcpy(dst + 8 * i + 4, BIT_NIBBLE_FP32[b >> 4], 16);
+#endif
     }
 }
 
@@ -858,10 +1119,19 @@ inline void unpack_bin1_to_fp32_neon(const u32 *x_words, const u32 *d_words, int
     int n_bytes = n_words * 4;
     for (int i = 0; i < n_bytes; ++i) {
         u8 x = xb[i], d = db[i];
+#if defined(__aarch64__) || defined(_M_ARM64)
         vst1q_f32(dst + 8 * i + 0,
                   vsubq_f32(vld1q_f32(BIT_NIBBLE_FP32[x & 0x0fu]), vld1q_f32(BIT_NIBBLE_FP32[d & 0x0fu])));
         vst1q_f32(dst + 8 * i + 4,
                   vsubq_f32(vld1q_f32(BIT_NIBBLE_FP32[x >> 4]), vld1q_f32(BIT_NIBBLE_FP32[d >> 4])));
+#else
+        const float *x0 = BIT_NIBBLE_FP32[x & 0x0fu], *d0 = BIT_NIBBLE_FP32[d & 0x0fu];
+        const float *x1 = BIT_NIBBLE_FP32[x >> 4], *d1 = BIT_NIBBLE_FP32[d >> 4];
+        for (int k = 0; k < 4; ++k) {
+            dst[8 * i + k] = x0[k] - d0[k];
+            dst[8 * i + 4 + k] = x1[k] - d1[k];
+        }
+#endif
     }
 }
 

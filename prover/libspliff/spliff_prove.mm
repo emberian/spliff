@@ -7,7 +7,7 @@
 
 namespace fs = std::filesystem;
 
-static fs::path resolve_metal_shader_path(const char *argv0) {
+[[maybe_unused]] static fs::path resolve_metal_shader_path(const char *argv0) {
     std::error_code ec;
     fs::path exe = fs::canonical(fs::path(argv0), ec);
     if (!ec) {
@@ -566,7 +566,11 @@ static void check_repeated_ring_weights() {
 }
 
 static int run_selftest(const fs::path &cones_dir, const fs::path &metal_path) {
+#ifdef SPLIFF_ENABLE_METAL
     spliff::metal_ctx().init(metal_path);
+#else
+    (void)metal_path;
+#endif
     check_cone_kats(cones_dir);
     check_repeated_ring_weights();
 
@@ -890,10 +894,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    fs::path metal_path = resolve_metal_shader_path(argv[0]);
+    fs::path metal_path;
+#ifdef SPLIFF_ENABLE_METAL
+    metal_path = resolve_metal_shader_path(argv[0]);
     bool use_metal = (backend_str == "metal");
     if (use_metal || mode_selftest || check_det)
         spliff::metal_ctx().init(metal_path);
+#else
+    bool use_metal = false;
+#endif
 
     if (mode_selftest)
         return run_selftest(cones_dir, metal_path);

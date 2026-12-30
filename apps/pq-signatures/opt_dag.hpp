@@ -235,9 +235,9 @@ template <class Derived> struct CircuitOps {
     }
 
     template <class X>
-    array<array<X, 32>, 8> sha256Compress(const array<array<X, 32>, 8> &iv,
-                                          const array<array<X, 32>, 16> &m_words,
-                                          int out_words = 8) {
+    array<array<X, 32>, 8> sha256CompressBody(const array<array<X, 32>, 8> &iv,
+                                              const array<array<X, 32>, 16> &m_words,
+                                              int out_words = 8) {
         using W = array<X, 32>;
         array<W, 64> w;
         for (int i = 0; i < 16; i++)
@@ -280,6 +280,15 @@ template <class Derived> struct CircuitOps {
     }
 
     template <class X>
+    array<array<X, 32>, 8> sha256Compress(const array<array<X, 32>, 8> &iv,
+                                          const array<array<X, 32>, 16> &m_words,
+                                          int out_words = 8) {
+        if constexpr (requires { self().macroSha256(iv, m_words, out_words); })
+            return self().macroSha256(iv, m_words, out_words);
+        return sha256CompressBody(iv, m_words, out_words);
+    }
+
+    template <class X>
     void blake3G(array<array<X, 32>, 16> &s, int a, int b, int c, int d,
                  const array<X, 32> &mx, const array<X, 32> &my,
                  bool skip_final_b = false) {
@@ -295,11 +304,11 @@ template <class Derived> struct CircuitOps {
     }
 
     template <class X>
-    array<array<X, 32>, 8> blake3Compress(const array<array<X, 32>, 8> &cv,
-                                          const array<array<X, 32>, 16> &m,
-                                          const array<X, 32> &block_len,
-                                          const array<X, 32> &flags,
-                                          int out_words = 8) {
+    array<array<X, 32>, 8> blake3CompressBody(const array<array<X, 32>, 8> &cv,
+                                              const array<array<X, 32>, 16> &m,
+                                              const array<X, 32> &block_len,
+                                              const array<X, 32> &flags,
+                                              int out_words = 8) {
         using W = array<X, 32>;
         array<W, 16> s = {cv[0],
                           cv[1],
@@ -334,11 +343,69 @@ template <class Derived> struct CircuitOps {
             out[i] = (i < out_words) ? xorW32(s[i], s[i + 8]) : constW32<X>(0u);
         return out;
     }
+
+    template <class X>
+    array<array<X, 32>, 8> blake3Compress(const array<array<X, 32>, 8> &cv,
+                                          const array<array<X, 32>, 16> &m,
+                                          const array<X, 32> &block_len,
+                                          const array<X, 32> &flags,
+                                          int out_words = 8) {
+        if constexpr (requires { self().macroBlake3(cv, m, block_len, flags, out_words); })
+            return self().macroBlake3(cv, m, block_len, flags, out_words);
+        return blake3CompressBody(cv, m, block_len, flags, out_words);
+    }
 };
 
 // ============================================================================
 // 1. Symbolic DAG Backend (runs ONCE at setup to emit CompiledDag)
 // ============================================================================
+struct Sha256Incremental {
+    u32 st[8];
+    u8 buf[64]{};
+    size_t buf_len = 0;
+    u64 total_bytes = 0;
+
+    void init() {
+        std::memcpy(st, pq_native::SHA256_IV, 32);
+        buf_len = 0;
+        total_bytes = 0;
+    }
+    void update(const void *data, size_t len) {
+        const u8 *p = static_cast<const u8 *>(data);
+        total_bytes += len;
+        if (buf_len > 0 && buf_len + len >= 64) {
+            size_t take = 64 - buf_len;
+            std::memcpy(buf + buf_len, p, take);
+            pq_native::sha256_compress_fast(st, buf);
+            p += take;
+            len -= take;
+            buf_len = 0;
+        }
+        while (len >= 64) {
+            pq_native::sha256_compress_fast(st, p);
+            p += 64;
+            len -= 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf + buf_len, p, len);
+            buf_len += len;
+        }
+    }
+    void final(u8 out32[32]) {
+        u8 tail[128]{};
+        if (buf_len > 0) std::memcpy(tail, buf, buf_len);
+        tail[buf_len] = 0x80;
+        size_t pad_blocks = (buf_len + 9 <= 64) ? 1 : 2;
+        u64 bit_len = total_bytes * 8ULL;
+        for (int i = 0; i < 8; ++i)
+            tail[pad_blocks * 64 - 1 - i] = u8(bit_len >> (8 * i));
+        for (size_t b = 0; b < pad_blocks; ++b)
+            pq_native::sha256_compress_fast(st, tail + b * 64);
+        for (int i = 0; i < 8; ++i)
+            pq_native::store_be32(out32 + 4 * i, st[i]);
+    }
+};
+
 // For the streamed prover, count first, then hash canonical untagged
 // operations in emission order. Only V's 32-bit references survive the pass.
 enum class Record { Full, Count, Digest };
@@ -362,7 +429,7 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
     vector<int> assertions;
 
     int nops = 0, rows = 0;
-    CC_SHA256_CTX ctx{};
+    Sha256Incremental ctx{};
     int wb = 0, ob = 0;
     explicit Symbolic(const CompiledDag *shape = nullptr) {
         if constexpr (mode == Record::Full) {
@@ -374,8 +441,8 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
             u32 header[] = {u32(shape->pub_bits), u32(shape->priv_bits),
                             u32(shape->link_man_bits), u32(shape->n),
                             u32(shape->nw), u32(shape->opCount)};
-            CC_SHA256_Init(&ctx);
-            CC_SHA256_Update(&ctx, header, sizeof(header));
+            ctx.init();
+            ctx.update(header, sizeof(header));
             v_tagged.reserve(shape->n);
         }
     }
@@ -417,7 +484,7 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
         if constexpr (mode == Record::Digest) {
             for (int i = 0; i < op.count; ++i)
                 op.src[i] = index(op.src[i], wb, ob);
-            CC_SHA256_Update(&ctx, &op, sizeof(op));
+            ctx.update(&op, sizeof(op));
         } else ops.push_back(op);
         return id;
     }
@@ -478,8 +545,8 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
 
         if constexpr (mode != Record::Full) {
             if constexpr (mode == Record::Digest) {
-                CC_SHA256_Update(&ctx, v_tagged.data(), CC_LONG(rows * sizeof(i32)));
-                CC_SHA256_Final(d.dag_sha256.data(), &ctx);
+                ctx.update(v_tagged.data(), size_t(rows) * sizeof(i32));
+                ctx.final(d.dag_sha256.data());
             }
             d.assertions = std::move(assertions);
             return d;
@@ -496,12 +563,12 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
         // The serialized counts fix the boundaries of the two arrays.
         u32 header[] = {u32(pub_bits), u32(priv_bits), u32(link_man_bits),
                         u32(d.n), u32(d.nw), u32(d.ops.size())};
-        CC_SHA256_CTX ctx;
-        CC_SHA256_Init(&ctx);
-        CC_SHA256_Update(&ctx, header, sizeof(header));
-        CC_SHA256_Update(&ctx, d.ops.data(), CC_LONG(d.ops.size() * sizeof(LinearOp)));
-        CC_SHA256_Update(&ctx, d.v.data(), CC_LONG(d.v.size() * sizeof(i32)));
-        CC_SHA256_Final(d.dag_sha256.data(), &ctx);
+        Sha256Incremental full_ctx;
+        full_ctx.init();
+        full_ctx.update(header, sizeof(header));
+        full_ctx.update(d.ops.data(), d.ops.size() * sizeof(LinearOp));
+        full_ctx.update(d.v.data(), d.v.size() * sizeof(i32));
+        full_ctx.final(d.dag_sha256.data());
         return d;
     }
 };
@@ -521,8 +588,8 @@ template<class Sink> struct BitSliced : CircuitOps<BitSliced<Sink>>, Sink {
     using Sink::pub_idx;
     using Sink::priv_idx;
     struct X {
-        uint32x4_t v;
-        i8 k; // -1 = dynamic, 0 = const 0, 1 = const 1
+        uint32x4_t v = vdupq_n_u32(0);
+        i8 k = 0; // -1 = dynamic, 0 = const 0, 1 = const 1
     };
 
     X zeroVal() const { return {vdupq_n_u32(0), 0}; }

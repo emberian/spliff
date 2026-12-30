@@ -29,6 +29,7 @@ struct ProverWorkspace {
     int opening_tile_rings = 4096;
     int opening_rounds = 0;
     bool compact_digits = true;
+    std::function<void()> on_trace_done;
     explicit ProverWorkspace(const StreamedRelation &rel, bool metal = false)
         : cone(rel.descriptor), shape(rel.shape), use_metal(metal),
           b4_key(shape.Rank, metal, metal && shape.K == 64), bin1_key(metal),
@@ -98,6 +99,12 @@ inline Fp3 eval_eq_point_fp3(std::span<const Fp3> tau, std::span<const Fp3> r) {
     return p;
 }
 
+} // namespace spliff
+
+#include "streamed_block_fold.hpp"
+
+namespace spliff {
+
 // ============================================================================
 // Prover: `prove_cone_zk`
 //   - [P0-5 FIX]: Takes `PublicStatement` + secret `WitnessInputs` separately!
@@ -109,6 +116,8 @@ inline SuccinctProofWire prove_cone_zk(
     StageTimings *timings_out = nullptr, const B4PrefixBuilder &make_prefix = {}, const ReadTraceBlock &read = {}, B4Prefix *published = nullptr) {
     const auto *rel = ws.relation;
     SPLIFF_CHECK(bool(read) == bool(rel) && (!rel || arm_mode == 0));
+    if (rel && rel->v8 == StreamedRelation::V8::SharedRows && !published && !make_prefix)
+        return prove_streamed_block_fold_zk(ws, stmt, read, zk_seed, timings_out);
 
     const auto &cone = ws.cone;
     const auto &sh = ws.shape;
@@ -1326,6 +1335,8 @@ inline const char *verify_cone_zk(
     if (raw_proof_bytes.size() < 64)
         return "truncated_header";
     u8 arm_mode = raw_proof_bytes[5];
+    if (rel && rel->v8 == StreamedRelation::V8::SharedRows && !prefix)
+        return verify_streamed_block_fold_zk(vws, stmt, raw_proof_bytes, vt_out);
     if (arm_mode > 1 || (rel && arm_mode != 0))
         return "invalid_arm_mode";
 

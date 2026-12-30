@@ -185,29 +185,34 @@ struct StreamMatrix36 {
     struct Cache {
         std::mutex lock;
         vector<std::shared_ptr<Page>> pages;
+        SharedBuf<i8> gpu_w;
+        SharedBuf<i64> gpu_parts;
     };
     std::shared_ptr<Cache> cache = std::make_shared<Cache>();
     bool use_metal = false;
+    mutable int max_retained_polys = 16384;
 
     // Shared pages are immutable after construction. A consumer already
     // holding a page keeps it alive until its CPU or Metal work is done.
     void release_pages() const {
         std::lock_guard guard(cache->lock);
         cache->pages.clear();
+        cache->gpu_w = {};
+        cache->gpu_parts = {};
     }
 
-    std::shared_ptr<Page> page(int first, int rows, int kb) const {
+    std::shared_ptr<Page> page(int first, int rows, int kb, bool need_slots = true) const {
         SPLIFF_CHECK(first >= 0 && first % PAGE == 0 && rows > 0 && rows <= PAGE);
         // Keep at most one block's worth of pages and cap the number of
         // cached polynomials for high-rank keys.
         int index = first / PAGE;
-        bool retain = first < SHARED_BLK_RINGS && size_t(first + rows) * kb <= 16384;
+        bool retain = first < SHARED_BLK_RINGS && size_t(first + rows) * kb <= size_t(max_retained_polys);
         std::unique_lock guard(cache->lock);
         if (retain) {
             if (int(cache->pages.size()) <= index)
                 cache->pages.resize(index + 1);
             auto &p = cache->pages[index];
-            if (p && p->rows >= rows && p->kb == kb)
+            if (p && p->rows >= rows && p->kb == kb && (!need_slots || !p->slots.empty()))
                 return p;
         } else {
             guard.unlock();
@@ -250,30 +255,46 @@ struct StreamMatrix36 {
         });
     }
 
-    // Scalar contraction is also the exact fallback for wide inputs.
+    // Fast low-RAM (`<= 1 MiB` tile, `0 B` per-thread `parts`) `K0Dot` unreduced `u128` slot contraction!
     template <class Load>
     void add_scalar_page(int first, int n, int m_cols, int kb, Load load, vector<u64> &t_out) const {
         auto p = page(first, n, kb);
-        int nt = std::min(g_max_threads, n);
-        vector<vector<Slots>> parts(nt, vector<Slots>(size_t(m_cols) * kb));
-        par_for(nt, [&](int tid) {
-            for (int r = n * tid / nt; r < n * (tid + 1) / nt; ++r) {
-                for (int col = 0; col < m_cols; ++col) {
-                    u64 poly[64]{};
-                    if (!load(col, r, poly)) continue;
-                    auto sl = ring36().poly_to_slots_k0(poly);
-                    for (int k = 0; k < kb; ++k) {
-                        auto &dst = parts[tid][col * kb + k];
-                        const auto &a = p->slots[r * kb + k];
-                        for (int s = 0; s < 8; ++s)
-                            dst[s] = dst[s] + a[s] * sl[s];
-                    }
+        constexpr int COL_TILE = 32;
+        vector<Slots> sl_tile(size_t(n) * std::min(m_cols, COL_TILE));
+        vector<u8> nz_tile(size_t(n) * std::min(m_cols, COL_TILE));
+
+        for (int c0 = 0; c0 < m_cols; c0 += COL_TILE) {
+            int cn = std::min(COL_TILE, m_cols - c0);
+            par_for(n * cn, [&](int idx) {
+                int r = idx / cn, lc = idx % cn;
+                u64 poly[64]{};
+                if (!load(c0 + lc, r, poly)) {
+                    nz_tile[idx] = 0;
+                    return;
                 }
-            }
-        });
-        for (auto &part : parts)
-            for (size_t i = 0; i < t_out.size(); ++i)
-                t_out[i] = q36_add(t_out[i], part[i / 64][i / 8 % 8].c[i % 8]);
+                nz_tile[idx] = 1;
+                sl_tile[idx] = ring36().poly_to_slots_k0(poly);
+            });
+
+            par_for(cn * kb, [&](int ck) {
+                int lc = ck / kb, k = ck % kb;
+                array<K0Dot, 8> dots{};
+                for (int r = 0; r < n; ++r) {
+                    int idx = r * cn + lc;
+                    if (!nz_tile[idx]) continue;
+                    const auto &a = p->slots[r * kb + k];
+                    const auto &b = sl_tile[idx];
+                    for (int s = 0; s < 8; ++s)
+                        dots[s].add(a[s], b[s]);
+                }
+                size_t out_base = size_t((c0 + lc) * kb + k) * 64;
+                for (int s = 0; s < 8; ++s) {
+                    K0_36 sv = dots[s].sum();
+                    for (int d = 0; d < 8; ++d)
+                        t_out[out_base + s * 8 + d] = q36_add(t_out[out_base + s * 8 + d], sv.c[d]);
+                }
+            });
+        }
     }
 
     // Retain the old boolean parameter for callers. Both modes use the
@@ -345,34 +366,6 @@ struct StreamMatrix36 {
                 sum[i] += part[i];
     }
 
-#ifdef SPLIFF_ENABLE_METAL
-    static void commit_metal(const Page &p, const SharedBuf<i8> &w, int n, int cols, vector<i64> &sum) {
-        auto &ctx = metal_ctx();
-        constexpr int segment = 32;
-        int groups = (n + segment - 1) / segment;
-        SharedBuf<i64> parts(sum.size() * groups, true);
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            u32 cfg[4] = {u32(n), u32(cols), u32(p.kb), segment};
-            [enc setComputePipelineState:ctx.pipeline("commit_r36")];
-            [enc setBuffer:w.mtl offset:0 atIndex:0];
-            [enc setBuffer:p.limbs.mtl offset:0 atIndex:1];
-            [enc setBuffer:parts.mtl offset:0 atIndex:2];
-            [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
-            [enc dispatchThreadgroups:MTLSizeMake(cols, p.kb, groups)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            SPLIFF_CHECK(cb.status == MTLCommandBufferStatusCompleted);
-        }
-        for (int g = 0; g < groups; ++g)
-            for (size_t i = 0; i < sum.size(); ++i)
-                sum[i] += parts[g * sum.size() + i];
-    }
-#endif
-
     template <class RingFn>
     void commit_rings(RingFn &&ring, int m_cols, int r_col, int kb, vector<u64> &t_out) const {
         size_t size = size_t(m_cols) * kb * 64;
@@ -382,7 +375,88 @@ struct StreamMatrix36 {
 #ifdef SPLIFF_ENABLE_METAL
         gpu = use_metal && metal_ctx().dev && m_cols >= 4 && r_col >= 128;
 #endif
-        SharedBuf<i8> w(size_t(std::min(PAGE, r_col)) * m_cols * 64, gpu);
+        size_t need_w = size_t(r_col) * m_cols * 64;
+        SharedBuf<i8> cpu_w(gpu ? 0 : size_t(std::min(PAGE, r_col)) * m_cols * 64, false);
+        if (gpu && cache->gpu_w.n < need_w)
+            cache->gpu_w.alloc(need_w, true);
+#ifdef SPLIFF_ENABLE_METAL
+        if (gpu) {
+            auto &w_all = cache->gpu_w;
+            std::atomic<bool> wide{false};
+            par_for(r_col, [&](int r) {
+                bool outside = false;
+                for (int col = 0; col < m_cols; ++col) {
+                    i8 *dst = &w_all[(size_t(r) * m_cols + col) * 64];
+                    if constexpr (std::is_invocable_v<RingFn, int, int, i8 *>)
+                        ring(col, r, dst);
+                    else
+                        std::copy_n(ring(col, r), 64, dst);
+                    for (int j = 0; j < 64; ++j)
+                        outside |= dst[j] < -42 || dst[j] > 42;
+                }
+                if (outside) wide.store(true, std::memory_order_relaxed);
+            });
+            if (!wide.load(std::memory_order_relaxed)) {
+                int n_pages = (r_col + PAGE - 1) / PAGE;
+                vector<std::shared_ptr<Page>> pgs(n_pages);
+                constexpr int segment = 32;
+                int tot_groups = 0;
+                bool all_mtl = true;
+                for (int pi = 0; pi < n_pages; ++pi) {
+                    int first = pi * PAGE, n = std::min(PAGE, r_col - first);
+                    pgs[pi] = page(first, n, kb, true);
+                    prepare_limbs(*pgs[pi]);
+                    if (!pgs[pi]->limbs.mtl) all_mtl = false;
+                    tot_groups += (n + segment - 1) / segment;
+                }
+                if (all_mtl) {
+                    size_t need_parts = size * size_t(tot_groups);
+                    if (cache->gpu_parts.n < need_parts)
+                        cache->gpu_parts.alloc(need_parts, true);
+                    auto &parts = cache->gpu_parts;
+                    @autoreleasepool {
+                        auto &ctx = metal_ctx();
+                        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:ctx.pipeline("commit_r36")];
+                        int g_off = 0;
+                        for (int pi = 0; pi < n_pages; ++pi) {
+                            int first = pi * PAGE, n = std::min(PAGE, r_col - first);
+                            int groups = (n + segment - 1) / segment;
+                            u32 cfg[4] = {u32(n), u32(m_cols), u32(kb), segment};
+                            [enc setBuffer:w_all.mtl offset:(size_t(first) * m_cols * 64) atIndex:0];
+                            [enc setBuffer:pgs[pi]->limbs.mtl offset:0 atIndex:1];
+                            [enc setBuffer:parts.mtl offset:(size_t(g_off) * size * sizeof(i64)) atIndex:2];
+                            [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+                            [enc dispatchThreadgroups:MTLSizeMake(m_cols, kb, groups)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            g_off += groups;
+                        }
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        SPLIFF_CHECK(cb.status == MTLCommandBufferStatusCompleted);
+                    }
+                    par_for(m_cols * kb, [&](int ck) {
+                        int col = ck / kb, k = ck % kb;
+                        u64 p64[64];
+                        for (int d = 0; d < 64; ++d) {
+                            size_t idx_in_g = ((size_t(k) * 8 + d % 8) * m_cols + col) * 8 + d / 8;
+                            i64 v = 0;
+                            for (int g = 0; g < tot_groups; ++g)
+                                v += parts[size_t(g) * size + idx_in_g];
+                            p64[d] = q36_from_signed(v);
+                        }
+                        auto sl = ring36().poly_to_slots_k0(p64);
+                        for (int j = 0; j < 64; ++j)
+                            t_out[size_t(ck) * 64 + j] = sl[j / 8].c[j % 8];
+                    });
+                    return;
+                }
+            }
+        }
+#endif
+        SharedBuf<i8> &w = cpu_w;
         vector<i64> sum(size);
         for (int first = 0; first < r_col; first += PAGE) {
             int n = std::min(PAGE, r_col - first);
@@ -401,7 +475,6 @@ struct StreamMatrix36 {
                 }
             });
             if (wide || !has_apple_amx()) {
-                // Arbitrary signed byte inputs do not have the 42 bound.
                 add_scalar_page(first, n, m_cols, kb, [&](int col, int r, u64 *a) {
                     const i8 *src = &w[(size_t(r) * m_cols + col) * 64];
                     for (int j = 0; j < 64; ++j) a[j] = q36_from_signed(src[j]);
@@ -409,15 +482,49 @@ struct StreamMatrix36 {
                 }, t_out);
                 continue;
             }
-            auto p = page(first, n, kb);
+            auto p = page(first, n, kb, true);
             prepare_limbs(*p);
             std::fill(sum.begin(), sum.end(), 0);
 #ifdef SPLIFF_ENABLE_METAL
-            if (gpu && p->limbs.mtl)
-                commit_metal(*p, w, n, m_cols, sum);
-            else
+            if (gpu && p->limbs.mtl) {
+                auto &ctx = metal_ctx();
+                constexpr int segment = 32;
+                int groups = (n + segment - 1) / segment;
+                size_t need_parts = sum.size() * groups;
+                if (cache->gpu_parts.n < need_parts)
+                    cache->gpu_parts.alloc(need_parts, true);
+                auto &parts = cache->gpu_parts;
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    u32 cfg[4] = {u32(n), u32(m_cols), u32(p->kb), segment};
+                    [enc setComputePipelineState:ctx.pipeline("commit_r36")];
+                    [enc setBuffer:w.mtl offset:0 atIndex:0];
+                    [enc setBuffer:p->limbs.mtl offset:0 atIndex:1];
+                    [enc setBuffer:parts.mtl offset:0 atIndex:2];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(m_cols, p->kb, groups)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    SPLIFF_CHECK(cb.status == MTLCommandBufferStatusCompleted);
+                }
+                par_for(m_cols * kb, [&](int ck) {
+                    int col = ck / kb, k = ck % kb;
+                    for (int d = 0; d < 64; ++d) {
+                        size_t idx_in_g = ((size_t(k) * 8 + d % 8) * m_cols + col) * 8 + d / 8;
+                        i64 v = 0;
+                        for (int g = 0; g < groups; ++g)
+                            v += parts[size_t(g) * sum.size() + idx_in_g];
+                        auto &x = poly[ck * 64 + d];
+                        x = q36_add(x, q36_from_signed(v));
+                    }
+                });
+                continue;
+            }
 #endif
-                commit_amx(*p, w.p, n, m_cols, sum);
+            commit_amx(*p, w.p, n, m_cols, sum);
             par_for(m_cols * kb, [&](int ck) {
                 int col = ck / kb, k = ck % kb;
                 for (int d = 0; d < 64; ++d) {
@@ -472,12 +579,74 @@ struct StreamMatrix36 {
     }
     void build_slot_functional(int r_col, int kb, const vector<array<K0_36, 8>> &alpha_ks,
                                auto &&q_slots_out /* [r_col * 8] */, K0_36 col_weight = K0_36::one()) const {
+        if (r_col * kb < 8192) {
+            u64 raw64[64];
+            for (int r = 0; r < r_col; ++r) {
+                array<u128, 8> lo[8] = {};
+                array<u128, 7> hi[8] = {};
+                for (int k = 0; k < kb; ++k) {
+                    expand_poly(k, r, raw64);
+                    for (int s = 0; s < 8; ++s) {
+                        const u64 *wc = alpha_ks[k][s].c.data();
+                        const u64 *ac = raw64 + s * 8;
+                        for (int i = 0; i < 8; ++i) {
+                            u128 wi = wc[i];
+                            for (int j = 0; j < 8 - i; ++j) lo[s][i + j] += wi * ac[j];
+                            for (int j = 8 - i; j < 8; ++j) hi[s][i + j - 8] += wi * ac[j];
+                        }
+                    }
+                }
+                for (int s = 0; s < 8; ++s) {
+                    K0_36 v;
+                    for (int d = 0; d < 7; ++d)
+                        v.c[d] = q36_reduce(lo[s][d] + u128(OMEGA36) * q36_reduce(hi[s][d]));
+                    v.c[7] = q36_reduce(lo[s][7]);
+                    if (col_weight != K0_36::one()) v = col_weight * v;
+                    q_slots_out[size_t(r) * 8 + s] = q_slots_out[size_t(r) * 8 + s] + v;
+                }
+            }
+            return;
+        }
         auto base_q = slot_functional_base(r_col, kb, alpha_ks, col_weight);
         par_for(r_col, [&](int r) {
             const auto &bq = base_q[r];
             for (int s = 0; s < 8; ++s)
                 q_slots_out[size_t(r) * 8 + s] = q_slots_out[size_t(r) * 8 + s] + bq[s];
         });
+    }
+
+    // Direct zero-allocation slot commitment for pre-transformed `[r_col][8]` `K0_36` slots (e.g. verifier terminal leaf).
+    void commit_precomputed_slots_serial(const vector<array<K0_36, 8>> &w_slots, int r_col, int kb,
+                                         vector<u64> &t_out) const {
+        t_out.assign(size_t(kb) * 64, 0ULL);
+        vector<array<array<u128, 8>, 8>> lo(kb);
+        vector<array<array<u128, 7>, 8>> hi(kb);
+        for (int k = 0; k < kb; ++k) {
+            for (auto &a : lo[k]) a.fill(0);
+            for (auto &a : hi[k]) a.fill(0);
+        }
+        u64 raw64[64];
+        for (int r = 0; r < r_col; ++r) {
+            for (int k = 0; k < kb; ++k) {
+                expand_poly(k, r, raw64);
+                for (int s = 0; s < 8; ++s) {
+                    const u64 *wc = w_slots[r][s].c.data();
+                    const u64 *ac = raw64 + s * 8;
+                    for (int i = 0; i < 8; ++i) {
+                        u128 wi = wc[i];
+                        for (int j = 0; j < 8 - i; ++j) lo[k][s][i + j] += wi * ac[j];
+                        for (int j = 8 - i; j < 8; ++j) hi[k][s][i + j - 8] += wi * ac[j];
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < kb; ++k)
+            for (int s = 0; s < 8; ++s) {
+                u64 *dst = &t_out[(k * 8 + s) * 8];
+                for (int d = 0; d < 7; ++d)
+                    dst[d] = q36_reduce(lo[k][s][d] + u128(OMEGA36) * q36_reduce(hi[k][s][d]));
+                dst[7] = q36_reduce(lo[k][s][7]);
+            }
     }
 
     // Contract the same absolute ring indices used in the commitment.
@@ -488,7 +657,7 @@ struct StreamMatrix36 {
             for (int s = 0; s < 8; ++s)
                 w_ks[k][s] = alpha_ks[k][s] * eq_slot8[s];
 
-        int nt = (r_col >= 256) ? std::min(12, g_max_threads) : 1;
+        int nt = (size_t(r_col) * kb >= 2048) ? std::min(12, g_max_threads) : 1;
         vector<K0_36> parts(nt, K0_36::zero());
         int chunk = (r_col + nt - 1) / nt;
 
@@ -600,7 +769,7 @@ struct OuterHopWire {
 struct SuccinctProofWire {
     u32 magic = SPLIFF_WIRE_MAGIC;
     u8 version = SPLIFF_WIRE_VERSION;
-    u8 arm_mode = 0; // 0 = ZK-SPLIFF, 1 = ZK-FastBool, 2 = Heterogeneous DAG
+    u8 arm_mode = 0; // 0 = ZK-SPLIFF, 1 = ZK-FastBool, 2 = Heterogeneous DAG, 3 = Streamed Block-Fold
     u16 arity_k = 256;
     u32 total_instances = 16384;
     array<u8, 32> cone_sha256 = {}; // Pinned `.cone` file digest (or DAG vk_root)!
@@ -616,6 +785,10 @@ struct SuccinctProofWire {
     vector<RoundFp3> stage1_rounds;      // Elided `at1 = claim - at0`!
     vector<Fp3> stage1_cubic_at3;        // [n_s1_rounds] ONLY when arm_mode == 1 (degree-3 ZeroCheck f(3)!)
     PairFp3 stage1_end = {};
+    // Stage-2 (`arm_mode == 3`) V8 + ColumnBus Multilinear Reduction to `r = (r_in, r_blk)`:
+    Fp3 stage2_masked_claim = {};
+    vector<RoundFp3> stage2_rounds;
+    Fp3 stage2_end = {};
     array<u64, 35> hop0_lifts = {};
     array<u64, 35> leaf_s1_lifts = {};
 
@@ -654,6 +827,14 @@ struct SuccinctProofWire {
         }
         bw.put_fp3_tight(stage1_end.x);
         bw.put_fp3_tight(stage1_end.y);
+        if (arm_mode == 3) {
+            bw.put_fp3_tight(stage2_masked_claim);
+            SPLIFF_CHECK(stage2_rounds.size() <= 40);
+            bw.put_byte(u8(stage2_rounds.size()));
+            for (const auto &rnd : stage2_rounds)
+                bw.put_round_fp3_elided(rnd);
+            bw.put_fp3_tight(stage2_end);
+        }
         bw.put_u36_vec(hop0_lifts.data(), hop0_lifts.size());
 
         bw.put_byte(u8(hops.size()));
@@ -674,13 +855,14 @@ struct SuccinctProofWire {
         return bw.buf;
     }
 
-    bool deserialize(std::span<const u8> raw, const OuterCascadeSpec &spec, int expected_s1_rounds) {
+    bool deserialize(std::span<const u8> raw, const OuterCascadeSpec &spec, int expected_s1_rounds,
+                     int expected_s2_rounds = 0) {
         BitReader br(raw.data(), raw.size());
         if (!br.get_pod(magic) || magic != SPLIFF_WIRE_MAGIC)
             return false;
         if (!br.get_byte(version) || version != SPLIFF_WIRE_VERSION)
             return false;
-        if (!br.get_byte(arm_mode) || arm_mode > 2)
+        if (!br.get_byte(arm_mode) || arm_mode > 3)
             return false;
         if (!br.get_pod(arity_k) || !br.get_pod(total_instances))
             return false;
@@ -714,6 +896,22 @@ struct SuccinctProofWire {
         }
         if (!br.get_fp3_tight(stage1_end.x) || !br.get_fp3_tight(stage1_end.y))
             return false;
+        stage2_rounds.clear();
+        if (arm_mode == 3) {
+            if (!br.get_fp3_tight(stage2_masked_claim))
+                return false;
+            u8 ns2 = 0;
+            if (!br.get_byte(ns2) || int(ns2) != expected_s2_rounds)
+                return false;
+            stage2_rounds.resize(ns2);
+            for (int i = 0; i < int(ns2); ++i)
+                if (!br.get_round_fp3_elided(stage2_rounds[i]))
+                    return false;
+            if (!br.get_fp3_tight(stage2_end))
+                return false;
+        } else if (expected_s2_rounds != 0) {
+            return false;
+        }
         if (!br.get_u36_vec(hop0_lifts.data(), hop0_lifts.size()))
             return false;
 

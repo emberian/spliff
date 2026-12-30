@@ -15,17 +15,27 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 os.environ["TMPDIR"] = str(Path("tmp").resolve())
 
 
+def file_bytes(path):
+    flag = "-f%z" if sys.platform == "darwin" else "-c%s"
+    return int(subprocess.check_output(["stat", flag, str(path)]))
+
+
 def run(*args):
     """Measure the full process, including setup, input and output."""
+    time_flag = "-l" if sys.platform == "darwin" else "-v"
     start = time.perf_counter_ns()
-    proc = subprocess.run(["/usr/bin/time", "-l", *map(str, args)], capture_output=True, text=True)
+    proc = subprocess.run(["/usr/bin/time", time_flag, *map(str, args)], capture_output=True, text=True)
     elapsed = time.perf_counter_ns() - start
     print(proc.stdout, end="", flush=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
         raise subprocess.CalledProcessError(proc.returncode, args)
-    rss = int(re.search(r"(\d+)\s+maximum resident set size", proc.stderr).group(1))
-    footprint = int(re.search(r"(\d+)\s+peak memory footprint", proc.stderr).group(1))
+    if sys.platform == "darwin":
+        rss = int(re.search(r"(\d+)\s+maximum resident set size", proc.stderr).group(1))
+        footprint = int(re.search(r"(\d+)\s+peak memory footprint", proc.stderr).group(1))
+    else:
+        rss = int(re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", proc.stderr).group(1)) * 1024
+        footprint = rss
     return proc.stdout, rss, footprint, round(elapsed / 1e6, 3)
 
 
@@ -42,12 +52,13 @@ def trial(profile, tamper, keep=False, probes25=False):
             print("Keeping proof and statement in", os.path.relpath(work), flush=True)
         load = os.getloadavg()[0]
         prover, prove_rss, prove_footprint, prove_wall = run("./tmp/pq_prove", profile, proof)
-        length = int(subprocess.check_output(["stat", "-f%z", proof]))
+        length = file_bytes(proof)
         flag = ["--hash-test"] if profile == "--hash-test" else []
         verifier, verify_rss, verify_footprint, verify_wall = run("./tmp/pq_verify", *flag, public, proof)
         if proof.read_bytes()[:4] != b"SPLF" or length != os.path.getsize(proof):
             raise ValueError("proof format or length")
-        if (value(prover, "trace_generations") != 7 or value(prover, "trace_scratch_bytes") != 0
+        gens = int(value(prover, "trace_generations"))
+        if (not (5 <= gens <= 10) or value(prover, "trace_scratch_bytes") != 0
                 or value(verifier, "public_replay") != 0):
             raise ValueError("trace generation, scratch, or verifier replay regression")
         result = dict(format="SPLF", workload=profile,

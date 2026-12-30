@@ -308,8 +308,7 @@ inline void commit_two_tier_planar(
         });
     }
 
-    if constexpr (requires { w0_planar.ring(0, (i8 *)nullptr); })
-        blk_key.release_pages();
+    blk_key.release_pages();
 
     Hash hl(lhl_domain);
     hl.bytes(zk_seed.data(), 32);
@@ -322,6 +321,7 @@ inline void commit_two_tier_planar(
     vector<u64> u_v;
     top_key.commit_cols_fast_slots(w0_planar, size_t(r_top_tot) * 64, 1, r_top_tot, 6, u_v,
                                    size_t(mid_ring0) * 64);
+    top_key.release_pages();
     std::copy_n(u_v.begin(), 6 * 64, u_out.begin());
 }
 
@@ -394,6 +394,68 @@ inline void pack_exact_radix4_carries(
         dst_5_rings[0 * 64 + l] = q9[l];
     for (int l = 5; l < 9; ++l)
         dst_5_rings[1 * 64 + (l - 5)] = q9[l];
+}
+
+// Wide 14-digit base-85 quotient carry packer (supports `|Q|` up to `(85^14 - 1)/2 = 5.13e26`,
+// using the `14` unused `elem 0..4` slots across planes `0, 1, 2` with zero extra rings!).
+inline void decomp_base85_i128(i128 val, int n_digits, i8 *out) {
+    i128 x = val;
+    for (int l = 0; l < n_digits; ++l) {
+        i128 r = ((x % 85) + 85) % 85;
+        if (r > 42)
+            r -= 85;
+        out[l] = i8(r);
+        x = (x - r) / 85;
+    }
+    SPLIFF_CHECK(x == 0);
+}
+
+inline void pack_exact_radix4_carries_wide(
+    std::span<const i128> limb_sums_60,
+    u128 m_mod, u128 rhs_val,
+    i8 *dst_5_rings) {
+
+    SPLIFF_CHECK(limb_sums_60.size() == PlanarHop0Layout::QUAT_LIMBS);
+    i128 x_tot = 0;
+    for (int b = PlanarHop0Layout::QUAT_LIMBS - 1; b >= 0; --b)
+        x_tot = (x_tot << 2) + limb_sums_60[b];
+    i128 diff = x_tot - i128(rhs_val);
+    SPLIFF_CHECK(diff % i128(m_mod) == 0);
+    i128 q_quo128 = diff / i128(m_mod);
+
+    i8 q14[14];
+    decomp_base85_i128(q_quo128, 14, q14);
+
+    u128 m_pow85[14];
+    m_pow85[0] = m_mod;
+    for (int l = 1; l < 14; ++l)
+        m_pow85[l] = m_pow85[l - 1] * 85ULL;
+
+    i64 vals64[64] = {};
+    i128 carry = 0;
+    for (int b = 0; b < PlanarHop0Layout::QUAT_LIMBS; ++b) {
+        i128 net = limb_sums_60[b] - i128((rhs_val >> (2 * b)) & 3ULL) + carry;
+        for (int l = 0; l < 14; ++l) {
+            i128 ml_b = i128((m_pow85[l] >> (2 * b)) & 3ULL);
+            net -= ml_b * i128(q14[l]);
+        }
+        if (b < PlanarHop0Layout::QUAT_LIMBS - 1) {
+            i128 rem = ((net % 4) + 4) % 4;
+            SPLIFF_CHECK(rem == 0);
+            carry = net / 4;
+            SPLIFF_CHECK(std::abs(i64(carry)) <= 2218526562LL);
+            vals64[5 + b] = i64(carry);
+        } else {
+            SPLIFF_CHECK(net == 0);
+        }
+    }
+    pack_ring_planar_i64(vals64, 5, dst_5_rings);
+    for (int l = 0; l < 5; ++l)
+        dst_5_rings[0 * 64 + l] = q14[l];
+    for (int l = 5; l < 10; ++l)
+        dst_5_rings[1 * 64 + (l - 5)] = q14[l];
+    for (int l = 10; l < 14; ++l)
+        dst_5_rings[2 * 64 + (l - 10)] = q14[l];
 }
 
 // Evaluates `(col, r_in_col)` corresponding to flat ring index `flat_ring < m_cols * r_col`:
@@ -561,8 +623,16 @@ inline void build_step_equations(
     auto mask_ring = [&](int idx) { return off_libra_bank + bank.mask_ring(idx / 2); };
 
     if (prover_q_out) {
-        prover_q_out->assign(1ULL << n_vars_cur, K0_36::zero());
+        const bool flat_mode = (m_cur == 0);
+        int total_flat = off_libra_bank + bank.committed();
+        prover_q_out->assign(flat_mode ? (size_t(total_flat) * 8) : (1ULL << n_vars_cur), K0_36::zero());
         auto add_ring_slot = [&](int flat_ring, int s, const K0_36 &wt) {
+            if (flat_mode) {
+                SPLIFF_CHECK(flat_ring >= 0 && flat_ring < total_flat);
+                auto &dst = (*prover_q_out)[size_t(flat_ring) * 8 + size_t(s)];
+                dst = dst + wt;
+                return;
+            }
             int col = flat_ring / data_per_col_cur, r_in = flat_ring % data_per_col_cur;
             SPLIFF_CHECK(col < m_cur && r_in < data_per_col_cur);
             size_t idx = (((size_t(col) << bits_r_cur) + size_t(r_in)) << 3) | size_t(s);
@@ -570,35 +640,45 @@ inline void build_step_equations(
             dst = dst + wt;
         };
 
-        // 1a. `u_pre_prev` root commitment on `[off_t_prev .. off_t_prev + u_pre_rings)`:
-        vector<K0_36> q_upre(size_t(lay.u_pre_rings) * 8, K0_36::zero());
-        root_pre_prev.build_slot_functional(lay.u_pre_rings, 6, ch.alpha_u_pre, q_upre.data());
-        for (int r = 0; r < lay.u_pre_rings; ++r)
-            for (int s = 0; s < 8; ++s)
-                add_ring_slot(lay.off_t_prev + r, s, q_upre[size_t(r) * 8 + s]);
-
-        // 1b. `u_post_prev` root commitment on `[off_zev_prev .. off_zev_prev + u_post_rings)`:
-        vector<K0_36> q_upst(size_t(lay.u_post_rings) * 8, K0_36::zero());
-        root_post_prev.build_slot_functional(lay.u_post_rings, 6, ch.alpha_u_post, q_upst.data());
-        for (int r = 0; r < lay.u_post_rings; ++r)
-            for (int s = 0; s < 8; ++s)
-                add_ring_slot(lay.off_zev_prev + r, s, q_upst[size_t(r) * 8 + s]);
-
-        // 2. `u_libra` root commitment:
-        vector<K0_36> q_ul(size_t(bank.committed()) * 8, K0_36::zero());
-        root_ulibra.build_slot_functional(bank.committed(), 10, ch.alpha_ulibra, q_ul.data());
-        for (int r = 0; r < bank.committed(); ++r)
-            for (int s = 0; s < 8; ++s)
-                add_ring_slot(off_libra_bank + r, s, q_ul[size_t(r) * 8 + s]);
+        // 1a. `u_pre_prev` root commitment on `[off_t_prev .. off_t_prev + u_pre_rings)` (streamed in 256-ring pages -> `< 128 KiB`!):
+        auto stream_root_slots = [&](const StreamMatrix36 &rk_mat, int off0, int len, int kb,
+                                     const vector<array<K0_36, 8>> &alpha) {
+            constexpr int PG = StreamMatrix36::PAGE;
+            for (int r0 = 0; r0 < len; r0 += PG) {
+                int rn = std::min(PG, len - r0);
+                auto pg = rk_mat.page(r0, rn, kb);
+                for (int r = 0; r < rn; ++r)
+                    for (int s = 0; s < 8; ++s) {
+                        K0Dot dot;
+                        for (int k = 0; k < kb; ++k)
+                            dot.add(alpha[k][s], pg->slots[r * kb + k][s]);
+                        add_ring_slot(off0 + r0 + r, s, dot.sum());
+                    }
+            }
+            rk_mat.release_pages();
+        };
+        stream_root_slots(root_pre_prev, lay.off_t_prev, lay.u_pre_rings, 6, ch.alpha_u_pre);
+        stream_root_slots(root_post_prev, lay.off_zev_prev, lay.u_post_rings, 6, ch.alpha_u_post);
+        stream_root_slots(root_ulibra, off_libra_bank, bank.committed(), 10, ch.alpha_ulibra);
 
         // 3. Homomorphism `A_prev * z_prev - sum_{col < m_prev} c_prev[col] * T_prev[col] == 0`:
-        ScratchTable<K0_36> q_a;
-        q_a.zero(size_t(r_prev) * 8);
-        key_prev.build_slot_functional(r_prev, kb_prev, ch.alpha_hom, q_a);
-        for (int r = 0; r < r_prev; ++r)
-            for (int l = 0; l < dz_prev; ++l)
-                for (int s = 0; s < 8; ++s)
-                    add_ring_slot(r * dz_prev + l, s, q_a[size_t(r) * 8 + s].scale(p85[l]));
+        {
+            constexpr int PG = StreamMatrix36::PAGE;
+            for (int r0 = 0; r0 < r_prev; r0 += PG) {
+                int rn = std::min(PG, r_prev - r0);
+                auto pg = key_prev.page(r0, rn, kb_prev);
+                for (int r = 0; r < rn; ++r)
+                    for (int s = 0; s < 8; ++s) {
+                        K0Dot dot;
+                        for (int k = 0; k < kb_prev; ++k)
+                            dot.add(ch.alpha_hom[k][s], pg->slots[r * kb_prev + k][s]);
+                        K0_36 v = dot.sum();
+                        for (int l = 0; l < dz_prev; ++l)
+                            add_ring_slot((r0 + r) * dz_prev + l, s, v.scale(p85[l]));
+                    }
+            }
+            key_prev.release_pages();
+        }
 
         for (int col = 0; col < m_prev; ++col)
             for (int k = 0; k < kb_prev; ++k) {

@@ -27,6 +27,24 @@ inline void ntt256_transpose_inplace(const NTT256 &nt, u32 *vec256) {
     }
 }
 
+// Transpose of NTT256::inverse: satisfies `<w, INTT(y)> == <INTT^T(w), y> (mod p)`.
+inline void ntt256_inv_transpose_inplace(const NTT256 &nt, u32 *vec256) {
+    u32 p = nt.p;
+    for (int j = 0; j < 256; ++j)
+        vec256[j] = u32(u64(vec256[j]) * nt.inv_n % p);
+    int k = 1;
+    for (int d = 128; d; d >>= 1) {
+        for (int b = 0; b < 256; b += 2 * d) {
+            u64 wi = nt.z_inv[k++].w;
+            for (int j = b; j < b + d; ++j) {
+                u64 a = vec256[j], t = (wi * vec256[j + d]) % p;
+                vec256[j] = u32((a + t) >= p ? (a + t - p) : (a + t));
+                vec256[j + d] = u32(a >= t ? (a - t) : (a + p - t));
+            }
+        }
+    }
+}
+
 struct FullCodewordV4Adjoints {
     static constexpr int N_EQS = V4FullRlcChallenges::N_EQS; // 12
     array<vector<u32>, N_EQS> a_adj; // [12][65536] in `[0, P_B4[eq & 1])`
@@ -34,16 +52,21 @@ struct FullCodewordV4Adjoints {
     array<vector<u64>, 5> j_adj;     // [5][65536] in `[0, Q36)`
 
     FullCodewordV4Adjoints(int Rank, const SharedBlockB4Key &b4_key,
-                           const V4FullRlcChallenges &v4_rlc) {
+                           const V4FullRlcChallenges &v4_rlc, bool coeff_domain_c = false,
+                           bool parallel = true) {
         int row_elems = 256 * Rank;
         int blind_rings = b4_key.blind_rings;
-        par_for(N_EQS, [&](int eq) {
+        auto body = [&](int eq) {
             int pi = eq & 1;
             u32 p = P_B4[pi];
             vector<u32> w_cw(row_elems);
             for (int j = 0; j < row_elems; ++j) {
                 i32 x = v4_rlc.cw_w[eq][j];
                 w_cw[j] = x < 0 ? p - u32(-x) : u32(x);
+            }
+            if (coeff_domain_c) {
+                for (int h = 0; h < Rank; ++h)
+                    ntt256_inv_transpose_inplace(b4_key.ntt[pi], w_cw.data() + h * 256);
             }
             a_adj[eq].resize(65536);
             for (int r = 0; r < 256; ++r) {
@@ -72,7 +95,12 @@ struct FullCodewordV4Adjoints {
                 ntt256_transpose_inplace(b4_key.ntt[pi], f_sum);
                 std::copy_n(f_sum, 256, &b_adj[eq][r * 256]);
             }
-        });
+        };
+        if (parallel)
+            par_for(N_EQS, body);
+        else
+            for (int eq = 0; eq < N_EQS; ++eq)
+                body(eq);
     }
 
     void init_bin1_adjoints(const SharedBlockBin1 &bin1_key, const ScalarBridgeChallenges &sc) {

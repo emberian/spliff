@@ -105,7 +105,7 @@ struct Trace {
         void fill(const Trace &trace, int col, uint32x4_t *x, u32 *dst, u32 *lookahead) const {
             auto nodes = trace.inputs(col);
             auto &f = trace.forest;
-            x[0] = {};
+            x[0] = vdupq_n_u32(0);
             x[1] = vdupq_n_u32(~0u);
             if (outputs.size() * f.lanes < 65536 || f.lanes < 32)
                 std::fill_n(dst, 2048, 0);
@@ -131,19 +131,32 @@ struct Trace {
         }
     };
 
+    void release() {
+        for (auto &c : next) {
+            c.block = -1;
+            vector<u32>().swap(c.data);
+        }
+    }
+
     void operator()(bool side, int block, std::span<u32> dst) {
         double start = now_ms();
         SPLIFF_CHECK(block >= 0 && dst.size() == size_t(forest.k) * 2048);
+        auto &other = next[!side];
+        if (other.block < 0 && !other.data.empty())
+            vector<u32>().swap(other.data);
         auto &cache = next[side];
         if (block == cache.block) {
             std::copy_n(cache.data.data(), dst.size(), dst.data());
             cache.block = -1;
+            if ((block + 1) * (65536 / forest.lanes) >= int(forest.cone.n + forest.cone.outputs))
+                vector<u32>().swap(cache.data);
             read_ms += now_ms() - start;
             return;
         }
         bool pair = (block + 1) * (65536 / forest.lanes) < int(forest.cone.n + forest.cone.outputs);
         cache.block = pair ? block + 1 : -1;
         if (pair) cache.data.resize(dst.size());
+        else vector<u32>().swap(cache.data);
         Plan plan(forest, side, block, pair);
         int workers = std::min(g_max_threads, forest.k);
         par_for(workers, [&](int t) {

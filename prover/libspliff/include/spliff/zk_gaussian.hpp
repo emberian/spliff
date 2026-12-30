@@ -567,7 +567,10 @@ struct BitReader {
         if (!get_byte(k_u8) || k_u8 > GOLOMB_RICE_MAX_K)
             return (ok = false);
         int k = int(k_u8);
-        vector<u64> zz_all(n);
+        // C(k) - C(k+1) = sum ceil(q_i/2) - n, q_i = zz_i >> k.
+        // The difference decreases with k and feasible k form a suffix.
+        // A tie with a feasible left neighbour belongs to that neighbour.
+        u64 left = 0, right = 0, max_prev = 0;
         for (size_t i = 0; i < n; ++i) {
             u64 q = 0;
             for (;;) {
@@ -583,10 +586,14 @@ struct BitReader {
             if (k > 0 && !get_bits(r, k))
                 return false;
             u64 zz = (q << k) | r;
-            zz_all[i] = zz;
+            u64 prev = (q << 1) | ((r << 1) >> k);
+            max_prev = std::max(max_prev, prev);
+            left += (prev + 1) >> 1;
+            right += (q + 1) >> 1;
             out[i] = (zz & 1ULL) ? -i64(zz >> 1) - 1 : i64(zz >> 1);
         }
-        if (golomb_rice_canonical_k(zz_all.data(), n) != k)
+        if ((k && max_prev <= GOLOMB_RICE_MAX_Q && left <= n) ||
+            (k < GOLOMB_RICE_MAX_K && right > n))
             return (ok = false);
         return align_byte_canonical();
     }

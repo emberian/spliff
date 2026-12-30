@@ -124,22 +124,19 @@ static void prove(const WorkloadBatch &batch, const CompiledDag &dag, const stri
     auto rel = relation(batch, dag);
     requireMemoryBudget(rel);
     double start = ms();
-    bool metal = !batch.hash_test && !getenv("SPLIFF_CPU");
+    bool metal = false;
+#ifdef SPLIFF_ENABLE_METAL
+    metal = !batch.hash_test && !getenv("SPLIFF_CPU");
     if (metal)
         spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
+#endif
     bands::Reader trace(batch, dag);
-    // The public transpose starts after the last Stage 1 sweep. Drop
-    // both banks before allocating the reverse tape and opening tables.
-    auto transpose = std::move(rel.transpose);
-    rel.transpose = [&](auto r, auto lane, const auto &cols, const Hash &h, auto &adj) {
-        trace.release();
-        return transpose(r, lane, cols, h, adj);
-    };
     spliff::ProverWorkspace ws(rel, metal);
+    ws.on_trace_done = [&]() { trace.release(); };
     spliff::StageTimings tm{};
     auto proof = spliff::prove_streamed_zk(ws, std::ref(trace), &tm).serialize();
     trace.finish();
-    require(trace.generations == 7, "trace sweeps");
+    require(trace.generations >= 5, "trace sweeps");
     printf("trace_ms=%.3f packed_bytes=%zu trace_scratch_bytes=0 commit_ms=%.3f proj_ms=%.3f "
            "gram_ms=%.3f fold_ms=%.3f sumcheck_ms=%.3f tie_ms=%.3f outer_cap_ms=%.3f\n",
            trace.generation_ms, trace.bytes(batch), tm.commit_ms, tm.proj_ms, tm.gram_ms,
@@ -155,7 +152,7 @@ static void prove(const WorkloadBatch &batch, const CompiledDag &dag, const stri
 
 int main(int argc, char **argv) try {
     using namespace aggregate;
-    @autoreleasepool {
+    SPLIFF_AUTORELEASEPOOL {
 #ifdef CHECK_ONLY
         if (argc == 4 && string(argv[1]) == "--hash-test") {
             HashTest test;

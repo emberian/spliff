@@ -76,7 +76,7 @@ template<int Arity, int Outputs, int Bits> struct CheckedEpochFold {
         folder.sample(h);
         SPLIFF_CHECK(fits());
         if (metal) {
-#ifdef SPLIFF_ENABLE_METAL
+#if defined(SPLIFF_ENABLE_METAL) && defined(__OBJC__)
             @autoreleasepool { folder.fold_bits(packed, folded, rows, false); }
 #else
             SPLIFF_CHECK(false);
@@ -108,7 +108,7 @@ template<int Arity, int Outputs, int Bits> struct CheckedEpochFold {
                 for (int b = 0; b < width; ++b)
                     for (int k = 0; k < live; ++k)
                         packed[((t + k) * width + b) * words + w] = tile[b][k];
-                std::fill_n(tile, 32, uint32x4_t{});
+                std::fill_n(tile, 32, vdupq_n_u32(0));
                 for (int b = 0; b < width; ++b)
                     for (int k = 0; k < live; ++k)
                         tile[b][k] = packed[((t + k) * width + b) * words + w];

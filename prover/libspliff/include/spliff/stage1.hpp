@@ -118,18 +118,28 @@ struct Shoup31 {
 };
 inline Shoup31 make_shoup31(u32 x, u32 p) { return {x, u32((u64(x) << 32) / p)}; }
 
+inline constexpr u8 bitrev8(u8 x) {
+    x = u8(((x & 0xf0u) >> 4) | ((x & 0x0fu) << 4));
+    x = u8(((x & 0xccu) >> 2) | ((x & 0x33u) << 2));
+    return u8(((x & 0xaau) >> 1) | ((x & 0x55u) << 1));
+}
+
 struct NTT256 {
-    u32 p = 0, root = 0;
+    u32 p = 0, root = 0, inv_n = 0;
     Shoup31 z[256] = {};
+    Shoup31 z_inv[256] = {};
     NTT256() = default;
-    explicit NTT256(u32 mod_p) : p(mod_p) {
+    explicit NTT256(u32 mod_p) : p(mod_p), inv_n(mod_p - (mod_p - 1u) / 256u) {
         for (u32 g = 2;; ++g) {
             root = mod_pow31(g, (p - 1) / 512, p);
             if (mod_pow31(root, 256, p) == p - 1)
                 break;
         }
-        for (unsigned i = 0; i < 256; ++i)
-            z[i] = make_shoup31(mod_pow31(root, __builtin_bitreverse8(u8(i)), p), p);
+        for (unsigned i = 0; i < 256; ++i) {
+            u32 w = mod_pow31(root, bitrev8(u8(i)), p);
+            z[i] = make_shoup31(w, p);
+            z_inv[i] = make_shoup31(w == 0 ? 0 : mod_pow31(w, p - 2, p), p);
+        }
     }
     void forward(u32 *x) const {
         int k = 1;
@@ -142,6 +152,22 @@ struct NTT256 {
                     x[j + d] = a >= t ? a - t : a + p - t;
                 }
             }
+    }
+    void inverse(u32 *x) const {
+        int k = 255;
+        for (int d = 1; d <= 128; d <<= 1)
+            for (int b = 256 - 2 * d; b >= 0; b -= 2 * d) {
+                u32 wi = z_inv[k--].w;
+                for (int j = b; j < b + d; ++j) {
+                    u32 a = x[j], t = x[j + d];
+                    u32 s = a + t >= p ? a + t - p : a + t;
+                    u32 diff = a >= t ? a - t : a + p - t;
+                    x[j] = s;
+                    x[j + d] = u32(u64(wi) * diff % p);
+                }
+            }
+        for (int j = 0; j < 256; ++j)
+            x[j] = u32(u64(x[j]) * inv_n % p);
     }
 };
 
@@ -170,7 +196,7 @@ struct SharedBlockB4Key {
         for (int i = 0; i < 2; ++i) {
             std::copy_n(ntt[i].z, 256, tw.p + i * 256);
             for (unsigned f = 0; f < 32; ++f) {
-                u32 p = P_B4[i], y = mod_pow31(ntt[i].root, 8 + __builtin_bitreverse8(u8(f)) * 2, p), a = 1;
+                u32 p = P_B4[i], y = mod_pow31(ntt[i].root, 8 + bitrev8(u8(f)) * 2, p), a = 1;
                 for (int h = 0; h < 32; ++h) {
                     u32 *row = lut.p + (i * 32 + f) * 1024 + (h % 4) * 256;
                     if (h < 4)
@@ -232,6 +258,36 @@ struct SharedBlockB4Key {
             for (int j = 0; j < rank; ++j)
                 ntt[i].forward(&blind_freq[size_t(k) * row_elems + j * 256]);
         }
+    }
+
+    void release_host_freq() { vector<u32>().swap(freq); }
+    void release_gpu() {
+        compressed = {};
+        lut = {};
+        tw = {};
+    }
+    void ensure_host_freq() {
+        if (!freq.empty()) return;
+        freq.resize(size_t(2 * RINGS_BLK) * row_elems);
+        par_for(2 * int(RINGS_BLK), [&](int k) {
+            u32 i = u32(k) / RINGS_BLK, p = P_B4[i];
+            Hash h(PC_WIRE_PREFIX "/B4_shared_blk/v2");
+            h.put(rank);
+            h.put(k);
+            vector<u32> raw(row_elems + 128);
+            h.get(raw.data(), raw.size() * sizeof(u32), 0);
+            int b = 0;
+            for (int j = 0; j < row_elems; ++j) {
+                u32 x;
+                do {
+                    SPLIFF_CHECK(b < int(raw.size()));
+                    x = raw[b++] & 0x7fffffffu;
+                } while (x >= p);
+                freq[size_t(k) * row_elems + j] = x;
+            }
+            for (int j = 0; j < rank; ++j)
+                ntt[i].forward(&freq[size_t(k) * row_elems + j * 256]);
+        });
     }
 
     // Async Metal 4 GPU launch for zero-copy GPU + Apple AMX co-sharding (`[cb commit]` without blocking):
@@ -301,6 +357,7 @@ struct SharedBlockB4Key {
 #else
         (void)cpu;
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
         // 12-thread ARM64 NEON `compact8_blk` (bit-exact with Metal 4!):
         using V = uint32x4_t;
         auto red = [](V x, V p) { return vminq_u32(x, vsubq_u32(x, p)); };
@@ -322,10 +379,6 @@ struct SharedBlockB4Key {
                 }
                 for (int i = 0; i < 8; ++i) {
                     V a = vdupq_n_u32(0);
-                    for (int h = 0; h < 8; ++h)
-                        a = vorrq_u32(a, vshlq_n_u32(vandq_u32(x[h], vdupq_n_u32(0x01010101u)), 0));
-                    // Explicit shift by h:
-                    a = vdupq_n_u32(0);
                     for (int h = 0; h < 8; ++h) {
                         V masked = vandq_u32(x[h], vdupq_n_u32(0x01010101u));
                         a = vorrq_u32(a, vmulq_n_u32(masked, 1u << h));
@@ -393,6 +446,87 @@ struct SharedBlockB4Key {
                         c_out[size_t(4 * t4 + e) * cw + i * row_elems + h * 256 + f * 8 + j] = lanes4[e];
                 }
         });
+#else
+        // 16-lane AVX-512 / AVX2 auto-vectorized `compact8_blk` (bit-exact with ARM64 NEON & Metal 4!):
+        auto red_u32 = [](u32 x, u32 mod) -> u32 { return (x >= mod) ? (x - mod) : x; };
+        auto mul_u32 = [&](u32 x, Shoup31 a, u32 mod) -> u32 {
+            u32 hi = u32((u64(x) * u64(a.s)) >> 32);
+            u32 diff = x * a.w - hi * mod;
+            return red_u32(diff, mod);
+        };
+
+        par_for(tot_cols / 4, [&](int j) {
+            for (u32 b = 0; b < RINGS_BLK; ++b) {
+                u32 x[8][4];
+                for (int i = 0; i < 8; ++i)
+                    for (int h = 0; h < 4; ++h)
+                        x[i][h] = w_bits[((size_t(4 * j + h) * RINGS_BLK + b) * 8) + i];
+                for (int i = 0; i < 8; ++i) {
+                    u32 a[4] = {};
+                    for (int h = 0; h < 8; ++h)
+                        for (int e = 0; e < 4; ++e)
+                            a[e] |= (x[h][e] & 0x01010101u) << h;
+                    std::memcpy(wt_scratch.p + (size_t(b * 8 + i) * tot_cols) + 4 * j, a, 16);
+                    for (int h = 0; h < 8; ++h)
+                        for (int e = 0; e < 4; ++e)
+                            x[h][e] >>= 1;
+                }
+            }
+        });
+
+        const int lane_w = (tot_cols % 16 == 0) ? 16 : 4;
+        const int n_tiles = tot_cols / lane_w;
+        par_for(64 * n_tiles, [&](int id) {
+            int f = id % 32, i = (id / 32) % 2, ti = id / 64;
+            u32 mod = P_B4[i];
+            const u32 *l = lut.p + (i * 32 + f) * 1024;
+            alignas(64) u32 acc[8][8][16] = {};
+
+            for (u32 b = 0; b < RINGS_BLK; ++b) {
+                Shoup31 a[8][8];
+                for (int j = 0; j < 8; ++j)
+                    for (int h = 0; h < rank; ++h) {
+                        size_t ix = column_kernel
+                            ? ((size_t(i) * RINGS_BLK + b) * rank + h) * 256 + f * 8 + j
+                            : ((size_t(i * 32 + f) * RINGS_BLK + b) * (8 * rank)) + rank * j + h;
+                        u32 s = compressed[ix];
+                        a[j][h] = {u32((u64(s) * mod) >> 32) + u32(s != 0), s};
+                    }
+                alignas(64) u32 v[8][16];
+                for (int j = 0; j < 8; ++j) {
+                    const u8 *ix = reinterpret_cast<const u8 *>(
+                        wt_scratch.p + (size_t(b * 8 + j) * tot_cols) + lane_w * ti);
+                    for (int e = 0; e < lane_w; ++e) {
+                        u32 s0 = red_u32(l[ix[e * 4 + 0]] + l[256 + ix[e * 4 + 1]], mod);
+                        u32 s1 = red_u32(l[512 + ix[e * 4 + 2]] + l[768 + ix[e * 4 + 3]], mod);
+                        v[j][e] = s0 + s1;
+                    }
+                }
+                for (int len = 4; len; len >>= 1)
+                    for (int j = 0; j < 8; j += 2 * len) {
+                        Shoup31 tw_z = ntt[i].z[(256 + f * 8 + j) / (2 * len)];
+                        for (int s = j; s < j + len; ++s) {
+                            for (int e = 0; e < lane_w; ++e) {
+                                u32 xv = red_u32(v[s][e], mod);
+                                u32 yv = mul_u32(v[s + len][e], tw_z, mod);
+                                v[s][e] = xv + yv;
+                                v[s + len][e] = xv + mod - yv;
+                            }
+                        }
+                    }
+                for (int j = 0; j < 8; ++j)
+                    for (int h = 0; h < rank; ++h) {
+                        Shoup31 ajh = a[j][h];
+                        for (int e = 0; e < lane_w; ++e)
+                            acc[j][h][e] = red_u32(acc[j][h][e] + mul_u32(v[j][e], ajh, mod), mod);
+                    }
+            }
+            for (int j = 0; j < 8; ++j)
+                for (int h = 0; h < rank; ++h)
+                    for (int e = 0; e < lane_w; ++e)
+                        c_out[size_t(lane_w * ti + e) * cw + i * row_elems + h * 256 + f * 8 + j] = acc[j][h][e];
+        });
+#endif
     }
 
     // Add rectangular MLWE blinding `A_blind * r_blind` (`blind_rings = 2 * rank` CDT-7 Gaussian rings per block) into `c_blk`!
@@ -487,6 +621,10 @@ struct SharedBlockBin1 {
             bias[r] = z;
         });
     }
+    void release() { raw = {}; }
+    void ensure_alloc(bool use_metal) {
+        if (!raw.p) raw.alloc(size_t(R_ROWS) * 2 * WORDS32, use_metal);
+    }
 
     // Bit-exact Apple AMX (`cblas_sgemm`) projection (`|S| <= 65,536 << 16,777,216 = 2^24`, zero rounding!):
     // Tiled across 16 sub-blocks of 4,096 bits (`4 MiB` SLC-resident `J_tile`) so both M2 Max P-cluster
@@ -529,7 +667,7 @@ struct SharedBlockBin1 {
         });
     }
 
-    // Pure ARM64 NEON integer popcount reference (`bit-exact` with AMX & Metal `bin1_blk`!):
+    // Hardware integer popcount projection (`bit-exact` across ARM64 NEON, x86_64 VPOPCNTDQ/POPCNT, AMX & Metal!):
     void project_blocks_neon_ref(const SharedBuf<u32> &w_bits, int tot_cols, SharedBuf<i32> &y_out) const {
         par_for(tot_cols * (R_ROWS / 8), [&](int id) {
             int col = id / (R_ROWS / 8);
@@ -539,6 +677,7 @@ struct SharedBlockBin1 {
                 const u32 *x = raw.p + size_t(r) * 2 * WORDS32;
                 const u32 *d = x + WORDS32;
                 int diff = bias[r];
+#if defined(__aarch64__) || defined(_M_ARM64)
                 for (int i = 0; i < WORDS32; i += 64) {
                     uint8x16_t dx = vdupq_n_u8(0), dd = vdupq_n_u8(0);
 #pragma clang loop unroll(full)
@@ -549,6 +688,13 @@ struct SharedBlockBin1 {
                     }
                     diff += int(vaddlvq_u8(dd)) - int(vaddlvq_u8(dx));
                 }
+#else
+                const u64 *a64 = reinterpret_cast<const u64 *>(a);
+                const u64 *x64 = reinterpret_cast<const u64 *>(x);
+                const u64 *d64 = reinterpret_cast<const u64 *>(d);
+                for (int i = 0; i < WORDS32 / 2; ++i)
+                    diff += std::popcount(a64[i] ^ d64[i]) - std::popcount(a64[i] ^ x64[i]);
+#endif
                 SPLIFF_CHECK((diff & 1) == 0);
                 y_out[size_t(col) * R_ROWS + r] = diff / 2;
             }
@@ -661,9 +807,10 @@ inline void compute_gram(SharedBuf<u32> &v_bits, int m_padded, int K, SharedBuf<
 #endif
     par_for(K, [&](int a) {
         for (int b = a; b < K; ++b) {
-            uint32x4_t acc = vdupq_n_u32(0);
             const u32 *pa = v_bits.p + size_t(a) * words32;
             const u32 *pb = v_bits.p + size_t(b) * words32;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            uint32x4_t acc = vdupq_n_u32(0);
             for (int i = 0; i < words32; i += 64) {
                 uint8x16_t s = vdupq_n_u8(0);
 #pragma clang loop unroll(full)
@@ -674,6 +821,14 @@ inline void compute_gram(SharedBuf<u32> &v_bits, int m_padded, int K, SharedBuf<
                 acc = vpadalq_u16(acc, vpaddlq_u8(s));
             }
             g_out[a * K + b] = vaddvq_u32(acc);
+#else
+            const u64 *pa64 = reinterpret_cast<const u64 *>(pa);
+            const u64 *pb64 = reinterpret_cast<const u64 *>(pb);
+            u32 sum = 0;
+            for (int i = 0; i < words32 / 2; ++i)
+                sum += u32(std::popcount(pa64[i] & pb64[i]));
+            g_out[a * K + b] = sum;
+#endif
         }
     });
     finalize_gram_symmetric(K, g_out);

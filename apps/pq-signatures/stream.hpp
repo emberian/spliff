@@ -40,6 +40,7 @@ inline void pack32(const Slice *rows, u32 *out, int count) {
         // Four columns per vector. Gather the bytes containing each
         // field, then discard the neighbouring bits before concatenation.
         for (int c = 0; c < count; c += 4) {
+#if defined(__aarch64__) || defined(_M_ARM64)
             uint8x16_t index{};
             int32x4_t shift{};
             for (int j = 0; j < 4; ++j) {
@@ -63,6 +64,56 @@ inline void pack32(const Slice *rows, u32 *out, int count) {
                     acc = vshlq_u32(x, vdupq_n_s32(used - L));
                 }
             }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+            alignas(16) u8 idx_bytes[16];
+            alignas(16) u32 rsh_lanes[4];
+            for (int j = 0; j < 4; ++j) {
+                int start = (c + j) * L;
+                rsh_lanes[j] = u32(start % 8);
+                for (int k = 0; k < 4; ++k) {
+                    int bi = start / 8 + k;
+                    idx_bytes[4 * j + k] = (bi < 16) ? u8(bi) : u8(0x80);
+                }
+            }
+            const __m128i shuf = _mm_load_si128(reinterpret_cast<const __m128i *>(idx_bytes));
+            const __m128i rsh = _mm_load_si128(reinterpret_cast<const __m128i *>(rsh_lanes));
+            const __m128i lmask = _mm_set1_epi32((1u << L) - 1u);
+            __m128i acc = _mm_setzero_si128();
+            int used = 0, offset = 0;
+            for (int i = 0; i < 32; ++i) {
+                __m128i r_vec;
+                __builtin_memcpy(&r_vec, &rows[i], 16);
+                __m128i x = _mm_and_si128(_mm_srlv_epi32(_mm_shuffle_epi8(r_vec, shuf), rsh), lmask);
+                acc = _mm_or_si128(acc, _mm_slli_epi32(x, used));
+                used += L;
+                if (used >= 32) {
+                    alignas(16) u32 lanes4[4];
+                    _mm_store_si128(reinterpret_cast<__m128i *>(lanes4), acc);
+                    for (int j = 0; j < std::min(count - c, 4); ++j)
+                        out[(c + j) * words + offset] = lanes4[j];
+                    ++offset;
+                    used -= 32;
+                    acc = (used > 0) ? _mm_srli_epi32(x, L - used) : _mm_setzero_si128();
+                }
+            }
+#else
+            for (int j = 0; j < std::min(count - c, 4); ++j) {
+                u64 acc = 0;
+                int used = 0, offset = 0;
+                for (int i = 0; i < 32; ++i) {
+                    u128 r128;
+                    __builtin_memcpy(&r128, &rows[i], 16);
+                    u64 x = u64((r128 >> ((c + j) * L)) & ((1u << L) - 1u));
+                    acc |= x << used;
+                    used += L;
+                    if (used >= 32) {
+                        out[(c + j) * words + offset++] = u32(acc);
+                        acc >>= 32;
+                        used -= 32;
+                    }
+                }
+            }
+#endif
         }
     }
 }
@@ -71,6 +122,7 @@ inline void pack32(const Slice *rows, u32 *out, int count) {
 // then transpose 16 groups of 16 bytes into 16 consecutive slices.
 inline void packInputs(const vector<vector<u8>> &src, int first, int count, vector<Slice> &dst) {
     size_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
     for (; j + 16 <= dst.size(); j += 16) {
         uint8x16_t buf[2][16]{};
         for (int i = 0; i < count; ++i) {
@@ -86,6 +138,24 @@ inline void packInputs(const vector<vector<u8>> &src, int first, int count, vect
         }
         memcpy(dst.data() + j, buf[0], sizeof(buf[0]));
     }
+#elif defined(__x86_64__) || defined(_M_X64)
+    for (; j + 16 <= dst.size(); j += 16) {
+        __m128i buf[2][16]{};
+        for (int i = 0; i < count; ++i) {
+            __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src[first + i].data() + j));
+            __m128i shifted = _mm_and_si128(_mm_slli_epi16(bits, i % 8), _mm_set1_epi8(char(1u << (i % 8))));
+            buf[0][i / 8] = _mm_or_si128(buf[0][i / 8], shifted);
+        }
+        for (int pass = 0; pass < 4; ++pass) {
+            auto in = buf[pass & 1], out = buf[1 - (pass & 1)];
+            for (int i = 0; i < 8; ++i) {
+                out[2 * i] = _mm_unpacklo_epi8(in[i], in[i + 8]);
+                out[2 * i + 1] = _mm_unpackhi_epi8(in[i], in[i + 8]);
+            }
+        }
+        memcpy(dst.data() + j, buf[0], sizeof(buf[0]));
+    }
+#endif
     for (; j < dst.size(); ++j)
         for (int i = 0; i < count; ++i)
             dst[j][i / 32] |= u32(src[first + i][j]) << (i % 32);
@@ -174,7 +244,7 @@ class Reader {
         void finish(int expected) {
             CHECK(n == expected);
             while (n % 32)
-                push({});
+                push(vdupq_n_u32(0));
             for (int pos = n * lanes; pos < reader.batch.m;) {
                 int b = pos / BLOCK_BITS, off = (pos % BLOCK_BITS) / 32;
                 for (int c = first; c < first + count; ++c)
@@ -224,7 +294,8 @@ class Reader {
         BitSliced<Sink<V>> runner(*this, first, count, pub.data(), priv.data());
         runSegment(runner, batch);
         runner.rows.finish(V ? dag.n : dag.nw);
-        require(!vmaxvq_u32(runner.bad_mask & active), "unsatisfied signature constraints");
+        Slice bad = runner.bad_mask & active;
+        require((bad[0] | bad[1] | bad[2] | bad[3]) == 0, "unsatisfied signature constraints");
     }
     void join(Pass &p) {
         {
@@ -305,6 +376,8 @@ class Reader {
             join(p);
             if (p.error) std::rethrow_exception(p.error);
         }
+        if (!v && generations >= 4 && pass[1].workers.empty() && !pass[1].storage.empty())
+            vector<u32>().swap(pass[1].storage);
         generation_ms += ms() - start_ms;
     }
 };

@@ -142,17 +142,15 @@ struct ScalarBridgeChallenges {
 //     * `elem = 9 + b` (`b = 0..46`, all `5` planes `p85[0..4]`): `(limb_w[rep][b+1] - 4 * limb_w[rep][b]) * p85[p]`!
 //   - Adds `sum_{b=0}^{47} limb_w[rep][b] * ((rhs >> (2*b)) & 3)` to `rhs_scalars[rep]`!
 // ============================================================================
-    // Fast precomputed 12-byte LUT evaluator for `radix4_term_weight_q36` (`5x` faster than 60-iter bit loop!):
+    // Fast precomputed 15-byte (120-bit, all 60 quaternary limbs) LUT evaluator for `radix4_term_weight_q36`:
     struct Radix4ByteLut {
-        u64 lut[12][256]; // lut[byte_idx][byte_val] = sum_{k=0..3} lw[4*byte_idx + k] * ((byte_val >> (2*k)) & 3) mod Q36
+        u64 lut[15][256];
         Radix4ByteLut() = default;
         explicit Radix4ByteLut(const array<u64, 60> &lw) { init(lw); }
         inline void init(const array<u64, 60> &lw) {
-            for (int bi = 0; bi < 12; ++bi) {
-                u64 w0 = (4 * bi + 0 < 60) ? lw[4 * bi + 0] : 0ULL;
-                u64 w1 = (4 * bi + 1 < 60) ? lw[4 * bi + 1] : 0ULL;
-                u64 w2 = (4 * bi + 2 < 60) ? lw[4 * bi + 2] : 0ULL;
-                u64 w3 = (4 * bi + 3 < 60) ? lw[4 * bi + 3] : 0ULL;
+            for (int bi = 0; bi < 15; ++bi) {
+                u64 w0 = lw[4 * bi + 0], w1 = lw[4 * bi + 1];
+                u64 w2 = lw[4 * bi + 2], w3 = lw[4 * bi + 3];
                 for (int v = 0; v < 256; ++v) {
                     u128 s = u128(w0) * (v & 3) + u128(w1) * ((v >> 2) & 3) +
                              u128(w2) * ((v >> 4) & 3) + u128(w3) * ((v >> 6) & 3);
@@ -168,8 +166,8 @@ struct ScalarBridgeChallenges {
                      lut[6][(val64 >> 48) & 0xff] + lut[7][(val64 >> 56) & 0xff];
             return q36_reduce(u128(s0) + u128(s1));
         }
-        inline u64 eval12(u128 val96) const {
-            u64 lo = u64(val96), hi = u64(val96 >> 64);
+        inline u64 eval12(u128 val120) const {
+            u64 lo = u64(val120), hi = u64(val120 >> 64);
             if (hi == 0) return eval8(lo);
             u64 s0 = lut[0][(lo >> 0) & 0xff] + lut[1][(lo >> 8) & 0xff] +
                      lut[2][(lo >> 16) & 0xff] + lut[3][(lo >> 24) & 0xff];
@@ -177,7 +175,9 @@ struct ScalarBridgeChallenges {
                      lut[6][(lo >> 48) & 0xff] + lut[7][(lo >> 56) & 0xff];
             u64 s2 = lut[8][(hi >> 0) & 0xff] + lut[9][(hi >> 8) & 0xff] +
                      lut[10][(hi >> 16) & 0xff] + lut[11][(hi >> 24) & 0xff];
-            return q36_reduce(u128(s0) + u128(s1) + u128(s2));
+            u64 s3 = lut[12][(hi >> 32) & 0xff] + lut[13][(hi >> 40) & 0xff] +
+                     lut[14][(hi >> 48) & 0xff];
+            return q36_reduce(u128(s0) + u128(s1) + u128(s2) + u128(s3));
         }
     };
 
@@ -233,6 +233,34 @@ inline void emit_radix4_carry_ring_weights(
         }
 
         // All 5 base-85 planes on `elem = 5 + b` (`carry_b` for `b = 0..58`):
+        for (int b = 0; b < 59; ++b) {
+            u64 four_wb = q36_reduce(u128(4) * lw_5[rep][b]);
+            u64 net_w = q36_sub(lw_5[rep][b + 1], four_wb);
+            for (int p = 0; p < 5; ++p)
+                add_single_plane(rep, carry_ring0 + p, 5 + b, q36_mul(net_w, p85_5[p]));
+        }
+    }
+}
+
+template <class AddSinglePlaneFn>
+inline void emit_radix4_carry_ring_weights_wide(
+    int carry_ring0, u128 m_mod, u128 rhs_val,
+    const array<array<u64, 60>, 5> &lw_5,
+    const u64 *p85_5, array<u64, 5> &rhs_out,
+    AddSinglePlaneFn &&add_single_plane) {
+
+    u128 m_pow85[14];
+    m_pow85[0] = m_mod;
+    for (int l = 1; l < 14; ++l)
+        m_pow85[l] = m_pow85[l - 1] * 85ULL;
+
+    for (int rep = 0; rep < 5; ++rep) {
+        rhs_out[rep] = q36_add(rhs_out[rep], radix4_term_weight_q36(rhs_val, lw_5[rep]));
+        for (int l = 0; l < 14; ++l) {
+            u64 pos_w = radix4_term_weight_q36(m_pow85[l], lw_5[rep]);
+            u64 neg_w = (pos_w == 0) ? 0ULL : (Q36 - pos_w);
+            add_single_plane(rep, carry_ring0 + (l / 5), l % 5, neg_w);
+        }
         for (int b = 0; b < 59; ++b) {
             u64 four_wb = q36_reduce(u128(4) * lw_5[rep][b]);
             u64 net_w = q36_sub(lw_5[rep][b + 1], four_wb);
@@ -376,6 +404,8 @@ struct Hop0Tiling {
     // Only the standard DC equations touch C. An external prefix has
     // additional C weights and must leave this off.
     bool repeat_c = false;
+    // Optional homogeneous `K0_36` slot equations on `[lo, hi)` flat rings (`RHS == 0`).
+    std::function<void(const ScalarBridgeChallenges &, int /*lo*/, int /*hi*/, K0_36 * /*q_slots*/)> extra_slots;
 };
 
 // ============================================================================
@@ -461,9 +491,13 @@ inline void build_leaf_s1_libra_weights(
     };
 
     u64 exp3[3] = {expected_lib_s1.a, expected_lib_s1.b, expected_lib_s1.c};
-    for (int out_c = 0; out_c < 3; ++out_c)
+    array<array<Radix4ByteLut, 5>, 3> ls1_luts;
+    for (int out_c = 0; out_c < 3; ++out_c) {
         emit_radix4_carry_ring_weights(N_COEFF_R + out_c * 5, PRIME61, exp3[out_c],
                                        lw_c[out_c], p85_5, ls1_rhs_out, add_ls1);
+        for (int rep = 0; rep < 5; ++rep)
+            ls1_luts[out_c][rep].init(lw_c[out_c][rep]);
+    }
 
     Fp3 two31_f = Fp3::from(1LL << 31);
     int n_terms = max_deg + 1;
@@ -484,13 +518,15 @@ inline void build_leaf_s1_libra_weights(
                 for (int l = 0; l < 5; ++l) {
                     int r0 = (f0 / 64) * 5 + l, e0 = f0 % 64;
                     int r1 = (f1 / 64) * 5 + l, e1 = f1 % 64;
-                    for (int out_c = 0; out_c < 3; ++out_c) {
-                        u128 clo = u128(blo3[out_c]) * p85_u128[l];
-                        u128 chi = u128(bhi3[out_c]) * p85_u128[l];
-                        for (int rep = 0; rep < 5; ++rep) {
-                            add_ls1(rep, r0, e0, radix4_term_weight_q36(clo, lw_c[out_c][rep]));
-                            add_ls1(rep, r1, e1, radix4_term_weight_q36(chi, lw_c[out_c][rep]));
-                        }
+                    for (int rep = 0; rep < 5; ++rep) {
+                        u64 w0 = q36_reduce(u128(ls1_luts[0][rep].eval12(u128(blo3[0]) * p85_u128[l])) +
+                                            u128(ls1_luts[1][rep].eval12(u128(blo3[1]) * p85_u128[l])) +
+                                            u128(ls1_luts[2][rep].eval12(u128(blo3[2]) * p85_u128[l])));
+                        u64 w1 = q36_reduce(u128(ls1_luts[0][rep].eval12(u128(bhi3[0]) * p85_u128[l])) +
+                                            u128(ls1_luts[1][rep].eval12(u128(bhi3[1]) * p85_u128[l])) +
+                                            u128(ls1_luts[2][rep].eval12(u128(bhi3[2]) * p85_u128[l])));
+                        add_ls1(rep, r0, e0, w0);
+                        add_ls1(rep, r1, e1, w1);
                     }
                 }
             }
@@ -605,6 +641,10 @@ inline void prove_hop0_and_cascade_zk(
             u_pre_planar.data(), u_pre_planar.size(), 1, nxt_lay.u_pre_rings, 6,
             proof.hops[step].u_pre);
         tr.bytes(proof.hops[step].u_pre.data(), proof.hops[step].u_pre.size() * sizeof(u64));
+        if (step == 0) {
+            pk.hop_keys[0].release_pages();
+            pk.hop_roots_pre[0].release_pages();
+        }
 
 
         // Now that the columns are bound by `hops[step].u_pre`, draw step equations & `target_cur`,
@@ -689,7 +729,7 @@ inline void prove_hop0_and_cascade_zk(
             array<K0_36, 5> lift_full;
             {
                 int n_tiles = (n_rings + tile - 1) / tile;
-                int n_chunks = std::min(n_tiles, 8 * std::max(1, g_max_threads));
+                int n_chunks = std::min({n_tiles, 12, std::max(1, g_max_threads)});
                 vector<array<K0_36, 5>> parts(n_chunks);
                 par_for(n_chunks, [&](int chunk) {
                     array<K0Dot, 5> loc{};
@@ -758,11 +798,17 @@ inline void prove_hop0_and_cascade_zk(
             // indices within the top section, even for large sections.
             constexpr int KB = PlanarHop0Layout::U_BLK_KB, PERIOD = PlanarHop0Layout::U_BLK_RINGS;
             auto f_u1_top = pk.root_u1.slot_functional_base(h0.r_u1_top_tot, 6, alpha_u1);
+            pk.root_u1.release_pages();
             auto f_u1_blk = pk.root_u1_blk.slot_functional_base(PERIOD, KB, alpha_u1b);
+            pk.root_u1_blk.release_pages();
             auto f_u2_top = pk.root_u2.slot_functional_base(h0.u2_top_rings(), 6, alpha_u2);
+            pk.root_u2.release_pages();
             auto f_u2_blk = pk.root_u2_blk.slot_functional_base(std::min(PERIOD, h0.r_u2_raw), KB, alpha_u2b);
+            pk.root_u2_blk.release_pages();
             auto f_u3_top = pk.root_u3.slot_functional_base(h0.r_u3_top_tot, 6, alpha_u3);
+            pk.root_u3.release_pages();
             auto f_u3_blk = pk.root_u3_blk.slot_functional_base(PERIOD, KB, alpha_u3b);
+            pk.root_u3_blk.release_pages();
             vector<K0_36> g_u1(h0.n_u1_blks, K0_36::one()), g_u2(h0.n_u2_blks, K0_36::one()), g_u3(h0.n_u3_blks, K0_36::one());
             for (int i = 1; i < h0.n_u1_blks; ++i)
                 g_u1[i] = g_u1[i - 1] * gamma_u1b;
@@ -850,7 +896,7 @@ inline void prove_hop0_and_cascade_zk(
                             if (tiled)
                                 slots = rep_slots(b, fr, rep);
                             else
-                                std::memcpy(slots.data(), b.weights(rep, fr), sizeof(slots));
+                                std::memcpy(static_cast<void *>(slots.data()), b.weights(rep, fr), sizeof(slots));
                             for (int s = 0; s < 8; ++s)
                                 mix[s].add(mu_rep[rep], slots[s]);
                         }
@@ -858,6 +904,8 @@ inline void prove_hop0_and_cascade_zk(
                             qr[s] = qr[s] + mix[s].sum();
                     }
                 });
+                if (tiling.extra_slots)
+                    tiling.extra_slots(sb_chal, int(lo), int(hi), q);
             };
             tiled_k0_slot_sumcheck(eval, sp.m_cols, sp.r_col, tile, tiled_rounds, target_cur, libra, tr,
                                    masked_claim_unused, proof.hops[0].rounds, r_sc_cur, w_eval_at_r,
@@ -883,19 +931,63 @@ inline void prove_hop0_and_cascade_zk(
         } else {
             const auto &prev_sp = spec.steps[step - 1];
             auto ch = StepTieChallenges::sample(tr, prev_sp.kb);
-            ScratchTable<K0_36> q_table;
-            build_step_equations(int(step - 1), prev_sp.m_cols, prev_sp.r_col, prev_sp.kb, prev_sp.dz,
-                                 sp.m_cols, sp.r_col, sp.r_col - 3,
-                                 pk.hop_keys[step - 1],
-                                 pk.hop_roots_pre[step - 1], pk.hop_roots_post[step - 1],
-                                 pk.root_ulibra, proof.u_libra,
-                                 u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
-                                 q_prev_at_r, ch, &q_table.resident(), nullptr, nullptr, target_cur, spec.bank);
-            fold_k0_slot_sumcheck(w_cur, w_cur.size(), sp.m_cols, sp.r_col, q_table,
-                                  target_cur, libra, tr, masked_claim_unused,
-                                  proof.hops[step].rounds, r_sc_cur, z_ev_s, w_eval_at_r);
-            // The sumcheck folds q at exactly the same point as w.
-            q_at_r_exact = q_table[0];
+            int bits_rs = int(std::bit_width(unsigned(std::max(1, sp.r_col - 1))));
+            int bits_cs = int(std::bit_width(unsigned(std::max(1, sp.m_cols - 1))));
+            int n_vars_s = 3 + bits_rs + bits_cs;
+            if (tiling.tile_rings > 0 && n_vars_s >= 17) {
+                vector<K0_36> flat_q;
+                build_step_equations(int(step - 1), prev_sp.m_cols, prev_sp.r_col, prev_sp.kb, prev_sp.dz,
+                                     0 /* flat_mode */, sp.r_col, sp.r_col - 3,
+                                     pk.hop_keys[step - 1],
+                                     pk.hop_roots_pre[step - 1], pk.hop_roots_post[step - 1],
+                                     pk.root_ulibra, proof.u_libra,
+                                     u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
+                                     q_prev_at_r, ch, &flat_q, nullptr, nullptr, target_cur, spec.bank);
+                const int dpc_s = sp.r_col - 3;
+                const int n_flat_s = int(flat_q.size() / 8);
+                auto eval_s = [&](int col, int r0, int r1, K0_36 *p, K0_36 *q) {
+                    for (int r = r0; r < r1; ++r) {
+                        auto sl = ring_slots(&w_cur[(size_t(col) * sp.r_col + r) * 64]);
+                        std::copy_n(sl.data(), 8, p + size_t(r - r0) * 8);
+                        if (r < dpc_s) {
+                            int fr = col * dpc_s + r;
+                            if (fr < n_flat_s)
+                                std::copy_n(&flat_q[size_t(fr) * 8], 8, q + size_t(r - r0) * 8);
+                        }
+                    }
+                };
+                int tr_s = (n_vars_s >= 19) ? 6 : 3;
+                tiled_k0_slot_sumcheck(eval_s, sp.m_cols, sp.r_col, 128, tr_s, target_cur, libra, tr,
+                                       masked_claim_unused, proof.hops[step].rounds, r_sc_cur,
+                                       w_eval_at_r, q_at_r_exact);
+                vector<K0_36>().swap(flat_q);
+                auto eq_rs = build_eq_k0_36(std::span<const K0_36>(r_sc_cur.data() + 3, bits_rs));
+                z_ev_s.assign(size_t(sp.m_cols) * 64, 0ULL);
+                par_for(sp.m_cols, [&](int col) {
+                    array<K0Dot, 8> acc{};
+                    for (int r = 0; r < sp.r_col; ++r) {
+                        auto sl = ring_slots(&w_cur[(size_t(col) * sp.r_col + r) * 64]);
+                        for (int s = 0; s < 8; ++s)
+                            acc[s].add(eq_rs[r], sl[s]);
+                    }
+                    for (int s = 0; s < 8; ++s)
+                        std::copy_n(acc[s].sum().c.data(), 8, &z_ev_s[size_t(col) * 64 + s * 8]);
+                });
+            } else {
+                ScratchTable<K0_36> q_table;
+                build_step_equations(int(step - 1), prev_sp.m_cols, prev_sp.r_col, prev_sp.kb, prev_sp.dz,
+                                     sp.m_cols, sp.r_col, sp.r_col - 3,
+                                     pk.hop_keys[step - 1],
+                                     pk.hop_roots_pre[step - 1], pk.hop_roots_post[step - 1],
+                                     pk.root_ulibra, proof.u_libra,
+                                     u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
+                                     q_prev_at_r, ch, &q_table.resident(), nullptr, nullptr, target_cur, spec.bank);
+                fold_k0_slot_sumcheck(w_cur, w_cur.size(), sp.m_cols, sp.r_col, q_table,
+                                      target_cur, libra, tr, masked_claim_unused,
+                                      proof.hops[step].rounds, r_sc_cur, z_ev_s, w_eval_at_r);
+                // The sumcheck folds q at exactly the same point as w.
+                q_at_r_exact = q_table[0];
+            }
         }
         SPLIFF_CHECK(masked_claim_unused == target_cur);
 
@@ -984,6 +1076,17 @@ inline void prove_hop0_and_cascade_zk(
         r_sc_prev = std::move(r_sc_cur);
         prev_final_claim = running;
         q_prev_at_r = q_at_r_exact;
+        pk.hop_keys[step].release_pages();
+        pk.hop_roots_pre[step].release_pages();
+        pk.hop_roots_post[step].release_pages();
+        if (step == 0) {
+            pk.root_u1.release_pages();
+            pk.root_u1_blk.release_pages();
+            pk.root_u2.release_pages();
+            pk.root_u2_blk.release_pages();
+            pk.root_u3.release_pages();
+            pk.root_u3_blk.release_pages();
+        }
     }
 
     // 3. Compact `ML`-Column Schnorr / FIPS-204 Terminal Leaf (`ML = spec.m_leaf`, Implicit `t_y` & `U[:,y]`!):
@@ -1236,6 +1339,8 @@ inline void prove_hop0_and_cascade_zk(
         proof.leaf_z_eval = std::move(u_data_wire);
         proof.leaf_chal_seed = h_c;
         proof.z_terminal = std::move(z_cand);
+        pk.leaf_key.release_pages();
+        pk.root_ulibra.release_pages();
         break;
     }
 }
@@ -1248,6 +1353,10 @@ using VerifierHop0BridgeFn = std::function<K0_36(
     const ScalarBridgeChallenges &, int /*s0_r_col*/,
     const vector<K0_36> & /*eq_c*/, const vector<K0_36> & /*eq_r*/,
     const array<array<K0_36, 64>, 5> & /*eq_c64*/)>;
+using VerifierExtraSlotFn = std::function<K0_36(
+    const ScalarBridgeChallenges &, int /*s0_r_col*/,
+    const vector<K0_36> & /*eq_slot*/, const vector<K0_36> & /*eq_c*/,
+    const vector<K0_36> & /*eq_r*/)>;
 
 inline const char *verify_hop0_and_cascade_zk(
     const PlanarHop0Layout &h0, int b_blks_for_sb, int t_cols_for_sb, int k_for_sb,
@@ -1255,7 +1364,8 @@ inline const char *verify_hop0_and_cascade_zk(
     const VerifierRhsCallback &compute_rhs_cb,
     const VerifierHop0BridgeFn &eval_bridge_at_r0,
     std::span<const Fp3> r_s1_full, int s1_max_deg, Fp3 expected_lib_s1,
-    Hash &tr, const SuccinctProofWire &proof) {
+    Hash &tr, const SuccinctProofWire &proof,
+    const VerifierExtraSlotFn &eval_extra_slots = {}) {
 
     const auto &ring = ring36();
     const u64 p85_6[6] = {1ULL, 85ULL, 7225ULL, 614125ULL, 52200625ULL, 4437053125ULL};
@@ -1460,6 +1570,8 @@ inline const char *verify_hop0_and_cascade_zk(
                 }
             }
             q_cur_at_r = q_cur_at_r + eval_bridge_at_r0(sb_chal, sp.r_col, eq_c, eq_r, eq_c64);
+            if (eval_extra_slots)
+                q_cur_at_r = q_cur_at_r + eval_extra_slots(sb_chal, sp.r_col, eq_slot, eq_c, eq_r);
         } else {
             const auto &prev_sp = spec.steps[step - 1];
             K0_36 dummy_t;
@@ -1635,8 +1747,7 @@ inline const char *verify_hop0_and_cascade_zk(
     }
 
     vector<u64> t_z_term;
-    pk.leaf_key.commit_cols_fast_slots(proof.z_terminal.data(), proof.z_terminal.size(), 1,
-                                       spec.r_leaf, spec.kb_leaf, t_z_term);
+    pk.leaf_key.commit_precomputed_slots_serial(z_term_slots, spec.r_leaf, spec.kb_leaf, t_z_term);
     vector<u64> t_gauss_rec(size_t(spec.kb_leaf) * 64, 0ULL);
     for (int k = 0; k < spec.kb_leaf; ++k)
         for (int s = 0; s < 8; ++s) {

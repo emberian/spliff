@@ -417,7 +417,7 @@ inline void tiled_k0_slot_sumcheck(
     int tile = std::min(int(std::bit_ceil(unsigned(std::max(tile_rings, align)))), 1 << bits_r);
     int per_col = (r_col + tile - 1) / tile;
     int n_tiles = m_cols * per_col;
-    int n_chunks = std::min(n_tiles, 8 * std::max(1, g_max_threads));
+    int n_chunks = std::min({n_tiles, 12, std::max(1, g_max_threads)});
     // sweep(body): body(chunk, col, r0, p, q) for each tile, with rings past r_col left zero.
     auto sweep = [&](auto &&body) {
         par_for(n_chunks, [&](int chunk) {

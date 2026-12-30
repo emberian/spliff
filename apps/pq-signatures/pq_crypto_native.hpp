@@ -152,6 +152,61 @@ static inline void sha256_compress_fast(u32 state[8], const u8 block[64]) {
     vst1q_u32(state, vaddq_u32(s0, abcd_orig));
     vst1q_u32(state + 4, vaddq_u32(s1, efgh_orig));
 }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SHA__)
+static inline void sha256_compress_shani(u32 state[8], const u8 block[64]) {
+    const __m128i bswap_mask = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(state + 0));
+    __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(state + 4));
+    __m128i tmp = _mm_shuffle_epi32(s0, 0xB1);
+    s1 = _mm_shuffle_epi32(s1, 0x1B);
+    __m128i abef = _mm_alignr_epi8(tmp, s1, 8);
+    __m128i cdgh = _mm_blend_epi16(s1, tmp, 0xF0);
+    const __m128i abef_save = abef, cdgh_save = cdgh;
+
+    __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(block + 0)), bswap_mask);
+    __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(block + 16)), bswap_mask);
+    __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(block + 32)), bswap_mask);
+    __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(block + 48)), bswap_mask);
+
+    auto rnd4 = [&](__m128i &ma, __m128i mb, __m128i mc, __m128i md, int r4, bool sched) {
+        __m128i wk = _mm_add_epi32(ma, _mm_loadu_si128(reinterpret_cast<const __m128i *>(SHA256_K + r4)));
+        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+        wk = _mm_shuffle_epi32(wk, 0x0E);
+        abef = _mm_sha256rnds2_epu32(abef, cdgh, wk);
+        if (sched) {
+            ma = _mm_sha256msg1_epu32(ma, mb);
+            ma = _mm_add_epi32(ma, _mm_alignr_epi8(md, mc, 4));
+            ma = _mm_sha256msg2_epu32(ma, md);
+        }
+    };
+    for (int r = 0; r < 16; r += 4) {
+        bool sc = (r < 12);
+        rnd4(m0, m1, m2, m3, r * 4 + 0, sc);
+        rnd4(m1, m2, m3, m0, r * 4 + 4, sc);
+        rnd4(m2, m3, m0, m1, r * 4 + 8, sc);
+        rnd4(m3, m0, m1, m2, r * 4 + 12, sc);
+    }
+    abef = _mm_add_epi32(abef, abef_save);
+    cdgh = _mm_add_epi32(cdgh, cdgh_save);
+    tmp = _mm_shuffle_epi32(abef, 0x1B);
+    cdgh = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(state + 0), _mm_blend_epi16(tmp, cdgh, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(state + 4), _mm_alignr_epi8(cdgh, tmp, 8));
+}
+static inline void sha256_compress_fast(u32 state[8], const u8 block[64]) {
+    static const bool verified = [] {
+        u32 s_ref[8], s_ni[8];
+        u8 blk[64];
+        for (int i = 0; i < 8; ++i) s_ref[i] = s_ni[i] = SHA256_IV[i];
+        for (int i = 0; i < 64; ++i) blk[i] = u8(i * 37 + 11);
+        sha256_compress_ref(s_ref, blk);
+        sha256_compress_shani(s_ni, blk);
+        SPLIFF_CHECK(std::memcmp(s_ref, s_ni, 32) == 0);
+        return true;
+    }();
+    (void)verified;
+    sha256_compress_shani(state, block);
+}
 #else
 static inline void sha256_compress_fast(u32 state[8], const u8 block[64]) {
     sha256_compress_ref(state, block);
@@ -222,7 +277,11 @@ static inline int sha256_from_iv(const u32 iv_pre[8], const u8 *data,
 // BLAKE3 single-chunk compression (len <= 1024 bytes => 1 chunk, exact RFC/spec match)
 template<int N> static inline u32 b3ror(u32 v) { return std::rotr(v, N); }
 template<int N> static inline uint32x4_t b3ror(uint32x4_t v) {
+#if defined(__aarch64__) || defined(_M_ARM64)
     return vsriq_n_u32(vshlq_n_u32(v, 32 - N), v, N);
+#else
+    return (v >> N) | (v << (32 - N));
+#endif
 }
 template<class U>
 static inline void blake3_g(U s[16], int a, int b, int c, int d, U mx,
@@ -238,7 +297,9 @@ static inline void blake3_g(U s[16], int a, int b, int c, int d, U mx,
 }
 
 template<class U> static inline void blake3_rounds(U s[16], const U m[16]) {
+#ifdef __clang__
 #pragma clang loop unroll(full)
+#endif
     for (int r = 0; r < 7; r++) {
         const u8 *sc = BLAKE3_SCHED[r];
         blake3_g(s, 0, 4, 8, 12, m[sc[0]], m[sc[1]]);
@@ -576,14 +637,23 @@ struct LeanXmssValidator {
                 u32 nonces[16];
                 for (int j = 0; j < 4; ++j)
                     nonce(c+j, reinterpret_cast<u8 *>(nonces + 4*j));
+#if defined(__aarch64__) || defined(_M_ARM64)
                 auto n = vld4q_u32(nonces);
                 for (int i = 0; i < 4; ++i)
                     words[(two ? 0 : 12) + i] = n.val[i];
+#else
+                for (int i = 0; i < 4; ++i)
+                    words[(two ? 0 : 12) + i] = uint32x4_t{nonces[0 + i], nonces[4 + i], nonces[8 + i], nonces[12 + i]};
+#endif
                 uint32x4_t state[16];
                 memcpy(state, init, sizeof(state));
                 blake3_rounds(state, words);
                 auto last = state[3] ^ state[11];
+#if defined(__aarch64__) || defined(_M_ARM64)
                 if (vminvq_u32(last) >= (1u << 20)) continue;
+#else
+                if (std::min({last[0], last[1], last[2], last[3]}) >= (1u << 20)) continue;
+#endif
                 for (int j = 0; j < 4; ++j) {
                     if (last[j] >= (1u << 20)) continue;
                     u8 D[16];
@@ -806,13 +876,35 @@ static inline vector<u8> slh_pure_message(const u8 msg[32], Context ctx) {
     return framed;
 }
 
+static inline void hmac_sha256_native(const u8 *key, size_t key_len,
+                                      const u8 *msg, size_t msg_len,
+                                      u8 out32[32]) {
+    u8 kpad[64]{};
+    if (key_len > 64) sha256_full(key, key_len, kpad);
+    else memcpy(kpad, key, key_len);
+    u8 ipad[64], opad[64];
+    for (int i = 0; i < 64; ++i) {
+        ipad[i] = kpad[i] ^ 0x36u;
+        opad[i] = kpad[i] ^ 0x5cu;
+    }
+    vector<u8> ibuf(64 + msg_len);
+    memcpy(ibuf.data(), ipad, 64);
+    if (msg_len) memcpy(ibuf.data() + 64, msg, msg_len);
+    u8 inner[32];
+    sha256_full(ibuf.data(), ibuf.size(), inner);
+    u8 obuf[96];
+    memcpy(obuf, opad, 64);
+    memcpy(obuf + 64, inner, 32);
+    sha256_full(obuf, 96, out32);
+}
+
 // Deterministic signing uses PK.seed as opt_rand.
 static inline void slh_prf_msg(const SlhSk &sk, const u8 msg[32], Context ctx,
                                u8 out[16]) {
     auto in = slh_pure_message(msg, ctx);
     in.insert(in.begin(), sk.pk.seed, sk.pk.seed + 16);
     u8 full[32];
-    CCHmac(kCCHmacAlgSHA256, sk.prf, sizeof(sk.prf), in.data(), in.size(), full);
+    hmac_sha256_native(sk.prf, sizeof(sk.prf), in.data(), in.size(), full);
     memcpy(out, full, 16);
 }
 

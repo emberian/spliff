@@ -6,10 +6,13 @@
 using Reset = spliff::CheckedEpochFold<512, 18, 16>;
 
 int main(int argc, char **argv) try {
-    @autoreleasepool {
+    SPLIFF_AUTORELEASEPOOL {
         require(argc == 2, "test_epochs PROFILE");
-        bool metal = !getenv("SPLIFF_CPU");
+        bool metal = false;
+#ifdef SPLIFF_ENABLE_METAL
+        metal = !getenv("SPLIFF_CPU");
         if (metal) spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
+#endif
         Fixture f(argv[1], false);
         auto &batch = f.batch;
         bands::Reader trace(batch, f.dag);
