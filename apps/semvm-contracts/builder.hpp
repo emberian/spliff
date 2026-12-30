@@ -267,11 +267,12 @@ struct WordConeBuilder {
                 ids[o.w + j] = o.out + (o.kind == Gate) + j;
         return ids;
     }
-    bool evaluate(u64 *mem) const {
+    bool evaluate(u64 *mem) const { return evaluate(mem, ops); }
+    bool evaluate(u64 *mem, std::span<const Op> program) const {
         mem[0] = 0;
         mem[1] = ~0ull;
         u64 bad = 0;
-        for (auto o : ops) {
+        for (auto o : program) {
             auto a = args.data() + o.src;
             u64 x = mem[a[0]];
             auto z = mem + o.out;

@@ -97,18 +97,22 @@ static int command(int argc, char **argv) {
     Mode mode = parse(argv[2]);
     int l = std::stoi(argv[3]), trials = std::stoi(argv[4]);
     require(trials >= 0 && trials <= 100 && l >= 8 &&
-                l <= (mode == Mode::Full  ? 16
+                l <= (mode == Mode::Full  ? 256
                       : mode == Mode::Sem ? 128
                                           : 512) &&
                 std::has_single_bit(unsigned(l)),
             "size");
+#ifdef __linux__
+    require(action != "metal", "Metal requires macOS");
+#endif
+    if (action == "verify") spliff::g_max_threads = 1;
     double start = now_ms();
     if (mode == Mode::Spl)
         tokenProgram();
     Statement s(mode, l, action == "verify");
 #ifdef CHECK_ONLY
     require(action == "verify", "CPU checker accepts verify only");
-#else
+#elif defined(SPLIFF_ENABLE_METAL)
     if (action == "metal")
         spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
 #endif
@@ -145,7 +149,7 @@ static int command(int argc, char **argv) {
         require(mode == Mode::Spl, "alias mode");
         std::copy_n(s.row(0) + 27, 4, s.row(0) + 79);
     }
-    printf("FIELDS,mode,engine,trial,execute,pack_trace,Gram,opening,total\n");
+    printf("FIELDS,mode,engine,trial,execute,public_pack,Gram,remaining,total\n");
     Trace data(s);
     std::optional<spliff::StreamedRelation> rel;
     std::optional<spliff::ProverWorkspace> ws;
@@ -155,21 +159,38 @@ static int command(int argc, char **argv) {
         double t = now_ms();
         s.run();
         inject(s, fault);
+        double exec = now_ms();
         pub.pack();
         pub.memory();
-        double exec = now_ms();
-        data.pack(s);
         double packed = now_ms();
         if (!trial) {
             statement = pub.digest();
             rel.emplace(contract::relation(pub, statement));
             CHECK(data.blocks == rel->shape.B_blks);
             ws.emplace(*rel, !cpu);
+            // Five 64-word weight vectors per ring, per worker. Use
+            // 1.25 MiB tiles and fold in triples until the two remaining
+            // K0 tables together hold at most 2^20 pairs (128 MiB).
+            ws->opening_tile_rings = 512;
+#ifdef SPLIFF_ENABLE_METAL
+            // Metal materializes every expanded key page for a hop.
+            // Keep large keys on the paged CPU path. Stage 1 and small
+            // commitments still use the selected device.
+            for (size_t i = 0; i < ws->spec_spliff.steps.size(); ++i) {
+                const auto &step = ws->spec_spliff.steps[i];
+                size_t expanded = size_t(step.r_col) * step.kb * 3 * 8 * 64 * sizeof(float);
+                if (expanded > (256u << 20)) ws->pk_spliff.hop_keys[i].use_metal = false;
+            }
+#endif
+            const auto &hop = ws->spec_spliff.steps.front();
+            int vars = 3 + std::bit_width(unsigned(hop.r_col - 1))
+                         + std::bit_width(unsigned(hop.m_cols - 1));
+            ws->opening_rounds = 3 * std::max(1, (vars - 20 + 2) / 3);
         } else {
             require(statement == pub.digest(), "changed statement between trials");
         }
         spliff::StageTimings tm{};
-        auto wire = spliff::prove_streamed_zk(*ws, std::cref(data), &tm, &pub.prefix).serialize();
+        auto wire = spliff::prove_streamed_zk(*ws, std::ref(data), &tm, &pub.prefix).serialize();
         pub.roots = contract::stateRoots(pub.prefix, s.lanes);
         double end = now_ms();
         printf("RUN,%s,%s,%d,%.6f,%.6f,%.6f,%.6f,%.6f\n", s.name(), action.c_str(), trial,
@@ -192,7 +213,10 @@ static int command(int argc, char **argv) {
 #endif
 }
 int main(int argc, char **argv) {
-    @autoreleasepool {
+#ifdef __OBJC__
+    @autoreleasepool
+#endif
+    {
         try {
             return command(argc, argv);
         } catch (std::exception &e) {

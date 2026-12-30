@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate CPU, Metal and fresh checker processes. Proofs live only in tmp/."""
+"""Separate CPU, optional Metal and fresh checker processes. Proofs live only in tmp/."""
 import argparse
 import filecmp
 import hashlib
@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
+ENGINES = ("cpu", "metal") if sys.platform == "darwin" else ("cpu",)
 BASE = Path(__file__).resolve().parent
 os.chdir(BASE)
 TMP = BASE / "tmp"
@@ -56,7 +58,7 @@ def bench(mode, lanes):
     with tempfile.TemporaryDirectory(dir=TMP) as work, (out / (label + ".log")).open("w") as log:
         path = Path(work)
         stats = {"mode": mode, "lanes": lanes}
-        for engine in ("cpu", "metal"):
+        for engine in ENGINES:
             reps = args.trials
             stmt, proof = path / (engine + ".stmt"), path / (engine + ".proof")
             x = run(["./wordcone", engine, mode, lanes, reps, stmt, proof], log)
@@ -74,9 +76,9 @@ def bench(mode, lanes):
             assert len(times) == reps + 1
             stats[engine] = {"times": times, "cold": list(map(float, rows(x, "COLD")[0]))}
             # The first fresh proof is saved for the independent checker.
-            y = run(["./check", "verify", mode, lanes, reps if engine == "metal" else 0, stmt, proof], log)
+            y = run(["./check", "verify", mode, lanes, reps, stmt, proof], log)
             ck = rows(y, "ACCEPT")
-            assert len(ck) == (reps+1 if engine=="metal" else 1)
+            assert len(ck) == reps + 1
             stats[engine]["verify"] = [list(map(float, r[2:])) for r in ck]
             stats[engine]["checkSetup"] = list(map(float, rows(y, "CHECK_SETUP")[0]))
         # Run file mutations after all timed calls on the exact pair we publish.
@@ -104,13 +106,13 @@ def tests():
         for mode, items in faults.items():
             for fault in items:
                 accept = fault=="alias" or (mode in ("core","evm") and fault in ("overflow","wrapzero"))
-                verdict = run(["./wordcone","metal",mode,8,0,stmt,proof,fault],log,0 if accept else 2)
+                verdict = run(["./wordcone",ENGINES[-1],mode,8,0,stmt,proof,fault],log,0 if accept else 2)
                 if accept:
                     run(["./check","verify",mode,8,0,stmt,proof],log)
                 result = "ACCEPT" if accept else next(x for x in verdict.splitlines() if x.startswith("REJECT"))
                 summary.append([mode,fault,result])
                 print(mode,fault,result,flush=True)
-            run(["./wordcone","metal",mode,8,0,stmt,proof],log)
+            run(["./wordcone",ENGINES[-1],mode,8,0,stmt,proof],log)
             cmd = ["./check","verify",mode,8,0,stmt,proof]
             run(cmd,log)
             for i,label in [(0,"pre-root"),(32,"post-root"),(64,"image"),(-1,"column")]:

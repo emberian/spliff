@@ -4,7 +4,11 @@ The prover solves a batch, compiles the [integer certificate equations](relation
 
 ## Run
 
-Use Apple Silicon, Xcode with Metal 4, make and Python 3. From this directory run
+Run from this directory with make, Python 3 and C++20. On Apple silicon,
+use Xcode with Metal 4. On Linux x86-64, use Clang and a glibc with
+`arc4random_buf`. The [Linux rules](../semvm-contracts/linux.mk) build
+for the local CPU with `-O3 -march=native -pthread` and use BLAKE3's
+runtime SIMD dispatch. Build on each target machine.
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
@@ -35,7 +39,7 @@ dir=$(mktemp -d)
 ./verify "$dir/job.public" "$dir/job.proof" controls
 ```
 
-`SPLIFF_CPU=1` selects CPU proving. Each receipt covers 4,096 instances. `job.cone` is the exact compiled descriptor for inspection. `job.proof` is the library's serialized `SPLF` wire.
+Linux uses the CPU. On macOS, `SPLIFF_CPU=1` selects CPU proving. Each receipt covers 4,096 instances. `job.cone` is the exact compiled descriptor for inspection. `job.proof` is the library's serialized `SPLF` wire.
 
 ## What is checked
 
@@ -50,6 +54,42 @@ dir=$(mktemp -d)
 For Auction and Flow the [library prefix check](../../prover/libspliff/include/spliff/block_pins.hpp) binds the first two or one full B4 blocks per column respectively to those in the proof. Authenticate the expected input commitments independently when a particular book or network matters. For Packing the graph itself is public, with a one bit indicating an absent edge.
 
 `test_opt` checks 16,384 books, 16,384 networks and 65,536 planted graphs, including feasible solutions one unit below optimum. `bench controls` compares the compiled circuit against the integer predicate, checking the exact failing lanes for one bad instance, all bad instances, incorrect regimes, and primal and dual errors. The file-pair checksum is unkeyed. `verify … controls` exercises the proof and public-input checks after the checksum has passed.
+
+## Linux CPU measurements
+
+The [runner](../semvm-contracts/bench_linux.py) measures 4,096 instances per receipt.
+Each row covers three fresh prover processes and three standalone checker
+processes. The checker was pinned to logical CPU 2. Wall time includes setup
+and file I/O. The prover had all 24 logical CPUs. The Ryzen used Clang 21
+with AVX-512. The i9 used Clang 19 with AVX2. Both used the release build
+against libspliff at `7784303`.
+
+Proof bytes are the three file sizes in run order. Blinding changes the
+encoded length. Peak RSS is the maximum for each process type from `wait4`.
+
+| Batch | CPU | Proof bytes | Prove median ms | Prove min–max ms | Verify median ms | Peak MiB, prove / verify | Rejected |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Auction | Ryzen AI 9 HX PRO 370 | 124423 / 124420 / 124389 | 6848.6 | 6839.3–6931.6 | 1861.6 | 3530.2 / 75.3 | 25/25 |
+| Auction | Core i9-12900 | 124434 / 124424 / 124426 | 5422.5 | 5380.6–5531.0 | 2217.7 | 3529.1 / 74.5 | 25/25 |
+| Flow | Ryzen AI 9 HX PRO 370 | 123792 / 123792 / 123789 | 4747.4 | 4699.2–4749.3 | 1380.9 | 2334.8 / 60.9 | 25/25 |
+| Flow | Core i9-12900 | 123804 / 123771 / 123795 | 3759.0 | 3721.5–3761.6 | 1627.9 | 2334.0 / 60.1 | 25/25 |
+| Packing | Ryzen AI 9 HX PRO 370 | 122471 / 122472 / 122473 | 1226.3 | 1225.5–1250.8 | 453.3 | 741.9 / 38.3 | 25/25 |
+| Packing | Core i9-12900 | 122473 / 122468 / 122483 | 1120.8 | 1113.1–1122.2 | 524.2 | 741.4 / 37.4 | 25/25 |
+
+The runner waited for less than one CPU of background work over a second
+and retried samples exceeding that average after subtracting child CPU time
+and allowing two clock ticks for rounding. The timed runs held an exclusive
+host lock. After timing, the final receipt passed its positive control and
+rejected five framing changes, 16 single-bit flips and four multi-bit flips.
+The file tests cover the pair checksum. Direct verifier controls also passed.
+
+```sh
+make -j2 all
+python3 -B ../semvm-contracts/bench_linux.py --cpu 2 --trials 3 auction flow ilp
+```
+
+On a shared machine, add `--lock PATH` with the same existing advisory
+lock file used by the other benchmark jobs.
 
 ## Historical comparison
 

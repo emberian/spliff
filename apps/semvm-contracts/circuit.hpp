@@ -1,7 +1,7 @@
 #pragma once
 #include "execution.hpp"
 #include "payment_core.hpp"
-#include "../../prover/apple-metal/bit_planes.hpp"
+#include "transpose.hpp"
 struct Shape {
     Mode mode;
     int n, lanes, inputs, m, vm, bits, rows, words, stateBlocks;
@@ -94,82 +94,97 @@ struct Statement : Shape {
     }
 };
 
-// ReadTraceBlock asks for one complete band each time the prover revisits
-// it. Store the two matrices directly in [block][column][word] order.
+// ReadTraceBlock supplies the only packed band. Recompute from the executed
+// records on every visit, including the passes after transcript challenges.
 struct Trace {
-    static constexpr int columnWords = H / 64;
-    static constexpr int bandWords = K * columnWords;
-    int blocks;
-    vector<int> witness;
-    vector<u64> planes;
-    vector<vector<u64>> scratch;
+    static constexpr size_t bandBytes = size_t(K) * H / 8;
+    static constexpr size_t scratchLimit = 16u << 20;
+    const Statement &s;
+    const int rowsPerBlock, blocks, workers;
+    const vector<int> witness;
+    vector<u64> scratch;
+    vector<Dag::Op> selected;
+    vector<u8> needed;
 
     explicit Trace(const Statement &s)
-        : blocks((std::max(s.n, s.rows) * s.lanes + H - 1) / H),
-          witness(s.d.witnessRows()), planes(size_t(2) * blocks * bandWords),
-          scratch(std::min(s.count() / 64, spliff::g_max_threads)) {}
+        : s(s), rowsPerBlock(H / s.lanes),
+          blocks((std::max(s.n, s.rows) + rowsPerBlock - 1) / rowsPerBlock),
+          workers(std::min({s.count() / 64, spliff::g_max_threads,
+                            std::max(1, int(scratchLimit / (sizeof(u64) * s.d.sz)))})),
+          witness(s.d.witnessRows()), scratch(size_t(workers) * s.d.sz) {}
 
-    void operator()(bool v, int b, std::span<u32> dst) const {
-        CHECK(b >= 0 && b < blocks && dst.size_bytes() == bandWords * sizeof(u64));
-        memcpy(dst.data(), planes.data() + size_t(v * blocks + b) * bandWords, dst.size_bytes());
-    }
-
-    // A short slice contains several adjacent columns. No dummy lanes,
-    // including for eight-lane Keccak. Each worker owns all bytes it writes.
+    // A short slice spans multiple columns. Longer slices share a column
+    // but own disjoint, whole 64-bit words in each row.
     template<class Unit>
-    void scatter(u64 *first, const vector<int> &ids, const u64 *mem, int lanes, int offset) {
+    void scatter(u8 *base, std::span<const int> ids, const u64 *mem, int offset) const {
         constexpr int width = sizeof(Unit) * 8;
-        int rowsPerBlock = H / lanes;
-        for (int start = 0; start < int(ids.size()); start += rowsPerBlock) {
-            auto base = first + size_t(start / rowsPerBlock) * bandWords;
-            int rows = std::min(rowsPerBlock, int(ids.size()) - start);
-            for (int j = 0; j < rows; ++j) {
-                u64 bits = mem[ids[start + j]];
-                if constexpr (width == 64) {
-                    base[j * (lanes / 64) + offset / 64] = bits;
-                } else {
-                    for (int c = 0; c < 64 / width; ++c) {
-                        Unit part = Unit(bits >> (c * width));
-                        memcpy(reinterpret_cast<u8 *>(base + c * columnWords) + j * sizeof(Unit),
-                               &part, sizeof(Unit));
-                    }
-                }
+        for (size_t j = 0; j < ids.size(); ++j) {
+            u64 bits = mem[ids[j]];
+            for (int c = 0; c < 64 / width; ++c) {
+                Unit part = Unit(bits >> (c * width));
+                memcpy(base + c * (H / 8) + (j * s.lanes + offset) / 8, &part, sizeof(part));
             }
         }
     }
 
-    void pack(const Statement &s) {
-        int slices = s.count() / 64;
-        int workers = int(scratch.size());
-        vector<u8> valid(workers, 1);
+    // The two mapping hashes dominate wide WETH9 batches. A band
+    // usually needs just part of one permutation. Walk backwards from
+    // its requested wires, then evaluate the selected ops in DAG order.
+    // Band zero always validates the complete execution before commitment.
+    std::span<const Dag::Op> program(int b, std::span<const int> ids) {
+        const auto &d = s.d;
+        if (!b || s.mode != Mode::Full || s.lanes <= 16) return d.ops;
+        needed.assign(d.sz, 0);
+        for (int id : ids) needed[id] = 1;
+        selected.clear();
+        selected.reserve(d.ops.size());
+        for (auto it = d.ops.rbegin(); it != d.ops.rend(); ++it) {
+            auto o = *it;
+            bool live = needed[o.out];
+            if (o.kind == Dag::Gate)
+                for (int j = 1; j <= o.width; ++j) live |= needed[o.out + j];
+            if (!live) continue;
+            selected.push_back(o);
+            for (int j = 0; j < o.count; ++j) needed[d.args[o.src + j]] = 1;
+        }
+        std::reverse(selected.begin(), selected.end());
+        return selected;
+    }
+
+    void operator()(bool v, int b, std::span<u32> dst) {
+        CHECK(b >= 0 && b < blocks && dst.size_bytes() == bandBytes);
+        const auto &rows = v ? s.d.v : witness;
+        int start = b * rowsPerBlock;
+        int count = std::min(rowsPerBlock, int(rows.size()) - start);
+        if (count < rowsPerBlock) std::fill(dst.begin(), dst.end(), 0);
+        if (count <= 0) return;
+        auto ids = std::span(rows).subspan(start, count);
+        auto ops = program(b, ids);
+        const int slices = s.count() / 64;
+        std::atomic<bool> valid{true};
         par(workers, [&](int worker) {
-            auto &mem = scratch[worker];
-            mem.resize(s.d.sz);
+            auto mem = scratch.data() + size_t(worker) * s.d.sz;
             for (int slice = worker * slices / workers; slice < (worker + 1) * slices / workers; ++slice) {
-                auto src = s.row(slice * 64);
+                int first = slice * 64;
+                auto src = s.row(first);
                 for (int i = 0; i < s.words; ++i) {
-                    auto a = mem.data() + 2 + 64 * i;
+                    auto a = mem + 2 + 64 * i;
                     for (int j = 0; j < 64; ++j) a[j] = src[i + j * s.words];
                     bit_planes::transpose64(a);
                 }
-                if (!s.d.evaluate(mem.data())) {
-                    valid[worker] = 0;
+                if (!s.d.evaluate(mem, ops)) {
+                    valid = false;
                     return;
                 }
-                auto store = [&](bool v, const vector<int> &ids) {
-                    auto base = planes.data() + size_t(v * blocks) * bandWords
-                              + (slice * 64 / s.lanes) * columnWords;
-                    switch (s.lanes) {
-                    case 8:  scatter<u8>(base, ids, mem.data(), 8, 0); break;
-                    case 16: scatter<u16>(base, ids, mem.data(), 16, 0); break;
-                    case 32: scatter<u32>(base, ids, mem.data(), 32, 0); break;
-                    default: scatter<u64>(base, ids, mem.data(), s.lanes, slice * 64 % s.lanes);
-                    }
-                };
-                store(false, witness);
-                store(true, s.d.v);
+                auto base = reinterpret_cast<u8 *>(dst.data()) + (first / s.lanes) * (H / 8);
+                switch (s.lanes) {
+                case 8:  scatter<u8>(base, ids, mem, 0); break;
+                case 16: scatter<u16>(base, ids, mem, 0); break;
+                case 32: scatter<u32>(base, ids, mem, 0); break;
+                default: scatter<u64>(base, ids, mem, first % s.lanes);
+                }
             }
         });
-        require(std::all_of(valid.begin(), valid.end(), [](u8 x) { return x; }), "invalid contract trace");
+        require(valid, "invalid contract trace");
     }
 };

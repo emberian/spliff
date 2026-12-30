@@ -1,6 +1,6 @@
 #pragma once
 #include "circuit.hpp"
-#include "../../prover/apple-metal/bit_planes.hpp"
+#include "../semvm-contracts/transpose.hpp"
 
 namespace opt {
 enum class Fault { Honest, One, All, Regime, Primal, Dual };

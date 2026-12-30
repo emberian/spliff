@@ -253,11 +253,20 @@ struct Public {
     // Track reduced affine norms, stopping at Boolean V rows and W wires.
     vector<i64> norm(s.d.sz, 1);
     i64 peak = 1;
+    i128 sumSquares = 0;
+    int checkedRows = 0;
     for (auto o : s.d.ops) {
         i64 l1 = (1 << (o.width + 1)) - 2;
         s.d.terms(o, [&](int src, int k) { l1 += std::abs(k) * norm[src]; });
         if (o.kind == Dag::Not || o.kind == Dag::Union || o.kind == Dag::Or)
             norm[o.out] = l1;
+        else {
+            // Each other op emits a V row. Additional V rows are the
+            // individual witness digits of multi-bit population counts.
+            int digits = o.kind == Dag::Gate && o.width > 1 ? o.width : 0;
+            sumSquares += i128(l1) * l1 + digits;
+            checkedRows += 1 + digits;
+        }
         peak = std::max(peak, l1);
     }
     spliff::StreamedRelation rel(
@@ -289,6 +298,10 @@ struct Public {
             }
             return pub.dot(adj, lane, col);
         });
+    // The library checks this bound against the actual fold on both
+    // peers. Zero padding contributes nothing to the sum of squares.
+    CHECK(checkedRows == s.rows);
+    rel.descriptor.row_l1_squared_sum = sumSquares;
     rel.prefix_coins = stateCoins;
     return rel;
 }

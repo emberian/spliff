@@ -24,7 +24,6 @@ inline bool changed_one(const Job &job) {
            !memcmp(prior_state(job).data(), old + job.cw(), sizeof(Digest));
 }
 
-#ifdef SPLIFF_ENABLE_METAL
 // Save only the dirty column's old first block. All clean columns retain
 // the exact inputs and blinds used in the full updated commitment.
 inline vector<u64> edit(Job &job, WitnessInputs &witness) {
@@ -65,5 +64,4 @@ inline void update(Job &job, const SharedBlockB4Key &key, std::span<const u64> o
                 job.pins.images[dirty * key.cw + j], "delta/full recomputation");
     require(changed_one(job), "unchanged column");
 }
-#endif
 } // namespace delegation

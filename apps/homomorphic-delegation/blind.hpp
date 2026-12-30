@@ -46,7 +46,6 @@ inline bool honest(const Job &job) {
     return std::all_of(valid.begin(), valid.end(), [](u8 x) { return x; });
 }
 
-#ifdef SPLIFF_ENABLE_METAL
 // Private polynomial coefficients, independent across columns and primes.
 // Seed mode expands a local XOF. Tape mode draws explicit random words.
 struct Coefficients {
@@ -107,5 +106,4 @@ inline void share(Job &job, const SharedBlockB4Key &key,
     });
     require(honest(job), "inconsistent worker images");
 }
-#endif
 } // namespace delegation

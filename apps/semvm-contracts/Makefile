@@ -1,3 +1,7 @@
+MODE_DIR := tmp
+MODE_TARGETS := wordcone check test
+check: CXXFLAGS += -DCHECK_ONLY
+ifeq ($(shell uname -s),Darwin)
 all: wordcone check
 export PYTHONDONTWRITEBYTECODE := 1
 LIB := ../../prover/libspliff
@@ -10,7 +14,6 @@ tmp/%.o: ../../third_party/blake3/%.c $(wildcard ../../third_party/blake3/*.h) |
 tmp:
 	mkdir -p tmp
 
-check: CXXFLAGS += -DCHECK_ONLY
 wordcone: CXXFLAGS += -DSPLIFF_ENABLE_METAL -framework Metal -framework Foundation
 wordcone check: main.mm $(HEADERS) $(B3)
 	clang++ $(CXXFLAGS) -fobjc-arc $< $(B3) -o $@
@@ -19,6 +22,17 @@ test: test.mm $(HEADERS) $(B3)
 .PHONY: all clean
 clean:
 	rm -f wordcone check test $(B3) $(EXTRA_CLEAN)
+
+else
+PROVER := wordcone
+CHECKER := check
+CHECK_SOURCE := main.mm
+EXTRA_CLEAN := test
+LDLIBS := -lcrypto
+include linux.mk
+test: test.mm $(HEADERS) $(POOL) $(OBJ)
+	$(CXX) $(CXXFLAGS) -include $(POOL) -x c++ $< -x none $(OBJ) $(LDLIBS) -o $@
+endif
 
 .PHONY: smoke tamper trace
 smoke: all test
@@ -30,9 +44,8 @@ trace: test
 	for lanes in 8 16 32 64 128 256 512; do ./test trace core $$lanes || exit 1; done
 	./test trace sem 64
 	./test trace evm 8
+	./test trace evm 32
 	./test spl-packing
 	if test -n "$$SPL_TOKEN_ELF"; then ./test trace spl 256; fi
 
-MODE_DIR := tmp
-MODE_TARGETS := wordcone check test
 include ../../prover/apple-metal/build_mode.mk

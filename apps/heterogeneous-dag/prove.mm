@@ -1,4 +1,7 @@
 #include "run.hpp"
+#ifdef __linux__
+#include "../semvm-contracts/cpu.hpp"
+#endif
 using namespace dag;
 
 // One u64 per input bit plane. Only public source outputs cross a route.
@@ -64,7 +67,10 @@ static vector<WitnessInputs> fixture(Graph &g) {
 }
 
 int main(int argc, char **argv) {
-    @autoreleasepool {
+#ifdef SPLIFF_ENABLE_METAL
+    @autoreleasepool
+#endif
+    {
         return run([&] {
             string mode = argc == 3 ? argv[2] : "";
             require(argc == 2 || (argc == 3 && (mode == "wide" || mode == "both")),

@@ -4,7 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
-#include <dispatch/dispatch.h>
+#include <spliff/common.hpp>
 using namespace opt;
 using u64 = uint64_t;
 using i64 = int64_t;
@@ -233,7 +233,7 @@ int main() {
         int n = k == Packing ? 65536 : 16384;
         vector<u32> steps(n);
         vector<array<u64, 4>> stats(256);
-        auto task = [&](int col) {
+        spliff::par_for(256, [&](int col) {
             Machine m(code);
             for (int i = col * n / 256; i < (col + 1) * n / 256; i++) {
                 if (k == Auction) {
@@ -257,9 +257,7 @@ int main() {
                 v[2] += m.branches;
                 v[3] += m.muls;
             }
-        };
-        dispatch_apply_f(256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &task,
-                         [](void *p, size_t j) { (*static_cast<decltype(task) *>(p))(j); });
+        });
         std::sort(steps.begin(), steps.end());
         printf("%s,%d,%zu,%llu,%u,%.1f,%u",
                k == Auction ? "auction"

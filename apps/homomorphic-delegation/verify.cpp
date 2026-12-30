@@ -10,6 +10,7 @@ static bool consistent(const Job &job) {
 }
 
 int main(int argc, char **argv) {
+    spliff::g_max_threads = 1;
     return run([&] {
         require(argc == 3 || (argc == 4 && string(argv[3]) == "controls"),
                 "usage: verify PUBLIC PROOF [controls]");

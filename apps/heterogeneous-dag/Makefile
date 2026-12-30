@@ -2,7 +2,12 @@ SOL := ../solana-slot/cones
 CONES := $(addprefix $(SOL)/,sbpf_alu64.cone sbpf_shift64.cone fee_rollback.cone votor_quorum.cone bls384_canon.cone) \
          ../../prover/cones/simon128.cone ../../prover/cones/rv64im.cone
 SOURCE := prove.mm
+ifeq ($(shell uname -s),Darwin)
 include ../receipts/app.mk
+else
+include ../semvm-contracts/linux.mk
+endif
+.PHONY: test tamper
 
 .PHONY: replay check-emit
 test: all

@@ -1,6 +1,10 @@
 #pragma once
 #include "semvm.hpp"
+#ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/sha.h>
+#endif
 enum class Mode : int { Sem, Spl, Full, Core };
 static const char *names[] = {"sem", "spl", "evm", "core"};
 static int slots(Mode m) {
@@ -13,8 +17,12 @@ static const Bytes &tokenProgram() {
         const char *path = getenv("SPL_TOKEN_ELF");
         require(path, "set SPL_TOKEN_ELF or use bench.py --spl-elf PATH");
         auto data = file(path);
-        array<u8, CC_SHA256_DIGEST_LENGTH> digest;
+        array<u8, 32> digest;
+#ifdef __APPLE__
         CC_SHA256(data.data(), CC_LONG(data.size()), digest.data());
+#else
+        require(SHA256(data.data(), data.size(), digest.data()), "SHA-256");
+#endif
         require(hexBytes(digest) == "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
                 "SPL Token ELF digest");
         return data;

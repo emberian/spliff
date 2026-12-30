@@ -1,6 +1,9 @@
 #include "blind.hpp"
 #include "delta.hpp"
 #include "ratchet.hpp"
+#ifdef __linux__
+#include "../semvm-contracts/cpu.hpp"
+#endif
 using namespace delegation;
 
 static Profile parse(int argc, char **argv) {
@@ -43,7 +46,10 @@ static void prove(Job &job, ProverWorkspace &ws, const string &prefix) {
 }
 
 int main(int argc, char **argv) {
-    @autoreleasepool {
+#ifdef SPLIFF_ENABLE_METAL
+    @autoreleasepool
+#endif
+    {
         return run([&] {
             bool all = argc == 4 && string(argv[1]) == "all";
             if (all) require(string(argv[2]) == "sha" || string(argv[2]) == "simon", "circuit");

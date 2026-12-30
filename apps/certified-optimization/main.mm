@@ -1,4 +1,7 @@
 #include "batch.hpp"
+#ifdef __linux__
+#include "../semvm-contracts/cpu.hpp"
+#endif
 using namespace opt;
 
 // All three workloads use one arity, rank and backend. A workspace holds
@@ -45,7 +48,10 @@ class BatchProver {
 };
 
 int main(int argc, char **argv) {
-    @autoreleasepool {
+#ifdef SPLIFF_ENABLE_METAL
+    @autoreleasepool
+#endif
+    {
         return run([&] {
             if (argc == 2 && string(argv[1]) == "controls") {
                 for (auto k : {Auction, Flow, Packing}) test_circuit(Job(k));

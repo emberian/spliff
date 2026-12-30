@@ -358,22 +358,41 @@ static void balanceRoots(Mode mode, int count) {
 
 // Check sampled executions across both block and column boundaries,
 // including every zero-padded row, against direct single-record inputs.
-static void checkPacking(const Statement &s, const Trace &data) {
-    vector<u64> mem(s.d.sz);
-    for (int record : {0, s.lanes - 1, s.lanes, 63, 64, s.count() - 1}) {
+static void checkPacking(const Statement &s, Trace &data) {
+    vector<u32> band(Trace::bandBytes / sizeof(u32));
+    CHECK(data.scratch.size() * sizeof(u64) <= Trace::scratchLimit);
+    // Keep just the sampled reference evaluations. Poison the caller's
+    // buffer between visits to detect reads that rely on fresh zeroes.
+    const int records[] = {0, s.lanes - 1, s.lanes, 63, 64, s.count() - 1};
+    vector<vector<u64>> refs;
+    for (int record : records) {
+        auto &mem = refs.emplace_back(s.d.sz);
         for (int j = 0; j < s.inputs; ++j)
             mem[2 + j] = 0 - ((s.row(record)[j / 64] >> (j % 64)) & 1);
         CHECK(s.d.evaluate(mem.data()));
-        for (int v : {0, 1}) {
-            auto &ids = v ? s.d.v : data.witness;
-            for (int row = 0; row < data.blocks * H / s.lanes; ++row) {
-                int pos = row * s.lanes + record % s.lanes;
-                size_t block = v * data.blocks + pos / H;
-                size_t word = (block * K + record / s.lanes) * (H / 64) + pos % H / 64;
-                u64 bit = (data.planes[word] >> (pos % 64)) & 1;
-                CHECK(bit == (row < int(ids.size()) ? mem[ids[row]] & 1 : 0));
+    }
+    for (bool v : {true, false}) {
+        const auto &ids = v ? s.d.v : data.witness;
+        Hash first("test/trace");
+        for (int b = 0; b < data.blocks; ++b) {
+            std::fill(band.begin(), band.end(), ~0u);
+            data(v, b, band);
+            if (!b) first.bytes(band.data(), Trace::bandBytes);
+            for (size_t i = 0; i < refs.size(); ++i) {
+                int record = records[i];
+                for (int j = 0; j < data.rowsPerBlock; ++j) {
+                    int row = b * data.rowsPerBlock + j;
+                    int pos = record / s.lanes * H + j * s.lanes + record % s.lanes;
+                    u32 bit = (band[pos / 32] >> (pos % 32)) & 1;
+                    CHECK(bit == (row < int(ids.size()) ? refs[i][ids[row]] & 1 : 0));
+                }
             }
         }
+        std::fill(band.begin(), band.end(), 0);
+        data(v, 0, band);
+        Hash repeat("test/trace");
+        repeat.bytes(band.data(), Trace::bandBytes);
+        CHECK(first.digest() == repeat.digest());
     }
 }
 
@@ -406,7 +425,6 @@ static void splPacking() {
         }
     });
     Trace data(s);
-    data.pack(s);
     checkPacking(s, data);
     puts("PASS SPL packing with 65,536 arithmetic and duplicate-account records");
 }
@@ -432,11 +450,14 @@ int main(int argc, char **argv) {
                         CHECK(pub.get(i, t) == s.row(t)[i]);
             auto rel = contract::relation(pub, pub.digest());
             Trace data(s);
-            data.pack(s);
             CHECK(data.blocks == rel.shape.B_blks);
             checkPacking(s, data);
-            printf("PASS trace %s count=%d blocks=%d packed_words=%zu\n", s.name(), s.count(),
-                   rel.shape.B_blks, data.planes.size());
+            size_t bytes = Trace::bandBytes + data.scratch.capacity() * sizeof(u64)
+                         + data.witness.capacity() * sizeof(int) + data.needed.capacity()
+                         + data.selected.capacity() * sizeof(Dag::Op);
+            CHECK(bytes <= (24u << 20));
+            printf("PASS trace %s count=%d blocks=%d band_bytes=%zu trace_bytes=%zu digits_bytes=%zu\n",
+                   s.name(), s.count(), rel.shape.B_blks, Trace::bandBytes, bytes, rel.witness_digit_bytes());
             return 0;
         }
         return 1;
@@ -462,6 +483,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     CHECK(argc == 1);
+#ifdef __linux__
+    // Alternate tiny and full batches to exercise worker handoff.
+    for (int round = 0; round < 10000; ++round) {
+        int n = round % 2 ? 24 : 2;
+        array<std::atomic<int>, 24> calls{};
+        par(n, [&](int i) { CHECK(0 <= i && i < n); ++calls[i]; });
+        for (int i = 0; i < n; ++i) CHECK(calls[i] == 1);
+    }
+    puts("PASS 10,000 alternating short and full worker batches");
+#endif
     fieldCheck();
     thetaCounts();
     wordGuards();
