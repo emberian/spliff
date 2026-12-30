@@ -73,21 +73,27 @@ The full `wasm` ABI consumes the serialized relation. The separate
 
 ## SHA-256 at 65,536 rows
 
-On three isolated Zen 5 cores pinned at 4,000 MHz, the complete proof
-took about 154 seconds in each configuration. The separate
-[dynamic scheduler comparison](../composite/sha64k-replay-v2.csv)
-produced much smaller replay-bound openings. Its timing cannot predict
-the cost of a standalone proof.
+The full proof took about 66 seconds on the i9 and 154 seconds on
+three isolated Zen 5 cores. On the i9, CPU + Vulkan won two of the
+five pairs. The two medians differ by 0.06%. On Zen 5, all three
+medians fall within 0.17% of each other. Neither comparison establishes
+a consistent speedup. The separate [dynamic scheduler comparison](../composite/sha64k-replay-v2.csv)
+times a replay-bound opening with a different accelerator boundary.
 
-| Requested engines | Median prove ms | Median proof bytes | Median verify ms | CPU / Vulkan / NPU trace panels |
-| --- | ---: | ---: | ---: | ---: |
-| CPU | 153,842.325 | 176,376 | 16.882 | 171 / 0 / 0 |
-| CPU + Vulkan | 153,916.738 | 176,384 | 16.889 | 22 / 149 / 0 |
-| CPU + Vulkan + XDNA 2 | 154,092.137 | 176,371 | 16.889 | 11 / 160 / 0 |
+| Platform | Requested engines | Median prove ms | Median proof bytes | Median verify ms | CPU / Vulkan / NPU trace panels |
+| --- | --- | ---: | ---: | ---: | ---: |
+| rx6750xt-i9-12900 | Vulkan | 65,895.880 | 176,365 | 20.672 | 0 / 171 / 0 |
+| rx6750xt-i9-12900 | CPU + Vulkan | 65,938.351 | 176,359 | 17.967 | 105 / 66 / 0 |
+| ryzen-ai9-zen5-890m-xdna2 | CPU | 153,842.325 | 176,376 | 16.882 | 171 / 0 / 0 |
+| ryzen-ai9-zen5-890m-xdna2 | CPU + Vulkan | 153,916.738 | 176,384 | 16.889 | 22 / 149 / 0 |
+| ryzen-ai9-zen5-890m-xdna2 | CPU + Vulkan + XDNA 2 | 154,092.137 | 176,371 | 16.889 | 11 / 160 / 0 |
 
-Each column is an independent median. Four rounds finished before a
-timeout. The fifth comes from a separately warmed run, using the round
-with the same engine order as the interrupted one. The original run
+Each column is an independent median over five warm rounds.
+The i9 used CPUs 0–21. Its first set overlapped other jobs, so the CSV
+uses a new uninterrupted set with 0.99–1.32% mean background CPU per arm.
+On Zen 5, four rounds finished before a timeout. The fifth comes from
+a separately warmed run, using the round with the same engine order
+as the interrupted one. The original run
 and round identifiers appear in `run` and `run_trial`. Zen 5 used
 CPUs 1–3 with the three Rayon workers spread across those cores and the
 SMT siblings idle. Busy-frequency samples were 4,000 MHz throughout.
@@ -257,8 +263,19 @@ latency bounds from the slowest platform and case medians, rounded up
 to whole microseconds. Check this measured subset with
 `spliff ratchet check benchmarks/e2e/verifier_limits.json`.
 The verifier subset excludes proof sizes, binary size, folded-workload
-verification and proving throughput. Its pass does not certify those targets.
+verification and proving throughput. The standalone workloads exceed
+several separate limits. The i9 SHA-256 proof at 65,536 rows measured
+176,374 bytes against 43,008. Its RV64IM SHA-256 guest at 65,536
+retirements measured 250,281 bytes against 53,248. Those limits remain
+unchanged.
 
+The 2026-12-30 sweep covers 18 workloads on each Linux platform and
+six verifier cases on three platforms in both runtimes. The Windows
+CUDA builds completed, but the host did not sustain three consecutive
+samples below 10% CPU with GPU utilization at most 3% during the
+timed run attempts. The RTX 3080 workload, paired and trace-width
+rows are absent. The later resident CUDA measurements above use a
+different build and a shared machine.
 
 Run `python3 -B benchmarks/e2e/check.py --complete` to check measurement
 fields and require the entire platform matrix, including five complete
