@@ -96,9 +96,9 @@ impl Trees {
         r
     }
 
-    pub fn expert(&mut self, material: &[u8]) -> Span {
+    pub fn derived(&mut self, material: &[u8], context: &[u8]) -> Span {
         // BLAKE3 DERIVE_KEY_CONTEXT, followed by DERIVE_KEY_MATERIAL.
-        let iv = Block::new(IV, b"Q4/expert/v1", 32 | START | END | ROOT).blake();
+        let iv = Block::new(IV, context, 32 | START | END | ROOT).blake();
         self.tree(material, iv, 64)
     }
 
@@ -197,7 +197,7 @@ mod tests {
                 got(trees.blocks[span.root.1 as usize]),
                 blake3::hash(&data).as_bytes()
             );
-            let span = trees.expert(&data);
+            let span = trees.derived(&data, b"Q4/expert/v1");
             assert_eq!(
                 got(trees.blocks[span.root.1 as usize]),
                 blake3::derive_key("Q4/expert/v1", &data)

@@ -8,6 +8,8 @@ use spliff_core::srel::{
 };
 use spliff_verify::VerifierKey;
 mod choices;
+mod dense;
+use dense::Dense;
 mod products;
 pub use choices::{greedy, greedy_verifier, routers, routers_verifier};
 mod trees;
@@ -43,6 +45,8 @@ pub enum Scope {
     Expert(usize),
     /// All eight active gate/up and down matrix products.
     Top8,
+    /// All 21 integer MoE projections, including the router and shared path.
+    Moe,
 }
 
 /// One real token position. Position 47 feeds the first generated token.
@@ -62,7 +66,7 @@ impl Projections {
             Scope::Down => 0..1,
             Scope::Expert(i) if i < SLOTS => i..i + 1,
             Scope::Expert(_) => return Err("invalid expert rank".into()),
-            Scope::Top8 => 0..SLOTS,
+            Scope::Top8 | Scope::Moe => 0..SLOTS,
         })
     }
 
@@ -85,7 +89,7 @@ impl Projections {
         }
     }
 
-    /// Read only selected W4 matrices, checking the native setup index
+    /// Read selected W4 matrices and any requested dense projections, checking the index
     /// before building the independent in-circuit authentication path.
     pub fn witness(self, root: &Path) -> Result<Witness> {
         let ranks = self.ranks()?;
@@ -142,13 +146,15 @@ impl Projections {
             }
             records.push(record);
         }
-        self.build(route, records, dots)
+        let dense = Dense::load(self, Some((root, &mut f, &catalog)))?;
+        self.build(route, records, dots, dense)
     }
 
     /// Reconstruct the key and statement from public parameters alone.
     /// Expected BLAKE3 digests are the probability row, then input
     /// and i32 LE product per matrix, in rank order with gate/up first.
-    /// Down uses signed bytes. Expert and Top8 hash Q4ROWS01 offset bytes.
+    /// Down uses signed bytes. All other scopes hash Q4ROWS01 offset bytes.
+    /// Moe appends the router, shared gate/up/down and scalar gate pairs.
     pub fn verifier(
         self,
         model: &[u8],
@@ -158,7 +164,13 @@ impl Projections {
         let ranks = self.ranks()?;
         if model != router::KEY
             || request != REQUEST
-            || digests.len() != 1 + 2 * ranks.len() * self.matrices().len()
+            || digests.len()
+                != 1 + 2 * ranks.len() * self.matrices().len()
+                    + if matches!(self.scope, Scope::Moe) {
+                        10
+                    } else {
+                        0
+                    }
         {
             return Err("unexpected checkpoint, request or digest count".into());
         }
@@ -181,6 +193,7 @@ impl Projections {
             },
             vec![[[0; 64]; 4]; ranks.len()],
             dots,
+            Dense::load(self, None)?,
         )?;
         shape.statement[..32 * digests.len()].copy_from_slice(digests.as_flattened());
         Ok((VerifierKey::from_srel(shape.srel), shape.statement))
@@ -191,11 +204,12 @@ impl Projections {
         route: router::Decision,
         records: Vec<[[u8; 64]; 4]>,
         dots: Vec<Mat>,
+        dense: Option<Dense>,
     ) -> Result<Witness> {
         const DOT: u16 = 1;
         const RANK: u16 = 2;
         const SELECT: u16 = 3;
-        const PUBLIC: u16 = 4;
+        let public_id = 4 + u16::from(dense.is_some());
         let ranks = self.ranks()?;
         let mut public = statement_data(self.position);
         public.extend([
@@ -204,13 +218,18 @@ impl Projections {
             ranks.end as u8,
             self.matrices().start as u8,
         ]);
-        let mut w = Witness::new("qwen4-35b-a3b/routed-projections", &public);
+        let name = if dense.is_some() {
+            "qwen4-35b-a3b/moe-projections"
+        } else {
+            "qwen4-35b-a3b/routed-projections"
+        };
+        let mut w = Witness::new(name, &public);
         let mut trees = Trees::default();
         let scores = route.scores.map(u32::to_le_bytes);
         let probs = trees.hash(scores.as_flattened());
         probs.bind(&mut trees.links, 0, P(RANK, 0, router::SCORES), 1024);
         let mut roots = blake3::hash(scores.as_flattened()).as_bytes().to_vec();
-        trees.links.push(Copy(probs.root, P(PUBLIC, 0, 2), 256));
+        trees.links.push(Copy(probs.root, P(public_id, 0, 2), 256));
         for j in 0..8 {
             trees.links.push(Copy(
                 P(RANK, 0, router::HOT + j * 256),
@@ -235,7 +254,7 @@ impl Projections {
                 material.push(route.ids[slot]);
                 material.extend(data);
             }
-            let leaf = trees.expert(&material);
+            let leaf = trees.derived(&material, b"Q4/expert/v1");
             let selected = 2 + (slot * router::SLOT_BITS + EXPERTS) as u32;
             trees
                 .links
@@ -254,61 +273,18 @@ impl Projections {
                 let at = &fields[2 * which];
                 let matrix = trees.hash(&mat.weights);
                 leaf.bind(&mut trees.links, at.0 + at.1.len() + 1, matrix.root, 32);
-                let input: Vec<_> = mat
-                    .x
-                    .iter()
-                    .map(|b| if direct { b ^ 128 } else { *b })
-                    .collect();
-                let x = trees.hash(&input);
-                let y = trees.hash(&mat.y);
-                for (span, data) in [(&x, &input), (&y, &mat.y)] {
-                    trees.links.push(Copy(
-                        span.root,
-                        P(PUBLIC, (roots.len() / 32) as u32, 2),
-                        256,
-                    ));
-                    roots.extend(blake3::hash(data).as_bytes());
-                }
-                let base = *ends.last().unwrap();
-                let parts = mat.x.len() / WIDTH;
-                let n = mat.weights.len() * 2 / WIDTH;
-                for i in 0..n {
-                    let row = (base + i) as u32;
-                    let part = i % parts;
-                    matrix.bind(&mut trees.links, i * WIDTH / 2, P(DOT, row, 2), WIDTH / 2);
-                    let input = |r| P(DOT, r, 2 + WIDTH as u32 * 4);
-                    if i < parts {
-                        x.bind(&mut trees.links, part * WIDTH, input(row), WIDTH);
-                        // Gate/up is a broadcast across the eight ranks.
-                        // Its first four blocks belong to the first matrix.
-                        if which == 0 && base != 0 {
-                            trees.links.push(Copy(input(part as u32), input(row), 4096));
-                        }
-                    } else {
-                        trees
-                            .links
-                            .push(Copy(input((base + part) as u32), input(row), 4096));
-                    }
-                    if part == 0 {
-                        trees.links.push(Pin(P(DOT, row, END), 32, 0));
-                    } else {
-                        trees
-                            .links
-                            .push(Copy(P(DOT, row - 1, END + 32), P(DOT, row, END), 32));
-                    }
-                    if part + 1 == parts {
-                        y.bind(&mut trees.links, 4 * (i / parts), P(DOT, row, END + 32), 4);
-                    }
-                }
-                ends.push(base + n);
+                mat.bind(
+                    &mut trees, matrix, &mut roots, public_id, &mut ends, DOT, direct,
+                );
             }
         }
+        let dense_rows = dense.map(|data| data.bind(&mut trees, &mut roots, public_id));
         trees.install(&mut w)?;
         let n = *ends.last().unwrap();
         let spec = if direct {
             dot_table()
         } else {
-            products::spec(DOT, &mut trees.links)
+            products::spec(DOT, &mut trees.links, 4)
         };
         w.table(spec, n, move |i, r| {
             let j = ends.partition_point(|&end| end <= i) - 1;
@@ -317,6 +293,13 @@ impl Projections {
         let ids = Arc::new(route.ids.to_vec());
         router::decisions(&mut w, vec![route]);
         router::layer_table(&mut w, self.layer, ids, RouterPrivacy::PrivateMlweOneHot);
+        if let Some((mats, edges)) = dense_rows {
+            let spec = products::spec(dense::TABLE, &mut trees.links, 8);
+            w.table(spec, *edges.last().unwrap(), move |i, r| {
+                let j = edges.partition_point(|&end| end <= i) - 1;
+                mats[j].write(i - edges[j], r, false);
+            });
+        }
         trees.finish(&mut w, roots);
         Ok(w)
     }
@@ -329,20 +312,94 @@ struct Mat {
 }
 
 impl Mat {
+    fn bind(
+        &self,
+        trees: &mut Trees,
+        matrix: trees::Span,
+        roots: &mut Vec<u8>,
+        public_id: u16,
+        ends: &mut Vec<usize>,
+        table: u16,
+        direct: bool,
+    ) {
+        let bits = if table == dense::TABLE { 8 } else { 4 };
+        let end = products::end(bits);
+        let stride = bits as usize * WIDTH / 8;
+        let input: Vec<_> = self
+            .x
+            .iter()
+            .map(|b| if direct { b ^ 128 } else { *b })
+            .collect();
+        let x = trees.hash(&input);
+        let y = trees.hash(&self.y);
+        for (span, data) in [(&x, &input), (&y, &self.y)] {
+            trees.links.push(Copy(
+                span.root,
+                P(public_id, (roots.len() / 32) as u32, 2),
+                256,
+            ));
+            roots.extend(blake3::hash(data).as_bytes());
+        }
+        let base = *ends.last().unwrap();
+        let parts = self.x.len() / WIDTH;
+        let n = self.weights.len() / stride;
+        let input = |r| P(table, r, 2 + WIDTH as u32 * bits);
+        for i in 0..n {
+            let row = (base + i) as u32;
+            let part = i % parts;
+            matrix.bind(&mut trees.links, i * stride, P(table, row, 2), stride);
+            if i < parts {
+                x.bind(&mut trees.links, part * WIDTH, input(row), WIDTH);
+                // All 2048-wide projections use the same four blocks as
+                // the first routed gate/up input, including the W8 router.
+                if parts == 4 && (base != 0 || table == dense::TABLE) {
+                    trees.links.push(Copy(
+                        P(1, part as u32, 2 + WIDTH as u32 * 4),
+                        input(row),
+                        4096,
+                    ));
+                }
+            } else {
+                trees
+                    .links
+                    .push(Copy(input((base + part) as u32), input(row), 4096));
+            }
+            if part == 0 {
+                trees.links.push(Pin(P(table, row, end), 32, 0));
+            } else {
+                trees
+                    .links
+                    .push(Copy(P(table, row - 1, end + 32), P(table, row, end), 32));
+            }
+            if part + 1 == parts {
+                y.bind(
+                    &mut trees.links,
+                    4 * (i / parts),
+                    P(table, row, end + 32),
+                    4,
+                );
+            }
+        }
+        ends.push(base + n);
+    }
+
     fn write(&self, i: usize, r: &mut Row, direct: bool) {
         let start = i * WIDTH;
         let offset = start % self.x.len();
         let row = start / self.x.len();
-        let packed = &self.weights[start / 2..][..WIDTH / 2];
+        let dense = self.weights.len() == self.x.len() * (self.y.len() / 4);
+        let pack = if dense { 1 } else { 2 };
+        let product = if dense { dense::dot8 } else { dot };
+        let packed = &self.weights[start / pack..][..WIDTH / pack];
         let x = &self.x[offset..][..WIDTH];
-        let before = dot(
-            &self.weights[(start - offset) / 2..start / 2],
+        let before = product(
+            &self.weights[(start - offset) / pack..start / pack],
             &self.x[..offset],
         );
         let after = if offset + WIDTH == self.x.len() {
             i32::from_le_bytes(self.y[4 * row..][..4].try_into().unwrap())
         } else {
-            before + dot(packed, x)
+            before + product(packed, x)
         };
         if direct {
             put_dot(r, packed, x, before, after);
@@ -361,6 +418,7 @@ mod tests {
         let g = layout::geometry(&layout::layout());
         let mut w4 = 0u64;
         let mut w8 = 0u64;
+        let mut dense_blocks = 0u64;
         for p in &g.trace.projections {
             let macs = u64::from(p.width) * u64::from(p.rows);
             if p.experts == 256 {
@@ -368,11 +426,14 @@ mod tests {
             } else {
                 assert_eq!(p.experts, 1);
                 w8 += macs;
+                dense_blocks += u64::from(p.width.div_ceil(WIDTH as u32)) * u64::from(p.rows);
             }
         }
         assert_eq!((w4, w8), (1_006_632_960, 2_315_075_584));
         let dots = w4 / WIDTH as u64;
         assert_eq!(dots, 1_966_080);
+        assert_eq!(dense_blocks, 4_853_408);
+        assert_eq!(dense_blocks * 66 + 80 * w8, 185_526_371_648);
         assert_eq!(dots * u64::from(dot_table().num_wires), 44_421_611_520);
         assert_eq!(32 * w4 + 64 * w8, 180_377_092_096);
         assert_eq!(g.weight_bytes, 29_950_207_672);

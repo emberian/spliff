@@ -11,12 +11,12 @@ use std::{fs, io::Write, path::Path, time::Instant};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (args, range) = match args.as_slice() {
-        [inputs @ .., flag, first, last] if flag == "--tamper" => {
+        [inputs @ .., flag, first, last] if flag == "--tamper" || flag == "--batch" => {
             let range = first.parse::<usize>()?..last.parse::<usize>()?;
             if range.is_empty() || range.end > 25 {
                 return Err("bad tamper range".into());
             }
-            (inputs, Some(range))
+            (inputs, Some((range, flag == "--batch")))
         }
         all => (all, None),
     };
@@ -53,15 +53,20 @@ fn main() -> Result<()> {
         "greedy" => greedy_verifier(&model, &req, 0..16, digests(16)?)?,
         "greedy-first" => greedy_verifier(&model, &req, 0..1, digests(1)?)?,
         _ => {
-            let (scope, count) = match case.as_str() {
+            let (part, position) = match case.strip_prefix("moe-") {
+                Some(index) => ("moe", index.parse::<usize>()?),
+                None => (case.as_str(), 47),
+            };
+            let (scope, count) = match part {
                 "down" => (Scope::Down, 3),
                 "expert" => (Scope::Expert(0), 5),
                 "top8" => (Scope::Top8, 33),
+                "moe" => (Scope::Moe, 43),
                 _ => return Err("unknown case".into()),
             };
             Projections {
                 layer: 0,
-                position: 47,
+                position,
                 scope,
             }
             .verifier(&model, &req, digests(count)?)?
@@ -79,7 +84,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     assert_eq!(std::env::var("RAYON_NUM_THREADS")?, "1");
-    if let Some(range) = range {
+    if let Some((range, batch)) = range {
+        if batch {
+            let start = Instant::now();
+            assert!(vk.verify(&stmt, &proof));
+            println!("{:.3}", start.elapsed().as_secs_f64() * 1e3);
+        }
         for i in range {
             let at = i * (proof.len() - 1) / 24;
             proof[at] ^= 1 << (i % 8);

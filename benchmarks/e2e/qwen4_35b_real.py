@@ -11,7 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PUBLIC = HERE.parents[1] / "crates/spliff-apps/fixtures/qwen4"
-CASES = ("down", "expert", "top8", "routers", "greedy", "greedy-first")
+CASES = ("down", "expert", "top8", "moe", "routers", "greedy", "greedy-first")
+CASES += tuple(f"moe-{i}" for i in range(48, 63))
 
 
 def project_stream(path):
@@ -29,8 +30,7 @@ def project_stream(path):
                 dim = f.read(1)[0]
                 shape = struct.unpack(f"<{dim}I", f.read(dim * 4))
                 count = int(np.prod(shape))
-                if name.endswith(".router") or name in ("scores", "layers.0.mlp.experts.gate_up_proj",
-                                                        "layers.0.mlp.experts.down_proj"):
+                if name.endswith(".router") or name == "scores" or name.startswith("layers.0.mlp."):
                     arrays.append(np.fromfile(f, dtype=dtype, count=count).reshape(shape))
                 else:
                     f.seek(count * dtype.itemsize, 1)
@@ -84,12 +84,21 @@ def audit(root, receipt=None, case=None):
     elif case.startswith("greedy"):
         hashes = greedy[:1] if case == "greedy-first" else greedy
     else:
-        hashes = [probs[47]]
-        for slot in range(8 if case == "top8" else 1):
+        position = 47
+        if case.startswith("moe-"):
+            position = int(case[4:])
+            case = "moe"
+        hashes = [probs[position]]
+        for slot in range(8 if case in ("top8", "moe") else 1):
             for part in (["down"] if case == "down" else ["gate_up", "down"]):
                 x, _, y = arrays[f"layers.0.mlp.experts.{part}_proj"]
-                raw = x[47, slot]
-                hashes.extend([digest(raw ^ 128 if case == "down" else raw), digest(y[47, slot])])
+                raw = x[position, slot]
+                hashes.extend([digest(raw ^ 128 if case == "down" else raw), digest(y[position, slot])])
+        if case == "moe":
+            for part in ["gate", "shared_expert.gate_proj", "shared_expert.up_proj",
+                         "shared_expert.down_proj", "shared_expert_gate"]:
+                x, _, y = arrays["layers.0.mlp." + part]
+                hashes.extend([digest(x[position]), digest(y[position])])
     if not (receipt / "statement.bin").read_bytes().startswith(b"".join(hashes)):
         raise ValueError("public digests differ from the captured trace")
 
@@ -103,16 +112,45 @@ def measure(args):
     if args.action == "prove":
         dest.mkdir(mode=0o700, parents=True)
         cmd = ["/usr/bin/time", "-f", "%M", "-o", dest / "rss-kib", release / "spliff",
-               "zkml", "qwen4-35b-" + case.removesuffix("-first"), "--engine", "cpu",
+               "zkml", "qwen4-35b-" + case.split("-")[0], "--engine", "cpu",
                "--input", root, "--privacy", "constant", "--profile", "compact",
                "--srel", dest / "relation.srel", "--statement", dest / "statement.bin",
                "--out", dest / "proof.bin"]
         if case == "greedy-first":
             cmd.extend(["--rows", "1"])
+        if case.startswith("moe-"):
+            cmd.extend(["--rows", str(int(case[4:]) + 1)])
         log = subprocess.check_output(cmd, text=True)
         (dest / "prove.log").write_text(log)
         print(log, flush=True)
         audit(root, dest, case)
+    elif args.action == "batch":
+        if case != "moe" and not case.startswith("moe-"):
+            raise ValueError("expected one MoE position")
+        position = 47 if case == "moe" else int(case[4:])
+        digest = (dest / "statement.bin").read_bytes()[:32]
+        routers = (dest.parent / "routers/statement.bin").read_bytes()
+        if digest != routers[32*position:32*(position+1)]:
+            raise ValueError("router row mismatch")
+        # Divide exactly 25 trial indices across 16 independently verified
+        # receipts. The two readers run serially on the same logical CPU.
+        start = 25 * (position - 47) // 16
+        stop = 25 * (position - 46) // 16
+        wasm = release.parent / "wasm32-unknown-unknown/release/spliff_verify.wasm"
+        times = []
+        for command in ([release / "examples/qwen4_35b", case, PUBLIC / "model.pub", req, dest],
+                        ["node", "--single-threaded", HERE / "qwen4_35b_real.mjs", wasm, dest]):
+            out = subprocess.check_output([*pin, *command, "--batch", str(start), str(stop)],
+                                          env=one, text=True).splitlines()
+            if list(map(int, out[1:])) != list(range(start, stop)):
+                raise ValueError("missing mutation result")
+            times.append(out[0])
+        log = (dest / "prove.log").read_text()
+        ms = re.search(r"prove ([\d.]+) ms  standalone verify", log)[1]
+        peak = int((dest / "rss-kib").read_text())
+        size = (dest / "proof.bin").stat().st_size
+        print(",".join([str(position), ms, str(peak), str(size), *times,
+                        str(stop - start), str(stop - start)]))
     elif args.action in ("native", "wasm"):
         if args.action == "native":
             command = [release / "examples/qwen4_35b", case, PUBLIC / "model.pub", req, dest]
@@ -160,7 +198,7 @@ def measure(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("audit", "prove", "native", "wasm", "csv"))
+    parser.add_argument("action", choices=("audit", "prove", "native", "wasm", "csv", "batch"))
     parser.add_argument("root", type=Path)
     parser.add_argument("case", nargs="?", choices=CASES)
     parser.add_argument("dest", type=Path, nargs="?")

@@ -30,7 +30,12 @@ function reject(i, bit) {
   assert.equal(verify(), 0);
   new Uint8Array(w.memory.buffer)[p + i] ^= 1 << bit;
 }
-if (mode === '--tamper') {
+if (mode === '--tamper' || mode === '--batch') {
+  if (mode === '--batch') {
+    const start = performance.now();
+    assert.equal(verify(), 1);
+    console.log((performance.now() - start).toFixed(3));
+  }
   assert.ok(+first >= 0 && +first < +last && +last <= 25);
   for (let i = +first; i < +last; ++i) {
     reject(stmt.length + Math.floor(i * (proof.length - 1) / 24), i % 8);

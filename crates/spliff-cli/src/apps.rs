@@ -61,10 +61,10 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              qwen4-35b-routers --input CHECKPOINT_DIRECTORY
              qwen4-35b-greedy --input CHECKPOINT_DIRECTORY [--rows 1..16]
              Decision proofs against digests of captured private scores.
-             qwen4-35b-down | qwen4-35b-expert | qwen4-35b-top8
+             qwen4-35b-down | qwen4-35b-expert | qwen4-35b-top8 | qwen4-35b-moe
              --input CHECKPOINT_DIRECTORY [--rows 1..64] (default 48)
              Layer 0, last prefix position. Prove the first down projection,
-             both first-expert matrices or all eight routed matrix pairs.
+             both first-expert matrices, all eight pairs or all 21 MoE products.
              qwen4-35b-a3b --input CHECKPOINT_DIRECTORY [--rows 16..64]
              Inspect private routed projections from a captured trace.
   contract   shielded-transfer | semvm | weth9 | spl | certified-opt | auction
@@ -611,13 +611,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
             zkml_and_contracts::qwen4_35b::greedy(root, 0..rows.unwrap_or(16))?
         }
-        "zkml" if matches!(name.as_str(), "qwen4-35b-down" | "qwen4-35b-expert" | "qwen4-35b-top8") => {
+        "zkml" if matches!(name.as_str(), "qwen4-35b-down" | "qwen4-35b-expert" | "qwen4-35b-top8" | "qwen4-35b-moe") => {
             use zkml_and_contracts::qwen4_35b::{Projections, Scope};
             let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
             let position = rows.unwrap_or(48).checked_sub(1).ok_or("empty prefix")?;
             let scope = match name.as_str() {
                 "qwen4-35b-down" => Scope::Down,
                 "qwen4-35b-expert" => Scope::Expert(0),
+                "qwen4-35b-moe" => Scope::Moe,
                 _ => Scope::Top8,
             };
             Projections { layer: 0, position, scope }.witness(root)?

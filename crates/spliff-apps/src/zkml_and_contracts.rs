@@ -99,14 +99,14 @@ fn dot_table() -> TableSpec {
             }
         }
     }
-    finish_dot(&mut t, sum);
+    finish_dot(&mut t, sum, END);
     t
 }
 
-fn finish_dot(t: &mut TableSpec, mut sum: Port) {
+fn finish_dot(t: &mut TableSpec, mut sum: Port, end: u32) {
     // Even inconsistent signed endpoints give
-    // |before + dot - after| < 2^32 + 512 * 8 * 128, well below 2^45.
-    for (base, sign) in [(END, 1i64), (END + 32, -1)] {
+    // |before + dot - after| < 2^32 + 512 * 128 * 128, well below 2^45.
+    for (base, sign) in [(end, 1i64), (end + 32, -1)] {
         sum.word(base, 31, sign);
         sum.add(base + 31, -sign << 31);
     }

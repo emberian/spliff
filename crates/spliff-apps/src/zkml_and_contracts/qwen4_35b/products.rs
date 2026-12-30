@@ -1,41 +1,48 @@
-//! An exact W4A8 dot using unsigned product links. The matrix bytes
+//! Exact W4A8 and W8A8 dots using unsigned product links. The matrix bytes
 //! remain in their original low-nibble-first order for authentication.
 use super::*;
 use spliff_core::srel::WireLink;
 
-const BIASED: u32 = END + 64;
-const PRODUCTS: u32 = BIASED + 4 * WIDTH as u32;
+pub(super) fn end(bits: u32) -> u32 {
+    2 + (bits + 8) * WIDTH as u32
+}
 
-pub(super) fn spec(table_id: u16, links: &mut Vec<WireLink>) -> TableSpec {
-    let mut t = table("w4a8_product512", PRODUCTS + 12 * WIDTH as u32 - 2);
+pub(super) fn spec(table_id: u16, links: &mut Vec<WireLink>, bits: u32) -> TableSpec {
+    assert!(matches!(bits, 4 | 8));
+    let biased = end(bits) + 64;
+    let products = biased + bits * WIDTH as u32;
+    let shift = 1 << (bits - 1);
+    let mut t = table(
+        &format!("w{bits}a8_product512"),
+        products + (bits + 8) * WIDTH as u32 - 2,
+    );
     let mut sum = Port::default();
     for i in 0..WIDTH as u32 {
-        let w = 2 + 4 * i;
-        let x = 2 + 4 * WIDTH as u32 + 8 * i;
-        let a = BIASED + 4 * i;
-        let out = PRODUCTS + 12 * i;
-        // a = signed(w) + 8. The input already uses x = signed(x) + 128.
+        let w = 2 + bits * i;
+        let x = 2 + bits * WIDTH as u32 + 8 * i;
+        let a = biased + bits * i;
+        let out = products + (bits + 8) * i;
         let mut bias = Port::default();
-        bias.word(w, 3, 1);
-        bias.add(w + 3, -8);
-        bias.add(1, 8);
-        bias.word(a, 4, -1);
+        bias.word(w, bits - 1, 1);
+        bias.add(w + bits - 1, -shift);
+        bias.add(1, shift);
+        bias.word(a, bits, -1);
         bias.check(&mut t);
         links.push(WireLink::Product {
             table: table_id,
             a,
             b: x,
             out,
-            a_bits: 4,
+            a_bits: bits as u8,
             b_bits: 8,
         });
-        // (a - 8)(x - 128) = out - 128a - 8x + 1024.
-        sum.word(out, 12, 1);
-        sum.word(a, 4, -128);
-        sum.word(x, 8, -8);
-        sum.add(1, 1024);
+        // (a - shift)(x - 128) = out - 128a - shift*x + 128*shift.
+        sum.word(out, bits + 8, 1);
+        sum.word(a, bits, -128);
+        sum.word(x, 8, -shift);
+        sum.add(1, 128 * shift);
     }
-    super::super::finish_dot(&mut t, sum);
+    super::super::finish_dot(&mut t, sum, end(bits));
     t
 }
 
@@ -44,6 +51,15 @@ pub(super) fn write(r: &mut Row, packed: &[u8], x: &[u8], before: i32, after: i3
     r.bytes(x);
     r.put(before as u32 as u64, 32);
     r.put(after as u32 as u64, 32);
+    if packed.len() == WIDTH {
+        for &b in packed {
+            r.put((b ^ 128).into(), 8);
+        }
+        for (&a, &b) in packed.iter().zip(x) {
+            r.put(u64::from(a ^ 128) * u64::from(b), 16);
+        }
+        return;
+    }
     for &b in packed {
         r.put((b ^ 0x88).into(), 8);
     }
@@ -59,41 +75,50 @@ mod tests {
 
     #[test]
     fn all_signed_pairs() {
-        let mut w = Witness::new("products", &[]);
-        let mut links = vec![];
-        let t = spec(0, &mut links);
-        assert_eq!(links.len(), 512);
-        assert_eq!(t.num_wires, 14402);
-        assert!(t.constraints.iter().all(|g| g.is_linear()));
-        w.table(t, 8, move |i, r| {
-            let packed =
-                std::array::from_fn::<_, { WIDTH / 2 }, _>(|j| (2 * i + j / 128) as u8 * 17);
-            let x = std::array::from_fn::<_, WIDTH, _>(|i| i as u8);
-            write(r, &packed, &x, 0, dot(&packed, &x));
-        });
-        for i in 0..8 {
-            let bits = crate::tests::check_row(&w, 0, i);
-            let read = |base: u32, n: u8| -> u32 {
-                (0..n)
-                    .map(|j| u32::from(bits[base as usize + j as usize]) << j)
-                    .sum()
-            };
-            for &link in &links {
-                let WireLink::Product {
-                    a,
-                    b,
-                    out,
-                    a_bits,
-                    b_bits,
-                    ..
-                } = link
-                else {
-                    panic!()
+        for width in [4, 8] {
+            let mut w = Witness::new("products", &[]);
+            let mut links = vec![];
+            let t = spec(0, &mut links, width);
+            assert_eq!(links.len(), WIDTH);
+            assert_eq!(t.num_wires, if width == 4 { 14402 } else { 20546 });
+            assert!(t.constraints.iter().all(|g| g.is_linear()));
+            let rows = 1 << (width - 1);
+            w.table(t, rows, move |i, r| {
+                let x = std::array::from_fn::<_, WIDTH, _>(|j| j as u8);
+                if width == 4 {
+                    let packed = std::array::from_fn::<_, { WIDTH / 2 }, _>(|j| {
+                        (2 * i + j / 128) as u8 * 17
+                    });
+                    write(r, &packed, &x, 0, dot(&packed, &x));
+                } else {
+                    let packed = std::array::from_fn::<_, WIDTH, _>(|j| (2 * i + j / 256) as u8);
+                    write(r, &packed, &x, 0, dense::dot8(&packed, &x));
+                }
+            });
+            for i in 0..rows {
+                let bits = crate::tests::check_row(&w, 0, i as u64);
+                let read = |base: u32, n: u8| -> u32 {
+                    (0..n)
+                        .map(|j| u32::from(bits[base as usize + j as usize]) << j)
+                        .sum()
                 };
-                assert_eq!(
-                    read(a, a_bits) * read(b, b_bits),
-                    read(out, a_bits + b_bits)
-                );
+                for &link in &links {
+                    let WireLink::Product {
+                        a,
+                        b,
+                        out,
+                        a_bits,
+                        b_bits,
+                        ..
+                    } = link
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        read(a, a_bits) * read(b, b_bits),
+                        read(out, a_bits + b_bits)
+                    );
+                }
             }
         }
     }
@@ -103,7 +128,7 @@ mod tests {
         use spliff_core::{SpliffProof, TerminalProfile};
         let mut links = Vec::new();
         let mut w = Witness::new("w4a8-products", &[]);
-        let t = spec(0, &mut links);
+        let t = spec(0, &mut links, 4);
         w.table(t, 128, |i, r| {
             let a = [i as u8 ^ 0x89; WIDTH / 2];
             let x = std::array::from_fn::<_, WIDTH, _>(|j| (i + j) as u8);

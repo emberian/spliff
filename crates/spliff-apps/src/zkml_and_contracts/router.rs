@@ -496,8 +496,8 @@ pub(super) fn catalog(raw: &[u8]) -> Result<std::collections::HashMap<String, &[
                     .update(&[0, v as u8])
                     .update(record);
             }
-            records.insert(part.name, data);
         }
+        records.insert(part.name, data);
     }
     if !bytes.is_empty()
         || hashes
