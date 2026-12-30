@@ -736,8 +736,8 @@ pub fn links(
     let mut sum = F::ZERO;
     let mut forms = vec![];
     // All fixed links of a given table height use the same row point.
-    // Expand it once for dense selectors. Keep sparse or very tall cases
-    // on the point evaluator. The sum of cached lengths is below 2^20.
+    // A full bank XOF trace can cross 2^19 rows. Cache its dense
+    // selectors too. All heights together use < 2^21 E4s (64 MiB).
     let mut selectors = vec![None; r.len() + 1];
     for (i, row) in rows.iter().enumerate() {
         let n = row_log(l, row.t);
@@ -748,7 +748,7 @@ pub fn links(
                 forms.push((row.t, factor, x));
                 x
             } else if let Factor::Select(weights) = factor {
-                if n <= 19
+                if n <= 20
                     && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)
                 {
                     let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
