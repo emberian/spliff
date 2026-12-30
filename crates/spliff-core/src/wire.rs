@@ -18,6 +18,14 @@ pub const fn direct_size_limit(tables: usize) -> usize {
     }
 }
 
+/// Exclusive byte limit for a three-party direct receipt (profile tag 5).
+/// A parser guard, not a security parameter. No response inside the
+/// verifier's norm bound is cut off by it: at the widest opening the tag
+/// allows (208 data rings, 138 bank rings, rank 26, 16 rounds, k = 30)
+/// the Rice code takes at most 93,926 bytes and everything else at most
+/// 15,950 bytes. The co-SPLIFF tests recompute both numbers.
+pub const CO_SPLIFF_SIZE_LIMIT: usize = 112_000;
+
 /// Compact per-table folded summary entering the joint `PM60` closure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableFoldSummary {
@@ -198,10 +206,23 @@ impl SpliffProof {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::parse(bytes, TerminalProfile::from_tag)
+    }
+
+    /// Parse a three-party direct receipt. `from_bytes` rejects its tag,
+    /// and this rejects every other tag and every longer input.
+    pub fn from_bytes_co_spliff(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= CO_SPLIFF_SIZE_LIMIT {
+            return None;
+        }
+        Self::parse(bytes, TerminalProfile::from_co_spliff_tag).filter(|p| p.columns == 1)
+    }
+
+    fn parse(bytes: &[u8], tag: fn(u8) -> Option<TerminalProfile>) -> Option<Self> {
         let mut r = Reader(bytes.strip_prefix(PROOF_MAGIC)?);
         let vk_digest = r.array()?;
         let statement_digest = r.array()?;
-        let profile = TerminalProfile::from_tag(r.array::<1>()?[0])?;
+        let profile = tag(r.array::<1>()?[0])?;
         let columns = match r.array::<1>()?[0] {
             0 => 0,
             mode @ (2 | 4 | 6) => mode - 1,

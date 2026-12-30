@@ -9,13 +9,57 @@ struct Layer {
     local: Vec<[usize; 3]>,
 }
 
-struct Plan {
+pub(super) struct Plan {
     depth: Vec<usize>,
     layers: Vec<Layer>,
     outputs: Vec<usize>,
 }
 
+/// Constant nodes of every plan.
+pub(super) const ZERO: usize = 0;
+pub(super) const ONE: usize = 1;
+
 impl Plan {
+    /// Nodes `0..inputs` are loaded by the caller. Nodes 0 and 1 are the
+    /// constants zero and one.
+    pub(super) fn new(inputs: usize) -> Self {
+        Self {
+            depth: vec![0; inputs],
+            layers: vec![Layer::default()],
+            outputs: vec![],
+        }
+    }
+
+    pub(super) fn nodes(&self) -> usize {
+        self.depth.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn and_gates(&self) -> usize {
+        self.layers.iter().map(|l| l.products.len()).sum()
+    }
+
+    pub(super) fn and(&mut self, a: usize, b: usize) -> usize {
+        self.gate(a, b, true)
+    }
+
+    pub(super) fn not(&mut self, a: usize) -> usize {
+        self.xor(ONE, a)
+    }
+
+    /// Balanced conjunction. The empty conjunction is the constant one.
+    pub(super) fn all(&mut self, nodes: &[usize]) -> usize {
+        match nodes {
+            [] => ONE,
+            [a] => *a,
+            _ => {
+                let (l, r) = nodes.split_at(nodes.len() / 2);
+                let (l, r) = (self.all(l), self.all(r));
+                self.and(l, r)
+            }
+        }
+    }
+
     fn gate(&mut self, a: usize, b: usize, and: bool) -> usize {
         let d = self.depth[a].max(self.depth[b]) + usize::from(and);
         let out = self.depth.len();
@@ -33,7 +77,7 @@ impl Plan {
         out
     }
 
-    fn xor(&mut self, a: usize, b: usize) -> usize {
+    pub(super) fn xor(&mut self, a: usize, b: usize) -> usize {
         self.gate(a, b, false)
     }
 
@@ -44,7 +88,7 @@ impl Plan {
         self.xor(a, t)
     }
 
-    fn adder(&mut self, a: usize, b: usize, c: usize) -> (usize, usize) {
+    pub(super) fn adder(&mut self, a: usize, b: usize, c: usize) -> (usize, usize) {
         let ab = self.xor(a, b);
         (self.xor(ab, c), self.majority(a, b, c))
     }
@@ -58,11 +102,7 @@ impl Plan {
         for (i, dst) in w[..inputs].iter_mut().enumerate() {
             *dst = i;
         }
-        let mut plan = Self {
-            depth: vec![0; inputs + t.num_hints as usize],
-            layers: vec![Layer::default()],
-            outputs: vec![],
-        };
+        let mut plan = Self::new(inputs + t.num_hints as usize);
         for op in &t.forward_schedule {
             let get = |i: u32| w[i as usize];
             match *op {
@@ -104,7 +144,7 @@ impl Plan {
     }
 }
 
-fn bit(bytes: &[u8], i: usize) -> u8 {
+pub(super) fn bit(bytes: &[u8], i: usize) -> u8 {
     (bytes[i / 8] >> (i % 8)) & 1
 }
 
@@ -118,14 +158,14 @@ fn put(bytes: &mut [u8], offset: usize, len: usize, value: u64) {
     }
 }
 
-type Plane = Pair<u64>;
+pub(super) type Plane = Pair<u64>;
 
-struct Circuit {
-    state: PartyState,
+struct Circuit<'a> {
+    state: &'a mut PartyState,
     nodes: Vec<Plane>,
 }
 
-impl Circuit {
+impl Circuit<'_> {
     fn products(&mut self, layer: &Layer, rows: usize) -> Vec<u8> {
         let n = (rows * layer.products.len()).div_ceil(8);
         let [left, right] = self.state.random(n);
@@ -163,6 +203,37 @@ impl Circuit {
     }
 }
 
+/// Evaluate a plan on replicated XOR shares, bit-sliced over `rows`.
+/// `inputs[p]` holds party p's two components of the first nodes, one
+/// plane of `rows.div_ceil(64)` words per node. Every nonlinear layer is
+/// one exchange on `channel`. Returns every node of every party.
+pub(super) fn run(
+    plan: &Plan,
+    states: Three<&mut PartyState>,
+    inputs: Three<Vec<Plane>>,
+    rows: usize,
+    channel: &mut ChannelStats,
+) -> Three<Vec<Plane>> {
+    let size = plan.nodes() * rows.div_ceil(64);
+    let mut inputs = inputs.into_iter();
+    let mut parties = states.map(|state| {
+        let mut nodes = inputs.next().unwrap();
+        nodes.resize(size, [0; 2]);
+        Circuit { state, nodes }
+    });
+    for layer in &plan.layers {
+        let messages = if layer.products.is_empty() {
+            Default::default()
+        } else {
+            channel.exchange(parties.each_mut().map(|p| p.products(layer, rows)))
+        };
+        for (p, msg) in parties.iter_mut().zip(messages) {
+            p.finish_layer(layer, rows, &msg);
+        }
+    }
+    parties.map(|p| p.nodes)
+}
+
 pub(super) struct Binary {
     pub state: PartyState,
     pub shares: Pair<Vec<u8>>,
@@ -188,16 +259,19 @@ pub(super) fn evaluate(
         return Err("invalid REP3 input layout".into());
     }
     let pitch = rows.div_ceil(64);
-    let size = plan.depth.len().checked_mul(pitch).ok_or("trace size")?;
+    let inputs = 2 + pt + nh;
+    inputs.checked_mul(pitch).ok_or("trace size")?;
+    plan.depth.len().checked_mul(pitch).ok_or("trace size")?;
     traffic.owner_bytes = 6 * len;
-    let mut parties = PartyState::setup(&mut traffic.setup)?.map(|state| {
-        let mut nodes = vec![[0; 2]; size];
-        for (h, component) in hints[state.id].bits.iter().enumerate() {
+    let mut states = PartyState::setup(&mut traffic.setup)?;
+    let loaded = array::from_fn(|id| {
+        let mut nodes = vec![[0; 2]; inputs * pitch];
+        for (h, component) in hints[id].bits.iter().enumerate() {
             for r in 0..rows {
                 let mut load =
                     |i: usize, b: u8| nodes[i * pitch + r / 64][h] |= u64::from(b) << (r % 64);
-                if (state.id + h).is_multiple_of(3) {
-                    load(1, 1);
+                if (id + h).is_multiple_of(3) {
+                    load(ONE, 1);
                     for j in 0..pt {
                         load(2 + j, bit(statement, r * pt + j));
                     }
@@ -207,21 +281,12 @@ pub(super) fn evaluate(
                 }
             }
         }
-        Circuit { state, nodes }
+        nodes
     });
-    for layer in &plan.layers {
-        let messages = if layer.products.is_empty() {
-            Default::default()
-        } else {
-            traffic
-                .gates
-                .exchange(parties.each_mut().map(|p| p.products(layer, rows)))
-        };
-        for (p, msg) in parties.iter_mut().zip(messages) {
-            p.finish_layer(layer, rows, &msg);
-        }
-    }
-    Ok(parties.map(|p| {
+    let nodes = run(&plan, states.each_mut(), loaded, rows, &mut traffic.gates);
+    let mut nodes = nodes.into_iter();
+    Ok(states.map(|state| {
+        let nodes = nodes.next().unwrap();
         let width = plan.outputs.len();
         let shares = array::from_fn(|h| {
             let mut out = vec![0; (width * rows).div_ceil(8)];
@@ -231,16 +296,13 @@ pub(super) fn evaluate(
                         &mut out,
                         r * width + i,
                         1,
-                        p.nodes[src * pitch + r / 64][h] >> (r % 64),
+                        nodes[src * pitch + r / 64][h] >> (r % 64),
                     );
                 }
             }
             out
         });
-        Binary {
-            state: p.state,
-            shares,
-        }
+        Binary { state, shares }
     }))
 }
 
@@ -259,29 +321,37 @@ pub fn trace_rep3(
 pub(super) struct Arithmetic {
     pub state: PartyState,
     pub x: Pair<Vec<i64>>,
+    /// The same wires as replicated XOR shares, bit-packed.
+    pub bits: Pair<Vec<u8>>,
 }
 
-// Offline daBits. Each edge contributes a random Boolean component.
-// Convert r0 XOR r1, then XOR with r2 using a+b-2ab in the field. The
-// first product belongs to party 0. The second splits over parties 1,2.
-// Both resharing packets have one field word per bit, with no dealer.
-pub(super) fn convert(
-    mut parties: Three<Binary>,
+/// Random bits nobody knows, shared in both domains. Party p holds
+/// components p and p+1 of each sharing.
+pub(super) struct DaBits {
+    pub bits: Pair<Vec<u8>>,
+    pub field: Pair<Vec<u64>>,
+}
+
+// Each edge contributes a random Boolean component. Convert r0 XOR r1,
+// then XOR with r2 using a+b-2ab in the field. The first product belongs
+// to party 0. The second splits over parties 1,2. Both resharing packets
+// have one field word per bit, with no dealer.
+pub(super) fn dabits(
+    mut states: Three<&mut PartyState>,
     n: usize,
-    traffic: &mut Traffic,
-) -> Three<Arithmetic> {
+    channel: &mut ChannelStats,
+) -> Three<DaBits> {
     let len = n.div_ceil(8);
-    let r = parties.each_mut().map(|p| p.state.random(len));
-    let first = parties.each_mut().map(|p| {
-        let id = p.state.id;
+    let r = states.each_mut().map(|s| s.random(len));
+    let first = states.each_mut().map(|s| {
+        let id = s.id;
         let [a, b] = &r[id];
-        p.state
-            .masked((0..n).map(|i| u64::from((bit(a, i) ^ bit(b, i)) * u8::from(id == 0))))
+        s.masked((0..n).map(|i| u64::from((bit(a, i) ^ bit(b, i)) * u8::from(id == 0))))
     });
-    let incoming = traffic.setup.exchange(first.clone());
-    let second = parties.each_mut().map(|p| {
-        let id = p.state.id;
-        p.state.masked(
+    let incoming = channel.exchange(first.clone());
+    let second = states.each_mut().map(|s| {
+        let id = s.id;
+        s.masked(
             fields(&first[id])
                 .zip(fields(&incoming[id]))
                 .enumerate()
@@ -300,23 +370,45 @@ pub(super) fn convert(
                 }),
         )
     });
-    let replicas = traffic.setup.exchange(second.clone());
-    // One cyclic send of the missing (p+2) masked component per party.
-    let received = traffic.conversion.exchange(parties.each_ref().map(|p| {
+    let replicas = channel.exchange(second.clone());
+    let mut r = r.into_iter();
+    array::from_fn(|id| DaBits {
+        bits: r.next().unwrap(),
+        field: [fields(&second[id]).collect(), fields(&replicas[id]).collect()],
+    })
+}
+
+/// Offline daBits, then one cyclic send of the missing (p+2) masked
+/// component per party.
+pub(super) fn convert(
+    mut parties: Three<Binary>,
+    n: usize,
+    traffic: &mut Traffic,
+) -> Three<Arithmetic> {
+    let len = n.div_ceil(8);
+    let d = dabits(
+        parties.each_mut().map(|p| &mut p.state),
+        n,
+        &mut traffic.setup,
+    );
+    let received = traffic.conversion.exchange(array::from_fn(|id| {
         (0..len)
-            .map(|i| p.shares[1][i] ^ r[p.state.id][1][i])
+            .map(|i| parties[id].shares[1][i] ^ d[id].bits[1][i])
             .collect()
     }));
+    let mut d = d.into_iter();
+    let mut received = received.into_iter();
     parties.map(|p| {
         let id = p.state.id;
+        let (d, received) = (d.next().unwrap(), received.next().unwrap());
         let clear: Vec<_> = (0..len)
-            .map(|i| received[id][i] ^ p.shares[0][i] ^ r[id][0][i] ^ p.shares[1][i] ^ r[id][1][i])
+            .map(|i| received[i] ^ p.shares[0][i] ^ d.bits[0][i] ^ p.shares[1][i] ^ d.bits[1][i])
             .collect();
         let x = array::from_fn(|h| {
-            let a = if h == 0 { &second[id] } else { &replicas[id] };
-            fields(a)
+            d.field[h]
+                .iter()
                 .enumerate()
-                .map(|(i, v)| {
+                .map(|(i, &v)| {
                     let complement = sub60(u64::from((id + h) % 3 == 0), v);
                     if bit(&clear, i) == 0 {
                         v as i64
@@ -326,6 +418,10 @@ pub(super) fn convert(
                 })
                 .collect()
         });
-        Arithmetic { state: p.state, x }
+        Arithmetic {
+            state: p.state,
+            x,
+            bits: p.shares,
+        }
     })
 }

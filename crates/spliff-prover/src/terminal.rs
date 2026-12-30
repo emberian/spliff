@@ -125,6 +125,11 @@ fn blind(
     tie_start: usize,
     reserved: u128,
 ) -> Option<Commitment> {
+    // The three-party tag has its own bank, masks and response rule in
+    // spliff-apps. A single prover never commits under it.
+    if profile == TerminalProfile::CoSpliffZk {
+        return None;
+    }
     x.resize(x.len().next_multiple_of(PM60_D), 0);
     let start = x.len();
     let budget = blind_budget(profile).checked_sub(reserved)?;
@@ -960,6 +965,15 @@ mod tests {
             );
             assert_eq!(verify(&key, &p, tr, &row, [0; 3]), Some(()));
         }
+    }
+
+    #[test]
+    fn single_prover_refuses_the_three_party_tag() {
+        use spliff_verify::terminal::expand;
+        let mut rng = blake3::Hasher::new_keyed(&[1; 32]).finalize_xof();
+        let width = 1 + bank_width(CoSpliffZk, 0, false);
+        let key = TerminalKey::from(expand(&[2; 32], width));
+        assert!(commit(&key, &mut vec![1; PM60_D], CoSpliffZk, 0, &mut rng).is_none());
     }
 
     #[test]

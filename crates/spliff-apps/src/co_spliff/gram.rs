@@ -1,6 +1,31 @@
+//! Stage-1 arithmetic experiment with a hidden Gram matrix.
+//!
+//! Each party keeps its masked local term as an additive share of
+//! `G = V^T V` modulo 2^32. No function of `G` is broadcast or returned in
+//! the clear. The fold coins come from a transcript of three hash
+//! commitments to the shares. The parties then check
+//! `alpha_s^T G alpha_t = <Z_s, Z_t>` for `s <= t < TAU` on shares and open
+//! only the difference, which is zero.
+//!
+//! For parties that follow the protocol each difference packet is a
+//! function of the edge tapes alone: a party's local Gram term folds to its
+//! local product term identically, so only its masks remain
+//! (`tests::rep3_gram_broadcasts_do_not_depend_on_the_matrix`). The check
+//! detects a share changed between commitment and fold, and nothing else.
+//! The commitments hide by their 256-bit nonces in the random-oracle
+//! model. That part is computational.
+//!
+//! Not provided: a public receipt binding `G` or `Z`. The commitments are
+//! hashes, so nobody outside can check a relation on them. That needs the
+//! folded prover's committed sumcheck under MPC. There is no range proof
+//! that the committed shares open to counts in `[0, n]`, and no protection
+//! against a party that deviates from the protocol.
 use super::*;
 use spliff_core::Transcript;
 use spliff_verify::links::fold::{alpha, Row, TAU};
+
+/// Unordered pairs `s <= t < TAU`.
+pub const CHECKS: usize = TAU * (TAU + 1) / 2;
 
 /// Column-major additive components over Z/(2^32). Shares are full-width
 /// integers. Popcount on the XOR shares would compute a different product.
@@ -57,35 +82,37 @@ fn product(a: &[u32], b: &[u32], c: &[u32], d: &[u32]) -> u32 {
     sum
 }
 
-impl GramShare {
-    fn send(&self, state: &mut PartyState, n: usize, k: usize) -> Vec<u8> {
-        let len = k * (k + 1) / 2;
-        self.masked_triangle(n, k, state.random(4 * len))
-    }
+fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+}
 
-    fn masked_triangle(&self, n: usize, k: usize, [mut packet, right]: Pair<Vec<u8>>) -> Vec<u8> {
+type Folded = Pair<Vec<[u32; TAU]>>;
+
+impl GramShare {
+    /// The party's additive share of the upper triangle, row-major with
+    /// the diagonal: its local term plus the zero-sum edge mask.
+    fn triangle(&self, n: usize, k: usize, [left, right]: &Pair<Vec<u8>>) -> Vec<u32> {
         let [a, b] = &self.columns;
-        let mut masks = packet
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(right.as_chunks::<4>().0);
+        let mut masks = words(left).zip(words(right));
+        let mut out = Vec::with_capacity(k * (k + 1) / 2);
         for i in 0..k {
             let ai = &a[i * n..(i + 1) * n];
             let bi = &b[i * n..(i + 1) * n];
             for j in i..k {
                 let v = product(ai, bi, &a[j * n..(j + 1) * n], &b[j * n..(j + 1) * n]);
                 let (m, r) = masks.next().unwrap();
-                *m = v
-                    .wrapping_add(u32::from_le_bytes(*m))
-                    .wrapping_sub(u32::from_le_bytes(*r))
-                    .to_le_bytes();
+                out.push(v.wrapping_add(m).wrapping_sub(r));
             }
         }
-        packet
+        out
     }
 
-    fn fold(&self, n: usize, coins: &[Row]) -> Pair<Vec<[u32; TAU]>> {
+    fn fold(&self, n: usize, coins: &[Row]) -> Folded {
         self.columns.each_ref().map(|v| {
             let mut z = vec![[0u32; TAU]; n];
             for (col, row) in v.chunks_exact(n).zip(coins) {
@@ -100,19 +127,93 @@ impl GramShare {
     }
 }
 
+fn commitment(id: usize, n: usize, k: usize, nonce: &[u8; 32], share: &[u32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("spliff/rep3/gram/share-commitment/v1");
+    h.update(&[id as u8]);
+    h.update(&(n as u64).to_le_bytes());
+    h.update(&(k as u64).to_le_bytes());
+    h.update(nonce);
+    for v in share {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// One party's packet of the folded identity check: its share of
+/// `alpha_s^T G alpha_t - <Z_s, Z_t>` for `s <= t`, plus a zero-sum mask.
+fn difference(
+    k: usize,
+    coins: &[Row],
+    share: &[u32],
+    [own, next]: &Folded,
+    [left, right]: &Pair<Vec<u8>>,
+) -> Vec<u8> {
+    // M = G_p alpha from the symmetric extension of the triangle.
+    let mut m = vec![[0u32; TAU]; k];
+    let mut g = share.iter();
+    for a in 0..k {
+        for b in a..k {
+            let v = *g.next().unwrap();
+            for t in 0..TAU {
+                m[a][t] = m[a][t].wrapping_add(v.wrapping_mul(coins[b][t] as u32));
+                if a != b {
+                    m[b][t] = m[b][t].wrapping_add(v.wrapping_mul(coins[a][t] as u32));
+                }
+            }
+        }
+    }
+    let mut masks = words(left).zip(words(right));
+    let mut packet = Vec::with_capacity(4 * CHECKS);
+    for s in 0..TAU {
+        for t in s..TAU {
+            let mut v = 0u32;
+            for (row, image) in coins.iter().zip(&m) {
+                v = v.wrapping_add((row[s] as u32).wrapping_mul(image[t]));
+            }
+            for (x, y) in own.iter().zip(next) {
+                let local = x[s]
+                    .wrapping_mul(x[t])
+                    .wrapping_add(x[s].wrapping_mul(y[t]))
+                    .wrapping_add(y[s].wrapping_mul(x[t]));
+                v = v.wrapping_sub(local);
+            }
+            let (l, r) = masks.next().unwrap();
+            packet.extend(v.wrapping_add(l).wrapping_sub(r).to_le_bytes());
+        }
+    }
+    packet
+}
+
+/// Everything except `commitments`, `alpha` and `traffic` is private to
+/// one party. This in-process harness returns the three private outputs
+/// side by side. A deployment keeps each at its own endpoint.
 pub struct GramFold {
-    /// Upper triangle, row-major including the diagonal. Public leakage.
-    pub gram: Vec<i32>,
+    /// Broadcast hash commitments to the three additive Gram shares.
+    pub commitments: Three<[u8; 32]>,
     pub alpha: Vec<Row>,
+    /// Party `p`'s additive share of the upper triangle modulo 2^32,
+    /// row-major with the diagonal. Never opened.
+    pub gram_shares: Three<Vec<u32>>,
+    /// Party `p`'s commitment opening.
+    pub nonces: Three<[u8; 32]>,
     /// Local replicated results. Center modulo 2^32 only after addition.
-    pub shares: Three<Pair<Vec<[u32; TAU]>>>,
+    pub shares: Three<Folded>,
     pub traffic: Traffic,
 }
 
-/// Stage-1 arithmetic experiment only. For binary inputs 0 <= Gij <= n
-/// and |Zij| <= 127 k, so signed reconstruction is exact. The alpha
-/// sampler is shared with SPLIFF, in a separate experiment transcript.
+/// For binary inputs `|Z_ij| <= 127 k`, so signed reconstruction of the
+/// folded columns is exact. The alpha sampler is shared with SPLIFF, in a
+/// separate experiment transcript. See the module comment for the limits.
 pub fn prove_rep3_gram_fold(n: usize, k: usize, inputs: Three<GramShare>) -> Result<GramFold> {
+    fold_with(n, k, inputs, |_| {})
+}
+
+fn fold_with(
+    n: usize,
+    k: usize,
+    inputs: Three<GramShare>,
+    after_commit: impl FnOnce(&mut Three<Vec<u32>>),
+) -> Result<GramFold> {
     let size = n.checked_mul(k).ok_or("Gram size overflow")?;
     if !(1..=i32::MAX as usize).contains(&n)
         || !(1..=1024).contains(&k)
@@ -127,40 +228,38 @@ pub fn prove_rep3_gram_fold(n: usize, k: usize, inputs: Three<GramShare>) -> Res
         ..Default::default()
     };
     let mut parties = PartyState::setup(&mut traffic.setup)?;
-    let packets = parties.each_mut().map(|p| inputs[p.id].send(p, n, k));
-    let [a, b, c] = traffic.proof.broadcast(packets);
-    let words = |s: Vec<u8>| {
-        s.as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(i32::from_le_bytes)
-            .collect::<Vec<_>>()
-    };
-    let mut gram = words(a);
-    for buf in [b, c] {
-        for (v, u) in gram.iter_mut().zip(words(buf)) {
-            *v = v.wrapping_add(u);
-        }
-    }
-    if gram.iter().any(|&v| v < 0 || v as usize > n) {
-        return Err("invalid Gram counts".into());
-    }
-    let mut tr = Transcript::new(blake3::hash(b"spliff/rep3/gram/v1").as_bytes(), &[0; 32]);
+    let len = k * (k + 1) / 2;
+    let mut gram_shares = parties
+        .each_mut()
+        .map(|p| inputs[p.id].triangle(n, k, &p.random(4 * len)));
+    let mut nonces = [[0; 32]; 3];
+    entropy(nonces.as_flattened_mut())?;
+    let commitments = array::from_fn(|p| commitment(p, n, k, &nonces[p], &gram_shares[p]));
+    traffic.proof.broadcast(commitments.map(|c| c.to_vec()));
+    let mut tr = Transcript::new(blake3::hash(b"spliff/rep3/gram/v2").as_bytes(), &[0; 32]);
     tr.absorb_u64(n as u64);
     tr.absorb_u64(k as u64);
-    tr.absorb_bytes(
-        b"gram",
-        &gram
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    );
+    tr.absorb_bytes(b"gram-share-commitments", commitments.as_flattened());
     let alpha = alpha(&mut tr, k);
+    after_commit(&mut gram_shares);
     let shares = inputs.map(|p| p.fold(n, &alpha));
+    let packets = parties.each_mut().map(|p| {
+        let masks = p.random(4 * CHECKS);
+        difference(k, &alpha, &gram_shares[p.id], &shares[p.id], &masks)
+    });
+    let [a, b, c] = traffic.proof.broadcast(packets);
+    if words(&a)
+        .zip(words(&b))
+        .zip(words(&c))
+        .any(|((a, b), c)| a.wrapping_add(b).wrapping_add(c) != 0)
+    {
+        return Err("folded Gram identity".into());
+    }
     Ok(GramFold {
-        gram,
+        commitments,
         alpha,
+        gram_shares,
+        nonces,
         shares,
         traffic,
     })
@@ -170,80 +269,144 @@ pub fn prove_rep3_gram_fold(n: usize, k: usize, inputs: Three<GramShare>) -> Res
 mod tests {
     use super::*;
 
-    // The statistical statement is conditional on the opened functions,
-    // in the ideal uniform tape model. Rotating rows preserves column sums
-    // and G. Changing a column weight demonstrably changes the public view.
+    const N: usize = 3;
+    const K: usize = 2;
+    const FIXED: Pair<[u32; 6]> = [[17, 6, 4, 11, 21, 5], [7, 10, 15, 21, 8, 2]];
+
+    // An additive sharing of the bits with the given first two components.
+    fn make_with(w: [u32; 6], fixed: Pair<[u32; 6]>) -> Three<GramShare> {
+        let d = array::from_fn(|i| w[i].wrapping_sub(fixed[0][i]).wrapping_sub(fixed[1][i]));
+        let x = [fixed[0], fixed[1], d];
+        array::from_fn(|p| GramShare::new([x[p].to_vec(), x[(p + 1) % 3].to_vec()]))
+    }
+
+    fn make(w: [u32; 6]) -> Three<GramShare> {
+        make_with(w, FIXED)
+    }
+
+    // Edge tape e is held by parties e and e-1. Party p uses tapes p, p+1.
+    fn tape(edge: usize, label: &[u8], len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        blake3::Hasher::new_keyed(&[edge as u8; 32])
+            .update(label)
+            .finalize_xof()
+            .fill(&mut out);
+        out
+    }
+
+    fn coins() -> Vec<Row> {
+        let mut tr = Transcript::new(&[9; 32], &[0; 32]);
+        alpha(&mut tr, K)
+    }
+
+    // For fixed edge tapes and fold coins: the three additive Gram shares
+    // and the three difference packets as broadcast.
+    fn run(input: &Three<GramShare>) -> (Three<Vec<u32>>, Three<Vec<u8>>) {
+        let alpha = coins();
+        let edges =
+            |p: usize, label: &[u8], len: usize| [p, (p + 1) % 3].map(|e| tape(e, label, len));
+        let shares: Three<Vec<u32>> =
+            array::from_fn(|p| input[p].triangle(N, K, &edges(p, b"gram", 12)));
+        let packets = array::from_fn(|p| {
+            let z = input[p].fold(N, &alpha);
+            difference(K, &alpha, &shares[p], &z, &edges(p, b"check", 4 * CHECKS))
+        });
+        (shares, packets)
+    }
+
+    fn gram(w: [u32; 6]) -> [u32; 3] {
+        let dot = |i: usize, j: usize| (0..N).map(|r| w[i * N + r] * w[j * N + r]).sum();
+        [dot(0, 0), dot(0, 1), dot(1, 1)]
+    }
+
+    fn opened(shares: &Three<Vec<u32>>) -> Vec<u32> {
+        (0..3)
+            .map(|i| shares.iter().fold(0u32, |a, s| a.wrapping_add(s[i])))
+            .collect()
+    }
+
     #[test]
-    fn rep3_single_party_view_is_statistically_independent_of_secret_witness() -> Result<()> {
-        let a = [1, 0, 0, 0, 1, 0];
-        let b = [0, 1, 0, 0, 0, 1];
-        assert_ne!(a, b);
-        let fixed = [[17u32, 6, 4, 11, 21, 5], [7, 10, 15, 21, 8, 2]];
-        let make = |w: [u32; 6]| {
-            let d = array::from_fn(|i| w[i].wrapping_sub(fixed[0][i]).wrapping_sub(fixed[1][i]));
-            let x = [fixed[0], fixed[1], d];
-            array::from_fn::<_, 3, _>(|p| GramShare::new([x[p].to_vec(), x[(p + 1) % 3].to_vec()]))
-        };
-        let (left, right) = (make(a), make(b));
-        assert_eq!(left[0].columns, right[0].columns);
-        let states = || {
-            array::from_fn::<_, 3, _>(|id| PartyState {
-                id,
-                coins: array::from_fn(|j| {
-                    blake3::Hasher::new_keyed(&[((id + j) % 3) as u8; 32]).finalize_xof()
-                }),
-            })
-        };
-        // Fixed party-0 tapes and replicated components. Use the real
-        // field encoder for a linear opening on the same binary inputs.
-        let linear = |w: [u32; 6]| {
-            states().map(|mut p| {
-                let values = array::from_fn::<_, 6, _>(|i| match p.id {
-                    0 | 1 => u64::from(fixed[p.id][i]),
-                    _ => signed60(
-                        i128::from(w[i]) - i128::from(fixed[0][i]) - i128::from(fixed[1][i]),
-                    ),
-                });
-                p.masked(
-                    values
-                        .chunks_exact(3)
-                        .map(|c| c.iter().copied().fold(0, add60)),
-                )
-            })
-        };
-        assert_eq!(linear(a), linear(b));
-        assert_eq!(open(&mut ChannelStats::default(), linear(a)), [1, 1]);
-        let mut masks = states().map(|mut p| p.random(12)[0].clone());
-        let packets = |input: &[GramShare; 3], m: &[Vec<u8>; 3]| {
-            array::from_fn::<_, 3, _>(|p| {
-                input[p].masked_triangle(3, 2, [m[p].clone(), m[(p + 1) % 3].clone()])
-            })
-        };
-        let expected = packets(&left, &masks);
-        let actual = packets(&right, &masks);
-        assert_eq!(expected[0], actual[0]);
-        assert_ne!(expected[1], actual[1]);
-        // Translation of the unseen edge tape is a bijection of *all*
-        // 2^96 possibilities. Both incident keys stay fixed. Compare
-        // all three encoded packets, not just their sum.
-        for ((m, x), y) in masks[2]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(actual[1].as_chunks::<4>().0)
-            .zip(expected[1].as_chunks::<4>().0)
-        {
-            *m = u32::from_le_bytes(*m)
-                .wrapping_add(u32::from_le_bytes(*x))
-                .wrapping_sub(u32::from_le_bytes(*y))
-                .to_le_bytes();
+    fn rep3_gram_broadcasts_do_not_depend_on_the_matrix() {
+        // Equal diagonal (1, 1) with overlap 0 and 1, then column weights
+        // (3, 2), then the zero matrix.
+        let disjoint = [1, 0, 0, 0, 1, 0];
+        let equal = [1, 0, 0, 1, 0, 0];
+        let heavy = [1, 1, 1, 0, 1, 1];
+        assert_eq!((gram(disjoint), gram(equal)), ([1, 0, 1], [1, 1, 1]));
+        assert_eq!(gram(heavy), [3, 2, 2]);
+        let other: Pair<[u32; 6]> = [[3, u32::MAX, 9, 0, 77, 1 << 31], [5, 5, 8, 1, 2, 3]];
+        let (reference_shares, reference) = run(&make(disjoint));
+        assert!(reference.iter().all(|p| p.len() == 4 * CHECKS));
+        for w in [disjoint, equal, heavy, [0; 6]] {
+            for fixed in [FIXED, other] {
+                let (shares, packets) = run(&make_with(w, fixed));
+                // All three packets, byte for byte, whatever the matrix
+                // and however it was shared.
+                assert_eq!(packets, reference);
+                // The comparison can fail: what the earlier protocol
+                // opened, the sum of the three shares, tells them apart.
+                assert_eq!(opened(&shares), gram(w));
+                assert_eq!(
+                    opened(&shares) == opened(&reference_shares),
+                    gram(w) == gram(disjoint)
+                );
+            }
         }
-        assert_eq!(expected, packets(&right, &masks));
-        let first = prove_rep3_gram_fold(3, 2, left)?;
-        let other = prove_rep3_gram_fold(3, 2, right)?;
-        assert_eq!(first.gram, other.gram);
-        assert_eq!(first.shares[0], other.shares[0]);
-        assert_ne!(first.gram, prove_rep3_gram_fold(3, 2, make([0; 6]))?.gram);
+        // A packet is not a constant either: it moves with the tapes.
+        let alpha = coins();
+        let input = make(disjoint);
+        let z = input[1].fold(N, &alpha);
+        let masks = [tape(1, b"other", 4 * CHECKS), tape(2, b"check", 4 * CHECKS)];
+        assert_ne!(
+            difference(K, &alpha, &reference_shares[1], &z, &masks),
+            reference[1]
+        );
+    }
+
+    #[test]
+    fn rep3_gram_shares_reconstruct_and_stay_private() -> Result<()> {
+        for w in [[1, 0, 0, 0, 1, 0], [1, 0, 0, 1, 0, 0], [1, 1, 1, 0, 1, 1]] {
+            let f = prove_rep3_gram_fold(N, K, make(w))?;
+            let sum: Vec<u32> = (0..3)
+                .map(|i| f.gram_shares.iter().fold(0u32, |a, s| a.wrapping_add(s[i])))
+                .collect();
+            assert_eq!(sum, gram(w));
+            for p in 0..3 {
+                assert_eq!(
+                    f.commitments[p],
+                    commitment(p, N, K, &f.nonces[p], &f.gram_shares[p])
+                );
+                assert_eq!(f.shares[p][1], f.shares[(p + 1) % 3][0]);
+            }
+            assert_eq!(f.traffic.proof.rounds, 2);
+            assert_eq!(f.traffic.proof.bytes_per_party, 32 + 4 * CHECKS);
+        }
         Ok(())
+    }
+
+    #[test]
+    fn rep3_gram_check_rejects_a_changed_share() {
+        let w = [1, 0, 1, 0, 1, 1];
+        for entry in 0..3 {
+            for party in 0..3 {
+                let result = fold_with(N, K, make(w), |shares| {
+                    shares[party][entry] = shares[party][entry].wrapping_add(1);
+                });
+                assert_eq!(
+                    result.err().map(|e| e.to_string()),
+                    Some("folded Gram identity".into())
+                );
+            }
+        }
+        assert!(fold_with(N, K, make(w), |_| {}).is_ok());
+    }
+
+    #[test]
+    fn rep3_gram_commitment_binds_party_shape_nonce_and_share() {
+        let base = commitment(0, N, K, &[1; 32], &[1, 2, 3]);
+        assert_ne!(base, commitment(1, N, K, &[1; 32], &[1, 2, 3]));
+        assert_ne!(base, commitment(0, K, N, &[1; 32], &[1, 2, 3]));
+        assert_ne!(base, commitment(0, N, K, &[2; 32], &[1, 2, 3]));
+        assert_ne!(base, commitment(0, N, K, &[1; 32], &[1, 2, 4]));
     }
 }

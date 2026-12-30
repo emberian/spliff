@@ -15,6 +15,8 @@ const CASES: [&str; 6] = [
     "blake3",
     "sha256",
 ];
+/// Three-party direct receipts carry terminal profile tag 5.
+const DIRECT: &str = "direct_v2_tag5";
 const HEADER: &str = concat!(
     "case,scope,n,k,tau,trials,wall_ms,owner_fanout_bytes,setup_rounds,setup_bytes_per_party,",
     "gate_rounds,gate_bytes_per_party,bit2a_rounds,bit2a_bytes_per_party,row_rounds,proof_or_fold_rounds,",
@@ -53,8 +55,9 @@ fn run_gram(k: usize) -> Result<Sample> {
     let fold = prove_rep3_gram_fold(n, k, input)?;
     std::hint::black_box(&fold.shares);
     let elapsed = start.elapsed();
-    // Only the intentionally public triangle leaves the fold. Check
-    // every entry against independent binary popcounts outside timing.
+    // The fold opens nothing about the Gram matrix. Outside timing this
+    // harness adds the three private shares, which no party does, and
+    // checks every entry against independent binary popcounts.
     let packed: Vec<[u64; 4]> = bits
         .chunks_exact(n)
         .map(|col| {
@@ -65,15 +68,16 @@ fn run_gram(k: usize) -> Result<Sample> {
             })
         })
         .collect();
-    let mut g = fold.gram.iter();
+    let [g0, g1, g2] = &fold.gram_shares;
+    let mut g = g0
+        .iter()
+        .zip(g1)
+        .zip(g2)
+        .map(|((a, b), c)| a.wrapping_add(*b).wrapping_add(*c));
     for (i, a) in packed.iter().enumerate() {
         for b in &packed[i..] {
-            let dot: i32 = a
-                .iter()
-                .zip(b)
-                .map(|(x, y)| (x & y).count_ones() as i32)
-                .sum();
-            if g.next() != Some(&dot) {
+            let dot: u32 = a.iter().zip(b).map(|(x, y)| (x & y).count_ones()).sum();
+            if g.next() != Some(dot) {
                 return Err("Gram mismatch".into());
             }
         }
@@ -166,7 +170,7 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
         let result = prove_rep3(vk, &w.statement, hints)?;
         let elapsed = start.elapsed();
         Ok(Sample {
-            scope: "direct_v2_tag4",
+            scope: DIRECT,
             n: 1 << result.row_rounds,
             k: 1,
             rows: result.row_rounds,
@@ -221,15 +225,21 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
         let key = VerifierKey::from_srel(SrelBundle::decode(&encoded).ok_or("relation decode")?);
         let mut other = w.statement.clone();
         other.push(0);
-        if !key.verify_with_profile(&w.statement, &s.proof, TerminalProfile::StatisticalLhlZk72)
-            || key.verify(&other, &s.proof)
-        {
+        // The owner's folded receipt is a single-prover receipt. A
+        // three-party direct receipt has its own tag and entry point.
+        let profile = if s.scope == DIRECT {
+            TerminalProfile::CoSpliffZk
+        } else {
+            TerminalProfile::StatisticalLhlZk72
+        };
+        let verify = |statement: &[u8]| key.verify_with_profile(statement, &s.proof, profile);
+        if !verify(&w.statement) || verify(&other) {
             return Err("independent verifier mismatch".into());
         }
         let mut samples = [Duration::ZERO; 21];
         for value in &mut samples {
             let start = Instant::now();
-            if !key.verify(&w.statement, &s.proof) {
+            if !verify(&w.statement) {
                 return Err("invalid receipt".into());
             }
             *value = start.elapsed();
@@ -258,7 +268,7 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
                 model(on.rounds + s.n.ilog2() as usize),
                 model((s.n * s.k).ilog2() as usize),
             ),
-            "direct_v2_tag4" => (
+            DIRECT => (
                 model(on.rounds),
                 model(on.rounds - s.rows + (s.n * s.k).ilog2() as usize),
             ),
@@ -283,13 +293,13 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
             on.rounds,on.bytes_per_party,on.wan_bytes_per_party(),model(on.rounds));
         if s.k > 1 {
             println!(
-                "  Public Gram checked at N={} · {} → {TAU} columns · 0 bytes for local folding",
+                "  Hidden Gram: folded identity checked on shares at N={} · {} → {TAU} columns · 0 bytes for local folding",
                 s.n, s.k
             );
         } else if s.scope == "rep3_trace_owner_pcs" {
             println!("  REP3 trace returned privately to input owner · owner-generated PCS receipt · {proof_bytes} bytes · warm verify {verify_us} µs");
         } else if !s.proof.is_empty() {
-            println!("  {} row rounds · SPLF60 v2 tag 4 · {proof_bytes} bytes · warm verify {verify_us} µs ✓",s.rows);
+            println!("  {} row rounds · SPLF60 v2 tag 5 · {proof_bytes} bytes · warm verify {verify_us} µs ✓",s.rows);
         }
     }
     Ok(())
@@ -314,7 +324,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => return Err(format!("unexpected cospliff option {flag}").into()),
         }
     }
-    eprintln!("Experimental REP3 simulation · synthetic inputs only · uniform response has no statistical ZK guarantee");
+    eprintln!("Experimental REP3 simulation in one process · synthetic inputs only · one passive corruption assumed");
     if csv {
         println!("{HEADER}");
     }

@@ -3,11 +3,27 @@
 //! broadcast and one passive corruption are assumed. The transport counts
 //! encoded payloads, including the pairwise seed exchange.
 //!
-//! **Experimental wire interoperability only.** The direct path releases
-//! exact aggregate images to the participants and uses bounded uniform
-//! response contributions. The tag selects the verifier parameters. The
-//! single-prover Gaussian transition's ZK argument does not apply to this
-//! distribution. The separate Gram experiment intentionally publishes G.
+//! The direct path (`direct`) produces a receipt under its own profile
+//! tag 5. Sumcheck values and ties are hidden by exactly uniform pads, the
+//! response by an exact shared rejection on the witness coordinates and by
+//! each party's own Gaussian rejection on the rest, and the root by the
+//! statistical budget of the free salt. `direct` states the parameters,
+//! `lean/Spliff/CoSpliff.lean` what is proved. The Gram experiment (`gram`)
+//! keeps `G` shared and opens nothing about it.
+//!
+//! Outside any argument made here:
+//! * The participants see the exact images `A x` and `A y` and the mask
+//!   ties of every attempt, rejected ones included. That these are
+//!   statistically uniform is argued from the budgets the tests check,
+//!   under the slot collision law of the terminal key. It is not
+//!   mechanized.
+//! * Masks, zero sharings and shared bits are BLAKE3 expansions of
+//!   256-bit seeds, so privacy between the parties is computational in
+//!   that expansion.
+//! * One passive corruption. There are no MACs and no security with
+//!   abort. One process plays all three parties, without isolation, and
+//!   no code here is constant time.
+//!
 //! Use synthetic inputs only.
 use crate::{Result, Witness};
 use spliff_core::{field::*, TableSpec};
@@ -108,18 +124,33 @@ impl PartyState {
         })
     }
 
+    /// `n` canonical field elements from each edge stream. The two
+    /// holders of a stream read the same block and then the same
+    /// replacements for its noncanonical words, in order.
+    fn uniform(&mut self, n: usize) -> Pair<Vec<u64>> {
+        let blocks = self.random(n * 8);
+        let mut coins = self.coins.iter_mut();
+        blocks.map(|block| {
+            let rng = coins.next().unwrap();
+            block
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&(mut word)| {
+                    while u64::from_le_bytes(word) >> 4 >= P60 {
+                        rng.fill(&mut word);
+                    }
+                    u64::from_le_bytes(word) >> 4
+                })
+                .collect()
+        })
+    }
+
     fn masked(&mut self, values: impl ExactSizeIterator<Item = u64>) -> Vec<u8> {
-        let [a, b] = self.random(values.len() * 8);
-        let mut bytes = Vec::with_capacity(a.len());
-        for ((v, left), right) in values.zip(a.as_chunks::<8>().0).zip(b.as_chunks::<8>().0) {
-            let mut draw = |i: usize, mut word: [u8; 8]| {
-                while u64::from_le_bytes(word) >> 4 >= P60 {
-                    self.coins[i].fill(&mut word);
-                }
-                u64::from_le_bytes(word) >> 4
-            };
-            let m = sub60(draw(0, *left), draw(1, *right));
-            bytes.extend(add60(v, m).to_le_bytes());
+        let [a, b] = self.uniform(values.len());
+        let mut bytes = Vec::with_capacity(8 * a.len());
+        for ((v, left), right) in values.zip(a).zip(b) {
+            bytes.extend(add60(v, sub60(left, right)).to_le_bytes());
         }
         bytes
     }

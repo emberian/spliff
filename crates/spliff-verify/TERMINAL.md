@@ -43,6 +43,20 @@ k = 26 for all four profiles. Regenerate receipts made with
 the old key dimensions. The decoder rejects column tags 2, 4 and 6.
 The v2 magic is `SPLF60\x02\x00`. The decoder rejects v1 receipts.
 
+### Three-party tag
+
+`CoSpliffZk` (tag 5) is produced only by the three-party prover in
+`spliff-apps` and accepted only by `verify_co_spliff` or
+`verify_with_profile(.., CoSpliffZk)`. Ordinary `verify`, `from_tag` and
+`SpliffProof::from_bytes` reject it, and the single prover refuses to
+commit under it. It has rank 26, 109 free secret rings after the 12 mask
+rings and `r + 1` pad rings, Rice k = 30, a 32-byte lift with operator
+bound 24, and its own byte limit of 112,000. Its response is not drawn by
+the mod-4 kernel below: each party rejects locally on its own short
+contribution and the witness bits use a box mask with a shared acceptance
+bit. See [`co_spliff`](../spliff-apps/src/co_spliff.rs) for what that
+protocol does and does not hide.
+
 ### Blind bank and Libra
 
 Each tie has a mask, and each coefficient of a mask is four radix-2¹⁵

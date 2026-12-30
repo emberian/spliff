@@ -1,50 +1,121 @@
 use super::*;
 use crate::hashes;
-use spliff_core::wire::TIES;
+use spliff_core::wire::{CO_SPLIFF_SIZE_LIMIT, TIES};
 use spliff_core::{BitSliceOp::*, SpliffProof, TerminalProfile};
 use spliff_verify::{
     sumcheck::{bank_width, MASK_RINGS},
     VerifierKey,
 };
 
+mod response;
+
+const SINGLE_PROVER: [TerminalProfile; 4] = [
+    TerminalProfile::CompactZk,
+    TerminalProfile::ZeroAbortZk,
+    TerminalProfile::StatisticalLhlZk,
+    TerminalProfile::StatisticalLhlZk72,
+];
+
 #[test]
-fn rep3_produces_valid_standard_splf60_receipt_and_rejects_25_tampers() -> Result<()> {
+fn rep3_produces_valid_tag_5_receipt_and_rejects_other_tags_and_25_tampers() -> Result<()> {
     // REP3 opens a direct row. Use the public transfer with private
     // carries so this test is independent of the shielded note format.
     let w = crate::contract("spl", 1)?;
     let vk = VerifierKey::from_srel(w.srel.clone());
     let receipt = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
     let mut bytes = receipt.proof;
-    let p = SpliffProof::from_bytes(&bytes).unwrap();
+    let p = SpliffProof::from_bytes_co_spliff(&bytes).unwrap();
     assert_eq!(p.columns, 1);
-    assert_eq!(p.profile, TerminalProfile::StatisticalLhlZk72);
+    assert_eq!(p.profile, TerminalProfile::CoSpliffZk);
+    assert_eq!(p.profile as u8, 5);
     assert_eq!(p.to_bytes(), bytes);
-    assert!(vk.verify(&w.statement, &bytes));
+    assert!(vk.verify_co_spliff(&w.statement, &bytes));
+    assert!(vk.verify_with_profile(&w.statement, &bytes, TerminalProfile::CoSpliffZk));
+    // The ordinary parser and verifier do not accept the three-party tag.
+    assert!(SpliffProof::from_bytes(&bytes).is_none());
+    assert!(SpliffProof::profile_from_bytes(&bytes).is_none());
+    assert!(!vk.verify(&w.statement, &bytes));
+    assert!(!vk.verify_single_table(&w.statement, &bytes));
+    assert_eq!(bytes[8 + 64], 5);
+    for profile in SINGLE_PROVER {
+        assert!(!vk.verify_with_profile(&w.statement, &bytes, profile));
+        // Relabelled, it is no receipt under any entry point.
+        bytes[8 + 64] = profile as u8;
+        assert!(!vk.verify_co_spliff(&w.statement, &bytes));
+        assert!(!vk.verify(&w.statement, &bytes));
+        assert!(!vk.verify_with_profile(&w.statement, &bytes, profile));
+        bytes[8 + 64] = 5;
+    }
     let mut other = w.statement.clone();
     other[0] ^= 1;
-    assert!(!vk.verify(&other, &bytes));
+    assert!(!vk.verify_co_spliff(&other, &bytes));
     assert!(prove_rep3(&vk, &other, share_hints(&w)?).is_err());
     for i in 0..25 {
         let j = i * (bytes.len() - 1) / 24;
         bytes[j] ^= 1 << (i % 8);
-        assert!(!vk.verify(&w.statement, &bytes), "tamper {i} offset {j}");
+        assert!(
+            !vk.verify_co_spliff(&w.statement, &bytes),
+            "tamper {i} offset {j}"
+        );
         bytes[j] ^= 1 << (i % 8);
     }
+    assert!(vk.verify_co_spliff(&w.statement, &bytes));
     let n = w.srel.tables[0].num_wires as usize;
     let r = receipt.row_rounds;
-    let width = n.div_ceil(64) + bank_width(p.profile, r, false);
-    let t = receipt.traffic;
+    let rank = p.profile.rank();
+    let data = n.div_ceil(64);
+    let bank = bank_width(p.profile, r, false);
+    assert_eq!(bank, MASK_RINGS + r + 1 + direct::FREE_RINGS);
+    let (t, a) = (receipt.traffic, receipt.attempts);
+    assert!(a.masks >= a.local && a.local >= a.data && a.data >= a.opened && a.opened >= 1);
     assert_eq!(t.gates, ChannelStats::default());
-    assert_eq!(t.setup.rounds, 3);
-    assert_eq!(t.setup.bytes_per_party, 32 + 16 * n);
+    // Key exchange, two resharing exchanges for the witness daBits, and
+    // two more per attempt for the data mask bits.
+    assert_eq!(t.setup.rounds, 3 + 2 * a.masks);
+    assert_eq!(
+        t.setup.bytes_per_party,
+        32 + 16 * n + a.masks * 16 * data * 64 * direct::DATA_BITS
+    );
     assert_eq!(t.conversion.rounds, 1);
     assert_eq!(t.conversion.bytes_per_party, n.div_ceil(8));
-    assert_eq!(t.proof.rounds, r + 4);
+    // Root image, r rounds, final pair, witness ties; then per attempt the
+    // mask image with its ties, three local bits, the data predicate and
+    // the response.
     assert_eq!(
-        t.proof.bytes_per_party,
-        (2 * p.profile.rank() + 2 * TIES + width) * 512 + 192 * r + 128
+        t.proof.rounds,
+        r + 3 + a.masks + a.local + a.predicate.rounds + a.opened
     );
-    assert_eq!(t.proof.wan_bytes_per_party(), 2 * t.proof.bytes_per_party);
+    let broadcast = (rank + TIES) * 512
+        + 192 * r
+        + 128
+        + a.masks * (rank + TIES) * 512
+        + a.local
+        + a.opened * (data + bank) * 512;
+    assert_eq!(t.proof.bytes_per_party, broadcast + a.predicate.bytes_per_party);
+    assert_eq!(t.proof.broadcast_bytes_per_party, broadcast);
+    assert!(a.predicate.rounds >= 2 * a.data);
+    // Header, roots, rounds, ties, digest, lift and hint flags, then at
+    // most 31 bits and the unary quotient the norm bound leaves.
+    let coordinates = (data + bank) * 64;
+    let fixed = 8 + 64 + 2 + 2 + 48 + 336 * rank + 2 + 120 * (r + 1) + 2 + 480 * TIES + 32 + 4;
+    let hint = 32 + 8 * rank + 2;
+    let unary = 2 * ((coordinates * 2 * (coordinates + rank * 64)) as f64).sqrt() as usize;
+    assert!(bytes.len() >= fixed + hint + coordinates * 31 / 8);
+    assert!(bytes.len() <= fixed + hint + 2 * rank * 64 + (coordinates * 31 + unary).div_ceil(8));
+    assert!(bytes.len() < CO_SPLIFF_SIZE_LIMIT);
+    Ok(())
+}
+
+// `prove_rep3` checks its own receipt and refuses a statement that its
+// shares do not satisfy, so no REP3 receipt with a mismatched public wire
+// exists. The public ties of that relation are the verifier's and do not
+// depend on who proved: check them with receipts that reach the verifier.
+#[test]
+fn verifier_ties_public_wires_of_the_rep3_relation() -> Result<()> {
+    let w = crate::contract("spl", 1)?;
+    let streams = w.streams();
+    let public = crate::reprove::public_bits(&w.srel, &streams);
+    crate::reprove::assert_public_ties_bind(&w.srel, &w.statement, &streams, &[0, public - 1]);
     Ok(())
 }
 
@@ -129,20 +200,21 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
     let vk = VerifierKey::from_srel(w.srel.clone());
     let receipt = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
     assert_eq!(traffic.gates, receipt.traffic.gates);
-    assert!(vk.verify(&w.statement, &receipt.proof));
+    assert!(vk.verify_co_spliff(&w.statement, &receipt.proof));
+    assert!(!vk.verify(&w.statement, &receipt.proof));
     Ok(())
 }
 
 #[test]
 fn rep3_product_accepts_only_satisfying_private_input() -> Result<()> {
     let vk = VerifierKey::from_srel(crate::recursion::child_relation());
-    // A non-byte-aligned public input, with a context tag in its high bits.
+    // A non-byte-aligned single-byte public input, with a context tag in its high bits.
     let bits = |w: u8| {
         let s = [0, 1, w ^ 1];
         array::from_fn(|i| HintShare::new(1, [vec![s[i]], vec![s[(i + 1) % 3]]]))
     };
     let valid = prove_rep3(&vk, &[0x45], bits(1))?;
-    assert!(vk.verify(&[0x45], &valid.proof));
+    assert!(vk.verify_co_spliff(&[0x45], &valid.proof));
     assert!(prove_rep3(&vk, &[0x45], bits(0)).is_err());
     assert!(prove_rep3(&vk, &[0x44], bits(1)).is_err());
     Ok(())
@@ -181,19 +253,23 @@ fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
             *x &= 1;
         }
         let f = prove_rep3_gram_fold(n, k, share_matrix(&bits)?)?;
-        assert_eq!(f.traffic.online().rounds, 1);
-        assert_eq!(f.traffic.online().bytes_per_party, 4 * k * (k + 1) / 2);
+        // One commitment broadcast and one difference broadcast, whatever k is.
+        assert_eq!(f.traffic.online().rounds, 2);
+        assert_eq!(f.traffic.online().bytes_per_party, 32 + 4 * gram::CHECKS);
         let packed: Vec<_> = bits
             .chunks_exact(n)
             .map(|v| v.iter().fold(0u32, |a, &x| (a << 1) | u32::from(x)))
             .collect();
-        let mut values = f.gram.iter();
+        // Test oracle only: no party ever adds the three Gram shares.
+        let [a, b, c] = &f.gram_shares;
+        let mut values = a
+            .iter()
+            .zip(b)
+            .zip(c)
+            .map(|((a, b), c)| a.wrapping_add(*b).wrapping_add(*c));
         for i in 0..k {
             for j in i..k {
-                assert_eq!(
-                    values.next().copied(),
-                    Some((packed[i] & packed[j]).count_ones() as i32)
-                );
+                assert_eq!(values.next(), Some((packed[i] & packed[j]).count_ones()));
             }
         }
         assert!(values.next().is_none());
@@ -216,31 +292,3 @@ fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn rep3_salt_capacity_and_deterministic_response_bounds() {
-    let profile = TerminalProfile::StatisticalLhlZk72;
-    let rank = profile.rank();
-    // Conditional source budget only. One independently sampled honest
-    // salt summand suffices for this count, excluding all dedicated pads.
-    for support in 1u8..=255 {
-        let s = support.count_ones() as usize;
-        let input = (8 * s * (profile.secret_rings() + rank) - MASK_RINGS) * 18;
-        let capacity = 8 * s * 60 * (rank + TIES);
-        assert!(input >= capacity + 256 + 8);
-        assert!(input - capacity - 264 >= 384);
-    }
-    // Units of 2^17. Root error <= 1 and carry rounding <= 1024.
-    let sigma = 1usize << (profile.rice(1) - 17);
-    let worst = 3 * (1 + 128);
-    assert!(2 * worst < 2 * sigma); // Rice quotient <= 1
-    assert!((128 + worst) * (1 << 17) < 2 * (sigma << 17) - 399);
-    // Each pair c_j + i c_{j+32} has modulus <= sqrt(8) at
-    // every odd root. Triangle + Parseval give operator norm < 91.
-    const { assert!((PM60_D / 2).pow(2) * 8 < 91 * 91) };
-    let min_width = 1 + bank_width(profile, 2, false);
-    for width in min_width..=384 {
-        let z = width * (3usize * 91 + 3).pow(2);
-        let carry = rank * (2 * sigma + 4 * 91 + 3).pow(2);
-        assert!(z + carry < 2 * (width + rank) * sigma * sigma);
-    }
-}
