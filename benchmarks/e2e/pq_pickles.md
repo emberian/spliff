@@ -153,14 +153,14 @@ RAYON_NUM_THREADS=3 cargo test --release -p spliff-apps --lib \
 ```
 
 [The split verifier](../../crates/spliff-apps/src/recursion/split.rs)
-accepts one direct product proof as a private child. Its first circuit
-checks the BLAKE3 transcript, Slot8 sumcheck, three ties, challenge
-operator, norm and target `u = 2^drop high + cT`. Its second circuit
-checks `A z1 + e = u`. Both bind the same domain-separated BLAKE3
-digest of the key, profile, signed response, signed residual and canonical
-target. The verifier derives both keys from the profile and the fixed
-child relation. It checks both proofs against the expected child statement
-and the common digest.
+accepts direct product proofs as private children. The step checks the
+Slot8 sumcheck and projection between two private BLAKE3 transcript
+states. The matrix checks the rest of the transcript, the challenge
+operator, norm, ties, and both `u = 2^drop high + cT` and `A z1 + e = u`.
+The same matrix witness supplies both uses of `u`. The link binds the
+statement digest, both transcript states, projected rows and a digest of
+the signed opening. The verifier derives both keys from the profile,
+count and fixed child relation. It requires both proofs in order.
 
 The 16-point check evaluates the degree-seven factors, multiplies at
 16 points and fuses interpolation with reduction by `X^8 - twist`.
@@ -170,14 +170,9 @@ omit the wrap term. The number of scalar multiplications falls from
 
 The native witness builder reconstructs the high part from `A z1 - cT`
 and the carry hint. A hint identifies a correction to a bin and cannot
-supply the bin by itself. The split keeps the response private by paying
-for a separate matrix proof. For CompactZk the step has 334,227,395
-wires and the matrix circuit has 54,372,224. In one three-worker CPU
-run on a shared M2 Max the two proofs occupied 199,401 and 173,823 bytes,
-plus 32 bytes for the link. Generating both proofs from the child took
-249.39 seconds. One check after independent key construction took 23.79
-seconds. These are individual measurements, separate from the payment
-benchmarks. The existing one-column
+supply the bin by itself. See the [product recursion measurements](recursion_v03.md)
+for the current circuits, keys, proof sizes and CPU and Wasm timings.
+These are separate from the payment benchmarks. The existing one-column
 child verifier does not accept either folded outer proof. General IVC
 would require a verifier circuit for the actual outer format and an
 authenticated reduction of earlier obligations whose shortness bound

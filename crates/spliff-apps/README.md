@@ -31,8 +31,16 @@ The [payment accumulator and private split experiments](../../benchmarks/e2e/pq_
 cover two distinct cases. `spliff payment-accumulator chain --steps 16` and
 `spliff payment-accumulator tree --leaves 16` prove payment reachability with
 two fresh PM60 columns and native checks of the supplied children.
-`recursion::split` verifies one private product proof in two circuits.
-Neither path verifies a folded PCS proof recursively.
+`recursion::split` verifies an ordered batch of private product proofs in
+two circuits. Neither path verifies a folded PCS proof recursively.
+
+For `spliff recursion aggregate`, `--srel` writes a generated product key.
+`spliff verify` and `recursion::key::decode` reconstruct the tables from
+the profile, count and program and check the canonical relation digest.
+For consumers that need the expanded SREL v1 bytes, use
+`recursion::relation(count, profile, product)?.encode()`. See the
+[measurements](../../benchmarks/e2e/recursion_v03.md) for preparation and
+verification costs.
 
 Use `--sample` to inspect workload inputs or `--trace` for full streams.
 
