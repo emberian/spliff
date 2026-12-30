@@ -20,3 +20,7 @@ rayon = { workspace = true, optional = true }
 [[example]]
 name = "wasm_verify"
 crate-type = ["cdylib"]
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+spliff-cpu.workspace = true
+spliff-prover.workspace = true

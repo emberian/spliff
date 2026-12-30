@@ -151,39 +151,39 @@ fn verify_folded_b4(state: &FoldedTableState) {
     assert!(state.folded_b4_cm == check);
 }
 
-// B4_RANK = 5 compact_stage1 panel transcripts for 35-row inputs (K=128).
+// Rank-six vectors from the shared compact writer and CPU panel binding (K=128).
 // Each state's folded B4 commitment is independently verified against b4::key.
 #[test]
-fn direct_transcripts_match_ampere() {
+fn direct_transcripts_match_cpu_reference() {
     use CompactHash::*;
     let gpu = MetalAmxEngine::new();
     for (hash, digest) in [
         (
             Sha256,
             [
-                165, 119, 120, 81, 63, 166, 192, 133, 186, 135, 211, 123, 45, 164, 46, 246, 238,
-                117, 222, 193, 99, 228, 234, 165, 192, 202, 43, 5, 174, 227, 49, 112,
+                197, 166, 207, 15, 213, 199, 28, 190, 101, 224, 169, 180, 23, 40, 62, 252, 100,
+                216, 132, 190, 157, 200, 179, 200, 50, 94, 71, 176, 236, 37, 82, 108,
             ],
         ),
         (
             Blake3,
             [
-                184, 180, 101, 100, 1, 49, 123, 68, 141, 71, 47, 81, 165, 166, 150, 251, 168, 105,
-                252, 102, 50, 62, 146, 95, 91, 237, 130, 46, 247, 36, 165, 226,
+                73, 254, 171, 25, 235, 208, 255, 128, 180, 133, 80, 158, 163, 6, 169, 195, 208,
+                166, 24, 94, 43, 169, 114, 24, 217, 88, 192, 222, 169, 134, 95, 199,
             ],
         ),
         (
             Simon128,
             [
-                229, 190, 173, 164, 216, 184, 33, 97, 236, 205, 111, 38, 59, 87, 242, 138, 163,
-                175, 185, 237, 62, 203, 82, 222, 110, 88, 14, 236, 67, 143, 236, 236,
+                243, 205, 89, 25, 21, 180, 47, 63, 152, 79, 69, 167, 120, 55, 237, 57, 34, 218, 14,
+                74, 26, 21, 30, 166, 211, 236, 191, 54, 17, 97, 60, 143,
             ],
         ),
         (
             Keccak,
             [
-                17, 243, 28, 51, 30, 29, 24, 230, 226, 157, 89, 182, 26, 251, 29, 186, 34, 83, 38,
-                191, 211, 196, 36, 211, 250, 147, 65, 64, 241, 17, 56, 53,
+                52, 194, 89, 223, 114, 55, 48, 121, 69, 242, 76, 9, 161, 29, 66, 39, 19, 107, 43,
+                39, 125, 84, 147, 52, 143, 250, 205, 46, 233, 92, 226, 234,
             ],
         ),
     ] {
@@ -200,7 +200,7 @@ fn direct_transcripts_match_ampere() {
     }
 }
 
-// Captured with B4_RANK = 5 across 8 panels (3072 rows, all 238 rings, 1024 columns).
+// CPU reference across eight panels (3072 rows, 238 rings, 1024 columns).
 #[test]
 fn compact_sha_eight_panel_transcript() {
     let input: Vec<_> = (0..3072 * CompactHash::Sha256.input_words())
@@ -218,8 +218,8 @@ fn compact_sha_eight_panel_transcript() {
     assert_eq!(
         state.panel_commitments_digest,
         [
-            81, 162, 6, 47, 35, 141, 221, 126, 10, 103, 96, 77, 204, 158, 210, 41, 177, 43, 35,
-            199, 190, 139, 126, 30, 128, 108, 84, 9, 41, 101, 243, 69
+            254, 53, 162, 185, 140, 138, 2, 31, 162, 50, 0, 103, 5, 141, 201, 237, 203, 33, 108,
+            210, 131, 155, 207, 117, 57, 181, 117, 47, 91, 207, 77, 163
         ]
     );
 }

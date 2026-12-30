@@ -19,3 +19,6 @@ required-features = ["spliff-apps"]
 
 [dev-dependencies]
 spliff-verify = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+spliff-core.workspace = true

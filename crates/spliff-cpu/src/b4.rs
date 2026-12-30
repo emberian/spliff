@@ -18,14 +18,22 @@ fn rev(i: usize) -> usize {
 pub struct Plan {
     pub twiddle: Vec<[u32; 2]>,
     pub key: Vec<[u32; 2]>,
+    pub ranks: usize,
 }
 
 impl Plan {
     /// The input key is in natural odd-root order, [ring][rank].
     pub fn new(key: &[B4Ring]) -> Self {
-        assert_eq!(key.len() % R, 0);
+        Self::for_rank(key, R)
+    }
+
+    /// Build a plan keeping only the first `ranks` (`1..=B4_RANK`) rows per key ring.
+    pub fn for_rank(key: &[B4Ring], ranks: usize) -> Self {
+        assert!(ranks >= 1 && ranks <= R && key.len() % R == 0);
+        let rings = key.len() / R;
+        let slots = ranks * N;
         let mut twiddle = vec![[0; 2]; 2 * N];
-        let mut factors = vec![[0; 2]; key.len() * N * 2];
+        let mut factors = vec![[0; 2]; rings * slots * 2];
         for (prime, p) in P.into_iter().enumerate() {
             let mut power = 1;
             for i in 0..N {
@@ -33,16 +41,20 @@ impl Plan {
                 power = (power as u64 * PSI[prime] as u64 % p as u64) as u32;
             }
             assert_eq!(power, p - 1);
-            for (i, k) in key.iter().enumerate() {
-                let a = if prime == 0 { &k.p1 } else { &k.p2 };
-                for f in 0..N {
-                    factors[((i / R * 2 + prime) * R + i % R) * N + f] = shoup(a[rev(f)], p);
+            for ring in 0..rings {
+                for rank in 0..ranks {
+                    let k = &key[ring * R + rank];
+                    let a = if prime == 0 { &k.p1 } else { &k.p2 };
+                    for f in 0..N {
+                        factors[(ring * 2 + prime) * slots + rank * N + f] = shoup(a[rev(f)], p);
+                    }
                 }
             }
         }
         Self {
             twiddle,
             key: factors,
+            ranks,
         }
     }
     pub(super) fn commit(&self, isa: Isa, w: &[u32], stride: usize, active: &[u32]) -> Vec<B4Ring> {
@@ -59,11 +71,12 @@ impl Plan {
         active: &[u32],
         out: &mut Vec<B4Ring>,
     ) {
+        let slots = self.ranks * N;
         assert!(stride > 0 && stride.is_multiple_of(8) && w.len().is_multiple_of(stride));
         assert!(active
             .iter()
-            .all(|&r| (r as usize) < stride / 8 && (r as usize) < self.key.len() / (2 * SLOTS)));
-        out.resize(w.len() / stride * R, B4Ring::default());
+            .all(|&r| (r as usize) < stride / 8 && (r as usize) < self.key.len() / (2 * slots)));
+        out.resize(w.len() / stride * self.ranks, B4Ring::default());
         match isa {
             Isa::Scalar => scalar(self, w, stride, active, out),
             #[cfg(target_arch = "aarch64")]
@@ -106,6 +119,8 @@ macro_rules! transform {
         let mac = |acc, x, t, p| add(acc, mul(x, t, p), p);
         $(let mac = $mac;)?
         let cols = $w.len() / $stride;
+        let ranks = $plan.ranks;
+        let slots = ranks * N;
         let zero = splat(0);
         // Keep the native alignment of each SIMD variant. The largest
         // accumulator is too large for small worker stacks.
@@ -113,7 +128,7 @@ macro_rules! transform {
             static ACC: std::cell::Cell<Vec<$ty>> = const { std::cell::Cell::new(Vec::new()) };
         }
         let mut acc = ACC.take();
-        acc.resize(2 * SLOTS, zero);
+        acc.resize(2 * slots, zero);
         let mut masks = [$empty; N];
         let mut x: [$ty; N] = [zero; N];
         for first in (0..cols).step_by($lanes) {
@@ -163,9 +178,9 @@ macro_rules! transform {
                             }
                         }
                     }
-                    let base = (r * 2 + prime) * SLOTS;
-                    let key = &$plan.key[base..base + SLOTS];
-                    let sums = &mut acc[prime * SLOTS..(prime + 1) * SLOTS];
+                    let base = (r * 2 + prime) * slots;
+                    let key = &$plan.key[base..base + slots];
+                    let sums = &mut acc[prime * slots..(prime + 1) * slots];
                     for (dst, factors) in sums.chunks_exact_mut(N).zip(key.chunks_exact(N)) {
                         for f in 0..N {
                             dst[f] = mac(dst[f], x[f], factors[f], p);
@@ -173,12 +188,12 @@ macro_rules! transform {
                     }
                 }
             }
-            for rank in 0..R {
+            for rank in 0..ranks {
                 for f in 0..N {
                     let a = store(acc[rank * N + f], P[0]);
-                    let b = store(acc[SLOTS + rank * N + f], P[1]);
+                    let b = store(acc[slots + rank * N + f], P[1]);
                     for l in 0..count {
-                        let dst = &mut $out[(first + l) * R + rank];
+                        let dst = &mut $out[(first + l) * ranks + rank];
                         dst.p1[rev(f)] = a[l];
                         dst.p2[rev(f)] = b[l];
                     }
@@ -568,8 +583,9 @@ impl Plan {
                 .any(|&m| m != u32::MAX)
         }));
         self.commit_into(isa, &sel.dense, stride, rings, out);
+        let slots = self.ranks * N;
         for (ring, ids) in &sel.indices {
-            for (col, &b) in out.chunks_exact_mut(R).zip(ids) {
+            for (col, &b) in out.chunks_exact_mut(self.ranks).zip(ids) {
                 for (q, p) in P.into_iter().enumerate() {
                     // A single monomial is psi^b * (psi^(2b))^f.
                     // Derive the two factors without secret table addresses.
@@ -583,7 +599,7 @@ impl Plan {
                     let mut x = (base as u32) * u32::from(b < 256);
                     for f in 0..N {
                         for (rank, c) in col.iter_mut().enumerate() {
-                            let [a, recip] = self.key[(2 * ring + q) * SLOTS + rank * N + rev(f)];
+                            let [a, recip] = self.key[(2 * ring + q) * slots + rank * N + rev(f)];
                             let hi = ((x as u64 * recip as u64) >> 32) as u32;
                             let z = x.wrapping_mul(a).wrapping_sub(hi.wrapping_mul(p));
                             let dst = if q == 0 { &mut c.p1[f] } else { &mut c.p2[f] };

@@ -53,7 +53,7 @@ pub struct FoldedTableState {
     pub num_panels: u32,
     /// Signed integer column Z_t accumulated over all panels.
     pub folded_z: Vec<i32>,
-    /// Homomorphically folded `B4` commitment `C_fold = ∑ β_b C_b mod (p1, p2)` (`Rank = 8`).
+    /// Homomorphically folded `B4` commitment `C_fold = ∑ β_b C_b mod (p1, p2)` (`B4_RANK`).
     pub folded_b4_cm: Vec<B4Ring>,
     /// Per-panel `B4` commitments `{C_b}` (tucked via 4 byte-planes into `PM60` when `num_panels > 1`).
     pub panel_commitments_digest: [u8; 32],
@@ -246,7 +246,7 @@ pub fn try_prove_relation_with_profile(
     if counts.iter().any(|&c| c == 0) {
         return Err(ProveError::Layout);
     }
-    let limit = spliff_verify::hop::coordinate_limit(srel.tables.len());
+    let limit = 8192;
     if engine.accelerated_b4()
         && spliff_verify::b4_folded::eligible(srel, counts[0])
         && counts[0] >= 1024
@@ -254,7 +254,14 @@ pub fn try_prove_relation_with_profile(
     {
         return prove_b4_standalone_with_engine(engine, &vk, statement, streams, privacy, profile);
     }
-    if !spliff_verify::small_links::fits(srel, &counts) {
+    let coords = srel
+        .tables
+        .iter()
+        .zip(&counts)
+        .try_fold(0usize, |sum, (t, &n)| {
+            sum.checked_add(n.checked_mul(t.num_wires as usize)?)
+        });
+    if coords.is_none_or(|n| n > limit) {
         return folded::prove_folded_standalone_with_engine(
             Some(engine),
             &vk,
@@ -277,7 +284,7 @@ pub fn try_prove_relation_with_profile(
             stage1_digest: [0u8; 32],
         })
         .collect();
-    let (mut sys, layout) = match relation::compile_packed(srel, &tables, statement) {
+    let (sys, layout) = match relation::compile_packed(srel, &tables, statement) {
         Some(compiled) => compiled,
         None => {
             return folded::prove_folded_standalone_with_engine(
@@ -325,6 +332,29 @@ pub fn try_prove_relation_with_profile(
             }
         }
     }
+    match prove_direct(&vk, statement_digest, profile, tables, sys, layout, x) {
+        Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
+            Some(engine),
+            &vk,
+            statement,
+            streams,
+            privacy,
+            profile,
+        ),
+        res => res,
+    }
+}
+
+// The device-backed pair API and ordinary direct proofs commit all rows together.
+fn prove_direct(
+    vk: &VerifierKey,
+    statement_digest: [u8; 32],
+    profile: TerminalProfile,
+    tables: Vec<TableFoldSummary>,
+    mut sys: relation::System,
+    layout: Option<spliff_verify::links::fold::Layout>,
+    mut x: Vec<i64>,
+) -> Result<Vec<u8>, ProveError> {
     if sys.coords != x.len() {
         return Err(ProveError::Layout);
     }
@@ -341,20 +371,6 @@ pub fn try_prove_relation_with_profile(
         schnorr_digest: [0; 32],
         rice_response: Vec::new(),
     };
-    if layout.is_none() && hop::use_two_columns(sys.coords, streams.len()) {
-        proof.columns = 2;
-        return match hop::prove(&vk.terminal_key_slots, &sys, proof, x) {
-            Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
-                Some(engine),
-                &vk,
-                statement,
-                streams,
-                privacy,
-                profile,
-            ),
-            res => res,
-        };
-    }
     let mut rng = entropy()?;
     let rounds = (sys.equations.len() + 2).next_power_of_two().ilog2() as usize;
     let commitment =
@@ -363,7 +379,7 @@ pub fn try_prove_relation_with_profile(
     proof.root_commitment = commitment.root;
     let mut tr = begin(&proof);
     let prefix = if let Some(l) = layout {
-        links::direct(&mut sys, srel, &l, &mut tr, &x).ok_or(ProveError::Sumcheck)?
+        links::direct(&mut sys, &vk.srel, &l, &mut tr, &x).ok_or(ProveError::Sumcheck)?
     } else {
         Vec::new()
     };
@@ -382,17 +398,7 @@ pub fn try_prove_relation_with_profile(
     )
     .ok_or(ProveError::Response)?;
     proof.sumcheck_rounds.splice(..0, prefix);
-    match encode(proof) {
-        Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
-            Some(engine),
-            &vk,
-            statement,
-            streams,
-            privacy,
-            profile,
-        ),
-        res => res,
-    }
+    encode(proof)
 }
 
 impl From<&FoldedTableState> for TableFoldSummary {

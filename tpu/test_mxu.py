@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mxu_srel_engine import (
-    PSI, PRIMES, _binary_ntt, _images, commit, cone_program, gram_upper,
+    B4_RANK, PSI, PRIMES, _binary_ntt, _images, commit, cone_program, gram_upper,
     prepare_key, products, trace, trace_program, unpack, vmem_dot,
     pack_planes, _reduce_product, _shared_z, _tensor_y,
 )
@@ -183,13 +183,13 @@ class MxuTest(unittest.TestCase):
     def test_ring_and_column_tiles(self):
         rng = np.random.default_rng(17)
         for rings, cols in ((113, 3), (2, 129)):
-            key = rng.integers(0, PRIMES, (rings, 5, 256, 2), dtype=np.uint32)
+            key = rng.integers(0, PRIMES, (rings, B4_RANK, 256, 2), dtype=np.uint32)
             w = np.zeros((rings*256-7, cols), np.int8)
             # Constant polynomials make the direct answer independent of NTT order.
             w[::256] = rng.integers(0, 2, (rings, cols), dtype=np.int8)
             cm = _images(jnp.asarray(w), prepare_key(key))
             want = w[::256].T.astype(np.int64) @ key.reshape(rings, -1).astype(np.int64)
-            np.testing.assert_array_equal(cm, want.reshape(cols, 5, 256, 2) % PRIMES)
+            np.testing.assert_array_equal(cm, want.reshape(cols, B4_RANK, 256, 2) % PRIMES)
 
     def test_tensor_strides_and_signed_fold(self):
         rng = np.random.default_rng(3)

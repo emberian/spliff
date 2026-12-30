@@ -8,10 +8,9 @@ column tags without replay. A link claim can enter the opening in two ways.
 | SPLF60 path | How the verifier binds the link claim |
 | --- | --- |
 | Direct, `columns = 1` | Transpose the claim into linear equations on the committed row bits. |
-| Folded, `columns = 3` or `4` | Bind the partial evaluations to the committed folded matrix through the PCS opening. |
+| Folded, `columns = 3` | Bind the partial evaluations to the committed folded matrix through the PCS opening. |
 
-Tag 2 is the two-column direct path for unlinked matrices. The ordinary
-prover uses a standalone fold for large linked jobs, including an RV64IM
+The prover uses a standalone fold for large linked jobs, including an RV64IM
 run with 65,536 retirements. Both the linked RV64IM example and the unlinked
 65,536-row SHA-256 example return `needs_replay() == false`.
 
@@ -123,7 +122,7 @@ active counts. The explicit prover then proceeds in four steps.
 
 All integers in the explicit receipt are little-endian. In order, the
 fields are the eight-byte `SPLL60\x02\x00` magic, two 32-byte digests
-(key and statement), one u64 count per table, K B4 images of 2560 u32
+(key and statement), one u64 count per table, K B4 images of 3072 u32
 residues, 256 signed i32 projections per column, K(K+1)/2 Gram entries,
 link messages, 18 signed i16 responses per physical coordinate and
 any projection messages. Each E4 is four

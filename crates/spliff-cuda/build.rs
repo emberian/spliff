@@ -21,6 +21,7 @@ fn main() {
     } else {
         let compiler = env::var_os("NVCC");
         match Command::new(compiler.as_deref().unwrap_or("nvcc".as_ref()))
+            .arg(format!("-DB4_RANK={}", spliff_core::B4_RANK))
             .arg(format!("-DSPLIFF_MAX_WIDTH={}", limits::MAX_WIDTH))
             .arg(format!("-DSPLIFF_KEY_BITS={}", limits::KEY_BITS))
             .args(["--ptx", "-O3", "-arch=sm_86", "kernels/ampere.cu", "-o"])

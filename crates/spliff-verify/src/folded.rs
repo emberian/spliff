@@ -18,7 +18,6 @@
 
 use crate::{
     b4_folded::{self, Shape},
-    hop,
     links::{
         fold::{Layout, TAU},
         protocol,
@@ -156,19 +155,14 @@ impl FoldedLayout {
         (((t as u64) << self.p_bits) | p as u64) << self.w_bits_max
     }
 
-    /// Whether to stop at the short columns, the number of opened data
-    /// rings and whether the terminal uses two banks. A small W0 can
-    /// enter the old one-digit layer immediately and needs the old hop.
-    pub fn terminal_layout(&self) -> (bool, usize, bool) {
-        use crate::pcs::{AlignedLayerLayout, PCS_LEAF_MAX, SHORT_MAX, SHORT_WIDTH};
-        if self.w0_z_ulo.len == 0 && self.w0_total > SHORT_MAX {
-            return (true, SHORT_WIDTH, false);
-        }
+    /// Number of data rings opened directly under the terminal key.
+    pub fn terminal_rings(&self) -> usize {
+        use crate::pcs::{AlignedLayerLayout, PCS_LEAF_MAX};
         let mut n = self.w0_total;
         while n > PCS_LEAF_MAX {
             n = AlignedLayerLayout::new(n).total_rings;
         }
-        (false, n, n + PCS_ULO_RINGS > 128)
+        n
     }
 
     pub fn new(s: &SrelBundle, l: &Layout) -> Option<Self> {
@@ -830,7 +824,7 @@ pub fn build_leaf_terminal_rows(
     Some((rows, targets))
 }
 
-/// Complete standalone zero-replay verification of a universal folded `SPLF60` proof (`columns = 3 | 4`).
+/// Complete standalone zero-replay verification of a universal folded `SPLF60` proof (`columns = 3`).
 pub fn verify(
     vk: &crate::VerifierKey,
     statement: &[u8],
@@ -922,7 +916,7 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     p: &SpliffProof,
     summary: Option<&mut terminal::OpeningSummary>,
 ) -> Option<()> {
-    if p.columns != 3 && p.columns != 4 {
+    if p.columns != 3 {
         return None;
     }
     let s = &vk.srel;
@@ -961,13 +955,11 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let s = &vk.srel;
     let z_bits = if b4.is_some() { 5 } else { 6 };
 
-    let two = matches!(p.columns, 4 | 6);
-    let rank = p.profile.rank();
-    let extra_start = if two { rank + 2 * TIES } else { 0 };
-    if p.cascade_commitments.len() < extra_start + 3 * PCS_RANK {
+    let expected_tag = if b4.is_some() { 5 } else { 3 };
+    if p.columns != expected_tag || p.cascade_commitments.len() < 3 * PCS_RANK {
         return None;
     }
-    let mut roots = &p.cascade_commitments[extra_start..];
+    let mut roots = p.cascade_commitments.as_slice();
     let mut cursor = E4Cursor::new(&p.sumcheck_rounds);
 
     // The column family and panel width determine one transcript.
@@ -990,10 +982,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
     let joint_z = b4.is_none();
     let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
-    let (short, _, expected_two) = fl.terminal_layout();
-    if two != expected_two {
-        return None;
-    }
+    let expected_rings = fl.terminal_rings();
     for (i, table) in p.tables.iter().enumerate() {
         if table.pack_rows != 1
             || table.num_panels as usize != fl.p_cnt[i]
@@ -1126,7 +1115,9 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         draw_tree_params(&mut tr, &fl.w0_z_levels)
     };
 
-    let weights = b4.as_ref().map(|_| b4_folded::Weights::draw(&mut tr));
+    let weights = b4
+        .as_ref()
+        .map(|shape| b4_folded::Weights::draw(&mut tr, shape.rings()));
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
 
     let mut lin_wire_w = Vec::with_capacity(s.tables.len());
@@ -1618,13 +1609,9 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         u_0,
         r_0,
         val_0,
-        if short {
-            crate::pcs::LayerSchedule::Short
-        } else {
-            crate::pcs::LayerSchedule::Compact
-        },
+        crate::pcs::LayerSchedule::Compact,
     )?;
-    if !roots.is_empty() {
+    if s_leaf != expected_rings || !roots.is_empty() {
         return None;
     }
     cursor.finish()?;
@@ -1633,38 +1620,19 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let folded_anchor = tr.squeeze_digest(b"folded/terminal-bind");
     let mut term_tr = terminal::begin(p);
     term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
-    let (linear, rhs, adj_v, col_rings) =
+    let (linear, rhs, adj_v, _) =
         build_leaf_terminal_factored(p, &mut term_tr, s_leaf, &u_leaf, &r_leaf, val_leaf)?;
-    if two {
-        let f = hop::fold(p, &mut term_tr, linear, rhs)?;
-        let c_hop = slots60(&f.challenge.map(i64::from));
-        let extra = terminal::LeafAExtra {
-            pcs_key,
-            adj_v,
-            s_leaf,
-            col_rings,
-            c_hop: Some(c_hop),
-        };
-        terminal::verify_and_summarize(vk, p, term_tr, &f.linear, &f.root, &f.tie, Some(&extra), summary)
-    } else {
-        terminal::check_constants(&p.linear_tie_rings, rhs)?;
-        let root: Vec<_> = p.root_commitment.iter().map(spliff_core::codec::expand_root).collect();
-        let extra = terminal::LeafAExtra {
-            pcs_key,
-            adj_v,
-            s_leaf,
-            col_rings,
-            c_hop: None,
-        };
-        terminal::verify_and_summarize(
-            vk,
-            p,
-            term_tr,
-            &linear,
-            &root,
-            &p.linear_tie_rings,
-            Some(&extra),
-            summary,
-        )
-    }
+    terminal::check_constants(&p.linear_tie_rings, rhs)?;
+    let root: Vec<_> = p.root_commitment.iter().map(spliff_core::codec::expand_root).collect();
+    let extra = terminal::LeafAExtra { pcs_key, adj_v, s_leaf };
+    terminal::verify_and_summarize(
+        vk,
+        p,
+        term_tr,
+        &linear,
+        &root,
+        &p.linear_tie_rings,
+        Some(&extra),
+        summary,
+    )
 }

@@ -13,11 +13,11 @@ shared CV nodes[64];
 uint input_word(uint i) {
     if(i<4) return i==0 ? p.index : (i==2?p.rows:0);
     i-=4;
-    if(i<2560*p.cols) {
+    if(i<B4_IMAGE*p.cols) {
         // Vulkan interleaves primes. The wire encodes each rank as p1 then p2.
         return a[p.cm+(i&~511u)+2*(i&255u)+((i>>8)&1)];
     }
-    i-=2560*p.cols;
+    i-=B4_IMAGE*p.cols;
     uint off=p.gram;
     if(i>=p.cols*p.cols) {off=p.bin; i-=p.cols*p.cols;}
     return a[off+(i/p.cols)*p.stride+i%p.cols];

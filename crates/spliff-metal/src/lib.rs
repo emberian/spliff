@@ -37,11 +37,15 @@ impl MetalAmxEngine {
         #[cfg(target_os = "macos")]
         {
             Ok(Self {
-                device: runtime::Device::new(concat!(
-                    include_str!("kernels.metal"),
-                    include_str!("compact.metal"),
-                    include_str!("../../spliff-cuda/kernels/compact.cuh"),
-                    include_str!("sha.metal"),
+                device: runtime::Device::new(&format!(
+                    "#define B4_RANK {}u\n{}",
+                    spliff_core::B4_RANK,
+                    concat!(
+                        include_str!("kernels.metal"),
+                        include_str!("compact.metal"),
+                        include_str!("../../spliff-cuda/kernels/compact.cuh"),
+                        include_str!("sha.metal"),
+                    )
                 ))?,
             })
         }

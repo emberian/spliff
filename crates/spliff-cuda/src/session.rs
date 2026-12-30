@@ -170,7 +170,8 @@ impl Session {
             compact: d.function(c"compact_trace")?,
             check: d.alloc(200)?,
             bmma: d.function(c"bmma_gram_and_bin1")?,
-            b4: d.function(c"b4_commit_tiled")?,
+            // Reject precompiled modules using a different image stride.
+            b4: d.function(c"b4_commit_tiled_r6")?,
             collect: d.function(c"collect_panel")?,
             fold_cm: d.function(c"fold_commitments")?,
             challenge: d.function(c"panel_challenge")?,

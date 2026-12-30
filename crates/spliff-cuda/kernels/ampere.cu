@@ -4,6 +4,11 @@ using U = unsigned;
 using L = unsigned long long;
 #define D __device__ __forceinline__
 constexpr U FULL = ~0u;
+#ifndef B4_RANK
+#define B4_RANK 6 // Standalone nvcc. Cargo supplies the core parameter.
+#endif
+static_assert(B4_RANK == 6, "update the PTX entry point when changing the B4 layout");
+constexpr U B4_IMAGE = 512 * B4_RANK;
 D U maj(U a, U b, U c) {
     U r;
     asm("lop3.b32 %0,%1,%2,%3,0xe8;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -267,10 +272,10 @@ D void binary_ntt(U byte,const U *table,U p,U *out) {
 }
 
 // Four columns x four rings x two primes. Both primes share the input
-// tile. In the product each thread owns one slot and two or three ranks of one
+// tile. In the product each thread owns one slot and one parity of the ranks of one
 // prime. Reuse each key load across all columns and each NTT across ranks.
 extern "C" __global__ __launch_bounds__(1024)
-void b4_commit_tiled(const U *__restrict__ W,const U *__restrict__ live,const U *table,
+void b4_commit_tiled_r6(const U *__restrict__ W,const U *__restrict__ live,const U *table,
                      const uint4 *__restrict__ key,U *cm,U *partial,U rings,U cols) {
     U tid=threadIdx.x, lane=tid&31, warp=tid/32;
     U first=blockIdx.x*4, slot=tid&255, prime=tid/512, parity=(tid>>8)&1;
@@ -281,7 +286,7 @@ void b4_commit_tiled(const U *__restrict__ W,const U *__restrict__ live,const U 
     __shared__ U tile[2][4][4][256];
 #pragma unroll
     for (U i=0;i<3;++i) roots[tid+i*1024]=table[tid+i*1024];
-    U acc[3][4]={};
+    U acc[B4_RANK/2][4]={};
     // Divide consecutive eight-tile groups between the blocks on y.
     if (blockIdx.y) cm=partial;
     for (U group=32*blockIdx.y;group<rings;group+=32*gridDim.y) {
@@ -308,13 +313,12 @@ void b4_commit_tiled(const U *__restrict__ W,const U *__restrict__ live,const U 
             }
             binary_ntt(bits,roots+prime*48*32,p,tile[prime][r][c]);
             __syncthreads();
-            const uint4 *k=key+(base/4)*2560+parity*512+prime*256+slot;
+            const uint4 *k=key+(base/4)*B4_IMAGE+parity*512+prime*256+slot;
             // Even including a previously reduced residue, four products fit:
             // 4*(p-1)^2 + (p-1) < 4*p^2 < 2^64. Round the last group up
             // with zero NTTs. Keys are allocated in full blocks of 256 rings.
 #pragma unroll
-            for (U a=0;a<3;++a) {
-                if (2*a+parity>=5) continue;
+            for (U a=0;a<B4_RANK/2;++a) {
                 uint4 kv=k[1024*a];
                 L sum[4];
 #pragma unroll
@@ -337,9 +341,8 @@ void b4_commit_tiled(const U *__restrict__ W,const U *__restrict__ live,const U 
 #pragma unroll
     for (U i=0;i<4;++i) if (first+i<cols) {
 #pragma unroll
-        for (U a=0;a<3;++a)
-            if (2*a+parity<5)
-                cm[(first+i)*2560+(2*a+parity)*512+prime*256+logical]=acc[a][i];
+        for (U a=0;a<B4_RANK/2;++a)
+            cm[(first+i)*B4_IMAGE+(2*a+parity)*512+prime*256+logical]=acc[a][i];
     }
 }
 
@@ -442,8 +445,8 @@ extern "C" __global__ void b4_commit_imma(const uint4 *__restrict__ bytes,
 #pragma unroll
     for (U j=0;j<4;++j) {
         U pair=tid/8+32*j, c=blockIdx.x*16+pair/8, rank=pair&7;
-        if (c<cols && rank<5)
-            cm[c*2560+rank*512+prime*256+blockIdx.y*8+(tid&7)]=out[tid&7][pair];
+        if (c<cols && rank<B4_RANK)
+            cm[c*B4_IMAGE+rank*512+prime*256+blockIdx.y*8+(tid&7)]=out[tid&7][pair];
     }
 }
 
@@ -490,7 +493,7 @@ D U column_key(const U *key,U ring,U rank,U plane,U tensor) {
                (((k.z>>shift)&255)<<16)|((k.w>>shift)<<24);
     }
     U slot=(f&3)*32+(f&128)+(__brev(f>>2)>>27);
-    return key[(ring/4)*10240+rank*2048+prime*1024+slot*4+(ring&3)];
+    return key[(ring/4)*4*B4_IMAGE+rank*2048+prime*1024+slot*4+(ring&3)];
 }
 D U apply_power(U x,uint2 power,U p) {
     return canon(x*power.x-__umulhi(x,power.y)*p,p);
@@ -508,7 +511,7 @@ extern "C" __global__ void b4_hot_gather(const U *key,const U *desc,
     const uint2 *powers=reinterpret_cast<const uint2 *>(desc+2*count)+prime;
     uint2 low=powers[2*((odd*lane)&511)];
     uint2 high=powers[2*((odd*32*lane)&511)];
-    U sum=col<cols ? cm[col*2560+slot]:0;
+    U sum=col<cols ? cm[col*B4_IMAGE+slot]:0;
     for (U i=0;i<count;++i) {
         U base=desc[2*i],n=desc[2*i+1];
         U idx=indices[i*cols+min(col,cols-1)],value;
@@ -527,7 +530,7 @@ extern "C" __global__ void b4_hot_gather(const U *key,const U *desc,
         }
         sum=canon(sum+(idx<8192 ? value:0),p);
     }
-    if(col<cols) cm[col*2560+slot]=sum;
+    if(col<cols) cm[col*B4_IMAGE+slot]=sum;
 }
 
 // Canonical serialization for the streaming panel digest. The commitments
@@ -537,21 +540,21 @@ extern "C" __global__ void collect_panel(U *buf, const U *partial, const U *G, c
     U i=blockIdx.x*blockDim.x+threadIdx.x;
     if (!i) { buf[0]=index; buf[1]=0; buf[2]=rows; buf[3]=0; }
     U *cm=buf+4;
-    if (partial && i<2560*cols) cm[i]=canon(cm[i]+partial[i],i&256 ? P2:P1);
+    if (partial && i<B4_IMAGE*cols) cm[i]=canon(cm[i]+partial[i],i&256 ? P2:P1);
     if (i<(cols+projections)*cols) {
         U r=i/cols,c=i%cols;
         U hi=max(r,c),lo=min(r,c);
-        cm[2560*cols+i]=r<cols ? G[hi*(hi+1)/2+lo] : Y[(r-cols)*stride+c];
+        cm[B4_IMAGE*cols+i]=r<cols ? G[hi*(hi+1)/2+lo] : Y[(r-cols)*stride+c];
     }
 }
 
 extern "C" __global__ void fold_commitments(const U *cm, U *acc, const signed char *alpha, int beta, U cols) {
     U i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<2560) {
+    if (i<B4_IMAGE) {
         U p=i&256 ? P2:P1;
         long long sum=acc[i];
         for (U c=0;c<cols;++c)
-            sum+=static_cast<long long>(alpha[c])*beta*cm[c*2560+i];
+            sum+=static_cast<long long>(alpha[c])*beta*cm[c*B4_IMAGE+i];
         acc[i]=residue(sum+131072ll*p,p,i&256 ? L(-1)/P2:L(-1)/P1);
     }
 }

@@ -2,10 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::field::{transform_ring60, Ring60, P60, PM60_D};
+use crate::field::{transform_ring60, Ring60, P60, PM60_D, PM60_RANK};
 
 /// Experimental parameter sets. The tag selects the entire parameter tuple.
-/// The extra four bits for two-column openings cover the preceding ring fold.
+/// Direct and folded receipts all end in a single opening.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TerminalProfile {
@@ -30,27 +30,28 @@ impl TerminalProfile {
     pub const fn rank(self) -> usize {
         match self {
             Self::CompactZk => 22,
-            _ => 24,
+            Self::ZeroAbortZk => 24,
+            Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 26,
         }
     }
     pub const fn secret_rings(self) -> usize {
         match self {
             Self::CompactZk => 24,
             Self::ZeroAbortZk => 26,
-            // Three released projections require 72 secret rings (255-slot LHL budget 13,608 >= 13,224).
-            Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 72,
+            // Both statistical tags use the same three-tie salt budget.
+            Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 78,
         }
     }
     pub const fn rice(self, columns: u8) -> u32 {
-        let k = match self {
+        // A PCS leaf includes the digit vector and low root digits.
+        // Both folded families share one response width for every profile.
+        if matches!(columns, 3 | 5) {
+            return 26;
+        }
+        match self {
             Self::CompactZk => 24,
             Self::ZeroAbortZk => 25,
             Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 26,
-        };
-        if columns >= 2 {
-            k + 4
-        } else {
-            k
         }
     }
 }
@@ -129,8 +130,10 @@ fn adjacent(x: u64, high: u64, drop: u32) -> i64 {
     }
 }
 
+const _: () = assert!(PM60_RANK * PM60_D <= 1 << 11); // 11-bit exception index
+
 pub fn pack_hint(base: &[Ring60], target: &[Ring60], drop: u32) -> Option<Vec<u8>> {
-    if base.len() != target.len() || base.len() > 24 {
+    if base.len() != target.len() || base.len() > PM60_RANK {
         return None;
     }
     let count = base.len() * 8;
@@ -163,7 +166,7 @@ pub fn pack_hint(base: &[Ring60], target: &[Ring60], drop: u32) -> Option<Vec<u8
 }
 
 pub fn split_hint(bytes: &[u8], rank: usize) -> Option<(&[u8], &[u8])> {
-    if rank > 24 {
+    if rank > PM60_RANK {
         return None;
     }
     let n = rank * 8;

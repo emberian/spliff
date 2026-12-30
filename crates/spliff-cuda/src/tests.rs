@@ -650,7 +650,7 @@ fn global_tile_and_affine() {
 #[test]
 #[ignore = "requires a CUDA sm_86 driver and compiled PTX"]
 fn resident_parity() {
-    use spliff_core::{wire::TIES, SpliffProof, SrelBundle, TerminalProfile};
+    use spliff_core::{SpliffProof, SrelBundle, TerminalProfile};
     use spliff_prover::folded::prove_folded_standalone_with_engine;
     use spliff_verify::VerifierKey;
 
@@ -703,15 +703,8 @@ fn resident_parity() {
     assert_eq!(cpu.columns, gpu.columns);
     // The terminal opening is randomized. The full preceding transcript
     // and all extra roots must be bit-for-bit identical.
-    let skip = if gpu.columns == 4 {
-        gpu.profile.rank() + 2 * TIES
-    } else {
-        0
-    };
-    assert_eq!(
-        cpu.cascade_commitments[skip..],
-        gpu.cascade_commitments[skip..]
-    );
+    assert_eq!(gpu.columns, 3);
+    assert_eq!(cpu.cascade_commitments, gpu.cascade_commitments);
     assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
     let times = engine.last_times();
     // The layout may group several narrow panels per C image.

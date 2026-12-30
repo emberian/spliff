@@ -3,14 +3,14 @@
 use crate::{folded::RingOp, pcs::E4Sink, FusedTableEngine, ProveError, TableInputStream};
 use rayon::prelude::*;
 use spliff_core::{
-    b4::{self, IMAGE, PRIMES},
+    b4::{self, PRIMES},
     field::*,
     PrivacyMode, TerminalProfile, Transcript,
 };
 use spliff_verify::{
     b4_folded::{
         self as protocol, Fraction, Lookup, Shape, Weights, AUX, B, CHUNKS, C_BASE, C_DIGITS, HIST,
-        Q_BASE, RINGS, T_BASE,
+        Q_BASE, T_BASE,
     },
     folded::FoldedLayout,
     links::fold::{Row, TAU},
@@ -51,7 +51,10 @@ fn split(mut v: i64, base: i64) -> [i32; 3] {
     out
 }
 
-pub(crate) struct Columns(Vec<u32>);
+pub(crate) struct Columns {
+    data: Vec<u32>,
+    image_words: usize,
+}
 impl Columns {
     pub(crate) fn compute(
         engine: &dyn FusedTableEngine,
@@ -62,7 +65,8 @@ impl Columns {
     ) -> Result<Self, ProveError> {
         let stride = shape.stride();
         let group = shape.pack * stride;
-        let len = shape.groups * fl.k * IMAGE;
+        let image_words = shape.image_words();
+        let len = shape.groups * fl.k * image_words;
         let mut images = match engine.packed_b4(fl, words, privacy) {
             Ok(v) if v.len() == len => v,
             Ok(_) => return Err(ProveError::Layout),
@@ -76,7 +80,8 @@ impl Columns {
             let batch = (8 * 1024 * 1024 / group).clamp(1, 128);
             let fill = |(i, dst): (usize, &mut [u32])| -> Result<(), ProveError> {
                 let start = i * batch;
-                let cols: Vec<_> = (start..start + dst.len() / IMAGE)
+                let n_cols = dst.len() / image_words;
+                let cols: Vec<_> = (start..start + n_cols)
                     .map(|u| {
                         let mut column = vec![0u8; group];
                         for (lane, row) in column.chunks_exact_mut(stride).enumerate() {
@@ -101,7 +106,7 @@ impl Columns {
                 Ok(())
             };
             images
-                .chunks_mut(batch * IMAGE)
+                .chunks_mut(batch * image_words)
                 .enumerate()
                 .try_for_each(fill)?;
         }
@@ -113,7 +118,9 @@ impl Columns {
         shape: &Shape,
         fl: &FoldedLayout,
     ) -> Result<Self, ProveError> {
-        if images.len() != shape.groups * fl.k * IMAGE {
+        let image_words = shape.image_words();
+        let cols = shape.groups * fl.k;
+        if images.len() != cols * image_words {
             return Err(ProveError::Layout);
         }
         images.par_chunks_exact_mut(2 * B4_N).try_for_each(|r| {
@@ -129,13 +136,16 @@ impl Columns {
             r[B4_N..].copy_from_slice(&a.p2);
             Ok(())
         })?;
-        Ok(Self(images))
+        Ok(Self {
+            data: images,
+            image_words,
+        })
     }
     pub(crate) fn ring(&self, i: usize) -> DigitRing {
-        let n = self.0.len() / IMAGE;
+        let n = self.data.len() / self.image_words;
         let plane = i / n;
-        let start = (i % n) * IMAGE + (plane / C_DIGITS) * PM60_D;
-        core::array::from_fn(|c| split(i64::from(self.0[start + c]), C_BASE)[plane % C_DIGITS])
+        let start = (i % n) * self.image_words + (plane / C_DIGITS) * PM60_D;
+        core::array::from_fn(|c| split(i64::from(self.data[start + c]), C_BASE)[plane % C_DIGITS])
     }
 }
 
@@ -164,11 +174,11 @@ fn centered(x: u32, y: u32) -> i64 {
     }
 }
 
-fn contraction(keys: &[[B4Ring; 2]], z: &[B4Ring], poly: usize) -> [[i64; B4_N]; 2] {
+fn contraction(keys: &[[B4Ring; 2]], z: &[B4Ring], poly: usize, rank: usize) -> [[i64; B4_N]; 2] {
     core::array::from_fn(|d| {
         let mut a = [0u128; B4_N];
         let mut b = [0u128; B4_N];
-        for (k, w) in keys[poly..].iter().step_by(B4_RANK * 2).zip(z) {
+        for (k, w) in keys[poly..].iter().step_by(rank * 2).zip(z) {
             for i in 0..B4_N {
                 a[i] += u128::from(u64::from(k[d].p1[i]) * u64::from(w.p1[i]));
                 b[i] += u128::from(u64::from(k[d].p2[i]) * u64::from(w.p2[i]));
@@ -195,6 +205,8 @@ impl Responses {
         alpha: &[Row],
     ) -> Result<Self, ProveError> {
         let stride = shape.stride() / B4_N;
+        let rank = shape.rank();
+        let image_words = shape.image_words();
         let key = b4::key(shape.pack * stride);
         let keys: Vec<_> = key
             .into_par_iter()
@@ -213,8 +225,8 @@ impl Responses {
                 })
             })
             .collect();
-        let mut aux = vec![[0; AUX]; shape.groups * TAU * IMAGE];
-        aux.par_chunks_mut(IMAGE)
+        let mut aux = vec![[0; AUX]; shape.groups * TAU * image_words];
+        aux.par_chunks_mut(image_words)
             .enumerate()
             .try_for_each(|(j, out)| {
                 let g = j / TAU;
@@ -235,10 +247,10 @@ impl Responses {
                     .collect();
                 for (poly, dst) in out.chunks_mut(B4_N).enumerate() {
                     let p = i64::from(PRIMES[poly % 2]);
-                    let [mut lo, hi] = contraction(&keys, &freq, poly);
+                    let [mut lo, hi] = contraction(&keys, &freq, poly, rank);
                     for (a, row) in alpha.iter().enumerate() {
-                        let start = (g * alpha.len() + a) * IMAGE + poly * B4_N;
-                        for (d, &v) in lo.iter_mut().zip(&cm.0[start..]) {
+                        let start = (g * alpha.len() + a) * image_words + poly * B4_N;
+                        for (d, &v) in lo.iter_mut().zip(&cm.data[start..]) {
                             *d -= i64::from(row[t]) * i64::from(v);
                         }
                     }
@@ -271,7 +283,7 @@ impl Responses {
         // interval of every source, so only the final 32K-bin merge is shared.
         let z = z.as_flattened();
         let aux_digits = aux.as_flattened();
-        let count = cm.0.len() * C_DIGITS + z.len() + aux_digits.len();
+        let count = cm.data.len() * C_DIGITS + z.len() + aux_digits.len();
         let shards = rayon::current_num_threads()
             .min(32)
             .min(count.div_ceil(1 << 18))
@@ -288,7 +300,7 @@ impl Responses {
                         .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
                     Ok(())
                 };
-                for &v in &cm.0[part(cm.0.len())] {
+                for &v in &cm.data[part(cm.data.len())] {
                     for d in split(i64::from(v), C_BASE) {
                         add(d)?;
                     }
@@ -336,7 +348,8 @@ impl Responses {
             let plane = j / k / shape.groups;
             let t = j % k;
             if t < TAU {
-                let start = (j / k % shape.groups * TAU + t) * IMAGE + plane / AUX * PM60_D;
+                let start =
+                    (j / k % shape.groups * TAU + t) * shape.image_words() + plane / AUX * PM60_D;
                 return core::array::from_fn(|c| self.aux[start + c][plane % AUX]);
             }
         }
@@ -736,7 +749,7 @@ pub(crate) fn linear_ops(
     let factor = factor.mul(gamma);
     let [c, z, q, _] = shape.segments(fl);
     let mut entries = Vec::with_capacity(shape.c_len + shape.aux.len);
-    for r in 0..RINGS {
+    for r in 0..shape.rings() {
         for (d, weight) in w.c(r).into_iter().enumerate() {
             for (g, &p) in panel.iter().enumerate() {
                 let scale = factor.mul(weight).mul(p);

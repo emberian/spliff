@@ -1,8 +1,8 @@
 # SPLF60 v2 terminal profiles
 
-The terminal opens one PM60 column or a fold of two columns. Direct
-matrices (`columns = 1, 2`) and standalone folded matrices (`3, 4`) use the
-same opening code. All four tags work with an ordinary verifier key.
+Each receipt opens one PM60 column. Direct matrices (`columns = 1`),
+standalone PM60 folds (`3`) and standalone B4 folds (`5`) use the same
+opening code. The pair API commits both input rows in one column.
 Only the [legacy replay format](README.md#explicit-replay-bindings) needs
 an independent `FoldBinding`. SPLL60 has no terminal profile.
 
@@ -25,16 +25,18 @@ assert!(vk.verify_with_profile(&statement, &bytes, profile));
 profile. Use `verify_with_profile` to pin the tag. The two statistical
 tags share parameters and remain distinct in the wire format and transcript.
 
-| Profile | Tag | Rank | Base secret rings, one column | Base secret rings per column, two columns | Base Rice k | Lift |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CompactZk | 1 | 22 | 24 | 24 | 24 | 32 B |
-| ZeroAbortZk | 2 | 24 | 26 | 26 | 25 | 32 B |
-| StatisticalLhlZk | 3 | 24 | 72 | 92 | 26 | 32 B |
-| StatisticalLhlZk72 | 4 | 24 | 72 | 92 | 26 | 32 B |
+| Profile | Tag | Rank | Base secret rings | Rice k | Lift |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CompactZk | 1 | 22 | 24 | 24 | 32 B |
+| ZeroAbortZk | 2 | 24 | 26 | 25 | 32 B |
+| StatisticalLhlZk | 3 | 26 | 78 | 26 | 32 B |
+| StatisticalLhlZk72 | 4 | 26 | 78 | 26 | 32 B |
 
-The [codec](../spliff-core/src/codec.rs) selects the base Rice parameter
-for tags `columns = 0, 1` and adds four for `columns = 2, 3, 4`. In
-particular, tag 3 has a single terminal column but still uses the larger k.
+The 72 suffix identifies a legacy wire tag. Both statistical tags use
+78 secret rings. The [codec](../spliff-core/src/codec.rs) uses the listed
+Rice k for direct and replay receipts. Both folded tags 3 and 5 use
+k = 26 for all four profiles. Regenerate receipts made with
+the old key dimensions. The decoder rejects column tags 2, 4 and 6.
 The v2 magic is `SPLF60\x02\x00`. The decoder rejects v1 receipts.
 
 ### Blind bank and Libra
@@ -43,37 +45,19 @@ The base counts above exclude the rank-sized error block and the additional
 Libra capacity. [`bank_width`](src/sumcheck.rs) adds dedicated capacity for
 a direct sumcheck with `r > 0` rounds.
 
-* One column gets `r + 1` extra rings.
-* Two columns each get `ceil((r + 1) / 2)` extra rings.
-* Folded PCS leaves and legacy replay openings call the terminal with
-  `r = 0` and add no direct-sumcheck pads.
-
-For example, a 14-round statistical opening allocates 87 secret and pad
-rings for one column, or 100 in each of two columns. The mask positions
+The column gets `r + 1` extra rings. Folded PCS leaves and replay openings
+use `r = 0` and add no direct sumcheck pads. A 14-round statistical opening
+therefore uses 93 secret and pad rings. The mask positions
 are already included in the base bank. Four radix-2¹⁵ limbs encode each
 mask coefficient. The direct sumcheck uses two zero-Boolean-sum basis
 polynomials per round and two dummy rows for the final multiplicands.
 The verifier transposes their evaluation into the same committed opening.
 
-### Three ties and the two-column fold
+### Three ties
 
 The verifier checks three independently sampled linear projections
-(`TIES = 3`). The nominal probability for three independent uniform
-base-field equalities is $P_{60}^{-3} \approx 2^{-180}$.
-That estimate covers this projection step alone. Each tie has a mask
-with zero constant coefficient. The two-column opening binds six cross
-terms, two per tie.
-
-Both columns are committed before the matrix challenges. For one pair of
-forms `L0, L1` and columns `x0, x1`, the verifier checks the constant
-coefficient of the diagonal sum D. It absorbs D and both off-diagonal
-terms before drawing the ring challenge c and deriving the folded root.
-
-```text
-D = L0 x0 + L1 x1
-T = T0 + c T1
-(L1 + c L0)(x0 + c x1) = L1 x0 + c D + c² L0 x1
-```
+(`TIES = 3`). Each has a mask with zero constant coefficient. Both rows
+of a pair enter the same root before the verifier draws the matrix challenges.
 
 ### Terminal encoding
 

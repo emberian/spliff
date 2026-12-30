@@ -9,7 +9,7 @@ use spliff_verify::hop::add_product;
 
 const DOMAIN: Digest = *b"spliff/pm60/payment-reset/v1....";
 // The deployed quinary coin has l1 <= 128. A carry exception can
-// contribute 16 bins plus rounding. The wider profile uses k = 29.
+// contribute 16 bins plus rounding. Keep the legacy reset ceiling for the smaller single-column responses.
 const L1: i64 = 2 * PM60_D as i64;
 const MAX_INPUT: i64 = 17 << 31;
 const H: i64 = 1 << 21;
@@ -86,8 +86,8 @@ impl<'a> ResetKey<'a> {
         let table = &circuit.relation().tables[0];
         let equations = (table.num_wires + table.public_ties) as usize + table.constraints.len();
         let rounds = (2 * equations + 2).next_power_of_two().ilog2() as usize;
-        let width = WIDTH as usize / PM60_D
-            + spliff_verify::sumcheck::bank_width(circuit.profile, rounds, true)
+        let width = 2 * WIDTH as usize / PM60_D
+            + spliff_verify::sumcheck::bank_width(circuit.profile, rounds, false)
             + circuit.profile.rank();
         Self { vk: &circuit.vk, profile: circuit.profile, width, domain: DOMAIN }
     }

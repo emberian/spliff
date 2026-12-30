@@ -76,7 +76,7 @@ fn check(s: &SrelBundle, stmt: &[u8], streams: &[&dyn TableInputStream]) -> Spli
 }
 
 #[test]
-fn two_columns_bind_matrix_public_bits_and_cross_terms() {
+fn single_column_binds_matrix_public_bits_and_all_root_rows() {
     let t = TableSpec {
         name: "adder".into(),
         num_wires: 7,
@@ -111,20 +111,23 @@ fn two_columns_bind_matrix_public_bits_and_cross_terms() {
             twist_memories: vec![],
             hotwire: None,
         };
-        let n = if count == 19 { 40 } else { 640 };
+        let n = match count {
+            19 => 40,
+            2 => 384,
+            _ => 640,
+        };
         let rows = Rows(n);
         let streams: Vec<&dyn TableInputStream> = vec![&rows; count];
         let stmt = vec![0xaa; (n as usize / 8) * count];
         let mut p = check(&s, &stmt, &streams);
-        assert_eq!(p.columns, 2);
+        assert_eq!(p.columns, 1);
         let vk = VerifierKey::from_srel(s.clone());
-        let r = p.profile.rank();
-        for i in [0, r - 1].into_iter().chain(r..p.cascade_commitments.len()) {
-            p.cascade_commitments[i][17] ^= 1;
+        for i in [0, p.profile.rank() - 1] {
+            p.root_commitment[i][17] ^= 1;
             assert!(!vk.verify(&stmt, &p.to_bytes()));
-            p.cascade_commitments[i][17] ^= 1;
+            p.root_commitment[i][17] ^= 1;
         }
-        p.cascade_commitments.pop();
+        p.cascade_commitments.push([0; 64]);
         assert!(!vk.verify(&stmt, &p.to_bytes()));
         let mut wrong = stmt;
         wrong[7] ^= 16;

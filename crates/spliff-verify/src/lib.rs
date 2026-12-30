@@ -1,6 +1,6 @@
 #![no_std]
 //! SPLF60 v2 direct and standalone folded matrix openings. An ordinary
-//! [`VerifierKey`] handles column tags 1 through 6. Legacy replay openings
+//! [`VerifierKey`] handles column tags 1, 3 and 5. Legacy replay openings
 //! require an independent [`cascade::FoldBinding`]. These protocols are experimental.
 extern crate alloc;
 
@@ -29,6 +29,24 @@ type LazyKey<T> = std::sync::OnceLock<T>;
 #[cfg(not(feature = "std"))]
 type LazyKey<T> = core::cell::OnceCell<T>;
 
+const fn larger(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Columns of the terminal key before its blind bank. A direct opening
+/// may fill them with witness rows and link pads.
+pub const TERMINAL_DATA_RINGS: usize = larger(
+    larger(
+        pcs::PCS_LEAF_MAX + pcs::PCS_ULO_RINGS,
+        pcs::SHORT_WIDTH + pcs::PCS_ULO_RINGS,
+    ),
+    hop::MULTI / PM60_D,
+);
+
 pub struct VerifierKey {
     pub vk_digest: [u8; 32],
     pub srel: relation::RelationKey,
@@ -50,7 +68,7 @@ impl VerifierKey {
     pub fn from_srel_with_digest(srel: SrelBundle, vk_digest: [u8; 32]) -> Self {
         let terminal_key_slots = terminal::expand(
             &vk_digest,
-            256usize.max(hop::MULTI / PM60_D) + terminal::BLIND - PM60_RANK,
+            TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK,
         );
         Self {
             vk_digest,
@@ -114,7 +132,7 @@ impl VerifierKey {
             .is_some()
     }
 
-    /// Direct two-column opening for exactly two unlinked rows. Only an
+    /// Direct opening for exactly two unlinked rows. Only an
     /// extension needs the digest of the checked terminal image. A final
     /// verifier can skip deriving it without skipping any acceptance check.
     pub fn verify_pair(
@@ -162,8 +180,9 @@ impl VerifierKey {
             let [table] = p.tables.as_slice() else {
                 return None;
             };
-            if p.columns != 2
+            if p.columns != 1
                 || table.active_rows != 2
+                || self.srel.tables.first()?.num_wires as usize % PM60_D != 0
                 || table.num_panels != 1
                 || table.pack_rows != 1
                 || table.stage1_digest != [0; 32]
@@ -176,10 +195,10 @@ impl VerifierKey {
         {
             return None;
         }
-        if matches!(p.columns, 5 | 6) {
+        if p.columns == 5 {
             return b4_folded::verify(self, statement, &p, summary);
         }
-        if p.columns == 3 || p.columns == 4 {
+        if p.columns == 3 {
             return if WITH_LINKS {
                 folded::verify_inner::<true>(self, statement, &p, summary)
             } else {
@@ -191,23 +210,12 @@ impl VerifierKey {
         {
             return None;
         }
-        if p.cascade_commitments.len()
-            != if p.columns == 2 {
-                p.profile.rank() + 2 * spliff_core::wire::TIES
-            } else {
-                0
-            }
-        {
+        if p.columns != 1 || !p.cascade_commitments.is_empty() {
             return None;
         }
         let mut tr = terminal::begin(&p);
         let (linear, rhs) = self.linear::<WITH_LINKS>(&mut p, statement, &mut tr)?;
-        if p.columns == 2 {
-            let f = hop::fold(&p, &mut tr, linear, rhs)?;
-            terminal::verify_and_summarize(self, &p, tr, &f.linear, &f.root, &f.tie, None, summary)
-        } else {
-            terminal::verify_direct(self.into(), &p, tr, &linear, rhs)
-        }
+        terminal::verify_direct(self.into(), &p, tr, &linear, rhs, summary)
     }
 
     fn linear<const WITH_LINKS: bool>(

@@ -27,18 +27,15 @@ row count is capped at 2^30 before deriving folded layouts.
 
 ## Reading a receipt
 
-`SpliffProof::columns` is a format tag. **Tags 1 through 6 are standalone**
-and return `false` from `needs_replay()`. The tag describes how the verifier
-reaches the terminal opening.
+`SpliffProof::columns` is a format tag. Each format uses one PM60 terminal
+column. The decoder rejects the retired two-column tags 2, 4 and 6.
 
-| `columns` | What the verifier checks | Terminal columns |
-| --- | --- | ---: |
-| 1 | Direct matrix, including small [linked relations](LINKS.md) | 1 |
-| 2 | Direct matrix with two independently masked commitments and a ring fold | 2 |
-| 3 | Standalone folded matrix, link checks and recursive PCS opening | 1 |
-| 4 | Same folded protocol with a two-column terminal opening | 2 |
-| 5, 6 | Standalone B4 fold with recursive PCS opening | 1, 2 |
-| 0 | Legacy direct opening or a replay-bound opening when `cascade_commitments` is nonempty | 1 |
+| `columns` | What the verifier checks |
+| --- | --- |
+| 1 | Direct matrix, including small [linked relations](LINKS.md) |
+| 3 | Standalone folded matrix, link checks and recursive PCS opening |
+| 5 | Standalone rank-six B4 fold with recursive PCS opening |
+| 0 | Replay opening with an independently supplied binding |
 
 Check `SpliffProof::needs_replay()` when inspecting a decoded receipt.
 Standalone proofs can also contain extra commitments. Parsing a receipt
@@ -64,8 +61,9 @@ linear equation, tag 1 a product, tag 2 an affine bit and tag 3 a weighted
 linear equation. Use `SparseRow::coefficients()` for the signed coefficients
 and logical wire numbers. The forward schedule generates assignments.
 
-Direct compilation accepts up to 8,192 coordinates for one table and
-13,312 across multiple tables. Direct and replay receipts must be smaller
+Direct compilation accepts up to 13,312 coordinates. The ordinary prover
+routes more than 8,192 coordinates to a standalone fold. Direct and replay
+receipts must be smaller
 than 42,000 bytes for one table or 52,000 bytes for multiple tables.
 `spliff_prover::try_prove_relation` can route a larger job to the standalone
 folded protocol. Those receipts have their own dimensions and can exceed
@@ -73,10 +71,10 @@ the direct byte limits.
 
 For a standalone fold the verifier reconstructs the panel layout, checks
 the committed projections, Gram and link equations, and reduces the PCS
-opening to a short leaf. The prover selects tag 4 when the leaf plus the
-low root digits exceeds 128 rings. No witness stream or backend replay is
-needed. See [the link guide](LINKS.md) for the different treatments of
-row claims and [the terminal guide](TERMINAL.md) for the final ring fold.
+opening to a single column containing the leaf and its low root digits.
+Verification needs no witness stream or backend replay. See [the link
+guide](LINKS.md) for row claims and [the terminal guide](TERMINAL.md)
+for the final opening.
 
 ## Explicit replay bindings
 

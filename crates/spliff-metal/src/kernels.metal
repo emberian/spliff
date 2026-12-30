@@ -1,5 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
+static_assert(B4_RANK % 2 == 0, "workgroup halves split the B4 ranks");
+constant constexpr uint B4_SLOTS = B4_RANK * 256;
+constant constexpr uint B4_IMAGE = 2 * B4_SLOTS;
 
 struct Shape {
     uint width, pubs, steps, rows, pack, stride, cols, nonlinear, vs, active;
@@ -139,7 +142,7 @@ inline void binary_ntt(uint bits, constant uint* tw, uint p, uint lane,
 }
 
 // 16 SIMD groups transform 16 columns. The two halves of the group
-// split the 5 ranks (0..3 and 3..5) for one prime. Each key pair feeds 16 products.
+// split the ranks evenly for one prime. Each key pair feeds 16 products.
 // Partition rings to keep the machine busy even at K=128.
 [[max_total_threads_per_threadgroup(512)]]
 kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
@@ -151,7 +154,7 @@ kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
     threadgroup uint tile[16][256];
     uint lane=t&31, c=t>>5, first=16*pos.x, slot=t&255;
     uint prime=pos.y, p=prime ? 2130706433u:2013265921u;
-    uint acc[3][16]={};
+    uint acc[B4_RANK/2][16]={};
     for(uint i=pos.z;i<s.active;i+=s.splits) {
         uint r=active[i], bits=0;
         if(first+c<s.cols) {
@@ -165,25 +168,21 @@ kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
         binary_ntt(bits,tw+prime*1536,p,lane,tile[c]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
-        for(uint a=0;a<3;++a) {
-            uint rank=3*(t>>8)+a;
-            if (rank < 5) {
-                uint2 k=key[r*2560+prime*1280+rank*256+slot];
-                #pragma unroll
-                for(uint j=0;j<16;++j)
-                    acc[a][j]=canon(acc[a][j]+product(tile[j][slot],k,p),p);
-            }
+        for(uint a=0;a<B4_RANK/2;++a) {
+            uint rank=(B4_RANK/2)*(t>>8)+a;
+            uint2 k=key[r*B4_IMAGE+prime*B4_SLOTS+rank*256+slot];
+            #pragma unroll
+            for(uint j=0;j<16;++j)
+                acc[a][j]=canon(acc[a][j]+product(tile[j][slot],k,p),p);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     #pragma unroll
-    for(uint a=0;a<3;++a) {
-        uint rank=3*(t>>8)+a;
-        if (rank < 5) {
-            #pragma unroll
-            for(uint j=0;j<16;++j) if(first+j<s.cols)
-                partial[(pos.z*s.cols+first+j)*2560+rank*512+prime*256+slot]=acc[a][j];
-        }
+    for(uint a=0;a<B4_RANK/2;++a) {
+        uint rank=(B4_RANK/2)*(t>>8)+a;
+        #pragma unroll
+        for(uint j=0;j<16;++j) if(first+j<s.cols)
+            partial[(pos.z*s.cols+first+j)*B4_IMAGE+rank*512+prime*256+slot]=acc[a][j];
     }
 }
 
@@ -192,7 +191,7 @@ kernel void b4_reduce(constant Shape& s [[buffer(0)]],device const uint* partial
     uint slot=i&255, base=(i>>8)*512+slot;
     uint2 p=uint2(2013265921u,2130706433u), sum=0;
     for(uint j=0;j<s.splits;++j) {
-        uint offset=j*s.cols*2560+base;
+        uint offset=j*s.cols*B4_IMAGE+base;
         sum+=uint2(partial[offset],partial[offset+256]);
         sum=min(sum,sum-p);
     }
@@ -227,7 +226,7 @@ kernel void b4_ntt_stripe(constant Shape& s [[buffer(0)]],
 }
 
 // One threadgroup owns a prime and frequency for all 1024 columns.
-// Each (ring,rank) key pair is loaded just once. All 5 ranks share
+// Each (ring,rank) key pair is loaded just once. All ranks share
 // four adjacent NTT values per thread and retain their sums in registers.
 kernel void b4_rank_stripe(constant Shape& s [[buffer(0)]],
         device const uint4* stripe [[buffer(1)]],device const uint* active [[buffer(2)]],
@@ -237,24 +236,24 @@ kernel void b4_rank_stripe(constant Shape& s [[buffer(0)]],
     if(first && first>=s.active) return;
     uint n=min(16u,s.active-first), prime=freq/256;
     uint4 p=prime ? 2130706433u:2013265921u;
-    threadgroup uint2 factors[16][5];
-    if(t<n*5) {
-        uint r=active[first+t/5];
-        factors[t/5][t%5]=key[r*2560+prime*1280+(t%5)*256+freq%256];
+    threadgroup uint2 factors[16][B4_RANK];
+    if(t<n*B4_RANK) {
+        uint r=active[first+t/B4_RANK];
+        factors[t/B4_RANK][t%B4_RANK]=key[r*B4_IMAGE+prime*B4_SLOTS+(t%B4_RANK)*256+freq%256];
     }
     // Store in natural order across frequencies so the final
     // transpose can read and write adjacent words in every SIMD group.
     uint coord=prime*256+frequency(freq%256);
-    uint4 acc[5]={};
+    uint4 acc[B4_RANK]={};
     if(first) {
         #pragma unroll
-        for(uint a=0;a<5;++a) acc[a]=sums[(a*512+coord)*256+t];
+        for(uint a=0;a<B4_RANK;++a) acc[a]=sums[(a*512+coord)*256+t];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=0;i<n;++i) {
         uint4 x=stripe[(freq*16+i)*256+t];
         #pragma unroll
-        for(uint a=0;a<5;++a) {
+        for(uint a=0;a<B4_RANK;++a) {
             uint2 k=factors[i][a];
             uint4 z=x*k.x-mulhi(x,uint4(k.y))*p;
             uint4 sum=acc[a]+min(z,z-p);
@@ -262,7 +261,7 @@ kernel void b4_rank_stripe(constant Shape& s [[buffer(0)]],
         }
     }
     #pragma unroll
-    for(uint a=0;a<5;++a) sums[(a*512+coord)*256+t]=acc[a];
+    for(uint a=0;a<B4_RANK;++a) sums[(a*512+coord)*256+t]=acc[a];
 }
 
 kernel void b4_finish_stripe(device const uint* sums [[buffer(0)]],device uint* cm [[buffer(1)]],
@@ -275,7 +274,7 @@ kernel void b4_finish_stripe(device const uint* sums [[buffer(0)]],device uint* 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for(uint j=0;j<32;j+=8)
-        cm[(pos.x*32+row+j)*2560+block+lane]=tile[lane][row+j];
+        cm[(pos.x*32+row+j)*B4_IMAGE+block+lane]=tile[lane][row+j];
 }
 
 // The z grid selects independent panels. A full off-diagonal tile
@@ -373,16 +372,16 @@ kernel void hot_gather(constant Shape& s [[buffer(0)]],device const uint2* chunk
         uint2 value;
         if (info.y<=32) {
             uint bit=info.x+min(lane,info.y-1u);
-            uint k=(bit>>8)*2560+rank*256+slot;
+            uint k=(bit>>8)*B4_IMAGE+rank*256+slot;
             uint4 x=powers[((2*f+1)*(bit&255))&511];
-            uint2 choice=uint2(product(x.x,key[k],p.x), product(x.z,key[k+1280],p.y));
+            uint2 choice=uint2(product(x.x,key[k],p.x), product(x.z,key[k+B4_SLOTS],p.y));
             value=simd_shuffle(choice,ushort(idx&31));
         } else {
             uint bit=info.x+(idx&8191);
             uint base=info.x>>8, end=(info.x+info.y-1)>>8;
-            uint k=min(base+lane,end)*2560+rank*256+slot;
+            uint k=min(base+lane,end)*B4_IMAGE+rank*256+slot;
             ushort ring=ushort(((bit>>8)-base)&31);
-            uint2 a=simd_shuffle(key[k],ring), b=simd_shuffle(key[k+1280],ring);
+            uint2 a=simd_shuffle(key[k],ring), b=simd_shuffle(key[k+B4_SLOTS],ring);
             uint4 lo=simd_shuffle(low,ushort(bit&31));
             uint4 hi=simd_shuffle(high,ushort((bit>>5)&7));
             value=uint2(product(product(lo.x,hi.xy,p.x),a,p.x),
@@ -392,7 +391,7 @@ kernel void hot_gather(constant Shape& s [[buffer(0)]],device const uint2* chunk
         sum=min(sum,sum-p);
     }
     if (col<s.cols) {
-        uint off=col*2560+rank*512+f;
+        uint off=col*B4_IMAGE+rank*512+f;
         sum+=uint2(cm[off],cm[off+256]);
         sum=min(sum,sum-p);
         cm[off]=sum.x;

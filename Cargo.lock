@@ -3149,6 +3149,8 @@ dependencies = [
  "blake3",
  "rayon",
  "spliff-core",
+ "spliff-cpu",
+ "spliff-prover",
 ]
 
 [[package]]

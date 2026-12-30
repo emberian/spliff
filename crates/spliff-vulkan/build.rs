@@ -23,6 +23,8 @@ fn main() {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // One invocation accumulates a pair of rows for each frequency.
+    assert_eq!(spliff_core::B4_RANK % 2, 0);
     let mut kernels = String::new();
     if env::var_os("SPLIFF_DISABLE_VULKAN").is_none() {
         for (var, program, flags) in [
@@ -43,6 +45,8 @@ fn main() {
                 let spv = out.join(format!("{kernel}.spv"));
                 let result = Command::new(&exe)
                     .args(flags)
+                    .arg(format!("-DB4_RANK={}u", spliff_core::B4_RANK))
+                    .arg(format!("-DB4_IMAGE={}u", spliff_core::b4::IMAGE))
                     .arg(format!("shaders/{kernel}.comp"))
                     .arg("-o")
                     .arg(&spv)

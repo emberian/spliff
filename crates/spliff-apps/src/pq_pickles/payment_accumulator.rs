@@ -1,4 +1,4 @@
-//! Two-column proofs of payment reachability.
+//! Two-row proofs of payment reachability.
 //! The circuit checks denomination counts and balance changes. The host
 //! verifies predecessor receipts and resets the private response norm.
 //!
@@ -8,8 +8,8 @@
 //! in any order because both balances are monotone between checked endpoints.
 //!
 //! Each extension checks its predecessor natively, folds its actual PM60
-//! response into a private balanced-digit accumulator, then commits two freshly
-//! masked rows and opens their PM60 fold. A merge does the same with two
+//! response into a private balanced-digit accumulator, then opens both rows in
+//! one freshly masked PM60 column. A merge does the same with two
 //! adjacent segments. The proof binds the two child identifiers and reset
 //! image digest as context. A tip alone proves payment reachability. Checking
 //! specific children requires their receipts, and checking the private reset
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
     use spliff_core::{codec, field::*, SpliffProof};
     use spliff_cpu::CpuEngine;
-    use spliff_verify::{hop, relation, sumcheck, terminal};
+    use spliff_verify::{relation, sumcheck, terminal};
     use wire::STATEMENT_BYTES;
 
     const START: State = State {
@@ -465,13 +465,13 @@ mod tests {
         let acc = circuit.leaf(&cpu, START, 10)?;
         let tip = acc.tip();
         let original = SpliffProof::from_bytes(tip.proof()).unwrap();
-        assert_eq!(original.columns, 2);
+        assert_eq!(original.columns, 1);
         for change in 0..8 {
             let mut p = original.clone();
             match change {
                 0 => p.root_commitment[0][0] ^= 1,
-                1 => p.cascade_commitments[0][1] ^= 1,
-                2 => p.cascade_commitments[COMPACT.rank()][2] ^= 1,
+                1 => p.root_commitment[COMPACT.rank() - 1][1] ^= 1,
+                2 => p.cascade_commitments.push([0; 64]),
                 3 => p.linear_tie_rings[0][3] ^= 1,
                 4 => p.sumcheck_rounds[0].0 .0[0] ^= 1,
                 5 => p.schnorr_digest[2] ^= 1,
@@ -583,7 +583,7 @@ mod tests {
                 let opened = circuit.opening(START, state, n, &tip).unwrap();
                 assert_eq!(opened.bound_sq, *limit.get_or_insert(opened.bound_sq));
                 assert!(opened.norm_sq > 0 && opened.norm_sq <= opened.bound_sq);
-                assert!(opened.max_abs <= 17 << (profile.rice(2) + 2));
+                assert!(opened.max_abs <= 17 << (profile.rice(1) + 2));
                 assert!(circuit
                     .vk
                     .verify_with_profile(tip.statement(), tip.proof(), profile));
@@ -600,16 +600,17 @@ mod tests {
         let (sys, _) = relation::compile_packed(&vk.srel, &p.tables, tip.statement()).unwrap();
         let mut tr = terminal::begin(&p);
         let (linear, rhs) = sumcheck::linear(&sys, &mut tr, &p).unwrap();
-        let fold = hop::fold(&p, &mut tr, linear, rhs).unwrap();
+        terminal::check_constants(&p.linear_tie_rings, rhs).unwrap();
+        let root: Vec<_> = p.root_commitment.iter().map(codec::expand_root).collect();
         let (lift, rest) =
             codec::unpack_lift(p.profile, &p.schnorr_digest, &p.rice_response).unwrap();
         let rank = p.profile.rank();
-        let k = p.profile.rice(2);
+        let k = p.profile.rice(1);
         let (hint, rice) = codec::split_hint(rest, rank).unwrap();
-        let z = codec::rice_unpack(rice, fold.linear[0].len() * 64, k, 12 << k, stats.bound_sq)
+        let z = codec::rice_unpack(rice, linear[0].len() * 64, k, 12 << k, stats.bound_sq)
             .unwrap();
         let mut v: Vec<_> = z.chunks_exact(64).map(slots60).collect();
-        let base = terminal::hint_base(vk, &v, &fold.root, &slots60(&lift.map(i64::from))).unwrap();
+        let base = terminal::hint_base(vk, &v, &root, &slots60(&lift.map(i64::from))).unwrap();
         let mut high = base.clone();
         codec::use_hint(&mut high, hint, k + 2).unwrap();
         let errors: Vec<_> = high

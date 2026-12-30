@@ -1,6 +1,6 @@
 //! Algebraic rings for the two-stage zero-carry engine:
 //! 1. Stage-1 bulk `{0,1}` commitment ring `B4`: `X^256 + 1` full-splitting (degree-1 slots)
-//!    over `p1, p2 ≡ 1 (mod 512)` (`5` `u32` NTT MACs per witness bit).
+//!    over `p1, p2 ≡ 1 (mod 512)` (`6` `u32` NTT MACs per witness bit).
 //! 2. Stage-2 `B=1` succinct closure & link field `PM60`: `P60 = 2^60 - 399`,
 //!    `R_60 = Z_{P60}[X]/(X^64 + 1) ≅ (F_{P60}[X]/(X^8 - ζ_16^{2s+1}))^8` (`Slot8 = F_{P60^8}`).
 //!    - Characteristic `1.15e18` (`0` wrap on `|(A_blk Z)_j| <= 2^58 < P60/2` -> `0` carry bridge!).
@@ -17,8 +17,8 @@ pub const ZETA16: u64 = 155_081_206_635_847_819;
 pub const PM60_D: usize = 64;
 /// Number of irreducible degree-8 `Slot8` factors (`64 / 8 = 8`).
 pub const PM60_SLOTS: usize = 8;
-/// Row stride of the shared PM60 key. Compact openings use its first 22 rows.
-pub const PM60_RANK: usize = 24;
+/// Height of the shared PM60 key. Each profile uses a prefix of the rows.
+pub const PM60_RANK: usize = 26;
 
 /// Stage-1 full-splitting 31-bit NTT prime 1: `2^31 - 2^27 + 1 = 2,013,265,921` (`512 | p1 - 1`).
 pub const B4_P1: u32 = 2_013_265_921;
@@ -26,8 +26,14 @@ pub const B4_P1: u32 = 2_013_265_921;
 pub const B4_P2: u32 = 2_130_706_433;
 /// Stage-1 ring degree `256` (`256` bits = `32 B` per ring).
 pub const B4_N: usize = 256;
-/// Stage-1 Module-SIS rank (`5 * 256 = 1,280` coords per prime, `271b` PQ MSIS under Wald uniqueness).
-pub const B4_RANK: usize = 5;
+/// Every Stage-1 image contains six rows (1,536 coordinates per prime).
+pub const B4_RANK: usize = 6;
+
+/// All arities use the same key and image layout on every backend.
+#[inline(always)]
+pub const fn b4_rank_for_k(_k: usize) -> usize {
+    B4_RANK
+}
 
 /// Element of `R_60 = Z_{P60}[X]/(X^64 + 1)` (either coefficient or `Slot8` domain).
 pub type Ring60 = [u64; PM60_D];

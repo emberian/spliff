@@ -1,4 +1,4 @@
-//! Universal Standalone Zero-Replay Hiding `SPLF60` Prover (`columns = 3 | 4`).
+//! Universal Standalone Zero-Replay Hiding `SPLF60` Prover (`columns = 3`).
 //!
 //! Works for every `.srel` bundle (`1` to `19+` tables, `1` to `65,536+` rows, linked or unlinked)
 //! with ZERO `FoldBinding` replay and ZERO explicit `SPLL60` dumps:
@@ -27,7 +27,6 @@ use spliff_verify::{
         FoldedLayout, G_DIGITS, G_OFFSET, G_POWERS, S1_BLOCK, S1_GAMMA, S1_RANK, Y_BASE, Y_HALF,
         Z_BASE, Z_HALF,
     },
-    hop,
     links::{
         fold::{alpha as draw_alpha, Layout, Row, TAU},
         protocol::{self, Channel, Factor, Index, Query, Target, Term, Work},
@@ -36,7 +35,6 @@ use spliff_verify::{
         e4_sc_next, AlignedSeg, TreeCheckParams, DIGIT_OFFSET, DIGIT_POWERS, PCS_BLOCK, PCS_DIGITS,
         PCS_RANK, PCS_ULO_RINGS, W_POWERS,
     },
-    sumcheck::bank_width,
     tensor_bin1::{eq_e4, TensorBin1, R as BIN1_R},
     VerifierKey,
 };
@@ -1654,7 +1652,7 @@ pub(crate) enum RingOp {
     },
 }
 
-/// Prove universal standalone zero-replay `SPLF60` (`columns = 3 | 4`) for ANY `.srel` bundle!
+/// Prove universal standalone zero-replay `SPLF60` (`columns = 3`) for ANY `.srel` bundle!
 pub fn prove_folded_standalone(
     vk: &VerifierKey,
     statement: &[u8],
@@ -1823,9 +1821,8 @@ pub(crate) fn prove_with_width(
         })
         .collect();
 
-    // Determine leaf column count ahead of time (deterministic from `fl.w0_total`!)
-    let (short, leaf_rings, two) = fl.terminal_layout();
-    let columns = if use_b4 { 5 } else { 3 } + u8::from(two);
+    let leaf_rings = fl.terminal_rings();
+    let columns = if use_b4 { 5 } else { 3 };
 
     let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &vk.vk_digest);
     let domain = if use_b4 {
@@ -2378,7 +2375,9 @@ pub(crate) fn prove_with_width(
     } else {
         Vec::new()
     };
-    let weights = b4.as_ref().map(|_| spliff_verify::b4_folded::Weights::draw(&mut tr));
+    let weights = b4
+        .as_ref()
+        .map(|shape| spliff_verify::b4_folded::Weights::draw(&mut tr, shape.rings()));
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
 
     // Precompute linear port weights & RHS per table.
@@ -3110,7 +3109,7 @@ pub(crate) fn prove_with_width(
         r_0,
         val_0,
         Some((fl.w0_total, &get_w0)),
-        short,
+        false,
     )
     .ok_or(ProveError::Sumcheck)?;
     let s_leaf = leaf_rings_data.len();
@@ -3137,117 +3136,41 @@ pub(crate) fn prove_with_width(
         rice_response: Vec::new(),
     };
 
-    let cols = if two { 2 } else { 1 };
-    let total_leaf = s_leaf + PCS_ULO_RINGS;
-    let col_rings = if two && total_leaf > 256 {
-        256.max(total_leaf.div_ceil(2))
-    } else {
-        total_leaf.div_ceil(cols)
-    };
-    let mut x_flat = vec![0i64; col_rings * cols * PM60_D];
-    for (rho, poly) in leaf_rings_data.iter().chain(&u_leaf_lo).enumerate() {
-        for c in 0..PM60_D {
-            x_flat[rho * PM60_D + c] = i64::from(poly[c]);
-        }
-    }
-
-    if two {
-        let mut x0 = x_flat;
-        let mut x1 = x0.split_off(col_rings * PM60_D);
-        let first =
-            terminal::commit_column(false, &vk.terminal_key_slots, &mut x0, profile, 0, &mut rng)
-                .ok_or(ProveError::Response)?;
-        let second =
-            terminal::commit_column(true, &vk.terminal_key_slots, &mut x1, profile, 0, &mut rng)
-                .ok_or(ProveError::Response)?;
-        proof.root_commitment = first.root;
-        proof.cascade_commitments = second.root;
-        let mut term_tr = spliff_verify::terminal::begin(&proof);
-        term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
-        let (rows, rhs) = build_leaf_terminal_rows(
-            pcs_key,
-            &proof,
-            &mut term_tr,
-            s_leaf,
-            &u_leaf,
-            &r_leaf,
-            val_leaf,
-        )
-        .ok_or(ProveError::Sumcheck)?;
-        let bank = bank_width(profile, 0, true);
-        let width = col_rings + bank;
-        let end = width * PM60_D;
-        let to_slots = |a: &[i64]| {
-            a[..end]
-                .chunks_exact(PM60_D)
-                .map(slots60)
-                .collect::<Vec<_>>()
-        };
-        let (a_s, b_s) = (to_slots(&x0), to_slots(&x1));
-        for (tie, r) in proof.linear_tie_rings.iter_mut().zip(&rows) {
-            let (l0, l1) = r.split_at(width);
-            let d0 = inner60(l0, &a_s);
-            let d1 = inner60(l1, &b_s);
-            *tie = core::array::from_fn(|i| add60(d0[i], d1[i]));
-            proof
-                .cascade_commitments
-                .extend([inner60(l1, &a_s), inner60(l0, &b_s)]);
-        }
-        proof.cascade_commitments.extend(extra_roots);
-        let f = hop::fold(&proof, &mut term_tr, rows, rhs).ok_or(ProveError::Sumcheck)?;
-        let mut folded_x = vec![0i64; x0.len()];
-        terminal::shift(&mut folded_x, &x1, &f.challenge);
-        for (v, a) in folded_x.iter_mut().zip(x0) {
-            *v += a;
-        }
-        let c = slots60(&f.challenge.map(i64::from));
-        let exact = first
-            .exact
-            .iter()
-            .zip(&second.exact)
-            .map(|(a, b)| hop::add_product(a, &c, b))
-            .collect();
-        terminal::respond(
-            &vk.terminal_key_slots,
-            &mut proof,
-            term_tr,
-            &f.linear,
-            &f.root,
-            exact,
-            &f.tie,
-            &folded_x,
-            rng,
-        )
+    // The leaf and the low root digits form a single contiguous witness.
+    let mut x_flat: Vec<i64> = leaf_rings_data
+        .iter()
+        .chain(&u_leaf_lo)
+        .flatten()
+        .copied()
+        .map(i64::from)
+        .collect();
+    let cm = terminal::commit(&vk.terminal_key_slots, &mut x_flat, profile, 0, &mut rng)
         .ok_or(ProveError::Response)?;
-    } else {
-        let cm = terminal::commit(&vk.terminal_key_slots, &mut x_flat, profile, 0, &mut rng)
-            .ok_or(ProveError::Response)?;
-        proof.root_commitment = cm.root;
-        proof.cascade_commitments = extra_roots;
-        let mut term_tr = spliff_verify::terminal::begin(&proof);
-        term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
-        let (rows, rhs) = build_leaf_terminal_rows(
-            pcs_key,
-            &proof,
-            &mut term_tr,
-            s_leaf,
-            &u_leaf,
-            &r_leaf,
-            val_leaf,
-        )
-        .ok_or(ProveError::Sumcheck)?;
-        terminal::open(
-            &vk.terminal_key_slots,
-            &mut proof,
-            term_tr,
-            &rows,
-            rhs,
-            &x_flat,
-            cm.exact,
-            rng,
-        )
-        .ok_or(ProveError::Response)?;
-    }
+    proof.root_commitment = cm.root;
+    proof.cascade_commitments = extra_roots;
+    let mut term_tr = spliff_verify::terminal::begin(&proof);
+    term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
+    let (rows, rhs) = build_leaf_terminal_rows(
+        pcs_key,
+        &proof,
+        &mut term_tr,
+        s_leaf,
+        &u_leaf,
+        &r_leaf,
+        val_leaf,
+    )
+    .ok_or(ProveError::Sumcheck)?;
+    terminal::open(
+        &vk.terminal_key_slots,
+        &mut proof,
+        term_tr,
+        &rows,
+        rhs,
+        &x_flat,
+        cm.exact,
+        rng,
+    )
+    .ok_or(ProveError::Response)?;
     Ok(proof.to_bytes())
 }
 

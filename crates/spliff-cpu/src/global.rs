@@ -126,19 +126,21 @@ pub(super) fn packed(
         return Err(ProveError::Layout);
     }
     let blocks = wr.div_ceil(4);
-    let mut images = vec![0u32; panels.div_ceil(pack) * fl.k * IMAGE];
+    let rank = spliff_core::field::b4_rank_for_k(fl.k);
+    let image_words = spliff_core::b4::image_words(rank);
+    let mut images = vec![0u32; panels.div_ceil(pack) * fl.k * image_words];
     const TILE: usize = 128;
     const BATCH: usize = 32;
     for (b, key) in spliff_core::b4::key_tiles(blocks * pack, TILE).enumerate() {
-        let plan = b4::Plan::new(&key);
+        let plan = b4::Plan::for_rank(&key, rank);
         let len = key.len() / B4_RANK;
         let active: Vec<_> = (0..len as u32).collect();
         let stride = len * 8;
         images
-            .par_chunks_mut(BATCH * IMAGE)
+            .par_chunks_mut(BATCH * image_words)
             .enumerate()
             .for_each(|(batch, dst)| {
-                let mut packed = vec![0u32; dst.len() / IMAGE * stride];
+                let mut packed = vec![0u32; dst.len() / image_words * stride];
                 for (a, col) in packed.chunks_exact_mut(stride).enumerate() {
                     let u = batch * BATCH + a;
                     for (r, ring) in col.chunks_exact_mut(8).enumerate() {

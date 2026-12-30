@@ -24,3 +24,6 @@ required-features = ["spliff-apps"]
 [[example]]
 name = "standalone"
 required-features = ["spliff-apps"]
+
+[build-dependencies]
+spliff-core.workspace = true

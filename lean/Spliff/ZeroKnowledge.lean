@@ -1432,20 +1432,20 @@ theorem linear_tie_zero_ct_mask_hides_nonconstant (inner : Fin 64 → F) :
     rw [← e]
     grind only
 
-/-- Two V4 profiles, each with 24 error rings. The original single-tie
-budget uses 64 secret rings. The three-tie budget uses 72 and already
-deducts all twelve fixed constant coefficients. -/
+/-- The historical single-tie profile uses 64 secret and 24 error rings.
+Both three-tie tags use 78 secret and 26 error rings. Deduct all twelve
+fixed constant coefficients even on a single-slot support. -/
 theorem stat_lhl_v4_all_255_slot_characters_bound (S : Fin 8 → Bool) (nonempty : ∃ j, S j) :
     let s := ((List.finRange 8).filter S).length
     let bits := s * 8 * (64 + 24) * 18
     let capacity := s * 8 * 60 * (24 + 1)
-    let threeBits := s * 8 * (72 + 24) * 18 - 12 * 18
-    let threeCapacity := s * 8 * 60 * (24 + 3)
+    let threeBits := s * 8 * (78 + 26) * 18 - 12 * 18
+    let threeCapacity := s * 8 * 60 * (26 + 3)
     P60 < 2^60 ∧ 2^8 - 1 = (255 : Nat) ∧ 1 ≤ s ∧ s ≤ 8 ∧
     capacity + 256 ≤ bits ∧ bits = capacity + 672 * s ∧
     (s = 1 → bits = 12672 ∧ capacity + 256 = 12256) ∧
     threeCapacity + 256 ≤ threeBits ∧
-    (s = 1 → threeBits = 13608 ∧ threeCapacity + 256 = 13216) := by
+    (s = 1 → threeBits = 14760 ∧ threeCapacity + 256 = 14176) := by
   intro s bits capacity threeBits threeCapacity
   obtain ⟨j,hj⟩ := nonempty
   have lo : 0 < s := List.length_pos_of_mem (List.mem_filter.mpr ⟨List.mem_finRange j,hj⟩)
@@ -1711,7 +1711,7 @@ theorem whiteout_mod4_irs_zero_tv_simulation {R : Type} [Field R] {n : Nat}
 /-! ## Finite leftover hashing for the V4 slot budget
 
 Charge a pair of salts to its actual slot agreement set. The collision
-allowance per agreeing slot covers 24 commitment rows and every tie.
+allowance per agreeing slot covers the profile’s commitment rows and every tie.
 Deduct the entropy of all fixed mask digits even in the smallest projection.
 -/
 namespace V4
@@ -1724,9 +1724,13 @@ inductive Profile
   | oneTie
   | threeTies
 
+def Profile.rank : Profile → Nat
+  | .oneTie => 24
+  | .threeTies => 26
+
 def Profile.rings : Profile → Nat
   | .oneTie => 64 + 24
-  | .threeTies => 72 + 24
+  | .threeTies => 78 + 26
 
 def Profile.ties : Profile → Nat
   | .oneTie => 1
@@ -1734,7 +1738,7 @@ def Profile.ties : Profile → Nat
 
 variable (P : Profile)
 
-def capacity (S : Support) := slots S * 8 * 60 * (24 + P.ties)
+def capacity (S : Support) := slots S * 8 * 60 * (P.rank + P.ties)
 def entropy (S : Support) := slots S * 8 * P.rings * 18 - P.ties*4*18
 def size (b : Nat) : Rat := ((2^b : Nat) : Rat)
 
@@ -1744,7 +1748,7 @@ theorem budget (S : Support) (hn : ∃ i, S i) :
   have hs := stat_lhl_v4_all_255_slot_characters_bound S hn
   have gap : 8 + (128 + 128) + capacity P S ≤ entropy P S := by
     dsimp only at hs
-    cases P <;> simp only [entropy, capacity, slots, Profile.rings, Profile.ties] <;> omega
+    cases P <;> simp only [entropy, capacity, slots, Profile.rank, Profile.rings, Profile.ties] <;> omega
   have h := Rat.natCast_le_natCast.mpr (Nat.pow_le_pow_right (n := 2) (by decide) gap)
   rw [Nat.pow_add, Nat.pow_add 2 8, Nat.pow_add 2 128,
     Rat.natCast_mul,Rat.natCast_mul,Rat.natCast_mul] at h

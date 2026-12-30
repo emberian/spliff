@@ -164,11 +164,11 @@ fn eight_ring_terminal_profiles() {
     }
 }
 
-/// The quinary fold precedes a single masked terminal commitment.
+/// The terminal commits the entire final PCS digit vector in one column.
 #[test]
 fn standalone_folded_profiles() {
     use spliff_prover::folded::prove_folded_standalone;
-    use spliff_verify::pcs::{PCS_RANK, PCS_ULO_RINGS, SHORT_WIDTH};
+    use spliff_verify::pcs::{PCS_RANK, PCS_ULO_RINGS};
     let vk = VerifierKey::from_srel(relation());
     let mut other = relation();
     other.name.push_str("-other");
@@ -181,12 +181,18 @@ fn standalone_folded_profiles() {
         other.pcs_key().prepared_freqs()
     ));
     let stmt = b"single terminal folded opening";
+    let layout = spliff_verify::links::fold::Layout::for_folded(&vk.srel, vec![44], stmt, false)
+        .unwrap();
+    let data = spliff_verify::folded::FoldedLayout::new(&vk.srel, &layout)
+        .unwrap()
+        .terminal_rings();
     for profile in [CompactZk, ZeroAbortZk, StatisticalLhlZk, StatisticalLhlZk72] {
         let bytes = prove_folded_standalone(&vk, stmt, &[&Bits], profile).unwrap();
         let mut p = SpliffProof::from_bytes(&bytes).unwrap();
         assert_eq!(p.columns, 3);
         let opening = vk.verify_folded_opening(stmt, &bytes, profile).unwrap();
-        let n = (SHORT_WIDTH + PCS_ULO_RINGS + profile.secret_rings() + profile.rank()) * 64;
+        let bank = spliff_verify::sumcheck::bank_width(profile, 0, false);
+        let n = (data + PCS_ULO_RINGS + bank + profile.rank()) * 64;
         assert_eq!(opening.response.len(), n);
         assert_eq!(opening.bound_sq, (2 * n as u128) << (2 * profile.rice(3)));
         assert_eq!(

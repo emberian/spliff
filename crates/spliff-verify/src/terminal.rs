@@ -53,7 +53,7 @@ pub struct TerminalKey {
     prepared: crate::LazyKey<Spectra>,
 }
 
-// A direct proof uses only a prefix of the 384-column key. Populate
+// A direct proof uses only a prefix of the expanded key. Populate
 // spectra in 64-column blocks (1.5 MiB each) as wider openings arrive.
 const BLOCK: usize = 64;
 
@@ -188,14 +188,6 @@ pub fn begin(p: &SpliffProof) -> Transcript {
         tr.absorb_bytes(b"stage1", &t.stage1_digest);
     }
     tr.absorb_rings(b"root", &p.root_commitment);
-    if matches!(p.columns, 2 | 4 | 6) {
-        tr.absorb_rings(
-            b"second-root",
-            p.cascade_commitments
-                .get(..p.profile.rank())
-                .unwrap_or_default(),
-        );
-    }
     tr
 }
 
@@ -371,7 +363,7 @@ pub fn verify<'a>(
     linear: &Rows,
     rhs: Targets,
 ) -> Option<()> {
-    verify_direct(key.into(), p, tr, linear, rhs)
+    verify_direct(key.into(), p, tr, linear, rhs, None)
 }
 
 pub(crate) fn verify_direct(
@@ -380,10 +372,11 @@ pub(crate) fn verify_direct(
     tr: Transcript,
     linear: &Rows,
     rhs: Targets,
+    summary: Option<&mut OpeningSummary>,
 ) -> Option<()> {
     check_constants(&p.linear_tie_rings, rhs)?;
     let root: Vec<_> = p.root_commitment.iter().map(expand_root).collect();
-    verify_opening(key, p, tr, linear, &root, &p.linear_tie_rings)
+    verify_and_summarize(key, p, tr, linear, &root, &p.linear_tie_rings, None, summary)
 }
 
 /// Optional factored `A_inner * v` leaf contribution added directly to each terminal tie check
@@ -392,31 +385,6 @@ pub(crate) struct LeafAExtra<'a> {
     pub pcs_key: &'a crate::pcs::PcsKey,
     pub adj_v: [[Ring60; crate::pcs::PCS_RANK]; spliff_core::wire::TIES],
     pub s_leaf: usize,
-    pub col_rings: usize,
-    pub c_hop: Option<Ring60>,
-}
-
-pub(crate) fn verify_opening<'a>(
-    key: impl Into<Matrix<'a>>,
-    p: &SpliffProof,
-    tr: Transcript,
-    linear: &Rows,
-    root: &[Ring60],
-    tie: &TieRings,
-) -> Option<()> {
-    verify_opening_extra(key, p, tr, linear, root, tie, None)
-}
-
-pub(crate) fn verify_opening_extra<'a>(
-    key: impl Into<Matrix<'a>>,
-    p: &SpliffProof,
-    tr: Transcript,
-    linear: &Rows,
-    root: &[Ring60],
-    tie: &TieRings,
-    extra: Option<&LeafAExtra<'_>>,
-) -> Option<()> {
-    verify_and_summarize(key, p, tr, linear, root, tie, extra, None)
 }
 
 /// Checked response including the implicit error in the identity block.
@@ -478,23 +446,11 @@ pub(crate) fn verify_and_summarize<'a>(
     if norm_sq > bound {
         return None;
     }
-    // Optional factored `A_inner` leaf projection: `y_k = y1_k + c_hop * y0_k` computed ONCE across all 3 ties!
+    // Compute the factored leaf contribution once for all three ties.
     let extra_y: Option<[Ring60; crate::pcs::PCS_RANK]> = extra.map(|ex| {
         let compute_row = |k_row: usize| -> Ring60 {
             let row = &ex.pcs_key.inner[k_row * crate::pcs::PCS_BLOCK..];
-            if let Some(ch) = ex.c_hop {
-                let c0 = ex.col_rings.min(ex.s_leaf);
-                let c1 = ex.s_leaf.saturating_sub(ex.col_rings);
-                let y0 = inner60(&row[..c0], &v[..c0]);
-                let y1 = if c1 > 0 {
-                    inner60(&row[ex.col_rings..ex.col_rings + c1], &v[..c1])
-                } else {
-                    [0; PM60_D]
-                };
-                crate::hop::add_product(&y1, &ch, &y0)
-            } else {
-                inner60(&row[..ex.s_leaf], &v[..ex.s_leaf])
-            }
+            inner60(&row[..ex.s_leaf], &v[..ex.s_leaf])
         };
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
         {

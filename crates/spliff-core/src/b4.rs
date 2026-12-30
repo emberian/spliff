@@ -4,7 +4,13 @@ use alloc::{vec, vec::Vec};
 
 pub const PRIMES: [u32; 2] = [B4_P1, B4_P2];
 pub const ROOTS: [u32; 2] = [949217896, 665670555];
-pub const IMAGE: usize = 2 * R * N;
+pub const IMAGE: usize = image_words(R);
+
+/// `u32` word count per B4 column image at Module-SIS `rank` (`<= B4_RANK`).
+#[inline(always)]
+pub const fn image_words(rank: usize) -> usize {
+    2 * rank * N
+}
 
 /// A reduced multiplier and its Shoup quotient floor(w * 2^32 / p).
 #[inline]

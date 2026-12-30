@@ -79,7 +79,7 @@ fn b4_standalone_ragged_and_device_dispatch() {
     assert_eq!(p.tables, q.tables);
     assert_eq!(p.sumcheck_rounds, q.sumcheck_rounds);
     assert_eq!(p.tables[0].num_panels, 2);
-    assert_eq!(p.columns, 6);
+    assert_eq!(p.columns, 5);
     assert!(!p.needs_replay());
     assert_eq!(proof, p.to_bytes());
     let vk = VerifierKey::from_srel(SrelBundle::decode(&w.srel.encode()).unwrap());
@@ -88,10 +88,10 @@ fn b4_standalone_ragged_and_device_dispatch() {
     p.tables[0].num_panels = 1;
     assert!(!vk.verify(&w.statement, &p.to_bytes()));
     p.tables[0].num_panels = 2;
-    p.columns = 4;
+    p.columns = 3;
     assert!(!vk.verify(&w.statement, &p.to_bytes()));
     let mut changed = proof;
-    changed[73] = 6; // switch the serialized tag to the single-column variant
+    changed[73] = 7; // retired two-column B4 tag
     assert!(!vk.verify(&w.statement, &changed));
 }
 

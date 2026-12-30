@@ -74,20 +74,23 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
     {
         return None;
     }
+    let rank = b4_rank_for_k(l.k);
+    let rings = rank * 2 * CHUNKS;
     let width = s.tables[0].num_wires as usize;
     let panels = n.div_ceil(l.k);
     l.m = panels * width;
     let pp = panels.next_power_of_two();
     let pack = pp.min(MAX_PACK);
     let groups = pp / pack;
-    let c_len = groups * l.k * RINGS * C_DIGITS;
+    let c_len = groups * l.k * rings * C_DIGITS;
     let z_len = pp * width.div_ceil(PM60_D).next_power_of_two() * TAU;
-    let aux_len = groups * TAU.next_power_of_two() * RINGS * AUX;
+    let aux_len = groups * TAU.next_power_of_two() * rings * AUX;
     let (segs, total) = pack_aligned(&[z_len, aux_len, 2 * HIST]);
     let (lookup, size) = pack_aligned(&[c_len, z_len, aux_len, HIST]);
     Some((
         l,
         Shape {
+            rank,
             pack,
             groups,
             width,
@@ -104,6 +107,7 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
 
 #[derive(Clone, Debug)]
 pub struct Shape {
+    pub rank: usize,
     pub pack: usize,
     pub groups: usize,
     pub width: usize,
@@ -116,6 +120,16 @@ pub struct Shape {
     pub log: usize,
 }
 impl Shape {
+    /// All arities use the complete backend image.
+    pub const fn rank(&self) -> usize {
+        self.rank
+    }
+    pub const fn image_words(&self) -> usize {
+        b4::image_words(self.rank)
+    }
+    pub const fn rings(&self) -> usize {
+        self.rank * 2 * CHUNKS
+    }
     pub fn stride(&self) -> usize {
         self.width.div_ceil(B4_N) * B4_N
     }
@@ -150,14 +164,14 @@ pub(crate) fn verify(
 // The four 64-coefficient pieces of each polynomial need independent
 // weights. The low and high identities share no equation multiplier.
 pub struct Weights {
-    pub lo: [E4; RINGS],
-    pub hi: [E4; RINGS],
+    pub lo: Vec<E4>,
+    pub hi: Vec<E4>,
 }
 impl Weights {
-    pub fn draw(tr: &mut Transcript) -> Self {
+    pub fn draw(tr: &mut Transcript, rings: usize) -> Self {
         Self {
-            lo: core::array::from_fn(|_| tr.draw_e4(b"b4/lo")),
-            hi: core::array::from_fn(|_| tr.draw_e4(b"b4/hi")),
+            lo: (0..rings).map(|_| tr.draw_e4(b"b4/lo")).collect(),
+            hi: (0..rings).map(|_| tr.draw_e4(b"b4/hi")).collect(),
         }
     }
     pub fn c(&self, r: usize) -> [E4; C_DIGITS] {
@@ -219,7 +233,7 @@ fn key_eval(
             .enumerate()
         {
             let mut mix = [E4::ZERO; CHUNKS];
-            for (k, a) in polys.iter().enumerate() {
+            for (k, a) in polys[..shape.rank].iter().enumerate() {
                 for (prime, coeff) in [&a.p1, &a.p2].into_iter().enumerate() {
                     let base = (2 * k + prime) * CHUNKS;
                     for (a_chunk, block) in coeff.chunks_exact(PM60_D).enumerate() {
@@ -276,7 +290,7 @@ impl Weights {
         let a = e4_dot(alpha_bc, &eq_e4(&r_c[..fl.log_k]));
         let group = e4_dot(eq_cp, &eq_e4(&r_c[fl.log_k..c_log]));
         let planes = eq_e4(&r_c[c_log..]);
-        let c = (0..RINGS).fold(E4::ZERO, |v, r| {
+        let c = (0..shape.rings()).fold(E4::ZERO, |v, r| {
             v.add(e4_dot(&self.c(r), &planes[r * C_DIGITS..][..C_DIGITS]))
         });
         let mut sum = pc.mul(c).mul(a).mul(group);
@@ -287,7 +301,7 @@ impl Weights {
         let tau = e4_dot(beta, &eq_e4(&q[..lt])[..TAU]);
         let q_groups = e4_dot(eq_cp, &eq_e4(&q[lt..log]));
         let planes = eq_e4(&q[log..]);
-        let aux = (0..RINGS).fold(E4::ZERO, |v, r| {
+        let aux = (0..shape.rings()).fold(E4::ZERO, |v, r| {
             v.add(e4_dot(&self.aux(r), &planes[r * AUX..][..AUX]))
         });
         sum = sum.add(
@@ -476,6 +490,33 @@ mod tests {
         for i in 0..4 {
             let grid = [2, 9, 28, 81].map(E4::from_scalar);
             assert_eq!(cubic(grid, E4::from_scalar(i)), grid[i as usize]);
+        }
+    }
+
+    #[test]
+    fn full_b4_image_at_every_arity() {
+        let s = SrelBundle {
+            name: alloc::string::String::from("rank_check"),
+            tables: vec![spliff_core::TableSpec {
+                name: alloc::string::String::from("t"),
+                num_wires: 256,
+                public_ties: 0,
+                num_hints: 0,
+                onehot_chunks: vec![],
+                constraints: vec![],
+                forward_schedule: vec![],
+            }],
+            shout_roms: vec![],
+            twist_memories: vec![],
+            hotwire: None,
+        };
+        for n in [32, 64, 128, 256, 512, 1024] {
+            let (l, shape) = layout(&s, n, &[]).unwrap();
+            assert_eq!(l.k, n);
+            assert_eq!(shape.rank(), 6);
+            assert_eq!(shape.rings(), 48);
+            assert_eq!(shape.image_words(), 3072);
+            assert_eq!(shape.c_len, n * RINGS * C_DIGITS);
         }
     }
 }

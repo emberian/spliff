@@ -18,10 +18,9 @@ pub const PCS_GAMMA: usize = PCS_RANK * PCS_DIGITS;
 pub const PCS_BLOCK: usize = 2048;
 /// Digit rings per per-block `E4[Y]/(Y^64 + 1)` partial (`4` `E4` limbs * `4` digits = `16` rings).
 pub const PCS_Z_RINGS: usize = 4 * PCS_DIGITS;
-/// Bound for the final opening, including up to 256 one-digit witness
-/// rings in the first column. A one-block *fold* would carry the entire
-/// padded witness plus its tree and low digits, so cannot shrink it.
-pub const PCS_LEAF_MAX: usize = 480;
+/// Stop before the one-digit fold. The terminal opens the bounded digit
+/// vector and the low root digits together, with no extra ring challenge.
+pub const PCS_LEAF_MAX: usize = 1024;
 /// Low bits dropped by 32-bit `Power2Round` root compression (`u_hi = v >> 28`, `256 B/ring`).
 pub const PCS_ULO_BITS: u32 = 28;
 /// Two balanced base-`2^15` digit rings per root row (`12 * 2 = 24` rings for `u_lo ∈ [0, 2^28)`).
@@ -565,10 +564,8 @@ pub fn block_width_for_tree(s: usize) -> usize {
         1024
     } else if s > 2048 {
         512
-    } else if s > 512 {
-        256
     } else if s > PCS_LEAF_MAX {
-        128
+        256
     } else {
         s.max(1)
     }
@@ -1232,7 +1229,7 @@ mod layout_tests {
             }
             n = if n <= 16384 { n + 1 } else { l.m * l.r_blk + 1 };
         }
-        assert_eq!(AlignedLayerLayout::new(1024).total_rings, 472);
+        assert_eq!(aligned_tree_levels(1024), [(1024, 1024, 1, 1)]);
     }
 }
 

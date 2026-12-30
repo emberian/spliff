@@ -19,11 +19,11 @@ void main() {
         }
         a[p.z+row]+=p.beta*uint(sum);
     }
-    if(row<2560) {
+    if(row<B4_IMAGE) {
         uint prime=(row&1)==0?2013265921u:2130706433u;
         uint sum=a[p.folded+row];
         for(uint c=0;c<p.liveCols;c++) {
-            uint val=a[p.images+2560*c+row], off=p.weights+4*c+(row&1);
+            uint val=a[p.images+B4_IMAGE*c+row], off=p.weights+4*c+(row&1);
             uint hi,lo;
             umulExtended(val,a[off+2],hi,lo);
             uint term=val*a[off]-hi*prime;

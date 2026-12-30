@@ -2,7 +2,8 @@
 
 The Rust host loads the CUDA driver at runtime. The only device build step is
 `nvcc --ptx -O3 -arch=sm_86`. Point `NVCC` at a compiler or set
-`SPLIFF_CUDA_PTX` to a previously compiled module. Without either and without
+`SPLIFF_CUDA_PTX` to a previously compiled module. Rebuild old PTX for rank six. The
+driver requires the `b4_commit_tiled_r6` entry point to avoid mismatched strides. Without either and without
 `nvcc` on PATH the crate builds, and `CudaAmpereEngine::try_new()` reports
 that PTX is unavailable. No CUDA runtime library is linked.
 

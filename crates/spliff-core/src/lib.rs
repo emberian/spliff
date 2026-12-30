@@ -15,8 +15,8 @@ pub mod wire;
 
 pub use codec::{rice_pack, rice_unpack, TerminalProfile};
 pub use field::{
-    invert_quinary_unit, lt_prefix_mle, transform_ring60, B4Pair, B4Ring, Ring60, Slot8, B4_N,
-    B4_P1, B4_P2, E4, P60, PM60_D, PM60_RANK, PM60_SLOTS, ZETA16,
+    b4_rank_for_k, invert_quinary_unit, lt_prefix_mle, transform_ring60, B4Pair, B4Ring, Ring60,
+    Slot8, B4_N, B4_P1, B4_P2, B4_RANK, E4, P60, PM60_D, PM60_RANK, PM60_SLOTS, ZETA16,
 };
 pub use srel::{
     BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, ShoutRomSpec,

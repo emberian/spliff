@@ -24,10 +24,8 @@ pub struct PaymentReceipt {
 }
 
 /// Canonical fixed transport, including the statement. The native SPLF60
-/// Rice and carry-hint encodings inside are variable length. At <= 41 rings
-/// and k <= 29 the unary quotients sum to <= 2 sqrt(2624 * 8320) by
-/// Cauchy-Schwarz and the checked response norm. Even allowing an exception
-/// at every hint position gives <= 11,009 Rice bytes and <= 3,266 hint bytes.
+/// Rice and carry-hint encodings inside are variable length. Both payment
+/// rows share one terminal root. Unused frame bytes must be zero.
 pub const TIP_BYTES: usize = 36 * 1024;
 pub(super) const STATEMENT_BYTES: usize =
     80 + b"SPLIFF-APP\x01".len() + 4 + NAME.len() + 8 + 96 + 8;

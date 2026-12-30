@@ -1,4 +1,4 @@
-//! End-to-end tests of the Universal Standalone Zero-Replay Hiding `SPLF60` Closure (`columns = 3 | 4`).
+//! End-to-end tests of the Universal Standalone Zero-Replay Hiding `SPLF60` Closure (`columns = 3`).
 use spliff_core::{srel::SparseRow, BitSliceOp::*, SrelBundle, TableSpec, TerminalProfile};
 use spliff_prover::{folded::prove_folded_standalone, TableInputStream};
 use spliff_verify::VerifierKey;
@@ -332,4 +332,72 @@ fn ragged_standalone_above_27_bits() {
     assert!(vk.verify(&statement, &proof));
     statement[0] ^= 1;
     assert!(!vk.verify(&statement, &proof));
+}
+
+#[test]
+fn b4_rank6_scalar_and_simd() {
+    use spliff_core::PrivacyMode;
+    use spliff_cpu::CpuEngine;
+    use spliff_prover::prove_b4_standalone_with_engine;
+    use spliff_verify::b4_folded;
+
+    let t = TableSpec {
+        name: "b4_rank6".into(),
+        num_wires: 5,
+        public_ties: 1,
+        num_hints: 1,
+        onehot_chunks: vec![],
+        constraints: vec![SparseRow::product(vec![(4, 1)], 2, 3)],
+        forward_schedule: vec![
+            Hint {
+                dst: 3,
+                hint_idx: 0,
+            },
+            And { dst: 4, a: 2, b: 3 },
+        ],
+    };
+    let s = SrelBundle {
+        name: "b4_rank6".into(),
+        tables: vec![t],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let vk = VerifierKey::from_srel(s.clone());
+    let simd = CpuEngine::new();
+    let scalar = CpuEngine::scalar();
+
+    for n in [128usize, 256, 512] {
+        let stmt = vec![0xaa; n / 8];
+        let (l, shape) = b4_folded::layout(&s, n, &stmt).unwrap();
+        assert_eq!(l.k, n);
+        assert_eq!(shape.rank(), 6);
+        assert_eq!(shape.rings(), 48);
+        assert_eq!(shape.image_words(), 3072);
+
+        let p_simd = prove_b4_standalone_with_engine(
+            &simd,
+            &vk,
+            &stmt,
+            &[&AndStream(n as u64)],
+            PrivacyMode::ZkConstantTime,
+            TerminalProfile::ZeroAbortZk,
+        )
+        .expect("b4 rank-6 SIMD prove failed");
+        let p_scalar = prove_b4_standalone_with_engine(
+            &scalar,
+            &vk,
+            &stmt,
+            &[&AndStream(n as u64)],
+            PrivacyMode::ZkConstantTime,
+            TerminalProfile::ZeroAbortZk,
+        )
+        .expect("b4 rank-6 scalar prove failed");
+        assert!(vk.verify(&stmt, &p_simd));
+        assert!(vk.verify(&stmt, &p_scalar));
+        assert!(vk.verify_single_table(&stmt, &p_simd));
+        let mut bad_stmt = stmt.clone();
+        bad_stmt[0] ^= 1;
+        assert!(!vk.verify(&bad_stmt, &p_simd));
+    }
 }

@@ -198,7 +198,7 @@ fn b4_key_and_quotient() {
     }
     for prime in 0..2 {
         let mut bad = st.clone();
-        let a = &mut bad.folded_b4_cm[3];
+        let a = &mut bad.folded_b4_cm[spliff_core::B4_RANK - 1];
         if prime == 0 {
             a.p1[12] = (a.p1[12] + 1) % B4_P1;
         } else {
@@ -211,9 +211,9 @@ fn b4_key_and_quotient() {
 }
 
 #[test]
-fn two_column_terminal_roundtrip() {
+fn one_column_terminal_over_4096_coordinates() {
     let s = bundle(1);
-    let stmt = b"two columns";
+    let stmt = b"one column";
     let b = try_prove_relation(
         &CpuEngine::scalar(),
         &s,
@@ -222,7 +222,7 @@ fn two_column_terminal_roundtrip() {
         ZkConstantTime,
     )
     .unwrap();
-    assert_eq!(SpliffProof::from_bytes(&b).unwrap().columns, 2);
+    assert_eq!(SpliffProof::from_bytes(&b).unwrap().columns, 1);
     assert!(VerifierKey::from_srel(s).verify(stmt, &b));
 }
 

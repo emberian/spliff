@@ -44,7 +44,7 @@ pub const fn bank_width(profile: TerminalProfile, rounds: usize, two: bool) -> u
     let base = match (profile, two) {
         // Two roots, one diagonal and two cross terms per tie. With only
         // 14 error rings credited per column, one slot supplies
-        // 2 * (8 * (92 + 14) - 12) * 18 = 30,096 bits vs 57 * 480 + 264.
+        // 2 * (8 * (92 + 14) - 12) * 18 = 30,096 bits vs 61 * 480 + 264.
         (TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72, true) => 92,
         (p, _) => p.secret_rings(),
     };

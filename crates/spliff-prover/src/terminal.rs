@@ -38,25 +38,6 @@ pub fn commit(
     blind(key, x, profile, rounds, rng, false, 0)
 }
 
-pub fn commit_column(
-    second: bool,
-    key: &TerminalKey,
-    x: &mut Vec<i64>,
-    profile: TerminalProfile,
-    rounds: usize,
-    rng: &mut blake3::OutputReader,
-) -> Option<Commitment> {
-    blind(
-        key,
-        x,
-        profile,
-        rounds,
-        rng,
-        true,
-        if second { MASK_RINGS } else { 0 },
-    )
-}
-
 /// Four independent 15-bit digits alone would sample modulo 2^60.
 /// Reduce 256 fresh bits modulo P60 before splitting, preserving the
 /// independent three high bits of each signed 18-bit salt coefficient.
@@ -550,7 +531,7 @@ mod tests {
         for profile in [StatisticalLhlZk, StatisticalLhlZk72] {
             let single = bank_width(profile, 0, false);
             let pair = bank_width(profile, 0, true);
-            assert_eq!((single, pair), (72, 92));
+            assert_eq!((single, pair), (78, 92));
             for rounds in 1..=32 {
                 assert_eq!(bank_width(profile, rounds, false), single + rounds + 1);
                 assert_eq!(

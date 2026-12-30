@@ -9,7 +9,7 @@ pub type TieRings = [Ring60; TIES];
 
 pub const PROOF_MAGIC: &[u8; 8] = b"SPLF60\x02\x00";
 
-/// Exclusive byte limit for direct and replay receipts (column tags 0–2).
+/// Exclusive byte limit for direct and replay receipts (column tags 0 and 1).
 pub const fn direct_size_limit(tables: usize) -> usize {
     if tables == 1 {
         42_000
@@ -34,7 +34,7 @@ pub struct TableFoldSummary {
 pub struct SpliffProof {
     pub vk_digest: [u8; 32],
     pub statement_digest: [u8; 32],
-    /// 0 for legacy direct/replay, 1 or 2 for direct matrices, 3/4 for PM60 folds, 5/6 for B4 folds.
+    /// 0 for pinned replay, 1 for direct matrices, 3 for PM60 folds, 5 for B4 folds.
     pub columns: u8,
     pub profile: TerminalProfile,
     pub tables: Vec<TableFoldSummary>,
@@ -43,7 +43,7 @@ pub struct SpliffProof {
     /// Each pair holds four packed E4 messages for links and folded rounds,
     /// or two Slot8 evaluations for a direct matrix round.
     pub sumcheck_rounds: Vec<(Slot8, Slot8)>,
-    /// Replay path, second root and cross terms, or standalone fold commitments.
+    /// Replay path or standalone fold commitments. Direct matrices have none.
     pub cascade_commitments: Vec<Ring60>,
     /// Independently masked linear ties, each with a checked constant term.
     pub linear_tie_rings: TieRings,
@@ -149,7 +149,7 @@ impl SpliffProof {
         out.extend(self.vk_digest);
         out.extend(self.statement_digest);
         out.push(self.profile as u8);
-        assert!(self.columns <= 6);
+        assert!(matches!(self.columns, 0 | 1 | 3 | 5));
         out.push(if self.columns == 0 { 0 } else { self.columns + 1 });
         out.extend(u16::try_from(self.tables.len()).unwrap().to_le_bytes());
         for t in &self.tables {
@@ -177,15 +177,8 @@ impl SpliffProof {
                 .unwrap()
                 .to_le_bytes(),
         );
-        let hop_end = if matches!(self.columns, 4 | 6) {
-            self.profile.rank() + 2 * TIES
-        } else {
-            0
-        };
-        for (i, x) in self.cascade_commitments.iter().enumerate() {
-            if matches!(self.columns, 2 | 4 | 6) && i < self.profile.rank() {
-                root(&mut out, x);
-            } else if self.columns >= 3 && i >= hop_end {
+        for x in &self.cascade_commitments {
+            if self.columns >= 3 {
                 root32(&mut out, x);
             } else {
                 field(&mut out, x);
@@ -211,7 +204,7 @@ impl SpliffProof {
         let profile = TerminalProfile::from_tag(r.array::<1>()?[0])?;
         let columns = match r.array::<1>()?[0] {
             0 => 0,
-            mode @ 2..=7 => mode - 1,
+            mode @ (2 | 4 | 6) => mode - 1,
             _ => return None,
         };
         let n = usize::from(r.u16()?);
@@ -248,20 +241,9 @@ impl SpliffProof {
         if n > r.0.len() / 256 {
             return None;
         }
-        let hop_end = if matches!(columns, 4 | 6) {
-            profile.rank() + 2 * TIES
-        } else {
-            0
-        };
         let mut cascade_commitments = Vec::with_capacity(n);
-        for i in 0..n {
-            cascade_commitments.push(if matches!(columns, 2 | 4 | 6) && i < profile.rank() {
-                r.root()?
-            } else if columns >= 3 && i >= hop_end {
-                r.root32()?
-            } else {
-                r.field()?
-            });
+        for _ in 0..n {
+            cascade_commitments.push(if columns >= 3 { r.root32()? } else { r.field()? });
         }
         let mut linear_tie_rings = [[0; 64]; TIES];
         for tie in &mut linear_tie_rings {
