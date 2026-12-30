@@ -344,15 +344,33 @@ open Lean Elab Command
   Spliff.ConfidenceTheorems.framed_transcript_injective
   Spliff.ConfidenceTheorems.certified_v03_profiles_budget
   Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing
-  Spliff.Recursion.decompose15_spec
-  Spliff.Recursion.recursive_pm60_limb15_v8_nowrap_sound
-  Spliff.Recursion.recursive_byte_square_norm_sound
+  Spliff.Recursion.folded_row_nowrap
+  Spliff.Recursion.recursion_stage_row_nowrap
+  Spliff.Recursion.residue_sound_complete
+  Spliff.Recursion.small_zero_sound_complete
+  Spliff.Recursion.zero_radix23_sound_complete
+  Spliff.Recursion.lattice_digit_matrix_check
+  Spliff.Recursion.lattice_slot_product_check
+  Spliff.Recursion.squareForm_value
+  Spliff.Recursion.norm_range_check
+  Spliff.Recursion.norm_chain_sound_complete
+  Spliff.Recursion.dot60_sound
+  Spliff.Recursion.ntt16_slot8_mul_sound
+  Spliff.Recursion.norm_reset_honest_fold_invariant
+  Spliff.Recursion.norm_reset_parameters_as_run
+  Spliff.Recursion.reset_targets_unmix_given_digit_openings
+  Spliff.Recursion.fold_targets_unmix_given_ring_openings
+  Spliff.Recursion.norm_reset_equations_hold_for_any_opening
+  Spliff.Recursion.norm_reset_contraction
+  Spliff.Recursion.reset_bound_three_steps_as_run
+  Spliff.Recursion.identity_block_opens_every_target
+  Spliff.Recursion.norm_reset_decider_accepts_every_target
   Spliff.Recursion.geomNodes_eq_sum_pow
   Spliff.Recursion.geomNodes_closed
-  Spliff.Recursion.recursive_k_to_1_pcd_knowledge_soundness
-  Spliff.Recursion.ntt16_slot8_mul_sound
-  Spliff.Recursion.split_accumulation_step_sound
-  Spliff.Recursion.pq_pickles_unbounded_ivc_knowledge_soundness
+  Spliff.Recursion.tree_conditional_extraction
+  Spliff.Recursion.treeBudget_arithmetic
+  Spliff.Recursion.chain_conditional_extraction
+  Spliff.Recursion.chainBudget_arithmetic
   Spliff.PaymentScan.path_iff_row
   Spliff.PaymentScan.pair_reachable
   Spliff.PaymentScan.reset_parameters

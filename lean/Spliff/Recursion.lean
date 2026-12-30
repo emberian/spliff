@@ -2,64 +2,49 @@ import Spliff.UnifiedProtocol
 import Spliff.DesignLaws
 
 /-!
-# `Spliff.Recursion` — Native `.srel` Recursive Proof Verification & `K`-to-`1` PCD Composition
+# `Spliff.Recursion`: integer facts behind the in-circuit verifier of `recursion.rs`
 
-Mechanizes the exact mathematical foundations of SPLIFF's native `.srel` recursive
-verifier (`SPLF60`-inside-`SPLF60`) over `ℤ`, with zero nonlinear multiplication gates
-for both fixed-key lattice verification and Euclidean response norm checks:
+The circuit in `crates/spliff-apps/src/recursion.rs` and `recursion/lattice.rs` verifies a
+one-column SPLF60 product receipt with bit wires, linear rows and AND gates. Each theorem of
+sections 2 to 8 states one gadget of that circuit over the integers, with the constants of the
+Rust (`P60 = 2^60 - 399`, row `l1` bound `2^42`, coins of magnitude `127`, at most `1024`
+columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about that circuit.
 
-1. **Zero-Multiplication-Gate `(V8)` 15-Bit Limb Decomposition of Fixed-Key `PM60` Lattice
-   Verification (`recursive_pm60_limb15_v8_nowrap_sound`)**:
-   - Every fixed child `VerifierKey` entry `A_i ∈ [0, P60)` decomposes uniquely into four
-     15-bit public constants `A_i = A_0 + 2^15 A_1 + 2^30 A_2 + 2^45 A_3` (`0 ≤ A_m < 2^15`).
-   - Every signed 28-bit response coordinate `z_i ∈ [-2^28, 2^28 - 1]` is represented
-     purely linearly in certified bits `z_i = ∑_{l < 14} 2^l b_{lo,i,l} + 2^14 ∑_{l < 14} 2^l b_{hi,i,l} - 2^28 sgn_i`.
-   - Each folded partial limb dot-product across `N ≤ 4096` coordinates (`|Z_bit| ≤ 16384`)
-     satisfies `|P| ≤ 4096 * (2^15 - 1) * (2^14 - 1) * 16384 < 2^55 < P60 / 2` (and even
-     `2 * |P| < P60 / 2`), so every `(V8)` port check lifts unconditionally from `mod P60`
-     to exact `ℤ` with **zero nonlinear multiplication gates**.
-   - Recombining the four limb sums against integer quotient `Q` (`|Q| ≤ 2^42`) enforces
-     exact terminal congruence `(∑_{i < N} A_i z_i + z_2') % P60 = (w + c_T) % P60`
-     (both soundness and completeness).
-2. **Exact Byte-Table `(V8)` `Shout` Euclidean Norm Verification (`recursive_byte_square_norm_sound`)**:
-   - Decomposes each signed 28-bit response coordinate `z_i` (`|z_i| < 2^28`) into sign bit
-     plus four unsigned bytes `b_0, b_1, b_2 ∈ [0, 256)`, `b_3 ∈ [0, 16)` certified by
-     `(V8)` `d = 1` linear `Shout` byte-square lookups `sq_m = T_sq[b_m] = b_m^2`.
-   - Proves exact integer reconstruction of `z_i^2` via both direct byte cross-products AND
-     the zero-multiplication polarization identity `2 b_j b_k = (b_j + b_k)^2 - b_j^2 - b_k^2`,
-     and enforces `∑_{i < N} z_i^2 ≤ B_v^2` over `ℤ` via non-negative slack bit-decomposition
-     `B_v^2 - ∑_{i < N} z_i^2 = ∑_{l < L} 2^l s_l ≥ 0` (soundness and completeness).
-3. **`K`-to-`1` Recursive PCD / Aggregation Knowledge-Soundness Composition
-   (`recursive_k_to_1_pcd_knowledge_soundness`)**:
-   - Inducts on arbitrary tree depth `d : Nat` and branching factor `K : Nat`: an accepting
-     depth-`d` root proof either extracts valid witnesses for ALL `K^d` leaf statements or
-     exhibits an explicit outer/leaf break, while keeping outer proof size `≤ C_bytes` and
-     outer verifier work `≤ C_work` strictly `O(1)` (independent of `K^d`).
-   - Proves the exact finite `Frac` additive error budget
-     `geomNodes K d * ε_outer + K^d * ε_leaf` (and `(∑_{j < d} K^j) * ε_step` internal /
-     `(∑_{j < d + 1} K^j) * ε_step` total) enabled by SPLIFF's square-root-free Wald linear
-     extractor, plus a concrete `K = 16, d = 4` (`65,536`-to-`1` compression) 128-bit PQ
-     certificate (`< 2^{-133} < 2^{-128}` at `ε_step = 2^{-150}`).
-4. **16-Point Cyclic NTT `Slot8` Multiplication (`ntt16_slot8_mul_sound`)**:
-   - Since `16 ∣ (P60 - 1)` with primitive 16th root `ω16 = ZETA16` (`ω16^8 = -1`), any
-     product of two degree-`< 8` polynomials has degree `≤ 14 < 16`, so 16-point cyclic
-     evaluation-interpolation recovers `mulSlot P60 8 (root s) a b` identically using
-     **16** scalar base-field multiplications instead of `64` (`4×` smaller in-circuit
-     `Slot8` sumcheck verifier), with exact degree-15 non-aliasing and bijective NTT/INTT.
-5. **Post-Quantum Pickles Deferred Split-Accumulation Step (`split_accumulation_step_sound`)**:
-   - Defers `A_term * z_{prev} = U_{prev}` (`U_{prev} = w_{prev} + c_{prev} * T_{prev}`)
-     out of `.srel` (`0` in-circuit lattice-opening gates!), combining `(U_acc, W_acc)` and
-     `(U_step, z_step)` via balanced base-`2h` digit decomposition (`W_fold = D_0 + 2h D_1`)
-     and 2-column quinary re-folding into `(U_acc', W_acc')` with **strictly invariant**
-     norm bound `‖W_acc'‖_∞ ≤ B_inf` and `‖W_acc'‖_2^2 ≤ B_acc^2` (zero exponential blowup!),
-     paired with 2-fork extraction directly via `two_column_hop_three_fork_sound`.
-6. **Post-Quantum Pickles Unbounded-Depth IVC (`pq_pickles_unbounded_ivc_knowledge_soundness`)**:
-   - Inducts on arbitrary chain height `T : Nat`: proves `O(1)` tip receipt bytes and tip
-     verifier work independent of `T`, strictly invariant accumulator norm across arbitrary
-     `T` folds, full length-`T` state-transition trace extraction `s_0 → ... → s_T` (or
-     explicit break at some slot `t ≤ T`), linear Wald error `(T + 1) * (ε_step + ε_acc)`
-     with zero square-root compounding, and a concrete `T = 10^9`-block corollary
-     (`< 2^{-130} < 2^{-128}` at `ε_step + ε_acc ≤ 2^{-160}`).
+1. Sums and bit words: `bitsVal`, `signedVal`, `FitsSigned`, `fitsSigned_iff_signed_bits`.
+2. `folded_row_nowrap`, `recursion_stage_row_nowrap`: a linear row on folded wires that
+   vanishes modulo `P60` vanishes over the integers (`SparseRow::folded_headroom_ok`,
+   `Graph::stage`). `folded_wire_bound`, `folded_row_of_column_rows`.
+3. `residue_sound_complete`: `Kernel::residue` turns a congruence modulo `P60` into one exact
+   integer identity with a signed quotient, and the quotient width the Rust allocates
+   suffices. `small_zero_sound_complete` is the same for `Kernel::small_zero`.
+4. `zero_radix23_sound_complete`: `Kernel::zero` splits an exact integer identity into rows
+   in radix `2^23` with signed carries; the rows are equivalent to the identity and the carry
+   widths the Rust allocates suffice (`radix23_chain_sound`, `radix23_chain_complete`).
+5. `lattice_digit_matrix_check`, `lattice_slot_product_check`: the `matrix-dot`,
+   `matrix-wrap` and `matrix-image` rows of `lattice` are equivalent to the product equation
+   modulo `P60` at one output position of one slot (`digit20_spec`).
+6. `squareForm_value`, `norm_range_check`, `norm_chain_sound_complete`: the squares, range
+   rows and running sum of `norm`.
+7. `dot60_sound`: `Kernel::dot60` is exact by the Chinese remainder theorem over its 23
+   moduli.
+8. `ntt16_slot8_mul_sound`: the 16-point product of `Kernel::spectrum` and
+   `Kernel::interpolate` equals the product in `F_P60[X]/(X^8 - zeta)`.
+9. The norm-reset fold. `norm_reset_honest_fold_invariant`: an honest prover keeps a short
+   accumulator witness. `reset_targets_unmix_given_digit_openings`,
+   `fold_targets_unmix_given_ring_openings`: two forks unmix the targets when the openings
+   are given. `norm_reset_decider_accepts_every_target`: a verifier that checks only the two
+   target equations and a final decider does not learn that absorbed claims had short
+   openings. No verifier in the reference implementation checks the fold.
+10. `tree_conditional_extraction`, `chain_conditional_extraction`: induction over an ASSUMED
+    per-node extraction step. No object in the Rust satisfies that assumption, and
+    `treeBudget`, `chainBudget` are definitions that bound no probability.
+
+Not modelled: the copy links that route wires between stages, the slot transform stage
+(`ring_transform_stage`), `Kernel::canonical`, the `nonce` and `operator` stages, the hash
+stages, the split of a 23-bit digit into pieces of at most seven bits, and the partial sums
+`Kernel::zero` uses for rows of more than 60,000 terms. The statements of sections 3 to 7 are
+about bit values of one witness column; the passage from folded rows back to columns is the
+subject of the folded protocol, not of this file.
 -/
 
 namespace Spliff.Recursion
@@ -74,127 +59,16 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
-/-! ## 1. Zero-Multiplication-Gate `(V8)` 15-Bit Limb Decomposition for `PM60` Verification -/
+/-! ## 1. Integer sums and bit words
 
-/-- Four 15-bit public limbs of a field element `a ∈ [0, P60) ⊂ [0, 2^60)`. -/
-structure Limb15 where
-  a0 : Int
-  a1 : Int
-  a2 : Int
-  a3 : Int
+Every circuit wire is a bit. `unsigned(e, v, a)` and `signed(e, v, a)` in
+`crates/spliff-apps/src/recursion.rs` append the terms of an unsigned and of a
+two's complement word to a linear form: `bitsVal` and `signedVal` are their values. -/
 
-/-- Validity predicate: each of the four 15-bit limbs lies in `[0, 2^15 - 1]`. -/
-def Limb15.valid (L : Limb15) : Prop :=
-  0 ≤ L.a0 ∧ L.a0 < 2 ^ 15 ∧
-  0 ≤ L.a1 ∧ L.a1 < 2 ^ 15 ∧
-  0 ≤ L.a2 ∧ L.a2 < 2 ^ 15 ∧
-  0 ≤ L.a3 ∧ L.a3 < 2 ^ 15
-
-/-- Integer value reconstructed from four 15-bit limbs. -/
-def Limb15.value (L : Limb15) : Int :=
-  L.a0 + 2 ^ 15 * L.a1 + 2 ^ 30 * L.a2 + 2 ^ 45 * L.a3
-
-/-- Canonical four-limb 15-bit decomposition of an integer `a`. -/
-def decompose15 (a : Int) : Limb15 :=
-  ⟨a % 2 ^ 15, (a / 2 ^ 15) % 2 ^ 15, (a / 2 ^ 30) % 2 ^ 15, a / 2 ^ 45⟩
-
-/-- Every canonical `PM60` key entry `a ∈ [0, P60)` decomposes uniquely into four
-15-bit non-negative public constants. -/
-theorem decompose15_spec (a : Int) (hlo : 0 ≤ a) (hhi : a < (P60 : Int)) :
-    let L := decompose15 a
-    L.valid ∧ L.value = a ∧ ∀ M : Limb15, M.valid → M.value = a → M = L := by
-  have hlt60 : a < 2 ^ 60 := by unfold P60 at hhi; omega
-  refine ⟨?_, ?_, ?_⟩
-  · unfold Limb15.valid decompose15; dsimp only; omega
-  · unfold Limb15.value decompose15; dsimp only; omega
-  · rintro ⟨m0, m1, m2, m3⟩ hm heq
-    simp only [Limb15.valid, Limb15.value] at hm heq
-    unfold decompose15
-    congr 1 <;> omega
-
-/-- Value of a 14-bit unsigned integer chunk from 14 weights/bits. -/
-def bits14Val (b : Fin 14 → Int) : Int :=
-  finSum fun l => (2 : Int) ^ l.val * b l
-
-private theorem sum_pow2_14 :
-    (finSum fun l : Fin 14 => (2 : Int) ^ l.val) = 2 ^ 14 - 1 := by
-  decide
-
-private theorem bits14Val_nonneg_and_lt (b : Fin 14 → Int)
-    (hb : ∀ l, b l = 0 ∨ b l = 1) :
-    0 ≤ bits14Val b ∧ bits14Val b < 2 ^ 14 := by
-  have aux : ∀ (n : Nat) (f : Fin n → Int),
-      (∀ l, f l = 0 ∨ f l = 1) →
-      0 ≤ (finSum fun l : Fin n => (2 : Int) ^ l.val * f l) ∧
-      (finSum fun l : Fin n => (2 : Int) ^ l.val * f l) < (2 : Int) ^ n := by
-    intro n
-    induction n with
-    | zero => intros; simp [finSum]
-    | succ n ih =>
-      intro f hf
-      rw [finSum, Int.pow_succ]
-      dsimp only
-      have hprev := ih (fun l => f ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) (fun l => hf _)
-      have hlast := hf ⟨n, Nat.lt_succ_self n⟩
-      have hpow : (0 : Int) < 2 ^ n := Int.pow_pos (by decide)
-      have h2 : (2 : Int) ^ n * 2 = (2 : Int) ^ n + (2 : Int) ^ n := by grind only
-      rcases hlast with h0 | h1
-      · rw [h0, Int.mul_zero]; omega
-      · rw [h1, Int.mul_one]; omega
-  exact aux 14 b hb
-
-private theorem bits14Val_folded_bound (Z : Fin 14 → Int) (B : Nat)
-    (hZ : ∀ l, (Z l).natAbs ≤ B) :
-    (bits14Val Z).natAbs ≤ (2 ^ 14 - 1) * B := by
-  have aux : ∀ (n : Nat) (f : Fin n → Int), (∀ l, (f l).natAbs ≤ B) →
-      (finSum fun l : Fin n => (2 : Int) ^ l.val * f l).natAbs ≤ (2 ^ n - 1) * B := by
-    intro n
-    induction n with
-    | zero => intros; simp [finSum]
-    | succ n ih =>
-      intro f hf
-      rw [finSum]
-      have htri := Int.natAbs_add_le
-        (finSum fun l : Fin n => (2 : Int) ^ l.val * f ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩)
-        ((2 : Int) ^ n * f ⟨n, Nat.lt_succ_self n⟩)
-      have hprev := ih (fun l => f ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) (fun l => hf _)
-      have hlast : ((2 : Int) ^ n * f ⟨n, Nat.lt_succ_self n⟩).natAbs ≤ 2 ^ n * B := by
-        rw [Int.natAbs_mul]
-        have h2 : ((2 : Int) ^ n).natAbs = 2 ^ n := by
-          have : ((2 : Int) ^ n) = ((2 ^ n : Nat) : Int) := by simp
-          rw [this, Int.natAbs_natCast]
-        rw [h2]
-        exact Nat.mul_le_mul_left (2 ^ n) (hf _)
-      have hge1 : 1 ≤ 2 ^ n := Nat.pow_pos (by decide)
-      have hadd : (2 ^ n - 1) * B + 2 ^ n * B = (2 ^ (n + 1) - 1) * B := by
-        rw [← Nat.add_mul, Nat.pow_succ]
-        congr 1; omega
-      exact Nat.le_trans htri (hadd ▸ Nat.add_le_add hprev hlast)
-  exact aux 14 Z hZ
-
-private theorem limb_dot_folded_bound {N : Nat} (A_m : Fin N → Int) (Z_bits : Fin N → Fin 14 → Int)
-    (B : Nat) (hA : ∀ i, 0 ≤ A_m i ∧ A_m i < 2 ^ 15) (hZ : ∀ i l, (Z_bits i l).natAbs ≤ B) :
-    (finSum fun i => A_m i * bits14Val (Z_bits i)).natAbs ≤
-      N * ((2 ^ 15 - 1) * ((2 ^ 14 - 1) * B)) := by
-  induction N with
-  | zero => simp [finSum]
-  | succ n ih =>
-    rw [finSum, Nat.succ_mul]
-    have htri := Int.natAbs_add_le
-      (finSum fun i : Fin n =>
-        A_m ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ * bits14Val (Z_bits ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩))
-      (A_m ⟨n, Nat.lt_succ_self n⟩ * bits14Val (Z_bits ⟨n, Nat.lt_succ_self n⟩))
-    have hprev := ih (fun i => A_m ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-      (fun i => Z_bits ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-      (fun i => hA _) (fun i => hZ _)
-    have haLast : (A_m ⟨n, Nat.lt_succ_self n⟩).natAbs ≤ 2 ^ 15 - 1 := by
-      have := hA ⟨n, Nat.lt_succ_self n⟩; omega
-    have hzLast : (bits14Val (Z_bits ⟨n, Nat.lt_succ_self n⟩)).natAbs ≤ (2 ^ 14 - 1) * B :=
-      bits14Val_folded_bound (Z_bits ⟨n, Nat.lt_succ_self n⟩) B (hZ _)
-    have hlast : (A_m ⟨n, Nat.lt_succ_self n⟩ * bits14Val (Z_bits ⟨n, Nat.lt_succ_self n⟩)).natAbs ≤
-        (2 ^ 15 - 1) * ((2 ^ 14 - 1) * B) := by
-      rw [Int.natAbs_mul]; exact Nat.mul_le_mul haLast hzLast
-    omega
+/-- Exact finite `Nat` sum over `Fin n`. -/
+def finSumNat : {n : Nat} → (Fin n → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => finSumNat (fun i : Fin n => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩
 
 private theorem finSum_add_rec {n : Nat} (f g : Fin n → Int) :
     finSum (fun i => f i + g i) = finSum f + finSum g := by
@@ -221,264 +95,123 @@ private theorem finSum_mul_left_rec {n : Nat} (k : Int) (f : Fin n → Int) :
   | succ n ih =>
     rw [finSum, finSum, ih (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩), Int.mul_add]
 
-/-- **Theorem 1 (`recursive_pm60_limb15_v8_nowrap_sound`)**:
-Zero-multiplication-gate `(V8)` 15-bit limb decomposition of fixed-key `PM60` lattice
-verification across `N ≤ 4096` coordinates:
-1. **Folded `(V8)` No-Wrap Headroom**: For ANY `N ≤ 4096`, ANY 15-bit public limb vector
-   `A_m : Fin N → Int` (`0 ≤ A_m i < 2^15`), and ANY folded 14-bit witness chunk
-   `Z_bits : Fin N → Fin 14 → Int` (`|Z_bits i l| ≤ 16384`), the partial limb dot-product
-   `P = ∑_{i < N} A_m i * (∑_{l < 14} 2^l Z_bits i l)` satisfies:
-   - `P.natAbs ≤ 4096 * (2^15 - 1) * (2^14 - 1) * 16384 < 2^55 < P60 / 2`, AND
-   - For ANY claimed partial sum `P_claim` with `P_claim.natAbs < 2^55`,
-     `(P_claim - P).natAbs < P60 / 2` and `P_claim % P60 = P % P60 → P_claim = P` over `ℤ`!
-2. **Exact Integer Recombination & `PM60` Congruence (Soundness + Completeness)**:
-   For `A_i ∈ [0, P60)` decomposed into four 15-bit public limbs `(a0, a1, a2, a3)` and
-   signed 28-bit response coordinates `z_i = bits14Val b_lo_i + 2^14 * bits14Val b_hi_i - 2^28 * sgn_i`
-   (purely linear in certified bits `b_lo, b_hi, sgn ∈ {0, 1}`):
-   - Recombining the four limb partial sums reproduces `∑_{i < N} A_i * z_i` identically over `ℤ`,
-   - Checking `recomb + z_2' - w - c_T = Q * P60` enforces exact `PM60` terminal verification
-     `(∑_{i < N} A_i * z_i + z_2') % P60 = (w + c_T) % P60`, AND
-   - Conversely, whenever `(∑_{i < N} A_i * z_i + z_2') % P60 = (w + c_T) % P60` and
-     `|z_2'|, |w|, |c_T| < P60`, there exists a unique integer quotient `Q` with `|Q| ≤ 2^42`
-     satisfying `recomb + z_2' - w - c_T = Q * P60`! -/
-theorem recursive_pm60_limb15_v8_nowrap_sound {N : Nat} (hN : N ≤ 4096) :
-    -- (1) Folded `(V8)` partial limb sum strictly `< 2^55 < P60 / 2` with exact mod-P60 lift
-    (∀ (A_m : Fin N → Int) (Z_bits : Fin N → Fin 14 → Int) (P_claim : Int),
-      (∀ i, 0 ≤ A_m i ∧ A_m i < 2 ^ 15) →
-      (∀ i l, (Z_bits i l).natAbs ≤ 16384) →
-      P_claim.natAbs < 2 ^ 55 →
-      let P := finSum fun i => A_m i * bits14Val (Z_bits i)
-      P.natAbs ≤ 4096 * (2 ^ 15 - 1) * (2 ^ 14 - 1) * 16384 ∧
-      P.natAbs < 2 ^ 55 ∧
-      (P_claim - P).natAbs < P60 / 2 ∧
-      (P_claim % (P60 : Int) = P % (P60 : Int) → P_claim = P)) ∧
-    -- (2) Exact 4-limb recombination & `PM60` terminal congruence (soundness & completeness with `|Q| ≤ 2^42`)
-    (∀ (A : Fin N → Int), (∀ i, 0 ≤ A i ∧ A i < (P60 : Int)) →
-      ∀ (b_lo b_hi : Fin N → Fin 14 → Int) (sgn : Fin N → Int),
-      (∀ i l, b_lo i l = 0 ∨ b_lo i l = 1) →
-      (∀ i l, b_hi i l = 0 ∨ b_hi i l = 1) →
-      (∀ i, sgn i = 0 ∨ sgn i = 1) →
-      ∀ (z2 w cT : Int),
-      z2.natAbs < P60 → w.natAbs < P60 → cT.natAbs < P60 →
-      let z : Fin N → Int := fun i =>
-        bits14Val (b_lo i) + 2 ^ 14 * bits14Val (b_hi i) - 2 ^ 28 * sgn i
-      let limbSum (a_m : Fin N → Int) : Int :=
-        (finSum fun i => a_m i * bits14Val (b_lo i)) +
-        2 ^ 14 * (finSum fun i => a_m i * bits14Val (b_hi i)) -
-        2 ^ 28 * (finSum fun i => a_m i * sgn i)
-      let recomb : Int :=
-        limbSum (fun i => (decompose15 (A i)).a0) +
-        2 ^ 15 * limbSum (fun i => (decompose15 (A i)).a1) +
-        2 ^ 30 * limbSum (fun i => (decompose15 (A i)).a2) +
-        2 ^ 45 * limbSum (fun i => (decompose15 (A i)).a3)
-      recomb = (finSum fun i => A i * z i) ∧
-      (∀ Q : Int, recomb + z2 - w - cT = Q * (P60 : Int) →
-        ((finSum fun i => A i * z i) + z2) % (P60 : Int) = (w + cT) % (P60 : Int)) ∧
-      (((finSum fun i => A i * z i) + z2) % (P60 : Int) = (w + cT) % (P60 : Int) →
-        ∃ Q : Int, Q.natAbs ≤ 2 ^ 42 ∧ recomb + z2 - w - cT = Q * (P60 : Int) ∧
-          ∀ Q' : Int, recomb + z2 - w - cT = Q' * (P60 : Int) → Q' = Q)) := by
-  constructor
-  · intro A_m Z_bits P_claim hA hZ hPc
-    dsimp only
-    let P := finSum fun i => A_m i * bits14Val (Z_bits i)
-    have hb1 := limb_dot_folded_bound A_m Z_bits 16384 hA hZ
-    have hb2 : P.natAbs ≤ 4096 * (2 ^ 15 - 1) * (2 ^ 14 - 1) * 16384 := by
-      have hm := Nat.mul_le_mul_right ((2 ^ 15 - 1) * ((2 ^ 14 - 1) * 16384)) hN
-      have hassoc : 4096 * ((2 ^ 15 - 1) * ((2 ^ 14 - 1) * 16384)) =
-          4096 * (2 ^ 15 - 1) * (2 ^ 14 - 1) * 16384 := by ac_rfl
-      rw [hassoc] at hm
-      exact Nat.le_trans hb1 hm
-    have hlt55 : P.natAbs < 2 ^ 55 :=
-      Nat.lt_of_le_of_lt hb2 (by decide)
-    have hdiff : (P_claim - P).natAbs < P60 / 2 :=
-      Nat.lt_of_le_of_lt (Int.natAbs_sub_le P_claim P)
-        (Nat.lt_of_lt_of_le (Nat.add_lt_add hPc hlt55) (by decide : 2 ^ 55 + 2 ^ 55 ≤ P60 / 2))
-    refine ⟨hb2, hlt55, hdiff, fun hmod => ?_⟩
-    have hdvd : (P60 : Int) ∣ (P_claim - P) :=
-      Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp hmod)
-    have hltP : (P_claim - P).natAbs < P60 := Nat.lt_of_lt_of_le hdiff (by decide : P60 / 2 ≤ P60)
-    exact Int.sub_eq_zero.mp (Int.eq_zero_of_dvd_of_natAbs_lt_natAbs hdvd hltP)
-  · intro A hA b_lo b_hi sgn hb_lo hb_hi hsgn z2 w cT hz2 hw hcT
-    dsimp only
-    let z : Fin N → Int := fun i =>
-      bits14Val (b_lo i) + 2 ^ 14 * bits14Val (b_hi i) - 2 ^ 28 * sgn i
-    let limbSum (a_m : Fin N → Int) : Int :=
-      (finSum fun i => a_m i * bits14Val (b_lo i)) +
-      2 ^ 14 * (finSum fun i => a_m i * bits14Val (b_hi i)) -
-      2 ^ 28 * (finSum fun i => a_m i * sgn i)
-    have hlimbEq (a_m : Fin N → Int) : limbSum a_m = finSum fun i => a_m i * z i := by
-      unfold limbSum
-      rw [← finSum_mul_left_rec, ← finSum_mul_left_rec, ← finSum_add_rec, ← finSum_sub_rec]
-      congr 1; funext i
-      dsimp only [z]
-      rw [Int.mul_sub, Int.mul_add]
-      have h1 : (2 : Int) ^ 14 * (a_m i * bits14Val (b_hi i)) =
-          a_m i * (2 ^ 14 * bits14Val (b_hi i)) := by ac_rfl
-      have h2 : (2 : Int) ^ 28 * (a_m i * sgn i) = a_m i * (2 ^ 28 * sgn i) := by ac_rfl
-      rw [h1, h2]
-    let recomb : Int :=
-      limbSum (fun i => (decompose15 (A i)).a0) +
-      2 ^ 15 * limbSum (fun i => (decompose15 (A i)).a1) +
-      2 ^ 30 * limbSum (fun i => (decompose15 (A i)).a2) +
-      2 ^ 45 * limbSum (fun i => (decompose15 (A i)).a3)
-    have hrecomb : recomb = finSum fun i => A i * z i := by
-      dsimp only [recomb]
-      rw [hlimbEq, hlimbEq, hlimbEq, hlimbEq,
-        ← finSum_mul_left_rec, ← finSum_mul_left_rec, ← finSum_mul_left_rec,
-        ← finSum_add_rec, ← finSum_add_rec, ← finSum_add_rec]
-      congr 1; funext i
-      have hdec := (decompose15_spec (A i) (hA i).1 (hA i).2).2.1
-      unfold Limb15.value at hdec
-      have hfac : (decompose15 (A i)).a0 * z i + 2 ^ 15 * ((decompose15 (A i)).a1 * z i) +
-          2 ^ 30 * ((decompose15 (A i)).a2 * z i) + 2 ^ 45 * ((decompose15 (A i)).a3 * z i) =
-          ((decompose15 (A i)).a0 + 2 ^ 15 * (decompose15 (A i)).a1 +
-           2 ^ 30 * (decompose15 (A i)).a2 + 2 ^ 45 * (decompose15 (A i)).a3) * z i := by
-        grind only
-      rw [hfac, hdec]
-    refine ⟨hrecomb, ?_, ?_⟩
-    · intro Q hQ
-      change recomb + z2 - w - cT = Q * (P60 : Int) at hQ
-      rw [hrecomb] at hQ
-      apply Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
-      have hsub : (finSum fun i => A i * z i) + z2 - (w + cT) = Q * (P60 : Int) := by omega
-      rw [hsub, Int.mul_emod_left]
-    · intro hcongr
-      have hdvd : (P60 : Int) ∣ (((finSum fun i => A i * z i) + z2) - (w + cT)) :=
-        Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp hcongr)
-      let num : Int := recomb + z2 - w - cT
-      have hnumEq : num = ((finSum fun i => A i * z i) + z2) - (w + cT) := by
-        dsimp only [num]; rw [hrecomb]; omega
-      let Q : Int := num / (P60 : Int)
-      have hQmul : num = Q * (P60 : Int) := by
-        have h1 := Int.mul_ediv_cancel' (hnumEq ▸ hdvd)
-        dsimp only [Q]
-        rw [Int.mul_comm] at h1
-        exact h1.symm
-      -- Bound `|z i| ≤ 2^28` and hence `|num| ≤ 2^42 * P60`
-      have hzBnd (i : Fin N) : (z i).natAbs ≤ 2 ^ 28 := by
-        have hlo := bits14Val_nonneg_and_lt (b_lo i) (hb_lo i)
-        have hhi := bits14Val_nonneg_and_lt (b_hi i) (hb_hi i)
-        have hs := hsgn i
-        dsimp only [z]
-        rcases hs with h0 | h1
-        · rw [h0]; omega
-        · rw [h1]; omega
-      have hdotBnd : (finSum fun i => A i * z i).natAbs ≤ N * (P60 * 2 ^ 28) := by
-        have aux : ∀ (n : Nat) (a' z' : Fin n → Int),
-            (∀ i, (a' i).natAbs ≤ P60) → (∀ i, (z' i).natAbs ≤ 2 ^ 28) →
-            (finSum fun i => a' i * z' i).natAbs ≤ n * (P60 * 2 ^ 28) := by
-          intro n
-          induction n with
-          | zero => intros; simp [finSum]
-          | succ n ih =>
-            intro a' z' ha' hz'
-            rw [finSum, Nat.succ_mul]
-            have htri := Int.natAbs_add_le
-              (finSum fun i : Fin n => a' ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ * z' ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-              (a' ⟨n, Nat.lt_succ_self n⟩ * z' ⟨n, Nat.lt_succ_self n⟩)
-            have hprev := ih (fun i => a' ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-              (fun i => z' ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-              (fun i => ha' _) (fun i => hz' _)
-            have hlast : (a' ⟨n, Nat.lt_succ_self n⟩ * z' ⟨n, Nat.lt_succ_self n⟩).natAbs ≤ P60 * 2 ^ 28 := by
-              rw [Int.natAbs_mul]; exact Nat.mul_le_mul (ha' _) (hz' _)
-            exact Nat.le_trans htri (Nat.add_le_add hprev hlast)
-        exact aux N A z (fun i => by have := hA i; omega) hzBnd
-      have hnumBnd : num.natAbs ≤ 2 ^ 42 * P60 := by
-        have ht1 := Int.natAbs_sub_le (recomb + z2 - w) cT
-        have ht2 := Int.natAbs_sub_le (recomb + z2) w
-        have ht3 := Int.natAbs_add_le recomb z2
-        have hNle : N * (P60 * 2 ^ 28) ≤ 4096 * (P60 * 2 ^ 28) :=
-          Nat.mul_le_mul_right _ hN
-        have h3P : z2.natAbs + w.natAbs + cT.natAbs ≤ 3 * P60 := by
-          have : 3 * P60 = P60 + P60 + P60 := by omega
-          rw [this]
-          exact Nat.add_le_add (Nat.add_le_add (Nat.le_of_lt hz2) (Nat.le_of_lt hw)) (Nat.le_of_lt hcT)
-        have h42 : 4096 * (P60 * 2 ^ 28) + 3 * P60 ≤ 2 ^ 42 * P60 := by
-          have h1 : 4096 * (P60 * 2 ^ 28) + 3 * P60 = (4096 * 2 ^ 28 + 3) * P60 := by
-            rw [Nat.add_mul]
-            exact congrArg (· + 3 * P60) (by ac_rfl)
-          rw [h1]
-          exact Nat.mul_le_mul_right P60 (by decide)
-        have hrecAbs : recomb.natAbs = (finSum fun i => A i * z i).natAbs :=
-          congrArg Int.natAbs hrecomb
-        rw [hrecAbs] at ht3
-        have hchain : num.natAbs ≤ (finSum fun i => A i * z i).natAbs + (z2.natAbs + w.natAbs + cT.natAbs) := by
-          have h0 : num.natAbs ≤ (recomb + z2 - w).natAbs + cT.natAbs := ht1
-          have h0' : (recomb + z2 - w).natAbs + cT.natAbs ≤ ((recomb + z2).natAbs + w.natAbs) + cT.natAbs :=
-            Nat.add_le_add_right ht2 _
-          have h0'' : ((recomb + z2).natAbs + w.natAbs) + cT.natAbs ≤
-              (((finSum fun i => A i * z i).natAbs + z2.natAbs) + w.natAbs) + cT.natAbs :=
-            Nat.add_le_add_right (Nat.add_le_add_right ht3 _) _
-          have h0''' := Nat.le_trans (Nat.le_trans h0 h0') h0''
-          simpa only [Nat.add_assoc] using h0'''
-        exact Nat.le_trans hchain (Nat.le_trans (Nat.add_le_add (Nat.le_trans hdotBnd hNle) h3P) h42)
-      have hQle : Q.natAbs ≤ 2 ^ 42 := by
-        have hmulAbs : Q.natAbs * P60 = num.natAbs := by
-          have := congrArg Int.natAbs hQmul
-          rw [Int.natAbs_mul, Int.natAbs_natCast] at this
-          exact this.symm
-        have hp : 0 < P60 := by decide
-        rw [← hmulAbs] at hnumBnd
-        exact Nat.le_of_mul_le_mul_right hnumBnd hp
-      refine ⟨Q, hQle, hQmul, fun Q' hQ' => ?_⟩
-      have hdiff : (Q' - Q) * (P60 : Int) = 0 := by
-        rw [Int.sub_mul, ← hQ', ← hQmul]
-        exact Int.sub_self num
-      have hp0 : (P60 : Int) ≠ 0 := by decide
-      have hsub0 := (Int.mul_eq_zero.mp hdiff).resolve_right hp0
-      exact Int.sub_eq_zero.mp hsub0
+private theorem finSum_zero_rec (n : Nat) : finSum (fun _ : Fin n => (0 : Int)) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [finSum, ih]; rfl
 
-/-! ## 2. Exact Byte-Table `(V8)` `Shout` Euclidean Norm Verification -/
+private theorem finSum_swap_rec {m n : Nat} (f : Fin m → Fin n → Int) :
+    (finSum fun i => finSum fun j => f i j) = finSum fun j => finSum fun i => f i j := by
+  induction m with
+  | zero =>
+    have h : (fun j : Fin n => finSum fun i : Fin 0 => f i j) = fun _ => 0 := by
+      funext j; rfl
+    rw [h, finSum_zero_rec]; rfl
+  | succ m ih =>
+    rw [finSum, ih (fun i j => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ j), ← finSum_add_rec]
+    apply congrArg; funext j; rfl
 
-/-- `d = 1` byte-square ROM table `T_sq[v] = v^2` for `v ∈ [0, 255]`. -/
-def byteSquareTable (v : Fin 256) : Int := (v.val : Int) * (v.val : Int)
+private theorem finSum_dvd_rec {n : Nat} (d : Int) (f : Fin n → Int) (h : ∀ i, d ∣ f i) :
+    d ∣ finSum f := by
+  induction n with
+  | zero => exact Int.dvd_zero d
+  | succ n ih =>
+    rw [finSum]
+    exact Int.dvd_add (ih _ (fun i => h _)) (h _)
 
-/-- `d = 1` 9-bit sum-square ROM table `T_sq9[v] = v^2` for `v ∈ [0, 510]`, enabling
-zero-multiplication polarization `2 b_j b_k = T_sq9[b_j + b_k] - T_sq[b_j] - T_sq[b_k]`. -/
-def byteSumSquareTable (v : Fin 511) : Int := (v.val : Int) * (v.val : Int)
+private theorem finSum_natAbs_le_const {n : Nat} (f : Fin n → Int) (B : Nat)
+    (h : ∀ i, (f i).natAbs ≤ B) : (finSum f).natAbs ≤ n * B := by
+  induction n with
+  | zero => simp [finSum]
+  | succ n ih =>
+    rw [finSum, Nat.succ_mul]
+    exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add (ih _ (fun i => h _)) (h _))
 
-/-- Exact integer reconstruction of `z^2` from four unsigned bytes `b0, b1, b2, b3`
-and their `d = 1` `Shout` squares `sq0, sq1, sq2, sq3` plus cross terms. -/
-def byteQuadSquare (b0 b1 b2 b3 sq0 sq1 sq2 sq3 : Int) : Int :=
-  sq0 + 2 ^ 16 * sq1 + 2 ^ 32 * sq2 + 2 ^ 48 * sq3 +
-  2 * (2 ^ 8 * (b0 * b1) + 2 ^ 16 * (b0 * b2) +
-       2 ^ 24 * (b0 * b3 + b1 * b2) + 2 ^ 32 * (b1 * b3) + 2 ^ 40 * (b2 * b3))
+private theorem finSumNat_le_const {n : Nat} (f : Fin n → Nat) (B : Nat)
+    (h : ∀ i, f i ≤ B) : finSumNat f ≤ n * B := by
+  induction n with
+  | zero => simp [finSumNat]
+  | succ n ih =>
+    rw [finSumNat, Nat.succ_mul]
+    exact Nat.add_le_add (ih _ (fun i => h _)) (h _)
 
-/-- Exact zero-multiplication polarization formula for `z^2` using ONLY `d = 1` `Shout`
-table lookups (`T_sq` on 256 entries and `T_sq9` on 511 entries). -/
-def bytePolarSquare (sq0 sq1 sq2 sq3 sq01 sq02 sq03 sq12 sq13 sq23 : Int) : Int :=
-  sq0 + 2 ^ 16 * sq1 + 2 ^ 32 * sq2 + 2 ^ 48 * sq3 +
-  2 ^ 8 * (sq01 - sq0 - sq1) +
-  2 ^ 16 * (sq02 - sq0 - sq2) +
-  2 ^ 24 * ((sq03 - sq0 - sq3) + (sq12 - sq1 - sq2)) +
-  2 ^ 32 * (sq13 - sq1 - sq3) +
-  2 ^ 40 * (sq23 - sq2 - sq3)
+/-- `|∑ c_i z_i| ≤ (∑ |c_i|) * B` when every `|z_i| ≤ B`. -/
+private theorem finSum_mul_natAbs_le {n : Nat} (c z : Fin n → Int) (B : Nat)
+    (hz : ∀ i, (z i).natAbs ≤ B) :
+    (finSum fun i => c i * z i).natAbs ≤ (finSumNat fun i => (c i).natAbs) * B := by
+  induction n with
+  | zero => simp [finSum, finSumNat]
+  | succ n ih =>
+    rw [finSum, finSumNat, Nat.add_mul]
+    have hlast : (c ⟨n, Nat.lt_succ_self n⟩ * z ⟨n, Nat.lt_succ_self n⟩).natAbs ≤
+        (c ⟨n, Nat.lt_succ_self n⟩).natAbs * B := by
+      rw [Int.natAbs_mul]; exact Nat.mul_le_mul_left _ (hz _)
+    exact Nat.le_trans (Int.natAbs_add_le _ _)
+      (Nat.add_le_add
+        (ih (fun i => c ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
+          (fun i => z ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩) (fun i => hz _))
+        hlast)
 
-/-- Non-negative slack value reconstructed from `L` certified bits `s_l ∈ {0, 1}`. -/
-def slackVal (L : Nat) (s : Fin L → Int) : Int :=
+private theorem sumR_mul_left_rec (n : Nat) (c : Int) (f : Nat → Int) :
+    sumR n (fun i => c * f i) = c * sumR n f := by
+  induction n with
+  | zero => simp [sumR]
+  | succ n ih => rw [sumR, sumR, ih, Int.mul_add]
+
+private theorem sumR_mul_right_rec (n : Nat) (f : Nat → Int) (c : Int) :
+    sumR n (fun i => f i * c) = sumR n f * c := by
+  induction n with
+  | zero => simp [sumR]
+  | succ n ih => rw [sumR, sumR, ih, Int.add_mul]
+
+private theorem sumR_finSum_swap_rec {n : Nat} (m : Nat) (g : Nat → Fin n → Int) :
+    sumR m (fun i => finSum fun w => g i w) = finSum fun w => sumR m fun i => g i w := by
+  induction m with
+  | zero =>
+    have h : (fun w : Fin n => sumR 0 fun i => g i w) = fun _ => 0 := by funext w; rfl
+    rw [h, finSum_zero_rec]; rfl
+  | succ m ih =>
+    rw [sumR, ih, ← finSum_add_rec]
+    apply congrArg; funext w; rfl
+
+private theorem sumR_add_index_rec (a b : Nat) (f : Nat → Int) :
+    sumR (a + b) f = sumR a f + sumR b (fun j => f (a + j)) := by
+  induction b with
+  | zero => simp [sumR]
+  | succ b ih =>
+    rw [← Nat.add_assoc, sumR, ih, sumR, Int.add_assoc]
+
+private theorem natCast_two_pow (k : Nat) : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by
+  rw [Int.natCast_pow]; rfl
+
+/-- Value of `L` wires read as an unsigned little-endian word (Rust `unsigned(e, v, 1)`). -/
+def bitsVal (L : Nat) (s : Fin L → Int) : Int :=
   finSum fun l => (2 : Int) ^ l.val * s l
 
-private theorem slackVal_nonneg (L : Nat) (s : Fin L → Int)
-    (hs : ∀ l, s l = 0 ∨ s l = 1) : 0 ≤ slackVal L s := by
-  unfold slackVal
+/-- An `L`-bit unsigned word has a value in `[0, 2^L)`. -/
+theorem bitsVal_range (L : Nat) (s : Fin L → Int) (hs : ∀ l, s l = 0 ∨ s l = 1) :
+    0 ≤ bitsVal L s ∧ bitsVal L s < 2 ^ L := by
+  unfold bitsVal
   induction L with
   | zero => simp [finSum]
   | succ n ih =>
-    rw [finSum]
+    rw [finSum, Int.pow_succ]
+    dsimp only
     have hprev := ih (fun l => s ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) (fun l => hs _)
     have hlast := hs ⟨n, Nat.lt_succ_self n⟩
-    have hpow : (0 : Int) ≤ (2 : Int) ^ n := Int.le_of_lt (Int.pow_pos (by decide))
+    have hpow : (0 : Int) < 2 ^ n := Int.pow_pos (by decide)
     rcases hlast with h0 | h1
-    · rw [h0, Int.mul_zero, Int.add_zero]; exact hprev
-    · rw [h1, Int.mul_one]; exact Int.add_nonneg hprev hpow
+    · rw [h0, Int.mul_zero]; omega
+    · rw [h1, Int.mul_one]; omega
 
-private theorem slackVal_complete (L : Nat) (v : Nat) (hv : v < 2 ^ L) :
-    ∃ s : Fin L → Int, (∀ l, s l = 0 ∨ s l = 1) ∧ slackVal L s = (v : Int) := by
+/-- Every value in `[0, 2^L)` is the value of an `L`-bit unsigned word. -/
+theorem bitsVal_complete (L : Nat) (v : Nat) (hv : v < 2 ^ L) :
+    ∃ s : Fin L → Int, (∀ l, s l = 0 ∨ s l = 1) ∧ bitsVal L s = (v : Int) := by
   induction L generalizing v with
   | zero =>
     simp at hv; subst hv
     exact ⟨fun i => absurd i.isLt (Nat.not_lt_zero _), fun i => absurd i.isLt (Nat.not_lt_zero _),
-      by simp [slackVal, finSum]⟩
+      by simp [bitsVal, finSum]⟩
   | succ n ih =>
     let bit := v / 2 ^ n
     let rem := v % 2 ^ n
@@ -506,11 +239,11 @@ private theorem slackVal_complete (L : Nat) (v : Nat) (hv : v < 2 ^ L) :
       · rcases hbit with h0 | h1
         · left; omega
         · right; omega
-    · unfold slackVal
+    · unfold bitsVal
       rw [finSum]
       have hpref : (finSum fun l : Fin n => (2 : Int) ^ l.val * s ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) =
-          slackVal n s' := by
-        unfold slackVal; congr 1; funext l; simp [s, l.isLt]
+          bitsVal n s' := by
+        unfold bitsVal; congr 1; funext l; simp [s, l.isLt]
       have hlast : s ⟨n, Nat.lt_succ_self n⟩ = (bit : Int) := by simp [s]
       rw [hpref, hval', hlast]
       have hdiv : rem + 2 ^ n * bit = v := by
@@ -522,470 +255,1091 @@ private theorem slackVal_complete (L : Nat) (v : Nat) (hv : v < 2 ^ L) :
         simpa [Int.natCast_add, Int.natCast_mul] using h1
       exact hcast
 
-/-- **Theorem 2 (`recursive_byte_square_norm_sound`)**:
-Exact `(V8)` `d = 1` `Shout` byte-table Euclidean norm verification over `ℤ`:
-1. **Per-Coordinate Byte-Square & Polarization Soundness**:
-   For any signed 28-bit coordinate `z` represented via sign bit `sgn ∈ {0, 1}` and four
-   `(V8)` one-hot byte indicators `e0, e1, e2, e3 : Fin 256 → Int` (with `e3` restricted to
-   `[0, 15]`) so that `z = (1 - 2 * sgn) * (b0 + 2^8 b1 + 2^16 b2 + 2^24 b3)`:
-   - `shout_one_chunk_linear` certifies unique byte values `b_m ∈ [0, 256)` (`b3 < 16`)
-     and exact `d = 1` linear `Shout` byte squares `sq_m = ∑_v T_sq[v] e_m(v) = b_m^2`,
-   - `|z| < 2^28`,
-   - `byteQuadSquare b0 b1 b2 b3 sq0 sq1 sq2 sq3 = z * z` over `ℤ`, AND
-   - Using six `d = 1` `Shout` sum-square lookups `sq_jk = T_sq9[b_j + b_k]`,
-     `bytePolarSquare ... = z * z` holds over `ℤ` with **zero multiplication gates**!
-2. **Global Euclidean Bound `∑_{i < N} z_i^2 ≤ B_v^2` via Non-Negative Slack Bits**:
-   - **Soundness**: If `B_v^2 - ∑_{i < N} z_i^2 = slackVal L s` for certified bits
-     `s : Fin L → Int` (`s l ∈ {0, 1}`), then `∑_{i < N} z_i^2 ≤ B_v^2` over `ℤ`.
-   - **Completeness**: Conversely, whenever `∑_{i < N} z_i^2 ≤ B_v^2` and `B_v^2 < 2^L`,
-     there exist bits `s : Fin L → Int` (`s l ∈ {0, 1}`) satisfying
-     `B_v^2 - ∑_{i < N} z_i^2 = slackVal L s`! -/
-theorem recursive_byte_square_norm_sound :
-    -- (1) Per-coordinate byte-table `(V8)` `Shout` square reconstruction (direct & zero-mult polarization)
-    (∀ (e0 e1 e2 e3 : Fin 256 → Int) (sgn z : Int),
-      (∀ v, e0 v = 0 ∨ e0 v = 1) → ((List.finRange 256).map e0).sum = 1 →
-      (∀ v, e1 v = 0 ∨ e1 v = 1) → ((List.finRange 256).map e1).sum = 1 →
-      (∀ v, e2 v = 0 ∨ e2 v = 1) → ((List.finRange 256).map e2).sum = 1 →
-      (∀ v, e3 v = 0 ∨ e3 v = 1) → ((List.finRange 256).map e3).sum = 1 →
-      (∀ v : Fin 256, 16 ≤ v.val → e3 v = 0) →
-      (sgn = 0 ∨ sgn = 1) →
-      let b0 := ((List.finRange 256).map fun v => (v.val : Int) * e0 v).sum
-      let b1 := ((List.finRange 256).map fun v => (v.val : Int) * e1 v).sum
-      let b2 := ((List.finRange 256).map fun v => (v.val : Int) * e2 v).sum
-      let b3 := ((List.finRange 256).map fun v => (v.val : Int) * e3 v).sum
-      let sq0 := ((List.finRange 256).map fun v => byteSquareTable v * e0 v).sum
-      let sq1 := ((List.finRange 256).map fun v => byteSquareTable v * e1 v).sum
-      let sq2 := ((List.finRange 256).map fun v => byteSquareTable v * e2 v).sum
-      let sq3 := ((List.finRange 256).map fun v => byteSquareTable v * e3 v).sum
-      z = (1 - 2 * sgn) * (b0 + 2 ^ 8 * b1 + 2 ^ 16 * b2 + 2 ^ 24 * b3) →
-      (0 ≤ b0 ∧ b0 < 256 ∧ 0 ≤ b1 ∧ b1 < 256 ∧ 0 ≤ b2 ∧ b2 < 256 ∧ 0 ≤ b3 ∧ b3 < 16) ∧
-      z.natAbs < 2 ^ 28 ∧
-      (sq0 = b0 * b0 ∧ sq1 = b1 * b1 ∧ sq2 = b2 * b2 ∧ sq3 = b3 * b3) ∧
-      byteQuadSquare b0 b1 b2 b3 sq0 sq1 sq2 sq3 = z * z ∧
-      ∀ (sq01 sq02 sq03 sq12 sq13 sq23 : Int),
-        sq01 = (b0 + b1) * (b0 + b1) → sq02 = (b0 + b2) * (b0 + b2) →
-        sq03 = (b0 + b3) * (b0 + b3) → sq12 = (b1 + b2) * (b1 + b2) →
-        sq13 = (b1 + b3) * (b1 + b3) → sq23 = (b2 + b3) * (b2 + b3) →
-        bytePolarSquare sq0 sq1 sq2 sq3 sq01 sq02 sq03 sq12 sq13 sq23 = z * z) ∧
-    -- (2) Global Euclidean norm bound via bit-decomposed slack (soundness + completeness)
-    (∀ {N L : Nat} (z : Fin N → Int) (B_v : Nat),
-      let normSq := finSum fun i => z i * z i
-      ((∃ s : Fin L → Int, (∀ l, s l = 0 ∨ s l = 1) ∧
-          (B_v : Int) * (B_v : Int) - normSq = slackVal L s) →
-        normSq ≤ (B_v : Int) * (B_v : Int)) ∧
-      (normSq ≤ (B_v : Int) * (B_v : Int) → B_v * B_v < 2 ^ L →
-        ∃ s : Fin L → Int, (∀ l, s l = 0 ∨ s l = 1) ∧
-          (B_v : Int) * (B_v : Int) - normSq = slackVal L s)) := by
+/-- Value of `n + 1` wires read as a two's complement word (Rust `signed(e, v, 1)`):
+the low `n` bits minus `2^n` times the last bit. -/
+def signedVal (n : Nat) (s : Fin (n + 1) → Int) : Int :=
+  bitsVal n (fun l => s ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) - 2 ^ n * s ⟨n, Nat.lt_succ_self n⟩
+
+/-- `q` is in the range `[-2^(w-1), 2^(w-1))` of a two's complement word of `w ≥ 1` bits. -/
+def FitsSigned (w : Nat) (q : Int) : Prop :=
+  -(2 : Int) ^ (w - 1) ≤ q ∧ q < (2 : Int) ^ (w - 1)
+
+/-- The values of the `(n + 1)`-bit two's complement words are exactly the integers that
+`FitsSigned (n + 1)` describes. -/
+theorem fitsSigned_iff_signed_bits (n : Nat) (q : Int) :
+    FitsSigned (n + 1) q ↔
+      ∃ s : Fin (n + 1) → Int, (∀ l, s l = 0 ∨ s l = 1) ∧ signedVal n s = q := by
+  have hpow : (0 : Int) < 2 ^ n := Int.pow_pos (by decide)
+  have hc := natCast_two_pow n
+  unfold FitsSigned
+  rw [Nat.add_sub_cancel]
   constructor
-  · intro e0 e1 e2 e3 sgn z h0 o0 h1 o1 h2 o2 h3 o3 h3hi hsgn
-    dsimp only
-    intro hz
-    have hbyte (e : Fin 256 → Int) (hb : ∀ v, e v = 0 ∨ e v = 1)
-        (ho : ((List.finRange 256).map e).sum = 1) :
-        ∃ y : Fin 256,
-          e y = 1 ∧
-          ((List.finRange 256).map fun v => (v.val : Int) * e v).sum = (y.val : Int) ∧
-          ((List.finRange 256).map fun v => byteSquareTable v * e v).sum =
-            (y.val : Int) * (y.val : Int) := by
-      obtain ⟨y, hy1, hval⟩ := shout_one_chunk_linear (fun v : Fin 256 => (v.val : Int)) e hb ho
-      obtain ⟨y', hy'1, hsq⟩ := shout_one_chunk_linear byteSquareTable e hb ho
-      obtain ⟨y0, hy0, huniq⟩ := (z_onehot_linear_iff e hb).mp ho
-      have heq1 : y = y0 := Classical.byContradiction fun hne => by
-        have := hy0.2 y hne; omega
-      have heq2 : y' = y0 := Classical.byContradiction fun hne => by
-        have := hy0.2 y' hne; omega
-      have hy'y : y' = y := heq2.trans heq1.symm
-      rw [hy'y] at hsq
-      exact ⟨y, hy1, hval, hsq⟩
-    obtain ⟨y0, _, hb0, hsq0⟩ := hbyte e0 h0 o0
-    obtain ⟨y1, _, hb1, hsq1⟩ := hbyte e1 h1 o1
-    obtain ⟨y2, _, hb2, hsq2⟩ := hbyte e2 h2 o2
-    obtain ⟨y3, hy3_1, hb3, hsq3⟩ := hbyte e3 h3 o3
-    have hy3_lt : y3.val < 16 := Classical.byContradiction fun hge => by
-      have := h3hi y3 (by omega); omega
-    have hrng : 0 ≤ (y0.val : Int) ∧ (y0.val : Int) < 256 ∧
-        0 ≤ (y1.val : Int) ∧ (y1.val : Int) < 256 ∧
-        0 ≤ (y2.val : Int) ∧ (y2.val : Int) < 256 ∧
-        0 ≤ (y3.val : Int) ∧ (y3.val : Int) < 16 := by
-      have := y0.isLt; have := y1.isLt; have := y2.isLt; omega
-    let mag : Int := (y0.val : Int) + 2 ^ 8 * (y1.val : Int) +
-      2 ^ 16 * (y2.val : Int) + 2 ^ 24 * (y3.val : Int)
-    have hmagLt : 0 ≤ mag ∧ mag < 2 ^ 28 := by dsimp only [mag]; omega
-    have hzEq : z = (1 - 2 * sgn) * mag := by rw [hz, hb0, hb1, hb2, hb3]
-    have hsignSq : (1 - 2 * sgn) * (1 - 2 * sgn) = 1 := by
-      rcases hsgn with rfl | rfl <;> decide
-    have hzAbs : z.natAbs < 2 ^ 28 := by
-      rw [hzEq]
-      rcases hsgn with rfl | rfl <;> omega
-    have hzSq : z * z = mag * mag := by
-      rw [hzEq]
-      have h1 : ((1 - 2 * sgn) * mag) * ((1 - 2 * sgn) * mag) =
-          ((1 - 2 * sgn) * (1 - 2 * sgn)) * (mag * mag) := by ac_rfl
-      rw [h1, hsignSq, Int.one_mul]
-    rw [hb0, hb1, hb2, hb3, hsq0, hsq1, hsq2, hsq3]
-    refine ⟨hrng, hzAbs, ⟨rfl, rfl, rfl, rfl⟩, ?_, ?_⟩
-    · rw [hzSq]
-      unfold byteQuadSquare
-      dsimp only [mag]
-      grind only
-    · intro sq01 sq02 sq03 sq12 sq13 sq23 e01 e02 e03 e12 e13 e23
-      rw [hzSq, e01, e02, e03, e12, e13, e23]
-      unfold bytePolarSquare
-      dsimp only [mag]
-      grind only
-  · intro N L z B_v
-    dsimp only
-    have hnn : 0 ≤ finSum fun i => z i * z i := by
-      have aux : ∀ (n : Nat) (f : Fin n → Int), 0 ≤ finSum fun i => f i * f i := by
-        intro n
-        induction n with
-        | zero => intros; simp [finSum]
-        | succ n ih =>
-          intro f; rw [finSum]
-          exact Int.add_nonneg (ih (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)) (mul_self_nonneg _)
-      exact aux N z
-    constructor
-    · rintro ⟨s, hs, heq⟩
-      have hsnn := slackVal_nonneg L s hs
+  · rintro ⟨hlo, hhi⟩
+    let σ : Int := if q < 0 then 1 else 0
+    have hσ : σ = 0 ∨ σ = 1 := by
+      dsimp only [σ]; split
+      · exact Or.inr rfl
+      · exact Or.inl rfl
+    have hrange : 0 ≤ q + 2 ^ n * σ ∧ q + 2 ^ n * σ < 2 ^ n := by
+      dsimp only [σ]; split
+      · rw [Int.mul_one]; omega
+      · rw [Int.mul_zero]; omega
+    have hv : (q + 2 ^ n * σ).toNat < 2 ^ n := by omega
+    obtain ⟨s', hs', hval⟩ := bitsVal_complete n (q + 2 ^ n * σ).toNat hv
+    refine ⟨fun l => if h : l.val < n then s' ⟨l.val, h⟩ else σ, ?_, ?_⟩
+    · intro l
+      dsimp only
+      split
+      · exact hs' _
+      · exact hσ
+    · unfold signedVal
+      have hlow : (fun l : Fin n =>
+          (fun l : Fin (n + 1) => if h : l.val < n then s' ⟨l.val, h⟩ else σ)
+            ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) = s' := by
+        funext l; simp [l.isLt]
+      have hlast : (fun l : Fin (n + 1) => if h : l.val < n then s' ⟨l.val, h⟩ else σ)
+          ⟨n, Nat.lt_succ_self n⟩ = σ := by simp
+      rw [hlow, hlast, hval, Int.toNat_of_nonneg hrange.1]
       omega
-    · intro hle hlt
-      let diff : Int := (B_v : Int) * (B_v : Int) - finSum fun i => z i * z i
-      have hdiff_nn : 0 ≤ diff := by dsimp only [diff]; omega
-      have hdiff_lt : diff.toNat < 2 ^ L := by
-        have : diff ≤ (B_v : Int) * (B_v : Int) := by dsimp only [diff]; omega
-        have hcast : ((B_v * B_v : Nat) : Int) = (B_v : Int) * (B_v : Int) := Int.natCast_mul B_v B_v
-        omega
-      obtain ⟨s, hs, hval⟩ := slackVal_complete L diff.toNat hdiff_lt
-      refine ⟨s, hs, ?_⟩
-      rw [hval]
-      dsimp only [diff]
-      omega
+  · rintro ⟨s, hs, rfl⟩
+    have hr := bitsVal_range n (fun l => s ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) (fun l => hs _)
+    unfold signedVal
+    rcases hs ⟨n, Nat.lt_succ_self n⟩ with h0 | h1
+    · rw [h0, Int.mul_zero]; omega
+    · rw [h1, Int.mul_one]; omega
 
-/-! ## 3. `K`-to-`1` Recursive PCD / Aggregation Knowledge-Soundness Composition -/
+private theorem natAbs_lt_pow_fits (q : Int) (k : Nat) (h : q.natAbs < 2 ^ k) :
+    FitsSigned (k + 1) q := by
+  unfold FitsSigned
+  rw [Nat.add_sub_cancel, ← natCast_two_pow]
+  omega
 
-/-- Abstract `SPLF60` recursive PCD scheme parameterized by branching factor `K`,
-with constant outer proof size bound `C_bytes` and outer verification work bound `C_work`. -/
-structure PcdScheme (K : Nat) where
-  Stmt : Type
-  Wit : Type
-  Proof : Type
-  VK : Type
-  Rel : Stmt → Wit → Prop
-  /-- Predicate binding an aggregated node statement to its `K` child statements
-  (e.g., digest of child statement digests + child VK). -/
-  AggStmt : Stmt → (Fin K → Stmt) → Prop
-  Verify : VK → Stmt → Proof → Bool
-  /-- Outer `SPLF60` receipt size (bytes) and verification work (field ops / CU). -/
-  proofBytes : Proof → Nat
-  verifyWork : VK → Proof → Nat
-  C_bytes : Nat
-  C_work : Nat
-  constSize : ∀ π, proofBytes π ≤ C_bytes
-  constWork : ∀ vk π, verifyWork vk π ≤ C_work
+private theorem fits_natAbs_le (q : Int) (v : Nat) (h : FitsSigned (v + 1) q) :
+    q.natAbs ≤ 2 ^ (v + 1) - 1 := by
+  unfold FitsSigned at h
+  rw [Nat.add_sub_cancel, ← natCast_two_pow] at h
+  have hpos : 0 < 2 ^ v := Nat.pow_pos (by decide)
+  rw [Nat.pow_succ]
+  omega
 
-/-- Exact geometric count of internal aggregation nodes `∑_{j < d} K^j` in a depth-`d`
-`K`-ary recursive PCD tree (`geomNodes K 0 = 0`, `geomNodes K (d + 1) = 1 + K * geomNodes K d`). -/
-def geomNodes (K : Nat) : Nat → Nat
-  | 0 => 0
-  | d + 1 => 1 + K * geomNodes K d
+private theorem p60_lit : (P60 : Int) = 1152921504606846577 := rfl
+private theorem p60_half_lit : P60 / 2 = 576460752303423288 := by decide
 
-/-- Exact equality `geomNodes K d = ∑_{j < d} K^j`. -/
-theorem geomNodes_eq_sum_pow (K d : Nat) :
-    geomNodes K d = (List.range d).foldr (fun j acc => K ^ j + acc) 0 := by
-  induction d with
-  | zero => rfl
-  | succ d ih =>
-    rw [geomNodes, ih]
-    have hshift : ∀ n, K * (List.range n).foldr (fun j acc => K ^ j + acc) 0 =
-        (List.range n).foldr (fun j acc => K ^ (j + 1) + acc) 0 := by
-      intro n
-      have aux : ∀ l : List Nat, K * l.foldr (fun j acc => K ^ j + acc) 0 =
-          l.foldr (fun j acc => K ^ (j + 1) + acc) 0 := by
-        intro l
-        induction l with
-        | nil => simp
-        | cons x xs ihx =>
-          simp only [List.foldr_cons, Nat.mul_add, ihx, Nat.pow_succ, Nat.mul_comm (K ^ x) K]
-      exact aux (List.range n)
-    have hstep : ∀ n,
-        1 + (List.range n).foldr (fun j acc => K ^ (j + 1) + acc) 0 =
-        (List.range (n + 1)).foldr (fun j acc => K ^ j + acc) 0 := by
-      intro n
-      induction n with
-      | zero => simp
-      | succ n ihn =>
-        have hfold_snoc : ∀ (l : List Nat) (a : Nat) (f : Nat → Nat),
-            (l ++ [a]).foldr (fun j acc => f j + acc) 0 =
-            l.foldr (fun j acc => f j + acc) 0 + f a := by
-          intro l a f
-          induction l with
-          | nil => simp
-          | cons x xs ihl => simp only [List.cons_append, List.foldr_cons, ihl, Nat.add_assoc]
-        rw [List.range_succ, List.range_succ, hfold_snoc, hfold_snoc, ← Nat.add_assoc, ihn]
-    rw [hshift d, hstep d]
+private theorem eq_zero_of_emod_P60_of_natAbs_lt (x : Int) (hsmall : x.natAbs < P60 / 2)
+    (hmod : x % (P60 : Int) = 0) : x = 0 := by
+  have hlt : x.natAbs < (P60 : Int).natAbs := by
+    rw [Int.natAbs_natCast]
+    exact Nat.lt_of_lt_of_le hsmall (Nat.div_le_self _ _)
+  exact Int.eq_zero_of_dvd_of_natAbs_lt_natAbs (Int.dvd_of_emod_eq_zero hmod) hlt
 
-/-- Closed-form geometric identity `(K - 1) * geomNodes K d + 1 = K ^ d` for `1 ≤ K`. -/
-theorem geomNodes_closed (K d : Nat) (hK : 1 ≤ K) :
-    (K - 1) * geomNodes K d + 1 = K ^ d := by
-  induction d with
-  | zero => simp [geomNodes]
-  | succ d ih =>
-    rw [geomNodes, Nat.mul_add, Nat.mul_one, Nat.pow_succ, Nat.mul_comm (K ^ d) K]
-    have hmul : (K - 1) * (K * geomNodes K d) = K * ((K - 1) * geomNodes K d) := by ac_rfl
-    have hKmul : K * ((K - 1) * geomNodes K d + 1) = K * K ^ d := congrArg (K * ·) ih
-    rw [Nat.mul_add, Nat.mul_one] at hKmul
+/-! ## 2. Folded rows do not wrap modulo `P60`
+
+A folded verifier combines `K` witness columns with coins `alpha ∈ [-127, 127]`
+(`crates/spliff-verify/src/links/fold.rs`, `alpha`), so a folded wire has magnitude at most
+`127 * K`; `Layout::check_z` tests that bound. `SparseRow::folded_headroom_ok(k)`
+(`crates/spliff-core/src/srel.rs`) accepts a linear row only if `l1 * (127 * k) < P60 / 2`,
+with `l1` the sum of the absolute coefficients, and `Layout::for_folded` and `folded.rs`
+reject a relation with a row that fails it. `Graph::stage`
+(`crates/spliff-apps/src/recursion.rs`) asserts `l1 ≤ 2^42` for every row it emits, and
+`2^42 * 1024 * 127 < P60 / 2` at compile time. -/
+
+/-- A folded wire `∑_a alpha_a * b_a` over `K` bit columns with `|alpha_a| ≤ 127` has magnitude
+at most `127 * K`: the bound that `Layout::check_z` tests. -/
+theorem folded_wire_bound {K : Nat} (α b : Fin K → Int)
+    (hα : ∀ a, (α a).natAbs ≤ 127) (hb : ∀ a, b a = 0 ∨ b a = 1) :
+    (finSum fun a => α a * b a).natAbs ≤ 127 * K := by
+  rw [Nat.mul_comm]
+  apply finSum_natAbs_le_const
+  intro a
+  rcases hb a with h | h
+  · rw [h, Int.mul_zero]; exact Nat.zero_le _
+  · rw [h, Int.mul_one]; exact hα a
+
+/-- A row that holds in every column holds on the folded wires, for any coins. -/
+theorem folded_row_of_column_rows {n K : Nat} (c : Fin n → Int) (b : Fin K → Fin n → Int)
+    (α : Fin K → Int) (hrow : ∀ a, (finSum fun i => c i * b a i) = 0) :
+    (finSum fun i => c i * finSum fun a => α a * b a i) = 0 := by
+  have h1 : (fun i => c i * finSum fun a => α a * b a i) =
+      fun i => finSum fun a => α a * (c i * b a i) := by
+    funext i
+    rw [← finSum_mul_left_rec]
+    apply congrArg; funext a
+    rw [← Int.mul_assoc, ← Int.mul_assoc, Int.mul_comm (c i) (α a)]
+  rw [h1, finSum_swap_rec]
+  have h2 : (fun a => finSum fun i => α a * (c i * b a i)) = fun _ => 0 := by
+    funext a
+    rw [finSum_mul_left_rec, hrow a, Int.mul_zero]
+  rw [h2, finSum_zero_rec]
+
+/-- **Folded-row no-wrap bound** (`SparseRow::folded_headroom_ok`). If the row's coefficient
+`l1` norm times `127 * K` is below `P60 / 2` and every folded wire has magnitude at most
+`127 * K`, the integer row value has magnitude below `P60 / 2`. A row that vanishes modulo
+`P60` therefore vanishes over the integers. -/
+theorem folded_row_nowrap {n : Nat} (c z : Fin n → Int) (K : Nat)
+    (hz : ∀ i, (z i).natAbs ≤ 127 * K)
+    (hroom : (finSumNat fun i => (c i).natAbs) * (127 * K) < P60 / 2) :
+    (finSum fun i => c i * z i).natAbs < P60 / 2 ∧
+    ((finSum fun i => c i * z i) % (P60 : Int) = 0 → (finSum fun i => c i * z i) = 0) := by
+  have hb : (finSum fun i => c i * z i).natAbs < P60 / 2 :=
+    Nat.lt_of_le_of_lt (finSum_mul_natAbs_le c z (127 * K) hz) hroom
+  exact ⟨hb, eq_zero_of_emod_P60_of_natAbs_lt _ hb⟩
+
+/-- **The instance at the constants of `Graph::stage`**: `L1 = 2^42`, at most `1024` columns,
+coins of magnitude at most `127`. -/
+theorem recursion_stage_row_nowrap {n : Nat} (c z : Fin n → Int) (K : Nat) (hK : K ≤ 1024)
+    (hc : (finSumNat fun i => (c i).natAbs) ≤ 2 ^ 42)
+    (hz : ∀ i, (z i).natAbs ≤ 127 * K) :
+    2 ^ 42 * 1024 * 127 < P60 / 2 ∧
+    (finSum fun i => c i * z i).natAbs ≤ 2 ^ 42 * 1024 * 127 ∧
+    ((finSum fun i => c i * z i) % (P60 : Int) = 0 → (finSum fun i => c i * z i) = 0) := by
+  have hconst : 2 ^ 42 * 1024 * 127 < P60 / 2 := by decide
+  have hbound : (finSumNat fun i => (c i).natAbs) * (127 * K) ≤ 2 ^ 42 * 1024 * 127 := by
+    have h1 := Nat.mul_le_mul hc (Nat.mul_le_mul_left 127 hK)
+    have h2 : 2 ^ 42 * (127 * 1024) = 2 ^ 42 * 1024 * 127 := by decide
+    exact h2 ▸ h1
+  have hrow := folded_row_nowrap c z K hz (Nat.lt_of_le_of_lt hbound hconst)
+  exact ⟨hconst, Nat.le_trans (finSum_mul_natAbs_le c z (127 * K) hz) hbound, hrow.2⟩
+
+/-! ## 3. `Kernel::residue`: a congruence modulo `P60` as one exact integer identity
+
+`Kernel::residue(e)` (`crates/spliff-apps/src/recursion.rs`) replaces every weight of
+magnitude above `P60 / 2` by its centered representative, allocates a two's complement
+quotient of `qbits = floor(log2(max(magnitude / P60, 1))) + 2` wires, where `magnitude` is the
+sum of the absolute centered weights, appends `399 * q - 2^60 * q = -P60 * q`, and hands the
+form to `Kernel::zero`. `Kernel::small_zero` (`recursion/lattice.rs`) does the same for a
+small modulus `m`. -/
+
+/-- `floor(log2(max(magnitude / modulus, 1))) + 2`: the quotient width that
+`Kernel::residue` and `Kernel::small_zero` allocate. -/
+def quotientBits (magnitude modulus : Nat) : Nat :=
+  Nat.log2 (max (magnitude / modulus) 1) + 2
+
+/-- Shared statement of `Kernel::residue` and `Kernel::small_zero`. The weights `c'` are
+congruent to `c` modulo `p`. For any wire values the identity `∑ c'_j b_j - p * q = 0` with
+any integer `q` gives `∑ c_j b_j ≡ 0`. For bits the converse holds with a unique `q`, and that
+`q` fits the allocated width. -/
+theorem centered_quotient_check {n : Nat} (p : Nat) (hp : 0 < p) (c c' b : Fin n → Int)
+    (hcong : ∀ j, (c' j - c j) % (p : Int) = 0) :
+    (∀ q : Int, (finSum fun j => c' j * b j) - (p : Int) * q = 0 →
+      (finSum fun j => c j * b j) % (p : Int) = 0) ∧
+    ((∀ j, b j = 0 ∨ b j = 1) → (finSum fun j => c j * b j) % (p : Int) = 0 →
+      ∃ q : Int,
+        FitsSigned (quotientBits (finSumNat fun j => (c' j).natAbs) p) q ∧
+        (finSum fun j => c' j * b j) - (p : Int) * q = 0 ∧
+        ∀ q' : Int, (finSum fun j => c' j * b j) - (p : Int) * q' = 0 → q' = q) := by
+  have hpI : (0 : Int) < (p : Int) := Int.natCast_pos.mpr hp
+  have hdiff : (p : Int) ∣ (finSum fun j => c' j * b j) - (finSum fun j => c j * b j) := by
+    rw [← finSum_sub_rec]
+    apply finSum_dvd_rec
+    intro j
+    have h1 : c' j * b j - c j * b j = (c' j - c j) * b j := by rw [Int.sub_mul]
+    rw [h1]
+    exact Int.dvd_trans (Int.dvd_of_emod_eq_zero (hcong j)) (Int.dvd_mul_right _ _)
+  constructor
+  · intro q hq
+    have hS' : (p : Int) ∣ (finSum fun j => c' j * b j) := ⟨q, by omega⟩
+    have hS := Int.dvd_sub hS' hdiff
+    have he : (finSum fun j => c' j * b j) -
+        ((finSum fun j => c' j * b j) - (finSum fun j => c j * b j)) =
+        (finSum fun j => c j * b j) := by omega
+    rw [he] at hS
+    exact Int.emod_eq_zero_of_dvd hS
+  · intro hb hS
+    have hS' : (p : Int) ∣ (finSum fun j => c' j * b j) := by
+      have h := Int.dvd_add (Int.dvd_of_emod_eq_zero hS) hdiff
+      have he : (finSum fun j => c j * b j) +
+          ((finSum fun j => c' j * b j) - (finSum fun j => c j * b j)) =
+          (finSum fun j => c' j * b j) := by omega
+      rw [he] at h
+      exact h
+    obtain ⟨q, hq⟩ := hS'
+    have hmag : (finSum fun j => c' j * b j).natAbs ≤
+        (finSumNat fun j => (c' j).natAbs) * 1 :=
+      finSum_mul_natAbs_le c' b 1 (fun j => by rcases hb j with h | h <;> rw [h] <;> decide)
+    rw [Nat.mul_one, hq, Int.natAbs_mul, Int.natAbs_natCast] at hmag
+    have hqle : q.natAbs ≤ (finSumNat fun j => (c' j).natAbs) / p :=
+      (Nat.le_div_iff_mul_le hp).mpr (Nat.mul_comm p q.natAbs ▸ hmag)
+    have hqlt : q.natAbs <
+        2 ^ (Nat.log2 (max ((finSumNat fun j => (c' j).natAbs) / p) 1) + 1) :=
+      Nat.lt_of_le_of_lt (Nat.le_trans hqle (Nat.le_max_left _ _)) Nat.lt_log2_self
+    refine ⟨q, natAbs_lt_pow_fits q _ hqlt, by omega, fun q' hq' => ?_⟩
+    have hmul : (p : Int) * q' = (p : Int) * q := by omega
+    exact Int.eq_of_mul_eq_mul_left (Int.ne_of_gt hpI) hmul
+
+/-- `codec::centered` (`crates/spliff-core/src/codec.rs`): `x - (x > P60 / 2) * P60` for a
+canonical residue `x`. -/
+def centered60 (x : Int) : Int :=
+  if ((P60 / 2 : Nat) : Int) < x then x - (P60 : Int) else x
+
+/-- The weight loop of `Kernel::residue`:
+`if c.unsigned_abs() > P60 / 2 { c = centered(signed60(c)) }`. -/
+def residueWeight (c : Int) : Int :=
+  if P60 / 2 < c.natAbs then centered60 (c % (P60 : Int)) else c
+
+/-- The centered weight is congruent to the original and has magnitude at most `P60 / 2`. -/
+theorem residueWeight_spec (c : Int) :
+    (residueWeight c - c) % (P60 : Int) = 0 ∧ (residueWeight c).natAbs ≤ P60 / 2 := by
+  unfold residueWeight centered60
+  have hnn := Int.emod_nonneg c (show (P60 : Int) ≠ 0 by decide)
+  have hlt := Int.emod_lt_of_pos c (show (0 : Int) < (P60 : Int) by decide)
+  rw [p60_half_lit]
+  rw [p60_lit] at hnn hlt ⊢
+  split
+  · split
+    · constructor
+      · apply Int.emod_eq_zero_of_dvd
+        exact ⟨-(c / 1152921504606846577) - 1, by omega⟩
+      · omega
+    · constructor
+      · apply Int.emod_eq_zero_of_dvd
+        exact ⟨-(c / 1152921504606846577), by omega⟩
+      · omega
+  · constructor
+    · rw [Int.sub_self]; rfl
+    · omega
+
+/-- **`Kernel::residue`, soundness and completeness.** `c` are the weights of the form as
+passed in, `b` the wire values, `c'` the centered weights, `magnitude` their `l1` norm.
+
+1. For any wire values and any integer `q`, the identity that `Kernel::zero` receives,
+   `∑ c'_j b_j + 399 q - 2^60 q = 0`, implies `∑ c_j b_j ≡ 0 (mod P60)`.
+2. For bits, if `∑ c_j b_j ≡ 0 (mod P60)` there is exactly one such `q`, and it is in the
+   range of a two's complement word of `quotientBits magnitude P60` wires, the width the Rust
+   allocates.
+3. `magnitude / P60 ≤ n / 2`: after centering the quotient is bounded by the number of terms. -/
+theorem residue_sound_complete {n : Nat} (c b : Fin n → Int) :
+    let c' : Fin n → Int := fun j => residueWeight (c j)
+    let magnitude : Nat := finSumNat fun j => (c' j).natAbs
+    (∀ q : Int, (finSum fun j => c' j * b j) + 399 * q - 2 ^ 60 * q = 0 →
+      (finSum fun j => c j * b j) % (P60 : Int) = 0) ∧
+    ((∀ j, b j = 0 ∨ b j = 1) → (finSum fun j => c j * b j) % (P60 : Int) = 0 →
+      ∃ q : Int, FitsSigned (quotientBits magnitude P60) q ∧
+        (finSum fun j => c' j * b j) + 399 * q - 2 ^ 60 * q = 0 ∧
+        ∀ q' : Int, (finSum fun j => c' j * b j) + 399 * q' - 2 ^ 60 * q' = 0 → q' = q) ∧
+    magnitude / P60 ≤ n / 2 := by
+  intro c' magnitude
+  have h60 : (2 : Int) ^ 60 = 1152921504606846976 := by decide
+  have hgen := centered_quotient_check P60 (by decide) c c' b
+    (fun j => (residueWeight_spec (c j)).1)
+  rw [p60_lit] at hgen
+  rw [p60_lit, h60]
+  refine ⟨fun q hq => hgen.1 q (by omega), fun hb hS => ?_, ?_⟩
+  · obtain ⟨q, hfit, hq, huniq⟩ := hgen.2 hb hS
+    exact ⟨q, hfit, by omega, fun q' hq' => huniq q' (by omega)⟩
+  · have hle : magnitude ≤ n * (P60 / 2) :=
+      finSumNat_le_const _ _ (fun j => (residueWeight_spec (c j)).2)
+    rw [p60_half_lit] at hle
+    have hP : P60 = 1152921504606846577 := rfl
+    rw [hP]
     omega
 
-/-- Depth-`d` statement-tree binding predicate: `TreeBound P d root leaves` states that
-`root` recursively commits to the `K^d` leaf statements `leaves : Fin (K^d) → P.Stmt`. -/
-def TreeBound {K : Nat} (P : PcdScheme K) :
-    (d : Nat) → P.Stmt → (Fin (K ^ d) → P.Stmt) → Prop
-  | 0, root, leaves => root = leaves ⟨0, by simp⟩
-  | d + 1, root, leaves =>
-    ∃ childStmts : Fin K → P.Stmt,
-      P.AggStmt root childStmts ∧
-      ∀ k : Fin K,
-        TreeBound P d (childStmts k) (fun i =>
-          leaves ⟨k.val * K ^ d + i.val, by
-            have hk := k.isLt; have hi := i.isLt
-            rw [Nat.pow_succ, Nat.mul_comm (K ^ d) K]
-            have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) hk
-            rw [Nat.add_mul, Nat.one_mul] at h1
-            omega⟩)
+/-- The weight loop of `Kernel::small_zero`: `(a + m / 2).rem_euclid(m) - m / 2`. -/
+def smallWeight (m : Nat) (a : Int) : Int :=
+  (a + ((m / 2 : Nat) : Int)) % (m : Int) - ((m / 2 : Nat) : Int)
 
-/-- Exact `Frac` recursive tree soundness error budget across depth `d` with branching
-factor `K`: `geomNodes K d` internal aggregation steps (each bounded by `ε_outer`) plus
-`K^d` leaf extractions (each bounded by `ε_leaf`). -/
-def treeErr (K d : Nat) (ε_outer ε_leaf : Frac) : Frac :=
-  ((geomNodes K d : Nat) : Frac) * ε_outer + ((K ^ d : Nat) : Frac) * ε_leaf
+/-- **`Kernel::small_zero`, soundness and completeness** for a modulus `m > 0`: the same
+statement as `residue_sound_complete` with `m` in place of `P60`. -/
+theorem small_zero_sound_complete {n : Nat} (m : Nat) (hm : 0 < m) (c b : Fin n → Int) :
+    let c' : Fin n → Int := fun j => smallWeight m (c j)
+    (∀ q : Int, (finSum fun j => c' j * b j) - (m : Int) * q = 0 →
+      (finSum fun j => c j * b j) % (m : Int) = 0) ∧
+    ((∀ j, b j = 0 ∨ b j = 1) → (finSum fun j => c j * b j) % (m : Int) = 0 →
+      ∃ q : Int,
+        FitsSigned (quotientBits (finSumNat fun j => (c' j).natAbs) m) q ∧
+        (finSum fun j => c' j * b j) - (m : Int) * q = 0 ∧
+        ∀ q' : Int, (finSum fun j => c' j * b j) - (m : Int) * q' = 0 → q' = q) := by
+  intro c'
+  refine centered_quotient_check m hm c c' b (fun j => ?_)
+  apply Int.emod_eq_zero_of_dvd
+  have hdm := Int.emod_add_mul_ediv (c j + ((m / 2 : Nat) : Int)) (m : Int)
+  refine ⟨-((c j + ((m / 2 : Nat) : Int)) / (m : Int)), ?_⟩
+  dsimp only [c', smallWeight]
+  rw [Int.mul_neg]
+  omega
 
-private theorem frac_mul_le_mul_local {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) :
-    a * c ≤ b * d := by
-  rw [Frac.le_def] at hab hcd ⊢
-  change (a.num * c.num) * (b.den * d.den) ≤ (b.num * d.num) * (a.den * c.den)
-  calc (a.num * c.num) * (b.den * d.den)
-      = (a.num * b.den) * (c.num * d.den) := by ac_rfl
-    _ ≤ (b.num * a.den) * (d.num * c.den) := Nat.mul_le_mul hab hcd
-    _ = (b.num * d.num) * (a.den * c.den) := by ac_rfl
+/-! ## 4. `Kernel::zero`: an exact integer identity in radix `2^23`
 
-/-- **Theorem 3 (`recursive_k_to_1_pcd_knowledge_soundness`)**:
-Complete `$K$-to-$1$` Recursive PCD / Aggregation Knowledge-Soundness Composition for
-arbitrary branching factor `K : Nat` and arbitrary recursion depth `d : Nat`:
-1. **Depth-`d` Deterministic Tree Witness Extraction**:
-   Given a leaf knowledge extractor (depth `0`: `Verify vk_0 stmt π = true → (∃ w, Rel stmt w) ∨ BreakLeaf`)
-   and an in-circuit `.srel` step extractor (depth `j + 1`: `Verify vk_{j+1} stmt π = true →
-   (∃ childStmts childProofs, AggStmt stmt childStmts ∧ ∀ k, Verify vk_j (childStmts k) (childProofs k) = true) ∨ BreakOuter j`),
-   ANY single accepting root proof `Verify vk_d rootStmt rootProof = true` yields EITHER:
-   - Valid witnesses `leafWits : Fin (K^d) → Wit` satisfying `P.Rel (leafStmts i) (leafWits i)` for
-     **ALL `K^d` leaf statements** committed by `TreeBound P d rootStmt leafStmts`, OR
-   - An explicit break (`BreakLeaf` at a leaf OR `BreakOuter j` at some internal level `j < d`).
-2. **Strictly `O(1)` Constant Proof Size & Verifier Work**:
-   `P.proofBytes rootProof ≤ P.C_bytes` and `P.verifyWork (vk d) rootProof ≤ P.C_work`,
-   completely independent of `K` and `d` (`K^d` compressed into `1` single `SPLF60` receipt!).
-3. **Exact Linear-Additive `Frac` Error Composition (Enabled by Wald Square-Root-Free Uniqueness)**:
-   - Recurrence: `Frac.eqv (treeErr K (d + 1) ε_outer ε_leaf) (ε_outer + (K : Frac) * treeErr K d ε_outer ε_leaf)`,
-   - Unified single-parameter bound: if `ε_outer ≤ ε_step` and `ε_leaf ≤ ε_step`, then
-     `treeErr K d ε_outer ε_leaf ≤ ((geomNodes K (d + 1) : Nat) : Frac) * ε_step`
-     (and for internal-only aggregation with `ε_leaf = 0`, `treeErr K d ε_step 0 ≤ ((geomNodes K d : Nat) : Frac) * ε_step`),
-   - Concrete `65,536`-to-`1` (`K = 16, d = 4`) 128-bit PQ certificate:
-     `16 ^ 4 = 65536 ∧ geomNodes 16 4 = 4369 ∧ treeErr 16 4 (Frac.twoNeg 150) (Frac.twoNeg 150) < Frac.twoNeg 133`! -/
-theorem recursive_k_to_1_pcd_knowledge_soundness {K : Nat} (P : PcdScheme K)
-    (vk : Nat → P.VK)
-    (BreakLeaf : P.Stmt → P.Proof → Prop)
-    (BreakOuter : Nat → P.Stmt → P.Proof → Prop)
-    (hLeafExt : ∀ s π, P.Verify (vk 0) s π = true →
-      (∃ w : P.Wit, P.Rel s w) ∨ BreakLeaf s π)
-    (hStepExt : ∀ j s π, P.Verify (vk (j + 1)) s π = true →
-      (∃ (cs : Fin K → P.Stmt) (cπ : Fin K → P.Proof),
-        P.AggStmt s cs ∧ ∀ k : Fin K, P.Verify (vk j) (cs k) (cπ k) = true) ∨
-      BreakOuter j s π) :
-    -- (1) Depth-`d` tree extraction + (2) strictly O(1) outer proof size & verifier work
-    (∀ (d : Nat) (rootStmt : P.Stmt) (rootProof : P.Proof),
-      P.Verify (vk d) rootStmt rootProof = true →
-      P.proofBytes rootProof ≤ P.C_bytes ∧
-      P.verifyWork (vk d) rootProof ≤ P.C_work ∧
-      ((∃ (leafStmts : Fin (K ^ d) → P.Stmt) (leafWits : Fin (K ^ d) → P.Wit),
-          TreeBound P d rootStmt leafStmts ∧
-          ∀ i : Fin (K ^ d), P.Rel (leafStmts i) (leafWits i)) ∨
-       (∃ s π, BreakLeaf s π) ∨
-       (∃ j, j < d ∧ ∃ s π, BreakOuter j s π))) ∧
-    -- (3) Exact additive `Frac` error recurrence, unified `(∑_{j < d+1} K^j) * ε_step` bound,
-    --     and concrete 65,536-to-1 (`K = 16, d = 4`) 128-bit PQ certificate
-    (∀ (d : Nat) (ε_outer ε_leaf ε_step : Frac),
-      Frac.eqv (treeErr K (d + 1) ε_outer ε_leaf)
-        (ε_outer + ((K : Nat) : Frac) * treeErr K d ε_outer ε_leaf) ∧
-      (ε_outer ≤ ε_step → ε_leaf ≤ ε_step →
-        treeErr K d ε_outer ε_leaf ≤ ((geomNodes K (d + 1) : Nat) : Frac) * ε_step) ∧
-      treeErr K d ε_step 0 ≤ ((geomNodes K d : Nat) : Frac) * ε_step) ∧
-    (16 ^ 4 = 65536 ∧ geomNodes 16 4 = 4369 ∧
-      treeErr 16 4 (Frac.twoNeg 150) (Frac.twoNeg 150) < Frac.twoNeg 133) := by
-  have hExtract : ∀ (d : Nat) (rootStmt : P.Stmt) (rootProof : P.Proof),
-      P.Verify (vk d) rootStmt rootProof = true →
-      (∃ (leafStmts : Fin (K ^ d) → P.Stmt) (leafWits : Fin (K ^ d) → P.Wit),
-          TreeBound P d rootStmt leafStmts ∧
-          ∀ i : Fin (K ^ d), P.Rel (leafStmts i) (leafWits i)) ∨
-      (∃ s π, BreakLeaf s π) ∨
-      (∃ j, j < d ∧ ∃ s π, BreakOuter j s π) := by
-    intro d
-    induction d with
-    | zero =>
-      intro s π hok
-      rcases hLeafExt s π hok with ⟨w, hw⟩ | hbrk
-      · left
-        refine ⟨fun _ => s, fun _ => w, rfl, fun _ => hw⟩
-      · exact .inr (.inl ⟨s, π, hbrk⟩)
-    | succ d ih =>
-      intro s π hok
-      rcases hStepExt d s π hok with ⟨cs, cπ, hagg, hchildren⟩ | hbrk
-      · -- Apply IH to each of the `K` children
-        have hch : ∀ k : Fin K,
-            (∃ (ls : Fin (K ^ d) → P.Stmt) (lw : Fin (K ^ d) → P.Wit),
-              TreeBound P d (cs k) ls ∧ ∀ i, P.Rel (ls i) (lw i)) ∨
-            (∃ s' π', BreakLeaf s' π') ∨
-            (∃ j, j < d ∧ ∃ s' π', BreakOuter j s' π') :=
-          fun k => ih (cs k) (cπ k) (hchildren k)
-        by_cases hbreak : (∃ s' π', BreakLeaf s' π') ∨ (∃ j, j < d ∧ ∃ s' π', BreakOuter j s' π')
-        · rcases hbreak with hbl | ⟨j, hjd, hbo⟩
-          · exact .inr (.inl hbl)
-          · exact .inr (.inr ⟨j, Nat.lt_succ_of_lt hjd, hbo⟩)
-        · left
-          have hall : ∀ k : Fin K,
-              ∃ (ls : Fin (K ^ d) → P.Stmt) (lw : Fin (K ^ d) → P.Wit),
-                TreeBound P d (cs k) ls ∧ ∀ i, P.Rel (ls i) (lw i) := by
-            intro k
-            rcases hch k with hgood | hbl | hbo
-            · exact hgood
-            · exact False.elim (hbreak (.inl hbl))
-            · exact False.elim (hbreak (.inr hbo))
-          -- Assemble `K` child arrays of length `K^d` into one array of length `K^{d+1}`
-          by_cases h0 : K = 0
-          · subst h0
-            refine ⟨fun i => absurd i.isLt (by simp), fun i => absurd i.isLt (by simp),
-              ⟨cs, hagg, fun k => absurd k.isLt (Nat.not_lt_zero _)⟩,
-              fun i => absurd i.isLt (by simp)⟩
-          have hKpos : 0 < K := Nat.pos_of_ne_zero h0
-          have hKdPos : 0 < K ^ d := Nat.pow_pos hKpos
-          let childS (k : Fin K) : Fin (K ^ d) → P.Stmt := (hall k).choose
-          let childW (k : Fin K) : Fin (K ^ d) → P.Wit := (hall k).choose_spec.choose
-          have hChildSpec (k : Fin K) :
-              TreeBound P d (cs k) (childS k) ∧ ∀ i, P.Rel (childS k i) (childW k i) :=
-            (hall k).choose_spec.choose_spec
-          let leafStmts : Fin (K ^ (d + 1)) → P.Stmt := fun idx =>
-            let k : Fin K := ⟨idx.val / K ^ d,
-              Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq idx.isLt (Nat.pow_succ K d))⟩
-            let i : Fin (K ^ d) := ⟨idx.val % K ^ d, Nat.mod_lt _ hKdPos⟩
-            childS k i
-          let leafWits : Fin (K ^ (d + 1)) → P.Wit := fun idx =>
-            let k : Fin K := ⟨idx.val / K ^ d,
-              Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq idx.isLt (Nat.pow_succ K d))⟩
-            let i : Fin (K ^ d) := ⟨idx.val % K ^ d, Nat.mod_lt _ hKdPos⟩
-            childW k i
-          refine ⟨leafStmts, leafWits, ⟨cs, hagg, fun k => ?_⟩, fun idx => (hChildSpec _).2 _⟩
-          have heq : (fun i : Fin (K ^ d) =>
-              leafStmts ⟨k.val * K ^ d + i.val, by
-                have hk := k.isLt; have hi := i.isLt
-                rw [Nat.pow_succ, Nat.mul_comm (K ^ d) K]
-                have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) hk
-                rw [Nat.add_mul, Nat.one_mul] at h1; omega⟩) = childS k := by
-            funext i
-            dsimp only [leafStmts]
-            have hdiv : (k.val * K ^ d + i.val) / K ^ d = k.val := by
-              rw [Nat.add_comm, Nat.add_mul_div_right _ _ hKdPos, Nat.div_eq_of_lt i.isLt, Nat.zero_add]
-            have hmod : (k.val * K ^ d + i.val) % K ^ d = i.val := by
-              rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt i.isLt]
-            have hkEq : (⟨(k.val * K ^ d + i.val) / K ^ d, by
-                have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) k.isLt
-                rw [Nat.add_mul, Nat.one_mul] at h1
-                have hi := i.isLt
-                have hcomm : K * K ^ d = K ^ d * K := Nat.mul_comm _ _
-                exact Nat.div_lt_of_lt_mul (by omega)⟩ : Fin K) = k := Fin.ext hdiv
-            have hiEq : (⟨(k.val * K ^ d + i.val) % K ^ d, Nat.mod_lt _ hKdPos⟩ : Fin (K ^ d)) = i :=
-              Fin.ext hmod
-            rw [hkEq, hiEq]
-          rw [heq]
-          exact (hChildSpec k).1
-      · exact .inr (.inr ⟨d, Nat.lt_succ_self d, s, π, hbrk⟩)
-  refine ⟨fun d rootStmt rootProof hok =>
-    ⟨P.constSize rootProof, P.constWork (vk d) rootProof, hExtract d rootStmt rootProof hok⟩,
-    ?_, ?_⟩
-  · intro d ε_outer ε_leaf ε_step
-    refine ⟨?_, ?_, ?_⟩
-    · -- Exact `Frac.eqv` recurrence for `treeErr K (d + 1)`
-      unfold treeErr Frac.eqv
-      simp only [geomNodes, Nat.pow_succ, HAdd.hAdd, Add.add, HMul.hMul, Mul.mul]
-      -- Pure `Nat` polynomial identity in `ε_outer.{num,den}`, `ε_leaf.{num,den}`, `K`, `geomNodes K d`, `K^d`
-      have hL :
-          ((1 + K * geomNodes K d) * ε_outer.num * (1 * ε_leaf.den) +
-            K ^ d * K * ε_leaf.num * (1 * ε_outer.den)) *
-            (ε_outer.den * (1 * (1 * ε_outer.den * (1 * ε_leaf.den)))) =
-          (ε_outer.num * (1 * (1 * ε_outer.den * (1 * ε_leaf.den))) +
-            K * (geomNodes K d * ε_outer.num * (1 * ε_leaf.den) +
-              K ^ d * ε_leaf.num * (1 * ε_outer.den)) * ε_outer.den) *
-            (1 * ε_outer.den * (1 * ε_leaf.den)) := by
-        simp only [Nat.one_mul, Nat.add_mul, Nat.mul_add]
-        have t1 : ε_outer.num * ε_leaf.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
-            ε_outer.num * (ε_outer.den * ε_leaf.den) * (ε_outer.den * ε_leaf.den) := by ac_rfl
-        have t2 : K * geomNodes K d * ε_outer.num * ε_leaf.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
-            K * (geomNodes K d * ε_outer.num * ε_leaf.den) * ε_outer.den * (ε_outer.den * ε_leaf.den) := by
-          ac_rfl
-        have t3 : K ^ d * K * ε_leaf.num * ε_outer.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
-            K * (K ^ d * ε_leaf.num * ε_outer.den) * ε_outer.den * (ε_outer.den * ε_leaf.den) := by
-          ac_rfl
-        rw [t1, t2, t3, Nat.add_assoc]
-      exact hL
-    · -- Unified single-parameter bound: `treeErr K d ε_outer ε_leaf ≤ geomNodes K (d + 1) * ε_step`
-      intro ho hl
-      have h1 : treeErr K d ε_outer ε_leaf ≤
-          ((geomNodes K d : Nat) : Frac) * ε_step + ((K ^ d : Nat) : Frac) * ε_step :=
-        Frac.add_le_add (frac_mul_le_mul_local (Frac.le_refl _) ho)
-          (frac_mul_le_mul_local (Frac.le_refl _) hl)
-      have hsumEq : geomNodes K d + K ^ d = geomNodes K (d + 1) := by
-        have h1' := geomNodes_eq_sum_pow K d
-        have h2' := geomNodes_eq_sum_pow K (d + 1)
-        have hsnoc : ∀ (l : List Nat) (a : Nat),
-            (l ++ [a]).foldr (fun j acc => K ^ j + acc) 0 =
-            l.foldr (fun j acc => K ^ j + acc) 0 + K ^ a := by
-          intro l a; induction l with
-          | nil => simp
-          | cons x xs ih => simp only [List.cons_append, List.foldr_cons, ih, Nat.add_assoc]
-        rw [h1', h2', List.range_succ, hsnoc]
-      have h2 : ((geomNodes K d : Nat) : Frac) * ε_step + ((K ^ d : Nat) : Frac) * ε_step ≤
-          ((geomNodes K (d + 1) : Nat) : Frac) * ε_step := by
-        rw [← hsumEq, Frac.le_def]
-        change (geomNodes K d * ε_step.num * (1 * ε_step.den) +
-            K ^ d * ε_step.num * (1 * ε_step.den)) * (1 * ε_step.den) ≤
-          ((geomNodes K d + K ^ d) * ε_step.num) * (1 * ε_step.den * (1 * ε_step.den))
-        simp only [Nat.one_mul, Nat.add_mul]
-        exact Nat.le_of_eq (by congr 1 <;> ac_rfl)
-      exact Frac.le_trans h1 h2
-    · -- Internal-only aggregation (`ε_leaf = 0`): `treeErr K d ε_step 0 ≤ geomNodes K d * ε_step`
-      unfold treeErr
-      rw [Frac.le_def]
-      change (geomNodes K d * ε_step.num * (1 * 1) + K ^ d * 0 * (1 * ε_step.den)) * (1 * ε_step.den) ≤
-        (geomNodes K d * ε_step.num) * (1 * ε_step.den * (1 * 1))
-      simp only [Nat.mul_zero, Nat.zero_mul, Nat.add_zero, Nat.mul_one, Nat.one_mul]
-      exact Nat.le_of_eq (by ac_rfl)
-  · -- Concrete `65,536`-to-`1` (`K = 16, d = 4`) 128-bit PQ certificate
-    refine ⟨by decide, by decide, ?_⟩
-    unfold treeErr Frac.twoNeg
-    rw [Frac.lt_def]
-    change (geomNodes 16 4 * 1 * (1 * 2 ^ 150) + 16 ^ 4 * 1 * (1 * 2 ^ 150)) * 2 ^ 133 <
-      1 * (1 * 2 ^ 150 * (1 * 2 ^ 150))
-    have hcoeff : geomNodes 16 4 + 16 ^ 4 = 69905 := by decide
-    have hlt17 : 69905 < 2 ^ 17 := by decide
-    have h150 : 2 ^ 17 * 2 ^ 133 = 2 ^ 150 := by rw [← Nat.pow_add]
-    have hL : (geomNodes 16 4 * 1 * (1 * 2 ^ 150) + 16 ^ 4 * 1 * (1 * 2 ^ 150)) * 2 ^ 133 =
-        69905 * 2 ^ 133 * 2 ^ 150 := by
-      simp only [Nat.mul_one, Nat.one_mul]
-      rw [← Nat.add_mul, hcoeff]
-    have hR : 1 * (1 * 2 ^ 150 * (1 * 2 ^ 150)) = (2 ^ 17 * 2 ^ 133) * 2 ^ 150 := by
-      simp only [Nat.one_mul, h150]
-    rw [hL, hR]
-    exact Nat.mul_lt_mul_of_pos_right
-      (Nat.mul_lt_mul_of_pos_right hlt17 (Nat.pow_pos (by decide)))
-      (Nat.pow_pos (by decide))
+`Kernel::zero(e)` splits every coefficient of the form into digits of 23 bits, keeping the
+sign of the coefficient, and emits one row per digit position. Row `i` adds the carry of row
+`i - 1` and subtracts `2^23` times a new signed carry of
+`128 - leading_zeros(l1(row) >> 23) + 1` wires. The last row has no carry out. The split
+of a digit into pieces of at most seven bits, which only serves the row encoding, and the
+partial sums used for rows of more than 60,000 terms are not modelled. -/
 
-/-! ## 4. 16-Point Cyclic NTT `Slot8` Multiplication (`4×` Smaller In-Circuit Verifier) -/
+/-- `128 - x.leading_zeros()` for a `u128`: the bit length of `x`. -/
+def bitLen (x : Nat) : Nat := if x = 0 then 0 else Nat.log2 x + 1
+
+private theorem lt_two_pow_bitLen (x : Nat) : x < 2 ^ bitLen x := by
+  unfold bitLen
+  split
+  · next h => rw [h]; decide
+  · exact Nat.lt_log2_self
+
+/-- Digit `i` in radix `2^23` of the coefficient `k`, with the sign of `k`: the total weight
+that `Kernel::zero` gives one term in `digits[i]`. -/
+def radixDigit (k : Int) (i : Nat) : Int :=
+  k.sign * (((k.natAbs / 2 ^ (23 * i)) % 2 ^ 23 : Nat) : Int)
+
+private theorem nat_radix_sum (x m : Nat) :
+    sumR m (fun i => (2 : Int) ^ (23 * i) * (((x / 2 ^ (23 * i)) % 2 ^ 23 : Nat) : Int)) =
+      ((x % 2 ^ (23 * m) : Nat) : Int) := by
+  induction m with
+  | zero => simp [sumR, Nat.mod_one]
+  | succ m ih =>
+    rw [sumR, ih]
+    have h1 : x % 2 ^ (23 * (m + 1)) =
+        x % 2 ^ (23 * m) + 2 ^ (23 * m) * (x / 2 ^ (23 * m) % 2 ^ 23) := by
+      rw [Nat.mul_succ, Nat.pow_add]
+      exact Nat.mod_mul
+    rw [h1, Int.natCast_add, Int.natCast_mul, natCast_two_pow]
+
+/-- The signed digits recombine to the coefficient, and each has magnitude below `2^23`. -/
+theorem radixDigit_spec (k : Int) (m : Nat) (hk : k.natAbs < 2 ^ (23 * m)) :
+    sumR m (fun i => (2 : Int) ^ (23 * i) * radixDigit k i) = k ∧
+    ∀ i, (radixDigit k i).natAbs < 2 ^ 23 := by
+  constructor
+  · have hfun : (fun i => (2 : Int) ^ (23 * i) * radixDigit k i) =
+        fun i => k.sign *
+          ((2 : Int) ^ (23 * i) * (((k.natAbs / 2 ^ (23 * i)) % 2 ^ 23 : Nat) : Int)) := by
+      funext i; unfold radixDigit; ac_rfl
+    rw [hfun, sumR_mul_left_rec, nat_radix_sum, Nat.mod_eq_of_lt hk]
+    exact Int.sign_mul_natAbs k
+  · intro i
+    unfold radixDigit
+    rw [Int.natAbs_mul, Int.natAbs_natCast]
+    have hs : k.sign.natAbs ≤ 1 := by
+      rcases Int.lt_trichotomy k 0 with h | h | h
+      · rw [Int.sign_eq_neg_one_of_neg h]; decide
+      · rw [h]; decide
+      · rw [Int.sign_eq_one_of_pos h]; decide
+    have hd : k.natAbs / 2 ^ (23 * i) % 2 ^ 23 < 2 ^ 23 := Nat.mod_lt _ (by decide)
+    exact Nat.lt_of_le_of_lt
+      (Nat.le_trans (Nat.mul_le_mul_right _ hs) (Nat.le_of_eq (Nat.one_mul _))) hd
+
+/-- **Soundness of the carry chain.** `D i` is the value of digit row `i` before carries. If
+row `i` reads `D i + carry i - 2^23 * carry (i + 1) = 0`, there is no carry into row `0` and
+none out of row `m - 1`, then `∑_i 2^(23 i) D i = 0`. The carries may be any integers. -/
+theorem radix23_chain_sound (m : Nat) (D carry : Nat → Int)
+    (h0 : carry 0 = 0) (hlast : carry m = 0)
+    (hrows : ∀ i, i < m → D i + carry i - 2 ^ 23 * carry (i + 1) = 0) :
+    sumR m (fun i => (2 : Int) ^ (23 * i) * D i) = 0 := by
+  have key : ∀ t, t ≤ m →
+      sumR t (fun i => (2 : Int) ^ (23 * i) * D i) = (2 : Int) ^ (23 * t) * carry t := by
+    intro t
+    induction t with
+    | zero => intro _; rw [h0]; simp [sumR]
+    | succ t ih =>
+      intro ht
+      have hrow := hrows t (by omega)
+      have hD : D t = 2 ^ 23 * carry (t + 1) - carry t := by omega
+      rw [sumR, ih (by omega), hD, Nat.mul_succ, Int.pow_add]
+      generalize (2 : Int) ^ (23 * t) = P
+      grind
+  rw [key m (Nat.le_refl m), hlast, Int.mul_zero]
+
+/-- One row of the chain: a carry out that satisfies the row fits the width
+`bitLen (M / 2^23) + 1` that the Rust derives from a bound `M` on the row's `l1` norm. -/
+theorem radix23_carry_fits (x carryOut : Int) (M : Nat) (hx : x.natAbs ≤ M)
+    (hrow : x - 2 ^ 23 * carryOut = 0) :
+    FitsSigned (bitLen (M / 2 ^ 23) + 1) carryOut := by
+  apply natAbs_lt_pow_fits
+  have h23 : (2 : Int) ^ 23 = 8388608 := by decide
+  have h23n : 2 ^ 23 = 8388608 := by decide
+  rw [h23] at hrow
+  have h1 : carryOut.natAbs ≤ M / 2 ^ 23 := by rw [h23n]; omega
+  exact Nat.lt_of_le_of_lt h1 (lt_two_pow_bitLen _)
+
+/-- Carry widths as `Kernel::zero` computes them. `L i` is the `l1` norm of digit row `i`.
+Row `i + 1` also holds the wires of the previous carry, a two's complement word of
+`w = carryWidth L i` wires whose weights have `l1` norm `2^w - 1`. -/
+def carryWidth (L : Nat → Nat) : Nat → Nat
+  | 0 => bitLen (L 0 / 2 ^ 23) + 1
+  | i + 1 => bitLen ((L (i + 1) + (2 ^ carryWidth L i - 1)) / 2 ^ 23) + 1
+
+private theorem radix_tail_dvd (D : Nat → Int) (t : Nat) :
+    ∀ m, t ≤ m → (2 : Int) ^ (23 * t) ∣
+      sumR m (fun i => (2 : Int) ^ (23 * i) * D i) -
+        sumR t (fun i => (2 : Int) ^ (23 * i) * D i) := by
+  intro m
+  induction m with
+  | zero =>
+    intro h
+    have ht : t = 0 := by omega
+    subst ht
+    rw [Int.sub_self]; exact Int.dvd_zero _
+  | succ m ih =>
+    intro h
+    by_cases heq : t = m + 1
+    · subst heq; rw [Int.sub_self]; exact Int.dvd_zero _
+    · have htm : t ≤ m := by omega
+      rw [sumR]
+      have hsplit : sumR m (fun i => (2 : Int) ^ (23 * i) * D i) + (2 : Int) ^ (23 * m) * D m -
+          sumR t (fun i => (2 : Int) ^ (23 * i) * D i) =
+          (sumR m (fun i => (2 : Int) ^ (23 * i) * D i) -
+            sumR t (fun i => (2 : Int) ^ (23 * i) * D i)) + (2 : Int) ^ (23 * m) * D m := by
+        omega
+      rw [hsplit]
+      refine Int.dvd_add (ih htm) ?_
+      have hpow : (2 : Int) ^ (23 * m) = (2 : Int) ^ (23 * t) * (2 : Int) ^ (23 * (m - t)) := by
+        rw [← Int.pow_add]; congr 1; omega
+      rw [hpow, Int.mul_assoc]
+      exact Int.dvd_mul_right _ _
+
+/-- **Completeness of the carry chain.** If `∑_i 2^(23 i) D i = 0` and `|D i| ≤ L i`, carries
+exist that satisfy every row, with no carry out of the last row, and carry `i + 1` fits the
+width `carryWidth L i` that the Rust allocates. -/
+theorem radix23_chain_complete (m : Nat) (D : Nat → Int) (L : Nat → Nat)
+    (hL : ∀ i, (D i).natAbs ≤ L i)
+    (hsum : sumR m (fun i => (2 : Int) ^ (23 * i) * D i) = 0) :
+    ∃ carry : Nat → Int, carry 0 = 0 ∧ carry m = 0 ∧
+      (∀ i, i < m → D i + carry i - 2 ^ 23 * carry (i + 1) = 0) ∧
+      (∀ i, i < m → FitsSigned (carryWidth L i) (carry (i + 1))) := by
+  let carry : Nat → Int := fun t =>
+    sumR t (fun i => (2 : Int) ^ (23 * i) * D i) / (2 : Int) ^ (23 * t)
+  have hexact : ∀ t, t ≤ m →
+      sumR t (fun i => (2 : Int) ^ (23 * i) * D i) = (2 : Int) ^ (23 * t) * carry t := by
+    intro t ht
+    have hd := radix_tail_dvd D t m ht
+    rw [hsum, Int.zero_sub, Int.dvd_neg] at hd
+    exact (Int.mul_ediv_cancel' hd).symm
+  have hrows : ∀ i, i < m → D i + carry i - 2 ^ 23 * carry (i + 1) = 0 := by
+    intro i hi
+    have h1 := hexact (i + 1) (by omega)
+    have h2 := hexact i (by omega)
+    rw [sumR, h2, Nat.mul_succ, Int.pow_add] at h1
+    have hpos : (2 : Int) ^ (23 * i) ≠ 0 := Int.ne_of_gt (Int.pow_pos (by decide))
+    have h3 : (2 : Int) ^ (23 * i) * (carry i + D i) =
+        (2 : Int) ^ (23 * i) * ((2 : Int) ^ 23 * carry (i + 1)) := by
+      rw [Int.mul_add, h1, Int.mul_assoc]
+    have h4 := Int.eq_of_mul_eq_mul_left hpos h3
+    omega
+  have hc0 : carry 0 = 0 := by
+    show sumR 0 (fun i => (2 : Int) ^ (23 * i) * D i) / (2 : Int) ^ (23 * 0) = 0
+    rw [sumR]; exact Int.zero_ediv _
+  have hcm : carry m = 0 := by
+    show sumR m (fun i => (2 : Int) ^ (23 * i) * D i) / (2 : Int) ^ (23 * m) = 0
+    rw [hsum]; exact Int.zero_ediv _
+  refine ⟨carry, hc0, hcm, hrows, ?_⟩
+  intro i
+  induction i with
+  | zero =>
+    intro hi
+    have hrow : D 0 + carry 0 - 2 ^ 23 * carry 1 = 0 := hrows 0 hi
+    rw [hc0] at hrow
+    exact radix23_carry_fits (D 0) (carry 1) (L 0) (hL 0) (by omega)
+  | succ i ih =>
+    intro hi
+    have hprev := ih (by omega)
+    have hrow := hrows (i + 1) hi
+    obtain ⟨v, hv⟩ : ∃ v, carryWidth L i = v + 1 := by
+      cases i <;> exact ⟨_, rfl⟩
+    have hbound : (D (i + 1) + carry (i + 1)).natAbs ≤
+        L (i + 1) + (2 ^ carryWidth L i - 1) := by
+      rw [hv] at hprev ⊢
+      have h1 := fits_natAbs_le _ v hprev
+      have h2 := hL (i + 1)
+      omega
+    exact radix23_carry_fits (D (i + 1) + carry (i + 1)) (carry (i + 1 + 1)) _ hbound (by omega)
+
+private theorem radix_recombine {n : Nat} (m : Nat) (k b : Fin n → Int)
+    (hk : ∀ w, (k w).natAbs < 2 ^ (23 * m)) :
+    sumR m (fun i => (2 : Int) ^ (23 * i) * finSum fun w => radixDigit (k w) i * b w) =
+      finSum fun w => k w * b w := by
+  have h1 : (fun i => (2 : Int) ^ (23 * i) * finSum fun w => radixDigit (k w) i * b w) =
+      fun i => finSum fun w => ((2 : Int) ^ (23 * i) * radixDigit (k w) i) * b w := by
+    funext i
+    rw [← finSum_mul_left_rec]
+    apply congrArg; funext w; rw [Int.mul_assoc]
+  rw [h1, sumR_finSum_swap_rec]
+  apply congrArg; funext w
+  rw [sumR_mul_right_rec, (radixDigit_spec (k w) m (hk w)).1]
+
+/-- **`Kernel::zero`, soundness and completeness.** `k` are the coefficients of the form,
+`b` the wire values, `m` a number of digit rows that covers every coefficient, `D i` the value
+of digit row `i` and `L i` its `l1` norm.
+
+1. For any wire values and any integer carries, the `m` rows imply `∑ k_w b_w = 0`.
+2. For bits, `∑ k_w b_w = 0` gives carries that satisfy the `m` rows and fit the widths
+   `carryWidth L i`. -/
+theorem zero_radix23_sound_complete {n : Nat} (m : Nat) (k b : Fin n → Int)
+    (hk : ∀ w, (k w).natAbs < 2 ^ (23 * m)) :
+    let D : Nat → Int := fun i => finSum fun w => radixDigit (k w) i * b w
+    let L : Nat → Nat := fun i => finSumNat fun w => (radixDigit (k w) i).natAbs
+    (∀ carry : Nat → Int, carry 0 = 0 → carry m = 0 →
+      (∀ i, i < m → D i + carry i - 2 ^ 23 * carry (i + 1) = 0) →
+      (finSum fun w => k w * b w) = 0) ∧
+    ((∀ w, b w = 0 ∨ b w = 1) → (finSum fun w => k w * b w) = 0 →
+      ∃ carry : Nat → Int, carry 0 = 0 ∧ carry m = 0 ∧
+        (∀ i, i < m → D i + carry i - 2 ^ 23 * carry (i + 1) = 0) ∧
+        (∀ i, i < m → FitsSigned (carryWidth L i) (carry (i + 1)))) := by
+  intro D L
+  have hrec := radix_recombine m k b hk
+  constructor
+  · intro carry h0 hlast hrows
+    rw [← hrec]
+    exact radix23_chain_sound m D carry h0 hlast hrows
+  · intro hb hzero
+    refine radix23_chain_complete m D L (fun i => ?_) (hrec.trans hzero)
+    have h := finSum_mul_natAbs_le (fun w => radixDigit (k w) i) b 1
+      (fun w => by rcases hb w with h | h <;> rw [h] <;> decide)
+    rw [Nat.mul_one] at h
+    exact h
+
+/-! ## 5. The fixed-matrix check in 20-bit digits (`recursion/lattice.rs`)
+
+`lattice` checks `[A | I] (z, e) = u` slot by slot. In the slot with twist `τ`, output
+position `i` of a product in `F_P60[X]/(X^8 - τ)` takes `z_(i-j)` for `j ≤ i` and
+`τ z_(8+i-j)` otherwise as the factor of `A_j`. The `matrix-wrap` rows supply the twisted
+values. Each 60-bit value enters a `matrix-dot` row as one of its three 20-bit digits
+(`DIGIT = 20`), weighted by the centered key entry, and the row is closed by
+`Kernel::residue`. The `matrix-image` row recombines the three digit sums with weights
+`2^(20 d)` against the slot transform of `u - e`. -/
+
+/-- Digit `d` of a 60-bit word: wires `[20 d, 20 (d + 1))`. -/
+def digit20 (x : Int) (d : Nat) : Int := (x / 2 ^ (20 * d)) % 2 ^ 20
+
+private theorem digit20_lits (x : Int) :
+    digit20 x 0 = x % 1048576 ∧
+    digit20 x 1 = x / 1048576 % 1048576 ∧
+    digit20 x 2 = x / 1099511627776 % 1048576 := by
+  have p20 : (2 : Int) ^ 20 = 1048576 := by decide
+  have p20' : (2 : Int) ^ (20 * 1) = 1048576 := by decide
+  have p40 : (2 : Int) ^ (20 * 2) = 1099511627776 := by decide
+  refine ⟨?_, ?_, ?_⟩
+  · show (x / 2 ^ (20 * 0)) % 2 ^ 20 = x % 1048576
+    rw [Nat.mul_zero, Int.pow_zero, Int.ediv_one, p20]
+  · show (x / 2 ^ (20 * 1)) % 2 ^ 20 = x / 1048576 % 1048576
+    rw [p20']
+  · show (x / 2 ^ (20 * 2)) % 2 ^ 20 = x / 1099511627776 % 1048576
+    rw [p40, p20]
+
+/-- A 60-bit value is `d0 + 2^20 d1 + 2^40 d2` with digits in `[0, 2^20)`, and the digits are
+unique. -/
+theorem digit20_spec (x : Int) (hlo : 0 ≤ x) (hhi : x < 2 ^ 60) :
+    (∀ d, 0 ≤ digit20 x d ∧ digit20 x d < 2 ^ 20) ∧
+    digit20 x 0 + 2 ^ 20 * digit20 x 1 + 2 ^ 40 * digit20 x 2 = x ∧
+    (∀ d0 d1 d2 : Int, 0 ≤ d0 → d0 < 2 ^ 20 → 0 ≤ d1 → d1 < 2 ^ 20 → 0 ≤ d2 → d2 < 2 ^ 20 →
+      d0 + 2 ^ 20 * d1 + 2 ^ 40 * d2 = x →
+      d0 = digit20 x 0 ∧ d1 = digit20 x 1 ∧ d2 = digit20 x 2) := by
+  obtain ⟨e0, e1, e2⟩ := digit20_lits x
+  have p20 : (2 : Int) ^ 20 = 1048576 := by decide
+  have p40 : (2 : Int) ^ 40 = 1099511627776 := by decide
+  have p60 : (2 : Int) ^ 60 = 1152921504606846976 := by decide
+  rw [p60] at hhi
+  refine ⟨fun d => ⟨Int.emod_nonneg _ (by decide), Int.emod_lt_of_pos _ (by decide)⟩, ?_, ?_⟩
+  · rw [e0, e1, e2, p20, p40]; omega
+  · intro d0 d1 d2 h0 h0' h1 h1' h2 h2' hsum
+    rw [p20] at h0' h1' h2'
+    rw [p20, p40] at hsum
+    rw [e0, e1, e2]
+    omega
+
+private theorem sub_emod_self_emod (S : Int) : (S - S % (P60 : Int)) % (P60 : Int) = 0 := by
+  have h := Int.emod_add_mul_ediv S (P60 : Int)
+  have he : S - S % (P60 : Int) = (P60 : Int) * (S / (P60 : Int)) := by omega
+  rw [he]; exact Int.mul_emod_right _ _
+
+private theorem digit_recombination_congr (S0 S1 S2 S target : Int)
+    (hS : S0 + 2 ^ 20 * S1 + 2 ^ 40 * S2 = S) :
+    (∀ p0 p1 p2 : Int,
+      (S0 - p0) % (P60 : Int) = 0 → (S1 - p1) % (P60 : Int) = 0 →
+      (S2 - p2) % (P60 : Int) = 0 →
+      (target - (p0 + 2 ^ 20 * p1 + 2 ^ 40 * p2)) % (P60 : Int) = 0 →
+      (target - S) % (P60 : Int) = 0) ∧
+    ((target - S) % (P60 : Int) = 0 →
+      (target - (S0 % (P60 : Int) + 2 ^ 20 * (S1 % (P60 : Int)) +
+        2 ^ 40 * (S2 % (P60 : Int)))) % (P60 : Int) = 0) := by
+  have p20 : (2 : Int) ^ 20 = 1048576 := by decide
+  have p40 : (2 : Int) ^ 40 = 1099511627776 := by decide
+  rw [p20, p40] at hS ⊢
+  constructor
+  · intro p0 p1 p2 h0 h1 h2 h3
+    obtain ⟨a0, h0⟩ := Int.dvd_of_emod_eq_zero h0
+    obtain ⟨a1, h1⟩ := Int.dvd_of_emod_eq_zero h1
+    obtain ⟨a2, h2⟩ := Int.dvd_of_emod_eq_zero h2
+    obtain ⟨a3, h3⟩ := Int.dvd_of_emod_eq_zero h3
+    rw [p60_lit] at h0 h1 h2 h3 ⊢
+    apply Int.emod_eq_zero_of_dvd
+    exact ⟨a3 - a0 - 1048576 * a1 - 1099511627776 * a2, by omega⟩
+  · intro h
+    obtain ⟨a, h⟩ := Int.dvd_of_emod_eq_zero h
+    have d0 := Int.emod_add_mul_ediv S0 (P60 : Int)
+    have d1 := Int.emod_add_mul_ediv S1 (P60 : Int)
+    have d2 := Int.emod_add_mul_ediv S2 (P60 : Int)
+    rw [p60_lit] at h d0 d1 d2 ⊢
+    apply Int.emod_eq_zero_of_dvd
+    exact ⟨a + S0 / 1152921504606846577 + 1048576 * (S1 / 1152921504606846577) +
+      1099511627776 * (S2 / 1152921504606846577), by omega⟩
+
+/-- **The digit rows of the fixed-matrix check.** `a` are the weights of one `matrix-dot`
+row (the centered key entries), `v` the 60-bit values whose digits it reads, `target` the
+value of the `u - e` terms of the `matrix-image` row, `part d` the 60-bit sum of digit `d`.
+
+1. The three `matrix-dot` congruences and the `matrix-image` congruence imply
+   `target ≡ ∑_j a_j v_j (mod P60)`.
+2. If `target ≡ ∑_j a_j v_j (mod P60)`, canonical parts exist that satisfy all four. -/
+theorem lattice_digit_matrix_check {N : Nat} (a v : Fin N → Int)
+    (hv : ∀ j, 0 ≤ v j ∧ v j < 2 ^ 60) (target : Int) :
+    (∀ part : Fin 3 → Int,
+      (∀ d : Fin 3,
+        ((finSum fun j => a j * digit20 (v j) d.val) - part d) % (P60 : Int) = 0) →
+      (target - (part 0 + 2 ^ 20 * part 1 + 2 ^ 40 * part 2)) % (P60 : Int) = 0 →
+      (target - finSum fun j => a j * v j) % (P60 : Int) = 0) ∧
+    ((target - finSum fun j => a j * v j) % (P60 : Int) = 0 →
+      ∃ part : Fin 3 → Int, (∀ d, 0 ≤ part d ∧ part d < (P60 : Int)) ∧
+        (∀ d : Fin 3,
+          ((finSum fun j => a j * digit20 (v j) d.val) - part d) % (P60 : Int) = 0) ∧
+        (target - (part 0 + 2 ^ 20 * part 1 + 2 ^ 40 * part 2)) % (P60 : Int) = 0) := by
+  have hS : (finSum fun j => a j * digit20 (v j) 0) +
+      2 ^ 20 * (finSum fun j => a j * digit20 (v j) 1) +
+      2 ^ 40 * (finSum fun j => a j * digit20 (v j) 2) = finSum fun j => a j * v j := by
+    rw [← finSum_mul_left_rec, ← finSum_mul_left_rec, ← finSum_add_rec, ← finSum_add_rec]
+    apply congrArg; funext j
+    have h := (digit20_spec (v j) (hv j).1 (hv j).2).2.1
+    generalize digit20 (v j) 0 = d0 at h
+    generalize digit20 (v j) 1 = d1 at h
+    generalize digit20 (v j) 2 = d2 at h
+    rw [← h]
+    grind
+  have hcore := digit_recombination_congr _ _ _ _ target hS
+  constructor
+  · intro part hdots himage
+    exact hcore.1 (part 0) (part 1) (part 2) (hdots 0) (hdots 1) (hdots 2) himage
+  · intro h
+    refine ⟨fun d => (finSum fun j => a j * digit20 (v j) d.val) % (P60 : Int),
+      fun d => ⟨Int.emod_nonneg _ (by decide), Int.emod_lt_of_pos _ (by decide)⟩,
+      fun d => sub_emod_self_emod _, hcore.2 h⟩
+
+/-- **The fixed-matrix check at one output position of one slot.** `cols` is the number of
+ring columns, `τ` the twist of the slot, `i` the output position, `A c j` the centered key
+entry, `x c p` the slot value of the response and `y c p` its twisted copy, both 60-bit
+words. `hwrap` is what the `matrix-wrap` rows enforce, at the positions `p ≥ 1` that a
+wrapped term can read. `product` is coefficient `i` of
+`∑_c A_c * x_c` in `Z[X]/(X^8 - τ)`, and `target` the slot transform of `u - e` at that
+position.
+
+1. The digit rows on the selected values and the recombination row imply
+   `target ≡ product (mod P60)`.
+2. If `target ≡ product (mod P60)`, canonical parts exist that satisfy those rows. -/
+theorem lattice_slot_product_check {cols : Nat} (τ : Int) (i : Fin 8)
+    (A x y : Fin cols → Fin 8 → Int)
+    (hx : ∀ c p, 0 ≤ x c p ∧ x c p < 2 ^ 60) (hy : ∀ c p, 0 ≤ y c p ∧ y c p < 2 ^ 60)
+    (hwrap : ∀ c p, p.val ≠ 0 → (τ * x c p - y c p) % (P60 : Int) = 0) (target : Int) :
+    let src : Fin 8 → Fin 8 := fun j => ⟨(8 + i.val - j.val) % 8, Nat.mod_lt _ (by decide)⟩
+    let v : Fin cols → Fin 8 → Int := fun c j =>
+      if j.val ≤ i.val then x c (src j) else y c (src j)
+    let product : Int := finSum fun c => finSum fun j =>
+      A c j * (if j.val ≤ i.val then x c (src j) else τ * x c (src j))
+    (∀ part : Fin 3 → Int,
+      (∀ d : Fin 3,
+        ((finSum fun c => finSum fun j => A c j * digit20 (v c j) d.val) - part d) %
+          (P60 : Int) = 0) →
+      (target - (part 0 + 2 ^ 20 * part 1 + 2 ^ 40 * part 2)) % (P60 : Int) = 0 →
+      (target - product) % (P60 : Int) = 0) ∧
+    ((target - product) % (P60 : Int) = 0 →
+      ∃ part : Fin 3 → Int, (∀ d, 0 ≤ part d ∧ part d < (P60 : Int)) ∧
+        (∀ d : Fin 3,
+          ((finSum fun c => finSum fun j => A c j * digit20 (v c j) d.val) - part d) %
+            (P60 : Int) = 0) ∧
+        (target - (part 0 + 2 ^ 20 * part 1 + 2 ^ 40 * part 2)) % (P60 : Int) = 0) := by
+  intro src v product
+  have hvr : ∀ c j, 0 ≤ v c j ∧ v c j < 2 ^ 60 := by
+    intro c j
+    dsimp only [v]
+    split
+    · exact hx c _
+    · exact hy c _
+  -- the three digit sums recombine to the dot product with the selected values
+  have hS : (finSum fun c => finSum fun j => A c j * digit20 (v c j) 0) +
+      2 ^ 20 * (finSum fun c => finSum fun j => A c j * digit20 (v c j) 1) +
+      2 ^ 40 * (finSum fun c => finSum fun j => A c j * digit20 (v c j) 2) =
+      finSum fun c => finSum fun j => A c j * v c j := by
+    rw [← finSum_mul_left_rec, ← finSum_mul_left_rec, ← finSum_add_rec, ← finSum_add_rec]
+    apply congrArg; funext c
+    rw [← finSum_mul_left_rec, ← finSum_mul_left_rec, ← finSum_add_rec, ← finSum_add_rec]
+    apply congrArg; funext j
+    have h := (digit20_spec (v c j) (hvr c j).1 (hvr c j).2).2.1
+    generalize digit20 (v c j) 0 = d0 at h
+    generalize digit20 (v c j) 1 = d1 at h
+    generalize digit20 (v c j) 2 = d2 at h
+    rw [← h]
+    grind
+  -- the selected values agree with the twisted product modulo `P60`
+  have hV : (P60 : Int) ∣ product - finSum fun c => finSum fun j => A c j * v c j := by
+    dsimp only [product]
+    rw [← finSum_sub_rec]
+    apply finSum_dvd_rec; intro c
+    rw [← finSum_sub_rec]
+    apply finSum_dvd_rec; intro j
+    dsimp only [v]
+    by_cases hji : j.val ≤ i.val
+    · rw [ite_eq_left hji, ite_eq_left hji, Int.sub_self]; exact Int.dvd_zero _
+    · have hsrc : (src j).val ≠ 0 := by
+        show (8 + i.val - j.val) % 8 ≠ 0
+        have := j.isLt
+        omega
+      rw [ite_eq_right hji, ite_eq_right hji, ← Int.mul_sub]
+      exact Int.dvd_trans (Int.dvd_of_emod_eq_zero (hwrap c (src j) hsrc)) (Int.dvd_mul_left _ _)
+  have hcore := digit_recombination_congr _ _ _ _ target hS
+  constructor
+  · intro part hdots himage
+    have h1 := hcore.1 (part 0) (part 1) (part 2) (hdots 0) (hdots 1) (hdots 2) himage
+    have h2 := Int.dvd_sub (Int.dvd_of_emod_eq_zero h1) hV
+    have he : target - (finSum fun c => finSum fun j => A c j * v c j) -
+        (product - finSum fun c => finSum fun j => A c j * v c j) = target - product := by
+      omega
+    rw [he] at h2
+    exact Int.emod_eq_zero_of_dvd h2
+  · intro h
+    have h2 := Int.dvd_add (Int.dvd_of_emod_eq_zero h) hV
+    have he : target - product + (product - finSum fun c => finSum fun j => A c j * v c j) =
+        target - finSum fun c => finSum fun j => A c j * v c j := by
+      omega
+    rw [he] at h2
+    exact ⟨fun d => (finSum fun c => finSum fun j => A c j * digit20 (v c j) d.val) % (P60 : Int),
+      fun d => ⟨Int.emod_nonneg _ (by decide), Int.emod_lt_of_pos _ (by decide)⟩,
+      fun d => sub_emod_self_emod _, hcore.2 (Int.emod_eq_zero_of_dvd h2)⟩
+
+/-! ## 6. The norm check (`Kernel::square` and `norm` in `recursion.rs`)
+
+`norm` reads the response and the error as two's complement words of 32 wires, checks each
+against a bound that is a multiple of `2^k`, squares each with AND gates, and carries the
+running sum of squares in 72-wire unsigned words, sixteen coordinates per row. The
+`norm-bound` row compares the last sum with `cap = 2 * (number of coordinates) * 2^(2k)`. -/
+
+/-- Value of a little-endian word of wires: unsigned, or two's complement when `twos`. -/
+def wordVal (twos : Bool) : List Int → Int
+  | [] => 0
+  | [b] => if twos then -b else b
+  | b :: c :: rest => b + 2 * wordVal twos (c :: rest)
+
+private theorem wordVal_cons (twos : Bool) (b : Int) (rest : List Int) (h : rest ≠ []) :
+    wordVal twos (b :: rest) = b + 2 * wordVal twos rest := by
+  cases rest with
+  | nil => exact absurd rfl h
+  | cons c r => rfl
+
+private theorem wordVal_false_cons (b : Int) (rest : List Int) :
+    wordVal false (b :: rest) = b + 2 * wordVal false rest := by
+  cases rest with
+  | nil => simp [wordVal]
+  | cons c r => rfl
+
+private theorem wordVal_map_mul (twos : Bool) (a : Int) (x : List Int) :
+    wordVal twos (x.map fun c => a * c) = a * wordVal twos x := by
+  induction x with
+  | nil => simp [wordVal]
+  | cons b rest ih =>
+    cases rest with
+    | nil => cases twos <;> simp [wordVal, Int.mul_neg]
+    | cons c r =>
+      rw [List.map_cons, wordVal_cons twos (a * b) _ (by simp), ih,
+        wordVal_cons twos b (c :: r) (by simp)]
+      grind
+
+private theorem wordVal_append (twos : Bool) (l h : List Int) (hne : h ≠ []) :
+    wordVal twos (l ++ h) = wordVal false l + 2 ^ l.length * wordVal twos h := by
+  induction l with
+  | nil => simp [wordVal]
+  | cons b rest ih =>
+    rw [List.cons_append, wordVal_cons twos b (rest ++ h) (by simp [hne]), ih,
+      wordVal_false_cons, List.length_cons, Int.pow_succ]
+    grind
+
+/-- The form `Kernel::square` appends for a word of at most nine wires, at weight one, with
+every AND wire equal to the product of its inputs: bit `j` with weight `4^j` and the AND of
+bits `i < j` with weight `±2^(1+i+j)`, negative exactly when `j` is the sign bit. Written by
+recursion on the lowest bit `b`: `b`, plus four times the word of the ANDs of `b` with the
+higher bits, plus four times the form of the higher bits. -/
+def squareBase (twos : Bool) : List Int → Int
+  | [] => 0
+  | [b] => b
+  | b :: c :: rest =>
+    b + 4 * wordVal twos ((c :: rest).map fun a => b * a) + 4 * squareBase twos (c :: rest)
+
+/-- On bits the base form is the square of the word. -/
+theorem squareBase_eq (twos : Bool) (x : List Int) (hx : ∀ b ∈ x, b = 0 ∨ b = 1) :
+    squareBase twos x = wordVal twos x * wordVal twos x := by
+  induction x with
+  | nil => simp [squareBase, wordVal]
+  | cons b rest ih =>
+    have hb : b * b = b := by
+      rcases hx b List.mem_cons_self with h | h <;> rw [h] <;> decide
+    cases rest with
+    | nil => cases twos <;> simp [squareBase, wordVal, Int.neg_mul_neg, hb]
+    | cons c r =>
+      have ih' := ih (fun a ha => hx a (List.mem_cons_of_mem _ ha))
+      show b + 4 * wordVal twos ((c :: r).map fun a => b * a) + 4 * squareBase twos (c :: r) =
+        (b + 2 * wordVal twos (c :: r)) * (b + 2 * wordVal twos (c :: r))
+      rw [wordVal_map_mul, ih']
+      grind
+
+/-- The recursion of `Kernel::square(e, x, weight, twos)`. A word of at most nine wires gets
+the base form. A longer word `l ++ h`, split at `m = len / 2`, gets a fresh word `sum` whose
+value is constrained to `l + h`, and the three recursive calls of the Rust: `l` at weight
+`weight - weight * 2^m`, `h` at weight `weight * 2^(2m) - weight * 2^m`, and `sum` at weight
+`weight * 2^m`. `SquareForm weight twos x v` says that `v` is the value of the appended form. -/
+inductive SquareForm : Int → Bool → List Int → Int → Prop
+  | base (weight : Int) (twos : Bool) (x : List Int) (hlen : x.length ≤ 9) :
+      SquareForm weight twos x (weight * squareBase twos x)
+  | split (weight : Int) (twos : Bool) (l h sum : List Int) (vl vh vs : Int)
+      (hlen : 9 < l.length + h.length) (hm : l.length = (l.length + h.length) / 2)
+      (hsumBits : ∀ b ∈ sum, b = 0 ∨ b = 1)
+      (hsum : wordVal twos sum = wordVal false l + wordVal twos h)
+      (hl : SquareForm (weight - weight * 2 ^ l.length) false l vl)
+      (hh : SquareForm (weight * 2 ^ (2 * l.length) - weight * 2 ^ l.length) twos h vh)
+      (hs : SquareForm (weight * 2 ^ l.length) twos sum vs) :
+      SquareForm weight twos (l ++ h) (vl + vh + vs)
+
+/-- **`Kernel::square` appends `weight * x^2`.** For every form the recursion can produce on a
+word of bits, with the AND wires equal to products and the `sum` words equal to `l + h`, the
+value is `weight` times the square of the word, read as two's complement when `twos`. -/
+theorem squareForm_value {weight : Int} {twos : Bool} {x : List Int} {v : Int}
+    (hform : SquareForm weight twos x v) (hx : ∀ b ∈ x, b = 0 ∨ b = 1) :
+    v = weight * (wordVal twos x * wordVal twos x) := by
+  induction hform with
+  | base weight twos x hlen => rw [squareBase_eq twos x hx]
+  | split weight twos l h sum vl vh vs hlen hm hsumBits hsum hl hh hs ihl ihh ihs =>
+    have hne : h ≠ [] := by
+      intro he
+      rw [he, List.length_nil] at hlen hm
+      omega
+    rw [ihl (fun b hb => hx b (List.mem_append_left _ hb)),
+      ihh (fun b hb => hx b (List.mem_append_right _ hb)), ihs hsumBits, hsum,
+      wordVal_append twos l h hne, Nat.two_mul, Int.pow_add]
+    generalize (2 : Int) ^ l.length = P
+    grind
+
+/-- The two range rows of `norm` for one coordinate `x = lo + 2^k * hi`, with `lo` the low
+`k < 32` wires and `bound` a 6-wire word. The rows `bound + hi = s1` (7-wire slack) and
+`32 * bound - 32 * hi - popcount(lo) = s2` (12-wire slack) hold for some slacks if and only if
+`-2^k * bound ≤ x ≤ 2^k * bound`. -/
+theorem norm_range_check (k : Nat) (hk : k < 32) (lo : Fin k → Int)
+    (hlo : ∀ l, lo l = 0 ∨ lo l = 1) (hi bound : Int) (hb0 : 0 ≤ bound) (hb : bound < 64) :
+    ((∃ s1 s2 : Int, 0 ≤ s1 ∧ s1 < 2 ^ 7 ∧ 0 ≤ s2 ∧ s2 < 2 ^ 12 ∧
+        bound + hi - s1 = 0 ∧ 32 * bound - 32 * hi - finSum lo - s2 = 0) ↔
+      (-(2 ^ k * bound) ≤ bitsVal k lo + 2 ^ k * hi ∧
+        bitsVal k lo + 2 ^ k * hi ≤ 2 ^ k * bound)) := by
+  have hpop : 0 ≤ finSum lo ∧ finSum lo ≤ (k : Int) ∧
+      (finSum lo = 0 ↔ bitsVal k lo = 0) := by
+    clear hk
+    unfold bitsVal
+    induction k with
+    | zero => simp [finSum]
+    | succ n ih =>
+      rw [finSum, finSum]
+      dsimp only
+      have hprev := ih (fun l => lo ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩) (fun l => hlo _)
+      have hrange := bitsVal_range n (fun l => lo ⟨l.val, Nat.lt_succ_of_lt l.isLt⟩)
+        (fun l => hlo _)
+      unfold bitsVal at hrange
+      dsimp only at hrange
+      have hpow : (0 : Int) < 2 ^ n := Int.pow_pos (by decide)
+      rcases hlo ⟨n, Nat.lt_succ_self n⟩ with h0 | h1
+      · rw [h0, Int.mul_zero]; omega
+      · rw [h1, Int.mul_one]; omega
+  obtain ⟨hp0, hpk, hpz⟩ := hpop
+  obtain ⟨hv0, hvlt⟩ := bitsVal_range k lo hlo
+  have hP : (0 : Int) < 2 ^ k := Int.pow_pos (by decide)
+  have h7 : (2 : Int) ^ 7 = 128 := by decide
+  have h12 : (2 : Int) ^ 12 = 4096 := by decide
+  rw [h7, h12]
+  generalize (2 : Int) ^ k = P at *
+  generalize bitsVal k lo = v at *
+  generalize finSum lo = pop at *
+  constructor
+  · rintro ⟨s1, s2, h1, _, h3, _, e1, e2⟩
+    have hge : 0 ≤ hi + bound := by omega
+    have m1 := Int.mul_nonneg (Int.le_of_lt hP) hge
+    rw [Int.mul_add] at m1
+    refine ⟨by omega, ?_⟩
+    by_cases heq : hi = bound
+    · subst heq
+      have hz : pop = 0 := by omega
+      have := hpz.mp hz
+      omega
+    · have hgap : 1 ≤ bound - hi := by omega
+      have m2 := Int.mul_le_mul_of_nonneg_left hgap (Int.le_of_lt hP)
+      rw [Int.mul_sub, Int.mul_one] at m2
+      omega
+  · rintro ⟨hlow, hup⟩
+    have hge : 0 ≤ hi + bound := by
+      apply Classical.byContradiction
+      intro hcon
+      have hneg : hi + bound ≤ -1 := by omega
+      have m := Int.mul_le_mul_of_nonneg_left hneg (Int.le_of_lt hP)
+      rw [Int.mul_add, Int.mul_neg, Int.mul_one] at m
+      omega
+    have hle : hi ≤ bound := by
+      apply Classical.byContradiction
+      intro hcon
+      have hneg : bound - hi ≤ -1 := by omega
+      have m := Int.mul_le_mul_of_nonneg_left hneg (Int.le_of_lt hP)
+      rw [Int.mul_sub, Int.mul_neg, Int.mul_one] at m
+      omega
+    refine ⟨bound + hi, 32 * bound - 32 * hi - pop, by omega, by omega, ?_, by omega,
+      by omega, by omega⟩
+    by_cases heq : hi = bound
+    · subst heq
+      have hz : v = 0 := by omega
+      have := hpz.mpr hz
+      omega
+    · omega
+
+private theorem sumR_sq_nonneg_rec (n : Nat) (f : Nat → Int) : 0 ≤ sumR n (fun i => f i * f i) := by
+  induction n with
+  | zero => exact Int.le_refl 0
+  | succ n ih => rw [sumR]; exact Int.add_nonneg ih (mul_self_nonneg _)
+
+/-- **The running sum and the cap of `norm`.** `x i` are the coordinate values and `blocks`
+the number of 16-coordinate rows. Accumulators `acc t` that are 72-wire unsigned words, start
+at zero and satisfy `acc t + ∑ (16 squares) - acc (t + 1) = 0`, with a 72-wire slack
+`cap - acc blocks`, exist if and only if `∑ x_i^2 ≤ cap`. -/
+theorem norm_chain_sound_complete (blocks : Nat) (x : Nat → Int) (cap : Nat)
+    (hcap : cap < 2 ^ 72) :
+    (∃ acc : Nat → Int, acc 0 = 0 ∧
+        (∀ t, t ≤ blocks → 0 ≤ acc t ∧ acc t < 2 ^ 72) ∧
+        (∀ t, t < blocks →
+          acc t + sumR 16 (fun j => x (16 * t + j) * x (16 * t + j)) - acc (t + 1) = 0) ∧
+        ∃ slack : Int, 0 ≤ slack ∧ slack < 2 ^ 72 ∧ (cap : Int) - acc blocks - slack = 0) ↔
+      sumR (16 * blocks) (fun i => x i * x i) ≤ (cap : Int) := by
+  have hstep : ∀ t, sumR (16 * (t + 1)) (fun i => x i * x i) =
+      sumR (16 * t) (fun i => x i * x i) +
+        sumR 16 (fun j => x (16 * t + j) * x (16 * t + j)) := by
+    intro t
+    rw [Nat.mul_succ, sumR_add_index_rec]
+  have hcapI : (cap : Int) < 2 ^ 72 := by
+    rw [← natCast_two_pow]; omega
+  constructor
+  · rintro ⟨acc, h0, _, hrows, slack, hs0, _, hs⟩
+    have hacc : ∀ t, t ≤ blocks → acc t = sumR (16 * t) (fun i => x i * x i) := by
+      intro t
+      induction t with
+      | zero => intro _; rw [h0]; rfl
+      | succ t ih =>
+        intro ht
+        have hrow := hrows t (by omega)
+        rw [hstep, ← ih (by omega)]
+        omega
+    rw [← hacc blocks (Nat.le_refl _)]
+    omega
+  · intro hle
+    have hmono : ∀ t, t ≤ blocks →
+        sumR (16 * t) (fun i => x i * x i) ≤ sumR (16 * blocks) (fun i => x i * x i) := by
+      intro t ht
+      have hsplit : 16 * blocks = 16 * t + 16 * (blocks - t) := by omega
+      rw [hsplit, sumR_add_index_rec]
+      have := sumR_sq_nonneg_rec (16 * (blocks - t)) (fun j => x (16 * t + j))
+      omega
+    refine ⟨fun t => sumR (16 * t) (fun i => x i * x i), rfl, fun t ht => ?_, fun t _ => ?_,
+      (cap : Int) - sumR (16 * blocks) (fun i => x i * x i), by omega, ?_, ?_⟩
+    · have h1 := sumR_sq_nonneg_rec (16 * t) x
+      have h2 := hmono t ht
+      dsimp only
+      omega
+    · dsimp only
+      rw [hstep]
+      omega
+    · have h1 := sumR_sq_nonneg_rec (16 * blocks) x
+      omega
+    · dsimp only
+      omega
+
+/-- At the sizes of `norm` the cap fits the 72-wire slack: `cap = 2 * N * 2^(2k)` with a Rice
+parameter `k ≤ 26` and fewer than `2^19` coordinates. -/
+theorem norm_cap_fits (N k : Nat) (hk : k ≤ 26) (hN : N < 2 ^ 19) :
+    2 * N * 2 ^ (2 * k) < 2 ^ 72 := by
+  have h1 : 2 ^ (2 * k) ≤ 2 ^ 52 := Nat.pow_le_pow_right (by decide) (by omega)
+  have h2 : 2 * N * 2 ^ (2 * k) ≤ 2 * N * 2 ^ 52 := Nat.mul_le_mul_left _ h1
+  have h3 : 2 * N * 2 ^ 52 < 2 ^ 72 := by
+    have h52 : 2 ^ 52 = 4503599627370496 := by decide
+    have h72 : 2 ^ 72 = 4722366482869645213696 := by decide
+    have h19 : 2 ^ 19 = 524288 := by decide
+    rw [h52, h72]; rw [h19] at hN; omega
+  exact Nat.lt_of_le_of_lt h2 h3
+
+/-! ## 7. The exact 60-bit dot product (`Kernel::dot60`)
+
+`Kernel::dot60(a, b, y)` proves `∑ a_i b_i = P60 * q + y` over the integers for at most eight
+pairs of 60-wire words, a quotient of at most 64 wires and a 60-wire `y`. It checks the
+equation modulo each of 23 pairwise coprime moduli (`MODULI`), reducing both operands first
+(`small_value`, `small_zero`), and uses that both sides lie in `[0, 2^124)`. -/
+
+/-- `MODULI` in `crates/spliff-apps/src/recursion.rs`. -/
+def dot60Moduli : List Nat :=
+  [512, 27, 25, 49, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83]
+
+private theorem prod_dvd_of_pairwise_coprime (n : Nat) :
+    ∀ l : List Nat, l.Pairwise Nat.Coprime → (∀ m ∈ l, m ∣ n) → l.foldr (· * ·) 1 ∣ n := by
+  intro l
+  induction l with
+  | nil => intro _ _; exact Nat.one_dvd n
+  | cons x xs ih =>
+    intro hp hd
+    obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp hp
+    have hcop : Nat.Coprime x (xs.foldr (· * ·) 1) := by
+      clear ih hd hxs hp
+      induction xs with
+      | nil => exact Nat.gcd_one_right x
+      | cons y ys ihy =>
+        rw [List.foldr_cons]
+        exact Nat.Coprime.mul_right (hx y List.mem_cons_self)
+          (ihy (fun a ha => hx a (List.mem_cons_of_mem _ ha)))
+    rw [List.foldr_cons]
+    exact Nat.Coprime.mul_dvd_of_dvd_of_dvd hcop (hd x List.mem_cons_self)
+      (ih hxs (fun m hm => hd m (List.mem_cons_of_mem _ hm)))
+
+/-- The 23 moduli are pairwise coprime and their product exceeds `2^124`. -/
+theorem dot60_moduli_facts :
+    dot60Moduli.Pairwise Nat.Coprime ∧ 2 ^ 124 < dot60Moduli.foldr (· * ·) 1 := by
+  constructor <;> decide
+
+/-- An integer of magnitude below `2^124` that vanishes modulo each of the 23 moduli is zero. -/
+theorem dot60_crt_exact (x : Int) (hx : x.natAbs < 2 ^ 124)
+    (hmod : ∀ m ∈ dot60Moduli, x % (m : Int) = 0) : x = 0 := by
+  have hdvd := prod_dvd_of_pairwise_coprime x.natAbs dot60Moduli dot60_moduli_facts.1
+    (fun m hm => (Int.natAbs_dvd_natAbs.mpr (Int.dvd_of_emod_eq_zero (hmod m hm)) :
+      m ∣ x.natAbs))
+  exact Int.natAbs_eq_zero.mp
+    (Nat.eq_zero_of_dvd_of_lt hdvd (Nat.lt_trans hx dot60_moduli_facts.2))
+
+private theorem finSum_nonneg_rec {n : Nat} (f : Fin n → Int) (h : ∀ i, 0 ≤ f i) :
+    0 ≤ finSum f := by
+  induction n with
+  | zero => exact Int.le_refl 0
+  | succ n ih => rw [finSum]; exact Int.add_nonneg (ih _ (fun i => h _)) (h _)
+
+/-- **`Kernel::dot60` is exact.** For at most eight pairs of 60-wire words, a quotient word of
+at most 64 wires and a 60-wire `y`, the 23 congruences imply the integer equation. -/
+theorem dot60_sound {n : Nat} (hn : n ≤ 8) (a b : Fin n → Int)
+    (ha : ∀ i, 0 ≤ a i ∧ a i < 2 ^ 60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2 ^ 60)
+    (q y : Int) (hq : 0 ≤ q ∧ q < 2 ^ 64) (hy : 0 ≤ y ∧ y < 2 ^ 60)
+    (hmod : ∀ m ∈ dot60Moduli,
+      ((finSum fun i => a i * b i) - (P60 : Int) * q - y) % (m : Int) = 0) :
+    (finSum fun i => a i * b i) = (P60 : Int) * q + y := by
+  have h60 : (2 : Int) ^ 60 = 1152921504606846976 := by decide
+  have h64 : (2 : Int) ^ 64 = 18446744073709551616 := by decide
+  have h124 : 2 ^ 124 = 21267647932558653966460912964485513216 := by decide
+  rw [h60] at hy
+  rw [h64] at hq
+  have hnn : 0 ≤ finSum fun i => a i * b i :=
+    finSum_nonneg_rec _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
+  have hl1 : (finSumNat fun i => (a i).natAbs) ≤ n * 1152921504606846976 :=
+    finSumNat_le_const _ _ (fun i => by have := ha i; rw [h60] at this; omega)
+  have hS := finSum_mul_natAbs_le a b 1152921504606846976
+    (fun i => by have := hb i; rw [h60] at this; omega)
+  have hS2 : (finSum fun i => a i * b i).natAbs ≤
+      8 * 1152921504606846976 * 1152921504606846976 :=
+    Nat.le_trans hS (Nat.mul_le_mul_right _
+      (Nat.le_trans hl1 (Nat.mul_le_mul_right _ hn)))
+  have hS3 : 8 * 1152921504606846976 * 1152921504606846976 =
+      10633823966279326983230456482242756608 := by decide
+  rw [hS3] at hS2
+  have hzero := dot60_crt_exact ((finSum fun i => a i * b i) - (P60 : Int) * q - y)
+    (by rw [h124, p60_lit]; omega) hmod
+  omega
+
+/-! ## 8. 16-point cyclic NTT `Slot8` multiplication (`Kernel::spectrum`, `Kernel::interpolate`) -/
 
 /-- Primitive 16th root of unity in `𝔽_{P60}` (`ω16^8 = -1`, `ω16^16 = 1`). -/
 def ω16 : F := Fin.ofNat P60 ZETA16
@@ -1456,14 +1810,23 @@ theorem ntt16_slot8_mul_sound :
   exact ⟨⟨hInvFwd, hFwdInv⟩, hDeg15, ⟨hMulGen, fun s => hMulGen (root s)⟩,
     ⟨hLinEval, hLinFold, by decide⟩⟩
 
-/-! ## 5. Post-Quantum Pickles Deferred Split-Accumulation Step (`Π_Accum`) -/
+/-! ## 9. The norm-reset fold: what the honest prover keeps and what a verifier does not learn
 
-/-- Exact finite `Nat` sum over `Fin n`. -/
-def finSumNat : {n : Nat} → (Fin n → Nat) → Nat
-  | 0, _ => 0
-  | n + 1, f => finSumNat (fun i : Fin n => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩
+The fold combines an accumulator `(U0, W0)` with an absorbed claim `(U1, W1)` under a coin
+`q`, splits `W0 + q * W1` into balanced digits in base `2h`, and recombines them under a
+second coin `q'`. The public relations between the targets are the two equations of
+`AccFoldCheck`. No verifier in the reference implementation checks them.
 
-/-- `L₁` norm of a 64-coefficient integer challenge polynomial. -/
+This section proves three things. An honest prover that holds short openings keeps a short
+accumulator witness (`norm_reset_honest_fold_invariant`). Two forks unmix the targets once
+openings are GIVEN (`reset_targets_unmix_given_digit_openings`,
+`fold_targets_unmix_given_ring_openings`). And a verifier that checks only the two target
+equations at each fold and one decider at the end does not learn that the absorbed claims
+had short openings (`norm_reset_decider_accepts_every_target`): the equations hold for every
+opening, short or not, and the digit split contracts the norm of whatever was absorbed. -/
+
+/-- `l1` norm of a 64-coefficient integer polynomial. -/
+
 def polyL1 (q : Fin 64 → Int) : Nat := finSumNat fun i => (q i).natAbs
 
 /-- Squared Euclidean norm `‖W‖₂²` of a `width × 64` signed integer witness vector over `ℤ`. -/
@@ -1870,7 +2233,7 @@ private theorem dotR60_scale_rec {width : Nat} (s : R60) (row x : Fin width → 
       rw [congrFun h1 k, congrFun ih k, ← h2]
   exact aux (List.finRange width)
 
-/-! ### Balanced base-`2h` norm-resetting digit decomposition -/
+/-! ### Balanced digits in base `2h` -/
 
 /-- Balanced low digit in `[-h, h - 1]` modulo `2h`. -/
 def balDigitLo (h : Nat) (x : Int) : Int :=
@@ -1880,67 +2243,57 @@ def balDigitLo (h : Nat) (x : Int) : Int :=
 def balDigitHi (h : Nat) (x : Int) : Int :=
   (x + (h : Int)) / ((2 * h : Nat) : Int)
 
-private theorem balDigit_spec (h : Nat) (hh : 0 < h) (x : Int)
-    (hx : x.natAbs ≤ 2 * h * h - h) :
+/-- The balanced digits recombine to `x` for every integer `x` and every `h`. -/
+private theorem balDigit_recon (h : Nat) (x : Int) :
+    balDigitLo h x + ((2 * h : Nat) : Int) * balDigitHi h x = x := by
+  unfold balDigitLo balDigitHi
+  have hdm := Int.emod_add_mul_ediv (x + (h : Int)) ((2 * h : Nat) : Int)
+  omega
+
+/-- **Contraction of the balanced digits.** For an integer of magnitude at most `N`, with no
+other assumption, the low digit has magnitude at most `h` and the high digit at most
+`(N + h) / (2h)`. -/
+theorem balDigit_contraction (h : Nat) (hh : 0 < h) (x : Int) (N : Nat) (hx : x.natAbs ≤ N) :
     balDigitLo h x + ((2 * h : Nat) : Int) * balDigitHi h x = x ∧
     (balDigitLo h x).natAbs ≤ h ∧
-    (balDigitHi h x).natAbs ≤ h := by
+    (balDigitHi h x).natAbs ≤ (N + h) / (2 * h) := by
   let d : Int := ((2 * h : Nat) : Int)
   have hd : 0 < d := by dsimp only [d]; omega
-  have hdivMod : (x + (h : Int)) % d + d * ((x + (h : Int)) / d) = x + (h : Int) :=
-    Int.emod_add_mul_ediv (x + (h : Int)) d
+  have hd2 : d = 2 * (h : Int) := by dsimp only [d]; omega
   have hnn : 0 ≤ (x + (h : Int)) % d := Int.emod_nonneg _ (by omega)
   have hlt : (x + (h : Int)) % d < d := Int.emod_lt_of_pos _ hd
-  have hrecon : balDigitLo h x + d * balDigitHi h x = x := by
-    unfold balDigitLo balDigitHi
-    change (x + (h : Int)) % d - (h : Int) + d * ((x + (h : Int)) / d) = x
-    omega
-  have hlo : (balDigitLo h x).natAbs ≤ h := by
-    unfold balDigitLo
+  refine ⟨balDigit_recon h x, ?_, ?_⟩
+  · unfold balDigitLo
     change ((x + (h : Int)) % d - (h : Int)).natAbs ≤ h
-    have hd2 : d = 2 * (h : Int) := by dsimp only [d]; omega
     omega
-  have hhi : (balDigitHi h x).natAbs ≤ h := by
-    unfold balDigitHi
-    let q := (x + (h : Int)) / d
-    let r := (x + (h : Int)) % d
-    have hmul : r + d * q = x + (h : Int) := hdivMod
-    have hhh : h ≤ 2 * h * h := by
-      have h1 : 1 ≤ h := hh
-      have h2 : 1 * h ≤ (2 * h) * h := Nat.mul_le_mul_right h (by omega)
+  · unfold balDigitHi
+    change ((x + (h : Int)) / d).natAbs ≤ (N + h) / (2 * h)
+    have hM := Nat.div_add_mod (N + h) (2 * h)
+    have hR := Nat.mod_lt (N + h) (show 0 < 2 * h by omega)
+    have hcast : ((2 * h * ((N + h) / (2 * h)) : Nat) : Int) =
+        (((N + h) / (2 * h) : Nat) : Int) * d := by
+      rw [Int.natCast_mul, Int.mul_comm]
+    have hup : (x + (h : Int)) / d < (((N + h) / (2 * h) : Nat) : Int) + 1 := by
+      apply Int.ediv_lt_of_lt_mul hd
+      rw [Int.add_mul, Int.one_mul, ← hcast]
       omega
-    have hboundX : -((2 * h * h - h : Nat) : Int) ≤ x ∧ x ≤ ((2 * h * h - h : Nat) : Int) := by
+    have hlo : -(((N + h) / (2 * h) : Nat) : Int) ≤ (x + (h : Int)) / d := by
+      apply Int.le_ediv_of_mul_le hd
+      rw [Int.neg_mul, ← hcast]
       omega
-    have hcast : ((2 * h * h - h : Nat) : Int) = d * (h : Int) - (h : Int) := by
-      rw [Int.natCast_sub hhh, Int.natCast_mul]
-    have hxhLo : -(d * (h : Int)) + d ≤ x + (h : Int) := by
-      have hd2 : d = 2 * (h : Int) := by dsimp only [d]; omega
-      omega
-    have hxhHi : x + (h : Int) ≤ d * (h : Int) := by omega
-    have hqHi : q ≤ (h : Int) := by
-      have h1 : d * q ≤ d * (h : Int) := by omega
-      exact Int.le_of_mul_le_mul_left h1 hd
-    have hqLo : -(h : Int) ≤ q := by
-      have h1 : d * (-(h : Int)) ≤ d * q := by
-        rw [Int.mul_neg]; omega
-      exact Int.le_of_mul_le_mul_left h1 hd
-    change q.natAbs ≤ h
     omega
-  exact ⟨hrecon, hlo, hhi⟩
 
-/-- Deferred lattice terminal accumulator instance over `R_60`: exposes ONLY the short
-linear target `U = w + c * T : Fin rank → R_60` (`O(rank)` ring elements, independent of depth). -/
+/-- A commitment instance: the target `U ∈ R_60^rank`. -/
 structure LatticeAccInst (rank : Nat) where
   U : Fin rank → R60
 
-/-- Out-of-circuit lattice accumulator decider: exact `A * W = U` in `R_60^{rank}` and
-Euclidean norm bound `‖W‖₂² ≤ B_acc_sq` over `ℤ`. -/
+/-- The decider: `A * W = U` in `R_60^rank` and `‖W‖₂² ≤ B_acc_sq` over the integers. -/
 def AccDecides {rank width : Nat} (A : Fin rank → Fin width → R60) (B_acc_sq : Nat)
     (inst : LatticeAccInst rank) (W : Fin width → Fin 64 → Int) : Prop :=
   (∀ r : Fin rank, dotR60 (A r) (vecToR60 W) = inst.U r) ∧
   normSqVec W ≤ (B_acc_sq : Int)
 
-/-- Output of one constructive norm-resetting 2-column accumulation fold. -/
+/-- Output of one norm-reset fold. -/
 structure NormResetFoldOut (rank width : Nat) where
   T0 : Fin rank → R60
   T1 : Fin rank → R60
@@ -1949,10 +2302,9 @@ structure NormResetFoldOut (rank width : Nat) where
   instNext : LatticeAccInst rank
   WNext : Fin width → Fin 64 → Int
 
-/-- Constructive norm-resetting 2-column split-accumulation fold (`0` `.srel` gates for `A * z`):
-folds `(U_0, W_0)` and `(U_1, W_1)` under challenge `q`, decomposes `W_fold = D_0 + (2h) D_1`
-into balanced digits `|D_m| ≤ h`, commits `T_m = A · D_m`, and re-folds with `q'` to reset
-the witness norm strictly back to `≤ B_inf`. -/
+/-- One norm-reset fold as the prover computes it: `W_fold = W0 + q * W1` over the integers,
+balanced digits `W_fold = D0 + 2h * D1`, images `T_m = A * D_m`, next target
+`U_next = T0 + q' * T1` and next witness `W_next = D0 + q' * D1`. -/
 def normResetFold {rank width : Nat}
     (A : Fin rank → Fin width → R60) (h : Nat)
     (_inst0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
@@ -1968,8 +2320,9 @@ def normResetFold {rank width : Nat}
   let Wnext : Fin width → Fin 64 → Int := fun col k => D0 col k + mulPoly64Int q' (D1 col) k
   ⟨T0, T1, D0, D1, ⟨Unext⟩, Wnext⟩
 
-/-- In-circuit deferred accumulator verifier check: checks ONLY the two linear target
-equations in `R_60^{rank}` with **ZERO** `A_term * z` matrix multiplications! -/
+/-- The two target equations of a fold, the only relations between the public targets:
+`T0 + 2h * T1 = U0 + c * U1` and `U_next = T0 + c' * T1` in `R_60^rank`. They mention no
+witness. -/
 def AccFoldCheck {rank : Nat} (h : Nat) (c c' : R60)
     (inst0 inst1 : LatticeAccInst rank) (T0 T1 : Fin rank → R60)
     (instNext : LatticeAccInst rank) : Prop :=
@@ -1977,248 +2330,7 @@ def AccFoldCheck {rank : Nat} (h : Nat) (c c' : R60)
     inst0.U r k + mulRq P60 64 c (inst1.U r) k) ∧
   (∀ r k, instNext.U r k = T0 r k + mulRq P60 64 c' (T1 r) k)
 
-/-- **Theorem 5 (`split_accumulation_step_sound`)**:
-Post-Quantum Pickles Deferred Lattice Terminal Split-Accumulation over `R_60`:
-1. **Constructive Norm-Invariant Honest Folding**: Under `(1 + L_q) * h ≤ B_inf`,
-   `(1 + L_q) * B_inf ≤ 2 h^2 - h`, and `width * 64 * B_inf^2 ≤ B_acc_sq`, folding any two
-   valid accumulators `(U_0, W_0)` and `(U_1, W_1)` with `‖W_i‖_∞ ≤ B_inf` via `normResetFold`
-   passes the 0-`A·z`-gate in-circuit `AccFoldCheck` AND produces `(U_next, W_next)` with
-   **strictly invariant** `‖W_next‖_∞ ≤ B_inf` and `AccDecides A B_acc_sq U_next W_next`
-   (`‖W_next‖₂² ≤ B_acc_sq`, preventing exponential norm blowup!).
-2. **2-Fork Reset Unmixing + Deferred Target Recovery (via `two_column_hop_three_fork_sound`)**:
-   From 2 distinct quinary reset challenges `q'_0 ≠ q'_1` where `A · (D_0 + c'_m D_1) = T_0 + c'_m T_1`
-   and the in-circuit check `T_0 + (2h) T_1 = U_fold`, recovers `A · D_0 = T_0`, `A · D_1 = T_1`,
-   `A · (D_0 + (2h) D_1) = U_fold`, and the explicit norm bound `‖D_0 + (2h) D_1‖_∞ ≤ (1 + 2h) B_d`.
-3. **2-Fork Accumulation Unmixing (via `two_column_hop_three_fork_sound`)**:
-   From 2 distinct quinary fold challenges `q_0 ≠ q_1` where
-   `A · (W_0 + c_m z_step) = U_acc + c_m (w_step + c_step · T_step)`, recovers BOTH the
-   previous accumulator opening `A · W_0 = U_acc` AND the current step's deferred lattice
-   terminal opening `A · z_step = w_step + c_step · T_step`.
-4. **Concrete SPLIFF `R_60` Norm-Invariance Regime Certificate** (`h = 8192`, `b = 16384`,
-   `L_q = 16`, `B_inf = 139264`): proves fixed-point norm invariance with `56×` base-`b`
-   headroom and strict `< P60 / 2` no-wrap margin. -/
-theorem split_accumulation_step_sound {rank width : Nat}
-    (A : Fin rank → Fin width → R60) :
-    -- (1) Constructive norm-invariant honest split-accumulation fold
-    (∀ (h L_q B_inf B_acc_sq : Nat),
-      0 < h → (1 + L_q) * h ≤ B_inf → (1 + L_q) * B_inf ≤ 2 * h * h - h →
-      width * 64 * (B_inf * B_inf) ≤ B_acc_sq →
-      ∀ (inst0 inst1 : LatticeAccInst rank) (W0 W1 : Fin width → Fin 64 → Int)
-        (q q' : PM.Poly),
-        (∀ r, dotR60 (A r) (vecToR60 W0) = inst0.U r) →
-        (∀ r, dotR60 (A r) (vecToR60 W1) = inst1.U r) →
-        (∀ col k, (W0 col k).natAbs ≤ B_inf) →
-        (∀ col k, (W1 col k).natAbs ≤ B_inf) →
-        polyL1 q ≤ L_q → polyL1 q' ≤ L_q →
-        let out := normResetFold A h inst0 W0 inst1 W1 q q'
-        AccFoldCheck h (intToRq P60 64 q) (intToRq P60 64 q') inst0 inst1 out.T0 out.T1 out.instNext ∧
-        (∀ col k, (out.WNext col k).natAbs ≤ B_inf) ∧
-        AccDecides A B_acc_sq out.instNext out.WNext) ∧
-    -- (2) 2-fork reset unmixing + deferred target recovery (via `two_column_hop_three_fork_sound`)
-    (∀ (h B_d : Nat) (D0 D1 : Fin width → Fin 64 → Int)
-       (T0 T1 U_fold : Fin rank → R60) (q'₀ q'₁ : PM.Poly),
-      PM.short q'₀ → PM.short q'₁ → q'₀ ≠ q'₁ →
-      (∀ col k, (D0 col k).natAbs ≤ B_d) →
-      (∀ col k, (D1 col k).natAbs ≤ B_d) →
-      (∀ r k, T0 r k + (Fin.ofNat P60 (2 * h) : F) * T1 r k = U_fold r k) →
-      (∀ q' ∈ [q'₀, q'₁],
-        let c' := intToRq P60 64 q'
-        ∀ r : Fin rank,
-          dotR60 (A r) (fun col k => vecToR60 D0 col k + mulRq P60 64 c' (vecToR60 D1 col) k) =
-            fun k => T0 r k + mulRq P60 64 c' (T1 r) k) →
-      let W_rec : Fin width → Fin 64 → Int := fun col k => D0 col k + ((2 * h : Nat) : Int) * D1 col k
-      (∀ r, dotR60 (A r) (vecToR60 D0) = T0 r) ∧
-      (∀ r, dotR60 (A r) (vecToR60 D1) = T1 r) ∧
-      (∀ r, dotR60 (A r) (vecToR60 W_rec) = U_fold r) ∧
-      (∀ col k, (W_rec col k).natAbs ≤ (1 + 2 * h) * B_d)) ∧
-    -- (3) 2-fork accumulation unmixing (recovering prior accumulator + deferred step target)
-    (∀ (W0 z_step : Fin width → R60) (U_acc w_step T_step : Fin rank → R60)
-       (c_step : R60) (q₀ q₁ : PM.Poly),
-      PM.short q₀ → PM.short q₁ → q₀ ≠ q₁ →
-      let U_step : Fin rank → R60 := fun r k => w_step r k + mulRq P60 64 c_step (T_step r) k
-      (∀ q ∈ [q₀, q₁],
-        let c := intToRq P60 64 q
-        ∀ r : Fin rank,
-          dotR60 (A r) (fun col k => W0 col k + mulRq P60 64 c (z_step col) k) =
-            fun k => U_acc r k + mulRq P60 64 c (U_step r) k) →
-      (∀ r, dotR60 (A r) W0 = U_acc r) ∧
-      (∀ r, dotR60 (A r) z_step = U_step r)) ∧
-    -- (4) Concrete SPLIFF `R_60` norm-invariance regime certificate (`h = 8192`, `L_q = 16`, `B_inf = 139264`)
-    ((1 + 16) * 8192 ≤ 139264 ∧
-     (1 + 16) * 139264 ≤ 2 * 8192 * 8192 - 8192 ∧
-     (1 + 16) * 139264 < P60 / 2) := by
-  refine ⟨?_, ?_, ?_, by decide⟩
-  · intro h L_q B_inf B_acc_sq hh hInv hRoom hSq
-      inst0 inst1 W0 W1 q q' hA0 hA1 hB0 hB1 hLq hLq'
-    dsimp only [normResetFold]
-    let Wfold : Fin width → Fin 64 → Int := fun col k => W0 col k + mulPoly64Int q (W1 col) k
-    let D0 : Fin width → Fin 64 → Int := fun col k => balDigitLo h (Wfold col k)
-    let D1 : Fin width → Fin 64 → Int := fun col k => balDigitHi h (Wfold col k)
-    let T0 : Fin rank → R60 := fun r => dotR60 (A r) (vecToR60 D0)
-    let T1 : Fin rank → R60 := fun r => dotR60 (A r) (vecToR60 D1)
-    let c : R60 := intToRq P60 64 q
-    let c' : R60 := intToRq P60 64 q'
-    let Unext : Fin rank → R60 := fun r k => T0 r k + mulRq P60 64 c' (T1 r) k
-    let Wnext : Fin width → Fin 64 → Int := fun col k => D0 col k + mulPoly64Int q' (D1 col) k
-    have hWfoldBnd : ∀ col k, (Wfold col k).natAbs ≤ 2 * h * h - h := by
-      intro col k
-      have hm := mulPoly64Int_l1_bound q (W1 col) L_q B_inf hLq (hB1 col) k
-      have htri := Int.natAbs_add_le (W0 col k) (mulPoly64Int q (W1 col) k)
-      have hsum : B_inf + L_q * B_inf = (1 + L_q) * B_inf := by rw [Nat.add_mul, Nat.one_mul]
-      exact Nat.le_trans htri (Nat.le_trans (hsum ▸ Nat.add_le_add (hB0 col k) hm) hRoom)
-    have hDig : ∀ col k,
-        D0 col k + ((2 * h : Nat) : Int) * D1 col k = Wfold col k ∧
-        (D0 col k).natAbs ≤ h ∧ (D1 col k).natAbs ≤ h :=
-      fun col k => balDigit_spec h hh (Wfold col k) (hWfoldBnd col k)
-    have hCheck1 : ∀ r k,
-        T0 r k + (Fin.ofNat P60 (2 * h) : F) * T1 r k =
-          inst0.U r k + mulRq P60 64 c (inst1.U r) k := by
-      intro r k
-      have hLHS :
-          (fun j => T0 r j + (Fin.ofNat P60 (2 * h) : F) * T1 r j) =
-          dotR60 (A r) (vecToR60 Wfold) := by
-        have h1 := dotR60_scalar_rec (Fin.ofNat P60 (2 * h) : F) (A r) (vecToR60 D1)
-        have h2 := dotR60_add_rec (A r) (vecToR60 D0)
-          (fun col j => (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j)
-        have hvec : (fun col j => vecToR60 D0 col j + (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j) =
-            vecToR60 Wfold := by
-          funext col j
-          change intToF (D0 col j) + (Fin.ofNat P60 (2 * h) : F) * intToF (D1 col j) =
-            intToF (Wfold col j)
-          rw [← (hDig col j).1, intToF_add, intToF_mul, intToF_natCast]
-        rw [← hvec, h2]
-        funext j
-        exact congrArg (T0 r j + ·) (congrFun h1 j).symm
-      have hRHS :
-          (fun j => inst0.U r j + mulRq P60 64 c (inst1.U r) j) =
-          dotR60 (A r) (vecToR60 Wfold) := by
-        have h1 := dotR60_scale_rec c (A r) (vecToR60 W1)
-        have h2 := dotR60_add_rec (A r) (vecToR60 W0) (fun col => mulRq P60 64 c (vecToR60 W1 col))
-        have hvec : (fun col j => vecToR60 W0 col j + mulRq P60 64 c (vecToR60 W1 col) j) =
-            vecToR60 Wfold := by
-          funext col
-          unfold vecToR60 c
-          rw [← intToRq_mulPoly64Int_rec q (W1 col), ← intToRq_add_rec]
-        rw [← hA0 r, ← hA1 r, ← h1, ← h2, hvec]
-      exact congrFun (hLHS.trans hRHS.symm) k
-    have hWnextInf : ∀ col k, (Wnext col k).natAbs ≤ B_inf := by
-      intro col k
-      have hm := mulPoly64Int_l1_bound q' (D1 col) L_q h hLq' (fun j => (hDig col j).2.2) k
-      have htri := Int.natAbs_add_le (D0 col k) (mulPoly64Int q' (D1 col) k)
-      have hsum : h + L_q * h = (1 + L_q) * h := by rw [Nat.add_mul, Nat.one_mul]
-      exact Nat.le_trans htri (Nat.le_trans (hsum ▸ Nat.add_le_add (hDig col k).2.1 hm) hInv)
-    have hAnext : ∀ r, dotR60 (A r) (vecToR60 Wnext) = Unext r := by
-      intro r
-      have h1 := dotR60_scale_rec c' (A r) (vecToR60 D1)
-      have h2 := dotR60_add_rec (A r) (vecToR60 D0) (fun col => mulRq P60 64 c' (vecToR60 D1 col))
-      have hvec : (fun col j => vecToR60 D0 col j + mulRq P60 64 c' (vecToR60 D1 col) j) =
-          vecToR60 Wnext := by
-        funext col
-        unfold vecToR60 c'
-        rw [← intToRq_mulPoly64Int_rec q' (D1 col), ← intToRq_add_rec]
-      rw [← hvec, h2]
-      funext j
-      exact congrArg (T0 r j + ·) (congrFun h1 j)
-    have hNorm : normSqVec Wnext ≤ (B_acc_sq : Int) :=
-      Int.le_trans (normSqVec_le_of_inf Wnext B_inf hWnextInf) (Int.ofNat_le.mpr hSq)
-    exact ⟨⟨hCheck1, fun _ _ => rfl⟩, hWnextInf, ⟨hAnext, hNorm⟩⟩
-  · intro h B_d D0 D1 T0 T1 U_fold q'₀ q'₁ hq0 hq1 hne hD0 hD1 hFold h2fork
-    dsimp only
-    obtain ⟨hAT0, hAT1⟩ :=
-      (two_column_hop_three_fork_sound
-        (fun _ => zeroRq P60 64) (fun _ => zeroRq P60 64)
-        (vecToR60 D0) (vecToR60 D1)
-        (zeroRq P60 64) (zeroRq P60 64) (zeroRq P60 64)).2.2
-        A T0 T1 q'₀ q'₁ hq0 hq1 hne h2fork
-    refine ⟨hAT0, hAT1, ?_, ?_⟩
-    · intro r
-      have h1 := dotR60_scalar_rec (Fin.ofNat P60 (2 * h) : F) (A r) (vecToR60 D1)
-      have h2 := dotR60_add_rec (A r) (vecToR60 D0)
-        (fun col j => (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j)
-      have hvec : vecToR60 (fun col k => D0 col k + ((2 * h : Nat) : Int) * D1 col k) =
-          (fun col j => vecToR60 D0 col j + (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j) := by
-        funext col
-        unfold vecToR60
-        rw [intToRq_add_rec, intToRq_natScale_rec]
-      rw [hvec, h2]
-      funext k
-      rw [hAT0 r, congrFun h1 k, hAT1 r, hFold r k]
-    · intro col k
-      have htri := Int.natAbs_add_le (D0 col k) (((2 * h : Nat) : Int) * D1 col k)
-      have hmul : (((2 * h : Nat) : Int) * D1 col k).natAbs ≤ 2 * h * B_d := by
-        rw [Int.natAbs_mul, Int.natAbs_natCast]
-        exact Nat.mul_le_mul_left (2 * h) (hD1 col k)
-      have hsum : B_d + 2 * h * B_d = (1 + 2 * h) * B_d := by rw [Nat.add_mul, Nat.one_mul]
-      exact Nat.le_trans htri (hsum ▸ Nat.add_le_add (hD0 col k) hmul)
-  · intro W0 z_step U_acc w_step T_step c_step q₀ q₁ hq0 hq1 hne
-    dsimp only
-    intro h2fork
-    exact (two_column_hop_three_fork_sound
-      (fun _ => zeroRq P60 64) (fun _ => zeroRq P60 64)
-      W0 z_step
-      (zeroRq P60 64) (zeroRq P60 64) (zeroRq P60 64)).2.2
-      A U_acc (fun r k => w_step r k + mulRq P60 64 c_step (T_step r) k)
-      q₀ q₁ hq0 hq1 hne h2fork
-
-/-! ## 6. Post-Quantum Pickles Unbounded-Depth IVC (`T → ∞` Blockchain Chains) -/
-
-/-- Post-Quantum Pickles IVC / Split-Accumulation Blockchain Scheme over `R_60`. -/
-structure PqPicklesIvc (rank width : Nat) where
-  State : Type
-  Wit : Type
-  StepProof : Type
-  AccProof : Type
-  A : Fin rank → Fin width → R60
-  B_acc_sq : Nat
-  s0 : State
-  StepRel : State → State → Wit → Prop
-  StepVerify : Nat → State → LatticeAccInst rank → StepProof → Bool
-  AccVerify : LatticeAccInst rank → AccProof → Bool
-  stepProofBytes : StepProof → Nat
-  accProofBytes : AccProof → Nat
-  stepVerifyWork : Nat → State → LatticeAccInst rank → StepProof → Nat
-  accVerifyWork : LatticeAccInst rank → AccProof → Nat
-  maxStepProofBytes : Nat
-  maxAccBytes : Nat
-  maxStepVerifyWork : Nat
-  maxAccVerifyWork : Nat
-  stepBytes_le : ∀ π, stepProofBytes π ≤ maxStepProofBytes
-  accBytes_le : ∀ α, accProofBytes α ≤ maxAccBytes
-  stepWork_le : ∀ t s u π, stepVerifyWork t s u π ≤ maxStepVerifyWork
-  accWork_le : ∀ u α, accVerifyWork u α ≤ maxAccVerifyWork
-
-/-- Constant-size height-`T` blockchain tip state receipt `(Acc_tip, π_tip, α_tip)`. -/
-structure IvcTipReceipt {rank width : Nat} (I : PqPicklesIvc rank width) where
-  accInst : LatticeAccInst rank
-  stepProof : I.StepProof
-  accProof : I.AccProof
-
-/-- Tip verifier predicate: checks the single step proof and single deferred accumulator. -/
-def TipVerify {rank width : Nat} (I : PqPicklesIvc rank width)
-    (T : Nat) (s_tip : I.State) (r : IvcTipReceipt I) : Bool :=
-  I.StepVerify T s_tip r.accInst r.stepProof && I.AccVerify r.accInst r.accProof
-
-/-- Total byte size of a tip receipt. -/
-def tipBytes {rank width : Nat} (I : PqPicklesIvc rank width) (r : IvcTipReceipt I) : Nat :=
-  I.stepProofBytes r.stepProof + I.accProofBytes r.accProof
-
-/-- Total verifier work for a tip receipt. -/
-def tipVerifyWork {rank width : Nat} (I : PqPicklesIvc rank width)
-    (T : Nat) (s_tip : I.State) (r : IvcTipReceipt I) : Nat :=
-  I.stepVerifyWork T s_tip r.accInst r.stepProof + I.accVerifyWork r.accInst r.accProof
-
-/-- Valid state-transition chain `s_0 → s_1 → ... → s_T` with witnesses `(w_1, ..., w_T)`. -/
-def ValidChain {rank width : Nat} (I : PqPicklesIvc rank width)
-    (T : Nat) (s_tip : I.State)
-    (states : Fin (T + 1) → I.State) (wits : Fin T → I.Wit) : Prop :=
-  states ⟨0, Nat.zero_lt_succ T⟩ = I.s0 ∧
-  states ⟨T, Nat.lt_succ_self T⟩ = s_tip ∧
-  ∀ t : Fin T,
-    I.StepRel (states ⟨t.val, Nat.lt_succ_of_lt t.isLt⟩)
-              (states ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩)
-              (wits t)
-
-/-- Iterated `T`-step norm-resetting split-accumulation chain starting from `(u_0, W_0)`. -/
+/-- `T`-fold iteration of `normResetFold` from `(u0, W0)`, absorbing `(uStep t, zStep t)`. -/
 def iterNormResetFold {rank width : Nat}
     (A : Fin rank → Fin width → R60) (h : Nat)
     (u0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
@@ -2231,30 +2343,985 @@ def iterNormResetFold {rank width : Nat}
     let out := normResetFold A h prev.1 prev.2 (uStep t) (zStep t) (qStep t) (qReset t)
     (out.instNext, out.WNext)
 
-/-- Linear Wald additive error budget across a height-`T` IVC chain: `(T + 1) * (ε_step + ε_acc)`. -/
-def ivcErr (T : Nat) (ε_step ε_acc : Frac) : Frac :=
+/-- Bound on the next witness after one fold: the accumulator has magnitude at most `N0`, the
+absorbed opening at most `N1`, both coins have `l1` norm at most `L`. -/
+def resetBound (h L N0 N1 : Nat) : Nat := h + L * ((N0 + L * N1 + h) / (2 * h))
+
+/-- `T`-fold iteration of `resetBound` with absorbed openings of magnitude at most `Nin`. -/
+def iterResetBound (h L N0 Nin : Nat) : Nat → Nat
+  | 0 => N0
+  | t + 1 => resetBound h L (iterResetBound h L N0 Nin t) Nin
+
+private theorem resetBound_mono (h L N0 N0' N1 : Nat) (hle : N0 ≤ N0') :
+    resetBound h L N0 N1 ≤ resetBound h L N0' N1 := by
+  unfold resetBound
+  exact Nat.add_le_add_left (Nat.mul_le_mul_left L (Nat.div_le_div_right (by omega))) h
+
+private theorem iterResetBound_mono (h L N0 N0' Nin : Nat) (hle : N0 ≤ N0') (T : Nat) :
+    iterResetBound h L N0 Nin T ≤ iterResetBound h L N0' Nin T := by
+  induction T with
+  | zero => exact hle
+  | succ t ih => exact resetBound_mono h L _ _ Nin ih
+
+/-! ### The two target equations hold for every opening -/
+
+/-- **The equations of a fold do not depend on shortness.** For ANY integer openings `W0`,
+`W1` of the two targets, with no norm bound, the fold computed from them satisfies both target
+equations, and the next witness opens the next target. -/
+theorem norm_reset_equations_hold_for_any_opening {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h : Nat)
+    (inst0 inst1 : LatticeAccInst rank) (W0 W1 : Fin width → Fin 64 → Int) (q q' : PM.Poly)
+    (hA0 : ∀ r, dotR60 (A r) (vecToR60 W0) = inst0.U r)
+    (hA1 : ∀ r, dotR60 (A r) (vecToR60 W1) = inst1.U r) :
+    let out := normResetFold A h inst0 W0 inst1 W1 q q'
+    AccFoldCheck h (intToRq P60 64 q) (intToRq P60 64 q') inst0 inst1
+      out.T0 out.T1 out.instNext ∧
+    (∀ r, dotR60 (A r) (vecToR60 out.WNext) = out.instNext.U r) := by
+  dsimp only [normResetFold]
+  let Wfold : Fin width → Fin 64 → Int := fun col k => W0 col k + mulPoly64Int q (W1 col) k
+  let D0 : Fin width → Fin 64 → Int := fun col k => balDigitLo h (Wfold col k)
+  let D1 : Fin width → Fin 64 → Int := fun col k => balDigitHi h (Wfold col k)
+  let T0 : Fin rank → R60 := fun r => dotR60 (A r) (vecToR60 D0)
+  let T1 : Fin rank → R60 := fun r => dotR60 (A r) (vecToR60 D1)
+  let c : R60 := intToRq P60 64 q
+  let c' : R60 := intToRq P60 64 q'
+  let Unext : Fin rank → R60 := fun r k => T0 r k + mulRq P60 64 c' (T1 r) k
+  let Wnext : Fin width → Fin 64 → Int := fun col k => D0 col k + mulPoly64Int q' (D1 col) k
+  have hCheck1 : ∀ r k,
+      T0 r k + (Fin.ofNat P60 (2 * h) : F) * T1 r k =
+        inst0.U r k + mulRq P60 64 c (inst1.U r) k := by
+    intro r k
+    have hLHS :
+        (fun j => T0 r j + (Fin.ofNat P60 (2 * h) : F) * T1 r j) =
+        dotR60 (A r) (vecToR60 Wfold) := by
+      have h1 := dotR60_scalar_rec (Fin.ofNat P60 (2 * h) : F) (A r) (vecToR60 D1)
+      have h2 := dotR60_add_rec (A r) (vecToR60 D0)
+        (fun col j => (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j)
+      have hvec : (fun col j => vecToR60 D0 col j + (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j) =
+          vecToR60 Wfold := by
+        funext col j
+        change intToF (D0 col j) + (Fin.ofNat P60 (2 * h) : F) * intToF (D1 col j) =
+          intToF (Wfold col j)
+        rw [← balDigit_recon h (Wfold col j), intToF_add, intToF_mul, intToF_natCast]
+      rw [← hvec, h2]
+      funext j
+      exact congrArg (T0 r j + ·) (congrFun h1 j).symm
+    have hRHS :
+        (fun j => inst0.U r j + mulRq P60 64 c (inst1.U r) j) =
+        dotR60 (A r) (vecToR60 Wfold) := by
+      have h1 := dotR60_scale_rec c (A r) (vecToR60 W1)
+      have h2 := dotR60_add_rec (A r) (vecToR60 W0) (fun col => mulRq P60 64 c (vecToR60 W1 col))
+      have hvec : (fun col j => vecToR60 W0 col j + mulRq P60 64 c (vecToR60 W1 col) j) =
+          vecToR60 Wfold := by
+        funext col
+        unfold vecToR60 c
+        rw [← intToRq_mulPoly64Int_rec q (W1 col), ← intToRq_add_rec]
+      rw [← hA0 r, ← hA1 r, ← h1, ← h2, hvec]
+    exact congrFun (hLHS.trans hRHS.symm) k
+  have hAnext : ∀ r, dotR60 (A r) (vecToR60 Wnext) = Unext r := by
+    intro r
+    have h1 := dotR60_scale_rec c' (A r) (vecToR60 D1)
+    have h2 := dotR60_add_rec (A r) (vecToR60 D0) (fun col => mulRq P60 64 c' (vecToR60 D1 col))
+    have hvec : (fun col j => vecToR60 D0 col j + mulRq P60 64 c' (vecToR60 D1 col) j) =
+        vecToR60 Wnext := by
+      funext col
+      unfold vecToR60 c'
+      rw [← intToRq_mulPoly64Int_rec q' (D1 col), ← intToRq_add_rec]
+    rw [← hvec, h2]
+    funext j
+    exact congrArg (T0 r j + ·) (congrFun h1 j)
+  exact ⟨⟨hCheck1, fun _ _ => rfl⟩, hAnext⟩
+
+/-- **Contraction of one fold, for arbitrary input norms.** If the accumulator witness has
+magnitude at most `N0`, the absorbed opening at most `N1`, and both coins have `l1` norm at
+most `L`, the low digits have magnitude at most `h`, the high digits at most
+`(N0 + L * N1 + h) / (2h)`, and the next witness at most `resetBound h L N0 N1`. Neither
+opening is assumed short. -/
+theorem norm_reset_contraction {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h L N0 N1 : Nat) (hh : 0 < h)
+    (inst0 inst1 : LatticeAccInst rank) (W0 W1 : Fin width → Fin 64 → Int) (q q' : PM.Poly)
+    (hW0 : ∀ col k, (W0 col k).natAbs ≤ N0) (hW1 : ∀ col k, (W1 col k).natAbs ≤ N1)
+    (hq : polyL1 q ≤ L) (hq' : polyL1 q' ≤ L) :
+    let out := normResetFold A h inst0 W0 inst1 W1 q q'
+    (∀ col k, (out.D0 col k).natAbs ≤ h) ∧
+    (∀ col k, (out.D1 col k).natAbs ≤ (N0 + L * N1 + h) / (2 * h)) ∧
+    (∀ col k, (out.WNext col k).natAbs ≤ resetBound h L N0 N1) := by
+  dsimp only [normResetFold]
+  have hfold : ∀ col k, (W0 col k + mulPoly64Int q (W1 col) k).natAbs ≤ N0 + L * N1 := by
+    intro col k
+    have hm := mulPoly64Int_l1_bound q (W1 col) L N1 hq (hW1 col) k
+    exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add (hW0 col k) hm)
+  have hdig := fun col k =>
+    balDigit_contraction h hh (W0 col k + mulPoly64Int q (W1 col) k) (N0 + L * N1) (hfold col k)
+  refine ⟨fun col k => (hdig col k).2.1, fun col k => (hdig col k).2.2, fun col k => ?_⟩
+  have hm := mulPoly64Int_l1_bound q'
+    (fun j => balDigitHi h (W0 col j + mulPoly64Int q (W1 col) j)) L
+    ((N0 + L * N1 + h) / (2 * h)) hq' (fun j => (hdig col j).2.2) k
+  exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add (hdig col k).2.1 hm)
+
+/-! ### The honest fold keeps its norm -/
+
+/-- **Invariant of the honest fold.** This is a statement about a prover that holds short
+openings; it says nothing about a verifier. Let the accumulator witness have magnitude at most
+`B_acc` and the absorbed opening at most `B_in`, with coins of `l1` norm at most `L_q`. If
+`(1 + L_q) * h ≤ B_acc` and `B_acc + L_q * B_in ≤ 2h² - h`, the fold satisfies both target
+equations and the next witness again has magnitude at most `B_acc`, hence squared norm at
+most `B_acc_sq` when `width * 64 * B_acc² ≤ B_acc_sq`. -/
+theorem norm_reset_honest_fold_invariant {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h L_q B_acc B_in B_acc_sq : Nat)
+    (hh : 0 < h) (hInv : (1 + L_q) * h ≤ B_acc)
+    (hRoom : B_acc + L_q * B_in ≤ 2 * h * h - h)
+    (hSq : width * 64 * (B_acc * B_acc) ≤ B_acc_sq)
+    (inst0 inst1 : LatticeAccInst rank) (W0 W1 : Fin width → Fin 64 → Int) (q q' : PM.Poly)
+    (hA0 : ∀ r, dotR60 (A r) (vecToR60 W0) = inst0.U r)
+    (hA1 : ∀ r, dotR60 (A r) (vecToR60 W1) = inst1.U r)
+    (hB0 : ∀ col k, (W0 col k).natAbs ≤ B_acc)
+    (hB1 : ∀ col k, (W1 col k).natAbs ≤ B_in)
+    (hq : polyL1 q ≤ L_q) (hq' : polyL1 q' ≤ L_q) :
+    let out := normResetFold A h inst0 W0 inst1 W1 q q'
+    AccFoldCheck h (intToRq P60 64 q) (intToRq P60 64 q') inst0 inst1
+      out.T0 out.T1 out.instNext ∧
+    (∀ col k, (out.WNext col k).natAbs ≤ B_acc) ∧
+    AccDecides A B_acc_sq out.instNext out.WNext := by
+  intro out
+  have heq := norm_reset_equations_hold_for_any_opening A h inst0 inst1 W0 W1 q q' hA0 hA1
+  have hcon := norm_reset_contraction A h L_q B_acc B_in hh inst0 inst1 W0 W1 q q'
+    hB0 hB1 hq hq'
+  have hhh : h ≤ 2 * h * h := by
+    have h2 : 1 * h ≤ (2 * h) * h := Nat.mul_le_mul_right h (by omega)
+    omega
+  have hdiv : (B_acc + L_q * B_in + h) / (2 * h) ≤ h :=
+    Nat.div_le_of_le_mul (by omega)
+  have hbound : resetBound h L_q B_acc B_in ≤ B_acc := by
+    unfold resetBound
+    have h1 : L_q * ((B_acc + L_q * B_in + h) / (2 * h)) ≤ L_q * h := Nat.mul_le_mul_left _ hdiv
+    have h2 : h + L_q * h = (1 + L_q) * h := by rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have hinf : ∀ col k, (out.WNext col k).natAbs ≤ B_acc :=
+    fun col k => Nat.le_trans (hcon.2.2 col k) hbound
+  have hNorm : normSqVec out.WNext ≤ (B_acc_sq : Int) :=
+    Int.le_trans (normSqVec_le_of_inf out.WNext B_acc hinf) (Int.ofNat_le.mpr hSq)
+  exact ⟨heq.1, hinf, ⟨heq.2, hNorm⟩⟩
+
+/-- The honest invariant over any number of folds. -/
+theorem iter_norm_reset_honest_invariant {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h L_q B_acc B_in B_acc_sq : Nat)
+    (hh : 0 < h) (hInv : (1 + L_q) * h ≤ B_acc)
+    (hRoom : B_acc + L_q * B_in ≤ 2 * h * h - h)
+    (hSq : width * 64 * (B_acc * B_acc) ≤ B_acc_sq)
+    (u0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
+    (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin width → Fin 64 → Int)
+    (qStep qReset : Nat → PM.Poly)
+    (hAcc0 : AccDecides A B_acc_sq u0 W0)
+    (hW0 : ∀ col k, (W0 col k).natAbs ≤ B_acc)
+    (hStepA : ∀ t r, dotR60 (A r) (vecToR60 (zStep t)) = (uStep t).U r)
+    (hStepInf : ∀ t col k, (zStep t col k).natAbs ≤ B_in)
+    (hLq : ∀ t, polyL1 (qStep t) ≤ L_q) (hLq' : ∀ t, polyL1 (qReset t) ≤ L_q) (T : Nat) :
+    let tip := iterNormResetFold A h u0 W0 uStep zStep qStep qReset T
+    (∀ col k, (tip.2 col k).natAbs ≤ B_acc) ∧ AccDecides A B_acc_sq tip.1 tip.2 := by
+  induction T with
+  | zero => exact ⟨hW0, hAcc0⟩
+  | succ t ih =>
+    obtain ⟨hPrevInf, hPrevAcc⟩ := ih
+    have hStep := norm_reset_honest_fold_invariant A h L_q B_acc B_in B_acc_sq
+      hh hInv hRoom hSq
+      (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).1 (uStep t)
+      (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).2 (zStep t)
+      (qStep t) (qReset t)
+      hPrevAcc.1 (hStepA t) hPrevInf (hStepInf t) (hLq t) (hLq' t)
+    exact ⟨hStep.2.1, hStep.2.2⟩
+
+/-- **The parameters the native fold ran** (`h = 2^21`, quinary coins on 64 coefficients with
+`l1` norm at most `128`, accumulator and output bound `129 * 2^21 = 270,532,608`, absorbed
+openings of magnitude at most `17 * 2^31`):
+
+1. `(1 + 128) * 2^21 = 129 * 2^21`: the output bound is the accumulator bound, `hInv`.
+2. `129 * 2^21 + 128 * (17 * 2^31) ≤ 2h² - h`: `hRoom` for an accumulator below the output
+   bound and one absorbed opening below the input bound.
+3. `129 * (17 * 2^31) ≤ 2h² - h`: the stronger inequality the Rust asserted, with the input
+   bound on both sides of the fold.
+4. `129 * 2^21 ≤ 17 * 2^31`: an accumulator is itself a legal input.
+5. `129 * (17 * 2^31) < P60 / 2`: `W_fold` does not wrap modulo `P60`. -/
+theorem norm_reset_parameters_as_run :
+    (1 + 128) * 2 ^ 21 = 129 * 2 ^ 21 ∧
+    129 * 2 ^ 21 + 128 * (17 * 2 ^ 31) ≤ 2 * 2 ^ 21 * 2 ^ 21 - 2 ^ 21 ∧
+    129 * (17 * 2 ^ 31) ≤ 2 * 2 ^ 21 * 2 ^ 21 - 2 ^ 21 ∧
+    129 * 2 ^ 21 ≤ 17 * 2 ^ 31 ∧
+    129 * (17 * 2 ^ 31) < P60 / 2 := by
+  decide
+
+/-- The honest invariant at the parameters the native fold ran. -/
+theorem norm_reset_honest_fold_invariant_as_run {rank width : Nat}
+    (A : Fin rank → Fin width → R60)
+    (inst0 inst1 : LatticeAccInst rank) (W0 W1 : Fin width → Fin 64 → Int) (q q' : PM.Poly)
+    (hA0 : ∀ r, dotR60 (A r) (vecToR60 W0) = inst0.U r)
+    (hA1 : ∀ r, dotR60 (A r) (vecToR60 W1) = inst1.U r)
+    (hB0 : ∀ col k, (W0 col k).natAbs ≤ 129 * 2 ^ 21)
+    (hB1 : ∀ col k, (W1 col k).natAbs ≤ 17 * 2 ^ 31)
+    (hq : polyL1 q ≤ 128) (hq' : polyL1 q' ≤ 128) :
+    let out := normResetFold A (2 ^ 21) inst0 W0 inst1 W1 q q'
+    AccFoldCheck (2 ^ 21) (intToRq P60 64 q) (intToRq P60 64 q') inst0 inst1
+      out.T0 out.T1 out.instNext ∧
+    (∀ col k, (out.WNext col k).natAbs ≤ 129 * 2 ^ 21) ∧
+    AccDecides A (width * 64 * (129 * 2 ^ 21 * (129 * 2 ^ 21))) out.instNext out.WNext :=
+  norm_reset_honest_fold_invariant A (2 ^ 21) 128 (129 * 2 ^ 21) (17 * 2 ^ 31) _
+    (by decide) (by decide) (by decide) (Nat.le_refl _)
+    inst0 inst1 W0 W1 q q' hA0 hA1 hB0 hB1 hq hq'
+
+/-! ### Linear unmixing of two forks, given the openings -/
+
+/-- **Unmixing of the reset targets, GIVEN digit openings.** Linear algebra over `R_60`. The
+hypotheses include integer vectors `D0`, `D1` of magnitude at most `B_d` that already satisfy
+`A * (D0 + c' * D1) = T0 + c' * T1` for two distinct quinary `c'`. The conclusion separates
+the two equations and recombines `D0 + 2h * D1`. Nothing here obtains `D0`, `D1` from two
+accepting responses: the inverse of a difference of quinary coins is not short. -/
+theorem reset_targets_unmix_given_digit_openings {rank width : Nat}
+    (A : Fin rank → Fin width → R60)
+    (h B_d : Nat) (D0 D1 : Fin width → Fin 64 → Int)
+    (T0 T1 U_fold : Fin rank → R60) (q'₀ q'₁ : PM.Poly)
+    (hq0 : PM.short q'₀) (hq1 : PM.short q'₁) (hne : q'₀ ≠ q'₁)
+    (hD0 : ∀ col k, (D0 col k).natAbs ≤ B_d)
+    (hD1 : ∀ col k, (D1 col k).natAbs ≤ B_d)
+    (hFold : ∀ r k, T0 r k + (Fin.ofNat P60 (2 * h) : F) * T1 r k = U_fold r k)
+    (h2fork : ∀ q' ∈ [q'₀, q'₁],
+      let c' := intToRq P60 64 q'
+      ∀ r : Fin rank,
+        dotR60 (A r) (fun col k => vecToR60 D0 col k + mulRq P60 64 c' (vecToR60 D1 col) k) =
+          fun k => T0 r k + mulRq P60 64 c' (T1 r) k) :
+    let W_rec : Fin width → Fin 64 → Int :=
+      fun col k => D0 col k + ((2 * h : Nat) : Int) * D1 col k
+    (∀ r, dotR60 (A r) (vecToR60 D0) = T0 r) ∧
+    (∀ r, dotR60 (A r) (vecToR60 D1) = T1 r) ∧
+    (∀ r, dotR60 (A r) (vecToR60 W_rec) = U_fold r) ∧
+    (∀ col k, (W_rec col k).natAbs ≤ (1 + 2 * h) * B_d) := by
+  dsimp only
+  obtain ⟨hAT0, hAT1⟩ :=
+    (two_column_hop_three_fork_sound
+      (fun _ => zeroRq P60 64) (fun _ => zeroRq P60 64)
+      (vecToR60 D0) (vecToR60 D1)
+      (zeroRq P60 64) (zeroRq P60 64) (zeroRq P60 64)).2.2
+      A T0 T1 q'₀ q'₁ hq0 hq1 hne h2fork
+  refine ⟨hAT0, hAT1, ?_, ?_⟩
+  · intro r
+    have h1 := dotR60_scalar_rec (Fin.ofNat P60 (2 * h) : F) (A r) (vecToR60 D1)
+    have h2 := dotR60_add_rec (A r) (vecToR60 D0)
+      (fun col j => (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j)
+    have hvec : vecToR60 (fun col k => D0 col k + ((2 * h : Nat) : Int) * D1 col k) =
+        (fun col j => vecToR60 D0 col j + (Fin.ofNat P60 (2 * h) : F) * vecToR60 D1 col j) := by
+      funext col
+      unfold vecToR60
+      rw [intToRq_add_rec, intToRq_natScale_rec]
+    rw [hvec, h2]
+    funext k
+    rw [hAT0 r, congrFun h1 k, hAT1 r, hFold r k]
+  · intro col k
+    have htri := Int.natAbs_add_le (D0 col k) (((2 * h : Nat) : Int) * D1 col k)
+    have hmul : (((2 * h : Nat) : Int) * D1 col k).natAbs ≤ 2 * h * B_d := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      exact Nat.mul_le_mul_left (2 * h) (hD1 col k)
+    have hsum : B_d + 2 * h * B_d = (1 + 2 * h) * B_d := by rw [Nat.add_mul, Nat.one_mul]
+    exact Nat.le_trans htri (hsum ▸ Nat.add_le_add (hD0 col k) hmul)
+
+/-- **Unmixing of the fold targets, GIVEN ring openings.** Linear algebra over `R_60`. The
+hypotheses include ring vectors `W0`, `z_step` that already satisfy
+`A * (W0 + c * z_step) = U_acc + c * U_step` for two distinct quinary `c`. `W0` and `z_step`
+are elements of `R_60^width` with no norm, so the conclusion `A * W0 = U_acc` and
+`A * z_step = U_step` binds nothing: for a wide `A` every target has such a preimage. -/
+theorem fold_targets_unmix_given_ring_openings {rank width : Nat}
+    (A : Fin rank → Fin width → R60)
+    (W0 z_step : Fin width → R60) (U_acc w_step T_step : Fin rank → R60)
+    (c_step : R60) (q₀ q₁ : PM.Poly)
+    (hq0 : PM.short q₀) (hq1 : PM.short q₁) (hne : q₀ ≠ q₁) :
+    let U_step : Fin rank → R60 := fun r k => w_step r k + mulRq P60 64 c_step (T_step r) k
+    (∀ q ∈ [q₀, q₁],
+      let c := intToRq P60 64 q
+      ∀ r : Fin rank,
+        dotR60 (A r) (fun col k => W0 col k + mulRq P60 64 c (z_step col) k) =
+          fun k => U_acc r k + mulRq P60 64 c (U_step r) k) →
+    (∀ r, dotR60 (A r) W0 = U_acc r) ∧
+    (∀ r, dotR60 (A r) z_step = U_step r) := by
+  dsimp only
+  intro h2fork
+  exact (two_column_hop_three_fork_sound
+    (fun _ => zeroRq P60 64) (fun _ => zeroRq P60 64)
+    W0 z_step
+    (zeroRq P60 64) (zeroRq P60 64) (zeroRq P60 64)).2.2
+    A U_acc (fun r k => w_step r k + mulRq P60 64 c_step (T_step r) k)
+    q₀ q₁ hq0 hq1 hne h2fork
+
+/-! ### The two target equations and a final decider do not bind absorbed claims
+
+A verifier that checks `AccFoldCheck` at every fold and `AccDecides` once at the end does
+not learn that the absorbed targets had short openings. `iter_norm_reset_contraction` shows
+that the norm of the accumulator witness contracts geometrically whatever was absorbed.
+`identity_block_opens_every_target` shows that for a commitment matrix `[A | I]` every target
+has an integer opening of magnitude at most `P60 / 2`.
+`norm_reset_decider_accepts_every_target` combines them at the parameters the native fold
+ran: one target chosen freely, then three honest folds, and the decider accepts at the bound
+`129 * 2^21` of an honest accumulator. -/
+
+/-- The equations hold along any chain of folds built from any openings. For every `T` the
+`T`-th accumulator witness opens the `T`-th target and the fold from `T` to `T + 1` satisfies
+`AccFoldCheck`. -/
+theorem iter_norm_reset_equations_hold_for_any_openings {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h : Nat)
+    (u0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
+    (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin width → Fin 64 → Int)
+    (qStep qReset : Nat → PM.Poly)
+    (hA0 : ∀ r, dotR60 (A r) (vecToR60 W0) = u0.U r)
+    (hStepA : ∀ t r, dotR60 (A r) (vecToR60 (zStep t)) = (uStep t).U r) (T : Nat) :
+    let prev := iterNormResetFold A h u0 W0 uStep zStep qStep qReset T
+    let out := normResetFold A h prev.1 prev.2 (uStep T) (zStep T) (qStep T) (qReset T)
+    (∀ r, dotR60 (A r) (vecToR60 prev.2) = prev.1.U r) ∧
+    AccFoldCheck h (intToRq P60 64 (qStep T)) (intToRq P60 64 (qReset T)) prev.1 (uStep T)
+      out.T0 out.T1 out.instNext := by
+  have hopen : ∀ t, ∀ r,
+      dotR60 (A r) (vecToR60 (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).2) =
+        (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).1.U r := by
+    intro t
+    induction t with
+    | zero => exact hA0
+    | succ t ih =>
+      exact (norm_reset_equations_hold_for_any_opening A h
+        (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).1 (uStep t)
+        (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).2 (zStep t)
+        (qStep t) (qReset t) ih (hStepA t)).2
+  exact ⟨hopen T, (norm_reset_equations_hold_for_any_opening A h
+    (iterNormResetFold A h u0 W0 uStep zStep qStep qReset T).1 (uStep T)
+    (iterNormResetFold A h u0 W0 uStep zStep qStep qReset T).2 (zStep T)
+    (qStep T) (qReset T) (hopen T) (hStepA T)).1⟩
+
+/-- The norm along any chain of folds. If the first witness has magnitude at most `N0`, the
+absorbed openings at most `Nin` and the coins `l1` norm at most `L`, the `T`-th accumulator
+witness has magnitude at most `iterResetBound h L N0 Nin T`. `N0` is arbitrary. -/
+theorem iter_norm_reset_contraction {rank width : Nat}
+    (A : Fin rank → Fin width → R60) (h L N0 Nin : Nat) (hh : 0 < h)
+    (u0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
+    (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin width → Fin 64 → Int)
+    (qStep qReset : Nat → PM.Poly)
+    (hW0 : ∀ col k, (W0 col k).natAbs ≤ N0)
+    (hStepInf : ∀ t col k, (zStep t col k).natAbs ≤ Nin)
+    (hLq : ∀ t, polyL1 (qStep t) ≤ L) (hLq' : ∀ t, polyL1 (qReset t) ≤ L) (T : Nat) :
+    ∀ col k, ((iterNormResetFold A h u0 W0 uStep zStep qStep qReset T).2 col k).natAbs ≤
+      iterResetBound h L N0 Nin T := by
+  induction T with
+  | zero => exact hW0
+  | succ t ih =>
+    exact (norm_reset_contraction A h L _ Nin hh
+      (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).1 (uStep t)
+      (iterNormResetFold A h u0 W0 uStep zStep qStep qReset t).2 (zStep t) (qStep t) (qReset t)
+      ih (hStepInf t) (hLq t) (hLq' t)).2.2
+
+/-- **Three folds from any norm below `P60 / 2`.** At `h = 2^21`, coins of `l1` norm at most
+`128` and absorbed openings of magnitude at most `17 * 2^31`, three folds bring any starting
+magnitude `N ≤ P60 / 2` to at most `129 * 2^21`. -/
+theorem reset_bound_three_steps_as_run (N : Nat) (hN : N ≤ P60 / 2) :
+    iterResetBound (2 ^ 21) 128 N (17 * 2 ^ 31) 3 ≤ 129 * 2 ^ 21 := by
+  refine Nat.le_trans (iterResetBound_mono _ _ _ _ _ hN 3) ?_
+  decide
+
+/-- One fold that absorbs an opening of magnitude up to `P60 / 2` into an honest accumulator
+leaves a witness of magnitude below `P60 / 2`. -/
+theorem reset_bound_after_any_opening_as_run :
+    resetBound (2 ^ 21) 128 (129 * 2 ^ 21) (P60 / 2) ≤ P60 / 2 := by
+  decide
+
+private theorem mulRq_zero_right_rec (a : R60) :
+    mulRq P60 64 a (zeroRq P60 64) = zeroRq P60 64 := by
+  funext k
+  show mulRq P60 64 a (fun _ => (0 : F)) k = (0 : F)
+  unfold mulRq
+  have h0 : sumFq P60 64 (fun i =>
+      let j := if i ≤ k.val then k.val - i else k.val + 64 - i
+      let term := a ⟨i % 64, Nat.mod_lt _ (by decide)⟩ * (0 : F)
+      if i ≤ k.val then term else -term) = sumFq P60 64 (fun _ => (0 : F)) := by
+    apply sumFq_congr; intro i _; dsimp only; split <;> grind only
+  rw [h0, sumFq_zero_fn]
+
+private theorem mulRq_one_left_rec (x : R60) : mulRq P60 64 (oneRq P60 64) x = x := by
+  funext k
+  unfold mulRq
+  have hcongr : sumFq P60 64 (fun i =>
+      let j := if i ≤ k.val then k.val - i else k.val + 64 - i
+      let term := oneRq P60 64 ⟨i % 64, Nat.mod_lt _ (by decide)⟩ *
+        x ⟨j % 64, Nat.mod_lt _ (by decide)⟩
+      if i ≤ k.val then term else -term) =
+      sumFq P60 64 (fun i => if i = 0 then x k else 0) := by
+    apply sumFq_congr
+    intro i hi
+    dsimp only
+    by_cases h0 : i = 0
+    · subst h0
+      have hk : (⟨(if 0 ≤ k.val then k.val - 0 else k.val + 64 - 0) % 64,
+          Nat.mod_lt _ (by decide)⟩ : Fin 64) = k := by
+        apply Fin.ext
+        show (if 0 ≤ k.val then k.val - 0 else k.val + 64 - 0) % 64 = k.val
+        rw [ite_eq_left (Nat.zero_le _)]
+        have := k.isLt
+        omega
+      have hone : oneRq P60 64 ⟨0 % 64, Nat.mod_lt _ (by decide)⟩ = (1 : F) := rfl
+      rw [hk, hone, ite_eq_left (Nat.zero_le _), ite_eq_left rfl]
+      grind only
+    · have hzero : oneRq P60 64 ⟨i % 64, Nat.mod_lt _ (by decide)⟩ = (0 : F) := by
+        unfold oneRq
+        have hne : ¬ (i % 64 = 0) := by omega
+        exact ite_eq_right hne
+      rw [hzero, ite_eq_right h0]
+      split <;> grind only
+  rw [hcongr, sumFq_ite_eq]
+  rfl
+
+private theorem foldr_single_rec {α : Type} [DecidableEq α] (c0 : α) (f : α → F)
+    (hz : ∀ c, c ≠ c0 → f c = 0) :
+    ∀ l : List α, l.Nodup →
+      l.foldr (fun c acc => f c + acc) 0 = if c0 ∈ l then f c0 else 0 := by
+  intro l
+  induction l with
+  | nil => intro _; rfl
+  | cons x xs ih =>
+    intro hnd
+    obtain ⟨hx, hxs⟩ := List.nodup_cons.mp hnd
+    rw [List.foldr_cons, ih hxs]
+    by_cases hxc : x = c0
+    · subst hxc
+      rw [ite_eq_right hx, ite_eq_left List.mem_cons_self]
+      grind only
+    · have hmem : (c0 ∈ x :: xs) ↔ (c0 ∈ xs) := by
+        rw [List.mem_cons]
+        constructor
+        · rintro (h | h)
+          · exact absurd h.symm hxc
+          · exact h
+        · exact Or.inr
+      rw [hz x hxc]
+      by_cases hin : c0 ∈ xs
+      · rw [ite_eq_left hin, ite_eq_left (hmem.mpr hin)]
+        grind only
+      · rw [ite_eq_right hin, ite_eq_right (fun h => hin (hmem.mp h))]
+        decide
+
+private theorem intToF_centered (x : F) : intToF (centered60 (x.val : Int)) = x := by
+  apply Fin.ext
+  have hv := intToF_val (centered60 (x.val : Int))
+  have hlt : x.val < 1152921504606846577 := x.isLt
+  have hc : centered60 (x.val : Int) % (P60 : Int) = (x.val : Int) := by
+    unfold centered60
+    rw [p60_lit, p60_half_lit]
+    split <;> omega
+  exact Int.ofNat.inj (hv.trans hc)
+
+/-- **With an identity block every target has an integer opening.** If the last `rank`
+columns of `A` are the identity, every `u ∈ R_60^rank` equals `A * X` for an integer vector
+`X` of magnitude at most `P60 / 2`: zero on the first `cols` columns and the centered
+representative of `u` on the last `rank`. -/
+theorem identity_block_opens_every_target {cols rank : Nat}
+    (A : Fin rank → Fin (cols + rank) → R60)
+    (hId : ∀ r r' : Fin rank,
+      A r (Fin.natAdd cols r') = if r = r' then oneRq P60 64 else zeroRq P60 64)
+    (u : Fin rank → R60) :
+    ∃ X : Fin (cols + rank) → Fin 64 → Int,
+      (∀ r, dotR60 (A r) (vecToR60 X) = u r) ∧
+      (∀ col k, (X col k).natAbs ≤ P60 / 2) := by
+  let X : Fin (cols + rank) → Fin 64 → Int := fun col k =>
+    if hc : cols ≤ col.val then
+      centered60 ((u ⟨col.val - cols, by have := col.isLt; omega⟩ k).val : Int)
+    else 0
+  have hXhi : ∀ r' : Fin rank, vecToR60 X (Fin.natAdd cols r') = u r' := by
+    intro r'
+    funext k
+    show intToF (X (Fin.natAdd cols r') k) = u r' k
+    have hc : cols ≤ (Fin.natAdd cols r').val := Nat.le_add_right _ _
+    have hidx : (⟨(Fin.natAdd cols r').val - cols,
+        by have := r'.isLt; show cols + r'.val - cols < rank; omega⟩ : Fin rank) = r' :=
+      Fin.ext (by show cols + r'.val - cols = r'.val; omega)
+    show intToF (if hc : cols ≤ (Fin.natAdd cols r').val then
+      centered60 ((u ⟨(Fin.natAdd cols r').val - cols, _⟩ k).val : Int) else 0) = u r' k
+    rw [dite_eq_left hc, hidx]
+    exact intToF_centered _
+  have hXlo : ∀ col : Fin (cols + rank), ¬ cols ≤ col.val → vecToR60 X col = zeroRq P60 64 := by
+    intro col hc
+    funext k
+    show intToF (if hc : cols ≤ col.val then _ else 0) = (0 : F)
+    rw [dite_eq_right hc]
+    exact intToF_zero
+  refine ⟨X, fun r => ?_, fun col k => ?_⟩
+  · funext k
+    unfold dotR60
+    have hz : ∀ col : Fin (cols + rank), col ≠ Fin.natAdd cols r →
+        mulRq P60 64 (A r col) (vecToR60 X col) k = 0 := by
+      intro col hne
+      by_cases hc : cols ≤ col.val
+      · have hcol : col = Fin.natAdd cols ⟨col.val - cols, by have := col.isLt; omega⟩ :=
+          Fin.ext (by show col.val = cols + (col.val - cols); omega)
+        have hr : ¬ (r = ⟨col.val - cols, by have := col.isLt; omega⟩) := by
+          intro he
+          apply hne
+          rw [hcol, ← he]
+        rw [hcol, hId, ite_eq_right hr, mulRq_comm_rec, mulRq_zero_right_rec]
+        rfl
+      · rw [hXlo col hc, mulRq_zero_right_rec]
+        rfl
+    rw [foldr_single_rec (Fin.natAdd cols r)
+      (fun col => mulRq P60 64 (A r col) (vecToR60 X col) k) hz _ (List.nodup_finRange _),
+      ite_eq_left (List.mem_finRange _)]
+    show mulRq P60 64 (A r (Fin.natAdd cols r)) (vecToR60 X (Fin.natAdd cols r)) k = u r k
+    rw [hId, ite_eq_left rfl, hXhi, mulRq_one_left_rec]
+  · show (if hc : cols ≤ col.val then _ else 0 : Int).natAbs ≤ P60 / 2
+    split
+    · have hlt : (u ⟨col.val - cols, by have := col.isLt; omega⟩ k).val < 1152921504606846577 :=
+        (u ⟨col.val - cols, by have := col.isLt; omega⟩ k).isLt
+      unfold centered60
+      rw [p60_lit, p60_half_lit]
+      split <;> omega
+    · exact Nat.zero_le _
+
+/-- **A claim with any opening is absorbed and the decider accepts.** Parameters as run:
+`h = 2^21`, coins of `l1` norm at most `128`. `(acc, Wacc)` is an honest accumulator of
+magnitude at most `129 * 2^21`. `claim` is a target with an integer opening `X` of magnitude
+up to `P60 / 2`: `X` is not assumed short. After the fold that absorbs `claim` and three
+folds of honest openings of magnitude at most `17 * 2^31`, for all coins:
+
+1. the fold that absorbed `claim` satisfies `AccFoldCheck`;
+2. each of the three later folds satisfies `AccFoldCheck`;
+3. the final witness has magnitude at most `129 * 2^21`, the bound of an honest accumulator;
+4. the decider `AccDecides` accepts the final accumulator at the honest squared-norm bound. -/
+theorem norm_reset_decider_accepts_unopened_claim {rank width : Nat}
+    (A : Fin rank → Fin width → R60)
+    (acc : LatticeAccInst rank) (Wacc : Fin width → Fin 64 → Int)
+    (hAcc : ∀ r, dotR60 (A r) (vecToR60 Wacc) = acc.U r)
+    (hAccInf : ∀ col k, (Wacc col k).natAbs ≤ 129 * 2 ^ 21)
+    (claim : LatticeAccInst rank) (X : Fin width → Fin 64 → Int)
+    (hX : ∀ r, dotR60 (A r) (vecToR60 X) = claim.U r)
+    (hXInf : ∀ col k, (X col k).natAbs ≤ P60 / 2)
+    (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin width → Fin 64 → Int)
+    (hStepA : ∀ t r, dotR60 (A r) (vecToR60 (zStep t)) = (uStep t).U r)
+    (hStepInf : ∀ t col k, (zStep t col k).natAbs ≤ 17 * 2 ^ 31)
+    (q q' : PM.Poly) (qStep qReset : Nat → PM.Poly)
+    (hq : polyL1 q ≤ 128) (hq' : polyL1 q' ≤ 128)
+    (hqs : ∀ t, polyL1 (qStep t) ≤ 128) (hqr : ∀ t, polyL1 (qReset t) ≤ 128) :
+    let forged := normResetFold A (2 ^ 21) acc Wacc claim X q q'
+    let chain := iterNormResetFold A (2 ^ 21) forged.instNext forged.WNext
+      uStep zStep qStep qReset
+    AccFoldCheck (2 ^ 21) (intToRq P60 64 q) (intToRq P60 64 q') acc claim
+      forged.T0 forged.T1 forged.instNext ∧
+    (∀ t, t < 3 →
+      let out := normResetFold A (2 ^ 21) (chain t).1 (chain t).2 (uStep t) (zStep t)
+        (qStep t) (qReset t)
+      AccFoldCheck (2 ^ 21) (intToRq P60 64 (qStep t)) (intToRq P60 64 (qReset t))
+        (chain t).1 (uStep t) out.T0 out.T1 out.instNext) ∧
+    (∀ col k, ((chain 3).2 col k).natAbs ≤ 129 * 2 ^ 21) ∧
+    AccDecides A (width * 64 * (129 * 2 ^ 21 * (129 * 2 ^ 21))) (chain 3).1 (chain 3).2 := by
+  intro forged chain
+  have hfe := norm_reset_equations_hold_for_any_opening A (2 ^ 21) acc claim Wacc X q q' hAcc hX
+  have hfc := norm_reset_contraction A (2 ^ 21) 128 (129 * 2 ^ 21) (P60 / 2) (by decide)
+    acc claim Wacc X q q' hAccInf hXInf hq hq'
+  have hforgedInf : ∀ col k, (forged.WNext col k).natAbs ≤ P60 / 2 :=
+    fun col k => Nat.le_trans (hfc.2.2 col k) reset_bound_after_any_opening_as_run
+  have heqs := iter_norm_reset_equations_hold_for_any_openings A (2 ^ 21)
+    forged.instNext forged.WNext uStep zStep qStep qReset hfe.2 hStepA
+  have hcon := iter_norm_reset_contraction A (2 ^ 21) 128 (P60 / 2) (17 * 2 ^ 31) (by decide)
+    forged.instNext forged.WNext uStep zStep qStep qReset hforgedInf hStepInf hqs hqr 3
+  have hinf : ∀ col k, ((chain 3).2 col k).natAbs ≤ 129 * 2 ^ 21 :=
+    fun col k => Nat.le_trans (hcon col k)
+      (reset_bound_three_steps_as_run (P60 / 2) (Nat.le_refl _))
+  refine ⟨hfe.1, fun t _ => (heqs t).2, hinf, (heqs 3).1, ?_⟩
+  exact normSqVec_le_of_inf (chain 3).2 (129 * 2 ^ 21) hinf
+
+/-- **With an identity block the decider accepts after ANY target is absorbed.** For a
+commitment matrix whose last `rank` columns are the identity, every target `claim`, whether
+or not it has a short opening, has a prover opening `X` for which the fold that absorbs it and
+three later honest folds satisfy every `AccFoldCheck`, and the decider accepts the final
+accumulator at the bound of an honest one. Acceptance by the two target equations and a final
+decider therefore carries no information about `claim`. -/
+theorem norm_reset_decider_accepts_every_target {cols rank : Nat}
+    (A : Fin rank → Fin (cols + rank) → R60)
+    (hId : ∀ r r' : Fin rank,
+      A r (Fin.natAdd cols r') = if r = r' then oneRq P60 64 else zeroRq P60 64)
+    (acc : LatticeAccInst rank) (Wacc : Fin (cols + rank) → Fin 64 → Int)
+    (hAcc : ∀ r, dotR60 (A r) (vecToR60 Wacc) = acc.U r)
+    (hAccInf : ∀ col k, (Wacc col k).natAbs ≤ 129 * 2 ^ 21)
+    (claim : LatticeAccInst rank)
+    (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin (cols + rank) → Fin 64 → Int)
+    (hStepA : ∀ t r, dotR60 (A r) (vecToR60 (zStep t)) = (uStep t).U r)
+    (hStepInf : ∀ t col k, (zStep t col k).natAbs ≤ 17 * 2 ^ 31)
+    (q q' : PM.Poly) (qStep qReset : Nat → PM.Poly)
+    (hq : polyL1 q ≤ 128) (hq' : polyL1 q' ≤ 128)
+    (hqs : ∀ t, polyL1 (qStep t) ≤ 128) (hqr : ∀ t, polyL1 (qReset t) ≤ 128) :
+    ∃ X : Fin (cols + rank) → Fin 64 → Int,
+      (∀ r, dotR60 (A r) (vecToR60 X) = claim.U r) ∧
+      let forged := normResetFold A (2 ^ 21) acc Wacc claim X q q'
+      let chain := iterNormResetFold A (2 ^ 21) forged.instNext forged.WNext
+        uStep zStep qStep qReset
+      AccFoldCheck (2 ^ 21) (intToRq P60 64 q) (intToRq P60 64 q') acc claim
+        forged.T0 forged.T1 forged.instNext ∧
+      (∀ t, t < 3 →
+        let out := normResetFold A (2 ^ 21) (chain t).1 (chain t).2 (uStep t) (zStep t)
+          (qStep t) (qReset t)
+        AccFoldCheck (2 ^ 21) (intToRq P60 64 (qStep t)) (intToRq P60 64 (qReset t))
+          (chain t).1 (uStep t) out.T0 out.T1 out.instNext) ∧
+      (∀ col k, ((chain 3).2 col k).natAbs ≤ 129 * 2 ^ 21) ∧
+      AccDecides A ((cols + rank) * 64 * (129 * 2 ^ 21 * (129 * 2 ^ 21)))
+        (chain 3).1 (chain 3).2 := by
+  obtain ⟨X, hX, hXInf⟩ := identity_block_opens_every_target A hId claim.U
+  exact ⟨X, hX, norm_reset_decider_accepts_unopened_claim A acc Wacc hAcc hAccInf claim X hX hXInf
+    uStep zStep hStepA hStepInf q q' qStep qReset hq hq' hqs hqr⟩
+
+/-! ## 10. Abstract conditional composition lemmas
+
+No object in the Rust satisfies the hypotheses of this section. No step circuit verifies a
+proof of itself, and the enclosing proofs are folded-PCS proofs for which no in-circuit
+verifier exists, so nothing instantiates `ChainScheme.StepVerify` or the per-node
+implications `hLeafExt`, `hStepExt`. The budgets `treeBudget` and `chainBudget` are
+definitions: no probability space, adversary or failure event is related to them. The two
+extraction lemmas are induction over an assumed deterministic per-node implication, and the
+predicates named `Break…` are arbitrary. -/
+
+/-- An abstract proof system on a `K`-ary tree of statements. It has no instance in this
+development. -/
+structure TreeScheme (K : Nat) where
+  Stmt : Type
+  Wit : Type
+  Proof : Type
+  VK : Type
+  Rel : Stmt → Wit → Prop
+  /-- Relation between a node statement and its `K` child statements. -/
+  AggStmt : Stmt → (Fin K → Stmt) → Prop
+  Verify : VK → Stmt → Proof → Bool
+
+/-- Number of internal nodes `∑_{j < d} K^j` of a `K`-ary tree of depth `d`. -/
+def geomNodes (K : Nat) : Nat → Nat
+  | 0 => 0
+  | d + 1 => 1 + K * geomNodes K d
+
+/-- Exact equality `geomNodes K d = ∑_{j < d} K^j`. -/
+theorem geomNodes_eq_sum_pow (K d : Nat) :
+    geomNodes K d = (List.range d).foldr (fun j acc => K ^ j + acc) 0 := by
+  induction d with
+  | zero => rfl
+  | succ d ih =>
+    rw [geomNodes, ih]
+    have hshift : ∀ n, K * (List.range n).foldr (fun j acc => K ^ j + acc) 0 =
+        (List.range n).foldr (fun j acc => K ^ (j + 1) + acc) 0 := by
+      intro n
+      have aux : ∀ l : List Nat, K * l.foldr (fun j acc => K ^ j + acc) 0 =
+          l.foldr (fun j acc => K ^ (j + 1) + acc) 0 := by
+        intro l
+        induction l with
+        | nil => simp
+        | cons x xs ihx =>
+          simp only [List.foldr_cons, Nat.mul_add, ihx, Nat.pow_succ, Nat.mul_comm (K ^ x) K]
+      exact aux (List.range n)
+    have hstep : ∀ n,
+        1 + (List.range n).foldr (fun j acc => K ^ (j + 1) + acc) 0 =
+        (List.range (n + 1)).foldr (fun j acc => K ^ j + acc) 0 := by
+      intro n
+      induction n with
+      | zero => simp
+      | succ n ihn =>
+        have hfold_snoc : ∀ (l : List Nat) (a : Nat) (f : Nat → Nat),
+            (l ++ [a]).foldr (fun j acc => f j + acc) 0 =
+            l.foldr (fun j acc => f j + acc) 0 + f a := by
+          intro l a f
+          induction l with
+          | nil => simp
+          | cons x xs ihl => simp only [List.cons_append, List.foldr_cons, ihl, Nat.add_assoc]
+        rw [List.range_succ, List.range_succ, hfold_snoc, hfold_snoc, ← Nat.add_assoc, ihn]
+    rw [hshift d, hstep d]
+
+/-- Closed-form geometric identity `(K - 1) * geomNodes K d + 1 = K ^ d` for `1 ≤ K`. -/
+theorem geomNodes_closed (K d : Nat) (hK : 1 ≤ K) :
+    (K - 1) * geomNodes K d + 1 = K ^ d := by
+  induction d with
+  | zero => simp [geomNodes]
+  | succ d ih =>
+    rw [geomNodes, Nat.mul_add, Nat.mul_one, Nat.pow_succ, Nat.mul_comm (K ^ d) K]
+    have hmul : (K - 1) * (K * geomNodes K d) = K * ((K - 1) * geomNodes K d) := by ac_rfl
+    have hKmul : K * ((K - 1) * geomNodes K d + 1) = K * K ^ d := congrArg (K * ·) ih
+    rw [Nat.mul_add, Nat.mul_one] at hKmul
+    omega
+
+/-- Depth-`d` statement-tree binding predicate: `TreeBound P d root leaves` states that
+`root` is related through `AggStmt` to the `K^d` leaf statements `leaves`. -/
+def TreeBound {K : Nat} (P : TreeScheme K) :
+    (d : Nat) → P.Stmt → (Fin (K ^ d) → P.Stmt) → Prop
+  | 0, root, leaves => root = leaves ⟨0, by simp⟩
+  | d + 1, root, leaves =>
+    ∃ childStmts : Fin K → P.Stmt,
+      P.AggStmt root childStmts ∧
+      ∀ k : Fin K,
+        TreeBound P d (childStmts k) (fun i =>
+          leaves ⟨k.val * K ^ d + i.val, by
+            have hk := k.isLt; have hi := i.isLt
+            rw [Nat.pow_succ, Nat.mul_comm (K ^ d) K]
+            have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) hk
+            rw [Nat.add_mul, Nat.one_mul] at h1
+            omega⟩)
+
+/-- The expression `geomNodes K d * ε_outer + K^d * ε_leaf`: one term per internal node and
+one per leaf of a depth-`d` tree. A definition only. -/
+def treeBudget (K d : Nat) (ε_outer ε_leaf : Frac) : Frac :=
+  ((geomNodes K d : Nat) : Frac) * ε_outer + ((K ^ d : Nat) : Frac) * ε_leaf
+
+private theorem frac_mul_le_mul_local {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) :
+    a * c ≤ b * d := by
+  rw [Frac.le_def] at hab hcd ⊢
+  change (a.num * c.num) * (b.den * d.den) ≤ (b.num * d.num) * (a.den * c.den)
+  calc (a.num * c.num) * (b.den * d.den)
+      = (a.num * b.den) * (c.num * d.den) := by ac_rfl
+    _ ≤ (b.num * a.den) * (d.num * c.den) := Nat.mul_le_mul hab hcd
+    _ = (b.num * d.num) * (a.den * c.den) := by ac_rfl
+
+/-- **Conditional extraction on a `K`-ary tree.** No object in the Rust satisfies the
+hypotheses `hLeafExt`, `hStepExt`, and no error probability is bounded here. ASSUME that an
+accepting leaf proof gives a witness or `BreakLeaf`, and that an accepting proof at level
+`j + 1` gives `K` accepting child proofs at level `j` or `BreakOuter j`. Then by induction on
+the depth, an accepting root at depth `d` gives witnesses for `K^d` leaf statements bound to
+the root by `TreeBound`, or one of the assumed exceptions. `BreakLeaf` and `BreakOuter` are
+arbitrary predicates. -/
+theorem tree_conditional_extraction {K : Nat} (P : TreeScheme K)
+    (vk : Nat → P.VK)
+    (BreakLeaf : P.Stmt → P.Proof → Prop)
+    (BreakOuter : Nat → P.Stmt → P.Proof → Prop)
+    (hLeafExt : ∀ s π, P.Verify (vk 0) s π = true →
+      (∃ w : P.Wit, P.Rel s w) ∨ BreakLeaf s π)
+    (hStepExt : ∀ j s π, P.Verify (vk (j + 1)) s π = true →
+      (∃ (cs : Fin K → P.Stmt) (cπ : Fin K → P.Proof),
+        P.AggStmt s cs ∧ ∀ k : Fin K, P.Verify (vk j) (cs k) (cπ k) = true) ∨
+      BreakOuter j s π) :
+    ∀ (d : Nat) (rootStmt : P.Stmt) (rootProof : P.Proof),
+      P.Verify (vk d) rootStmt rootProof = true →
+      (∃ (leafStmts : Fin (K ^ d) → P.Stmt) (leafWits : Fin (K ^ d) → P.Wit),
+          TreeBound P d rootStmt leafStmts ∧
+          ∀ i : Fin (K ^ d), P.Rel (leafStmts i) (leafWits i)) ∨
+      (∃ s π, BreakLeaf s π) ∨
+      (∃ j, j < d ∧ ∃ s π, BreakOuter j s π) := by
+  intro d
+  induction d with
+  | zero =>
+    intro s π hok
+    rcases hLeafExt s π hok with ⟨w, hw⟩ | hbrk
+    · left
+      refine ⟨fun _ => s, fun _ => w, rfl, fun _ => hw⟩
+    · exact .inr (.inl ⟨s, π, hbrk⟩)
+  | succ d ih =>
+    intro s π hok
+    rcases hStepExt d s π hok with ⟨cs, cπ, hagg, hchildren⟩ | hbrk
+    · -- Apply IH to each of the `K` children
+      have hch : ∀ k : Fin K,
+          (∃ (ls : Fin (K ^ d) → P.Stmt) (lw : Fin (K ^ d) → P.Wit),
+            TreeBound P d (cs k) ls ∧ ∀ i, P.Rel (ls i) (lw i)) ∨
+          (∃ s' π', BreakLeaf s' π') ∨
+          (∃ j, j < d ∧ ∃ s' π', BreakOuter j s' π') :=
+        fun k => ih (cs k) (cπ k) (hchildren k)
+      by_cases hbreak : (∃ s' π', BreakLeaf s' π') ∨ (∃ j, j < d ∧ ∃ s' π', BreakOuter j s' π')
+      · rcases hbreak with hbl | ⟨j, hjd, hbo⟩
+        · exact .inr (.inl hbl)
+        · exact .inr (.inr ⟨j, Nat.lt_succ_of_lt hjd, hbo⟩)
+      · left
+        have hall : ∀ k : Fin K,
+            ∃ (ls : Fin (K ^ d) → P.Stmt) (lw : Fin (K ^ d) → P.Wit),
+              TreeBound P d (cs k) ls ∧ ∀ i, P.Rel (ls i) (lw i) := by
+          intro k
+          rcases hch k with hgood | hbl | hbo
+          · exact hgood
+          · exact False.elim (hbreak (.inl hbl))
+          · exact False.elim (hbreak (.inr hbo))
+        -- Assemble `K` child arrays of length `K^d` into one array of length `K^{d+1}`
+        by_cases h0 : K = 0
+        · subst h0
+          refine ⟨fun i => absurd i.isLt (by simp), fun i => absurd i.isLt (by simp),
+            ⟨cs, hagg, fun k => absurd k.isLt (Nat.not_lt_zero _)⟩,
+            fun i => absurd i.isLt (by simp)⟩
+        have hKpos : 0 < K := Nat.pos_of_ne_zero h0
+        have hKdPos : 0 < K ^ d := Nat.pow_pos hKpos
+        let childS (k : Fin K) : Fin (K ^ d) → P.Stmt := (hall k).choose
+        let childW (k : Fin K) : Fin (K ^ d) → P.Wit := (hall k).choose_spec.choose
+        have hChildSpec (k : Fin K) :
+            TreeBound P d (cs k) (childS k) ∧ ∀ i, P.Rel (childS k i) (childW k i) :=
+          (hall k).choose_spec.choose_spec
+        let leafStmts : Fin (K ^ (d + 1)) → P.Stmt := fun idx =>
+          let k : Fin K := ⟨idx.val / K ^ d,
+            Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq idx.isLt (Nat.pow_succ K d))⟩
+          let i : Fin (K ^ d) := ⟨idx.val % K ^ d, Nat.mod_lt _ hKdPos⟩
+          childS k i
+        let leafWits : Fin (K ^ (d + 1)) → P.Wit := fun idx =>
+          let k : Fin K := ⟨idx.val / K ^ d,
+            Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq idx.isLt (Nat.pow_succ K d))⟩
+          let i : Fin (K ^ d) := ⟨idx.val % K ^ d, Nat.mod_lt _ hKdPos⟩
+          childW k i
+        refine ⟨leafStmts, leafWits, ⟨cs, hagg, fun k => ?_⟩, fun idx => (hChildSpec _).2 _⟩
+        have heq : (fun i : Fin (K ^ d) =>
+            leafStmts ⟨k.val * K ^ d + i.val, by
+              have hk := k.isLt; have hi := i.isLt
+              rw [Nat.pow_succ, Nat.mul_comm (K ^ d) K]
+              have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) hk
+              rw [Nat.add_mul, Nat.one_mul] at h1; omega⟩) = childS k := by
+          funext i
+          dsimp only [leafStmts]
+          have hdiv : (k.val * K ^ d + i.val) / K ^ d = k.val := by
+            rw [Nat.add_comm, Nat.add_mul_div_right _ _ hKdPos, Nat.div_eq_of_lt i.isLt, Nat.zero_add]
+          have hmod : (k.val * K ^ d + i.val) % K ^ d = i.val := by
+            rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt i.isLt]
+          have hkEq : (⟨(k.val * K ^ d + i.val) / K ^ d, by
+              have h1 : (k.val + 1) * K ^ d ≤ K * K ^ d := Nat.mul_le_mul_right (K ^ d) k.isLt
+              rw [Nat.add_mul, Nat.one_mul] at h1
+              have hi := i.isLt
+              have hcomm : K * K ^ d = K ^ d * K := Nat.mul_comm _ _
+              exact Nat.div_lt_of_lt_mul (by omega)⟩ : Fin K) = k := Fin.ext hdiv
+          have hiEq : (⟨(k.val * K ^ d + i.val) % K ^ d, Nat.mod_lt _ hKdPos⟩ : Fin (K ^ d)) = i :=
+            Fin.ext hmod
+          rw [hkEq, hiEq]
+        rw [heq]
+        exact (hChildSpec k).1
+    · exact .inr (.inr ⟨d, Nat.lt_succ_self d, s, π, hbrk⟩)
+
+/-- **Arithmetic on the definition `treeBudget`.** No probability is bounded: these are
+identities and inequalities between the rational expressions.
+
+1. `treeBudget K (d + 1) a b` equals `a + K * treeBudget K d a b`.
+2. If `a ≤ e` and `b ≤ e` then `treeBudget K d a b ≤ geomNodes K (d + 1) * e`.
+3. `treeBudget K d e 0 ≤ geomNodes K d * e`.
+4. Numerals: `16^4 = 65536`, `geomNodes 16 4 = 4369`, and
+   `treeBudget 16 4 2^-150 2^-150 < 2^-133`. -/
+theorem treeBudget_arithmetic (K : Nat) :
+    (∀ (d : Nat) (ε_outer ε_leaf ε_step : Frac),
+      Frac.eqv (treeBudget K (d + 1) ε_outer ε_leaf)
+        (ε_outer + ((K : Nat) : Frac) * treeBudget K d ε_outer ε_leaf) ∧
+      (ε_outer ≤ ε_step → ε_leaf ≤ ε_step →
+        treeBudget K d ε_outer ε_leaf ≤ ((geomNodes K (d + 1) : Nat) : Frac) * ε_step) ∧
+      treeBudget K d ε_step 0 ≤ ((geomNodes K d : Nat) : Frac) * ε_step) ∧
+    (16 ^ 4 = 65536 ∧ geomNodes 16 4 = 4369 ∧
+      treeBudget 16 4 (Frac.twoNeg 150) (Frac.twoNeg 150) < Frac.twoNeg 133) := by
+  refine ⟨?_, ?_⟩
+  · intro d ε_outer ε_leaf ε_step
+    refine ⟨?_, ?_, ?_⟩
+    · -- Exact `Frac.eqv` recurrence for `treeBudget K (d + 1)`
+      unfold treeBudget Frac.eqv
+      simp only [geomNodes, Nat.pow_succ, HAdd.hAdd, Add.add, HMul.hMul, Mul.mul]
+      -- Pure `Nat` polynomial identity in `ε_outer.{num,den}`, `ε_leaf.{num,den}`, `K`, `geomNodes K d`, `K^d`
+      have hL :
+          ((1 + K * geomNodes K d) * ε_outer.num * (1 * ε_leaf.den) +
+            K ^ d * K * ε_leaf.num * (1 * ε_outer.den)) *
+            (ε_outer.den * (1 * (1 * ε_outer.den * (1 * ε_leaf.den)))) =
+          (ε_outer.num * (1 * (1 * ε_outer.den * (1 * ε_leaf.den))) +
+            K * (geomNodes K d * ε_outer.num * (1 * ε_leaf.den) +
+              K ^ d * ε_leaf.num * (1 * ε_outer.den)) * ε_outer.den) *
+            (1 * ε_outer.den * (1 * ε_leaf.den)) := by
+        simp only [Nat.one_mul, Nat.add_mul, Nat.mul_add]
+        have t1 : ε_outer.num * ε_leaf.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
+            ε_outer.num * (ε_outer.den * ε_leaf.den) * (ε_outer.den * ε_leaf.den) := by ac_rfl
+        have t2 : K * geomNodes K d * ε_outer.num * ε_leaf.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
+            K * (geomNodes K d * ε_outer.num * ε_leaf.den) * ε_outer.den * (ε_outer.den * ε_leaf.den) := by
+          ac_rfl
+        have t3 : K ^ d * K * ε_leaf.num * ε_outer.den * (ε_outer.den * (ε_outer.den * ε_leaf.den)) =
+            K * (K ^ d * ε_leaf.num * ε_outer.den) * ε_outer.den * (ε_outer.den * ε_leaf.den) := by
+          ac_rfl
+        rw [t1, t2, t3, Nat.add_assoc]
+      exact hL
+    · -- Unified single-parameter bound: `treeBudget K d ε_outer ε_leaf ≤ geomNodes K (d + 1) * ε_step`
+      intro ho hl
+      have h1 : treeBudget K d ε_outer ε_leaf ≤
+          ((geomNodes K d : Nat) : Frac) * ε_step + ((K ^ d : Nat) : Frac) * ε_step :=
+        Frac.add_le_add (frac_mul_le_mul_local (Frac.le_refl _) ho)
+          (frac_mul_le_mul_local (Frac.le_refl _) hl)
+      have hsumEq : geomNodes K d + K ^ d = geomNodes K (d + 1) := by
+        have h1' := geomNodes_eq_sum_pow K d
+        have h2' := geomNodes_eq_sum_pow K (d + 1)
+        have hsnoc : ∀ (l : List Nat) (a : Nat),
+            (l ++ [a]).foldr (fun j acc => K ^ j + acc) 0 =
+            l.foldr (fun j acc => K ^ j + acc) 0 + K ^ a := by
+          intro l a; induction l with
+          | nil => simp
+          | cons x xs ih => simp only [List.cons_append, List.foldr_cons, ih, Nat.add_assoc]
+        rw [h1', h2', List.range_succ, hsnoc]
+      have h2 : ((geomNodes K d : Nat) : Frac) * ε_step + ((K ^ d : Nat) : Frac) * ε_step ≤
+          ((geomNodes K (d + 1) : Nat) : Frac) * ε_step := by
+        rw [← hsumEq, Frac.le_def]
+        change (geomNodes K d * ε_step.num * (1 * ε_step.den) +
+            K ^ d * ε_step.num * (1 * ε_step.den)) * (1 * ε_step.den) ≤
+          ((geomNodes K d + K ^ d) * ε_step.num) * (1 * ε_step.den * (1 * ε_step.den))
+        simp only [Nat.one_mul, Nat.add_mul]
+        exact Nat.le_of_eq (by congr 1 <;> ac_rfl)
+      exact Frac.le_trans h1 h2
+    · -- Internal-only aggregation (`ε_leaf = 0`): `treeBudget K d ε_step 0 ≤ geomNodes K d * ε_step`
+      unfold treeBudget
+      rw [Frac.le_def]
+      change (geomNodes K d * ε_step.num * (1 * 1) + K ^ d * 0 * (1 * ε_step.den)) * (1 * ε_step.den) ≤
+        (geomNodes K d * ε_step.num) * (1 * ε_step.den * (1 * 1))
+      simp only [Nat.mul_zero, Nat.zero_mul, Nat.add_zero, Nat.mul_one, Nat.one_mul]
+      exact Nat.le_of_eq (by ac_rfl)
+  · -- numerals at `K = 16`, `d = 4`
+    refine ⟨by decide, by decide, ?_⟩
+    unfold treeBudget Frac.twoNeg
+    rw [Frac.lt_def]
+    change (geomNodes 16 4 * 1 * (1 * 2 ^ 150) + 16 ^ 4 * 1 * (1 * 2 ^ 150)) * 2 ^ 133 <
+      1 * (1 * 2 ^ 150 * (1 * 2 ^ 150))
+    have hcoeff : geomNodes 16 4 + 16 ^ 4 = 69905 := by decide
+    have hlt17 : 69905 < 2 ^ 17 := by decide
+    have h150 : 2 ^ 17 * 2 ^ 133 = 2 ^ 150 := by rw [← Nat.pow_add]
+    have hL : (geomNodes 16 4 * 1 * (1 * 2 ^ 150) + 16 ^ 4 * 1 * (1 * 2 ^ 150)) * 2 ^ 133 =
+        69905 * 2 ^ 133 * 2 ^ 150 := by
+      simp only [Nat.mul_one, Nat.one_mul]
+      rw [← Nat.add_mul, hcoeff]
+    have hR : 1 * (1 * 2 ^ 150 * (1 * 2 ^ 150)) = (2 ^ 17 * 2 ^ 133) * 2 ^ 150 := by
+      simp only [Nat.one_mul, h150]
+    rw [hL, hR]
+    exact Nat.mul_lt_mul_of_pos_right
+      (Nat.mul_lt_mul_of_pos_right hlt17 (Nat.pow_pos (by decide)))
+      (Nat.pow_pos (by decide))
+
+/-- An abstract chain of steps with an accumulator. It has no instance in this development:
+nothing in the Rust provides a `StepVerify` that checks a proof of the previous step. -/
+structure ChainScheme (rank width : Nat) where
+  State : Type
+  Wit : Type
+  StepProof : Type
+  AccProof : Type
+  A : Fin rank → Fin width → R60
+  B_acc_sq : Nat
+  s0 : State
+  StepRel : State → State → Wit → Prop
+  StepVerify : Nat → State → LatticeAccInst rank → StepProof → Bool
+  AccVerify : LatticeAccInst rank → AccProof → Bool
+
+/-- A tip of the abstract chain: an accumulator instance and two proofs. -/
+structure ChainTipReceipt {rank width : Nat} (I : ChainScheme rank width) where
+  accInst : LatticeAccInst rank
+  stepProof : I.StepProof
+  accProof : I.AccProof
+
+/-- Tip predicate of the abstract chain: both abstract verifiers accept. -/
+def TipVerify {rank width : Nat} (I : ChainScheme rank width)
+    (T : Nat) (s_tip : I.State) (r : ChainTipReceipt I) : Bool :=
+  I.StepVerify T s_tip r.accInst r.stepProof && I.AccVerify r.accInst r.accProof
+
+/-- A chain of states `s_0, ..., s_T` from `I.s0` to `s_tip` with a witness for each step. -/
+def ValidChain {rank width : Nat} (I : ChainScheme rank width)
+    (T : Nat) (s_tip : I.State)
+    (states : Fin (T + 1) → I.State) (wits : Fin T → I.Wit) : Prop :=
+  states ⟨0, Nat.zero_lt_succ T⟩ = I.s0 ∧
+  states ⟨T, Nat.lt_succ_self T⟩ = s_tip ∧
+  ∀ t : Fin T,
+    I.StepRel (states ⟨t.val, Nat.lt_succ_of_lt t.isLt⟩)
+              (states ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩)
+              (wits t)
+
+/-- The expression `(T + 1) * (ε_step + ε_acc)`. A definition only. -/
+def chainBudget (T : Nat) (ε_step ε_acc : Frac) : Frac :=
   ((T + 1 : Nat) : Frac) * (ε_step + ε_acc)
 
-/-- **Theorem 6 (`pq_pickles_unbounded_ivc_knowledge_soundness`)**:
-Post-Quantum Pickles / Split-Accumulation Unbounded-Depth Blockchain IVC Theorem:
-1. **Constant Tip Size & Tip Verifier Work (`O(1)` independent of height `T`)**:
-   For every height `T : Nat` (e.g. `T = 10^9` slots), `tipBytes ≤ maxStepProofBytes + maxAccBytes`
-   and `tipVerifyWork ≤ maxStepVerifyWork + maxAccVerifyWork`.
-2. **Strictly Invariant Accumulator Norm Across Arbitrary Chain Height `T`**:
-   Folding `T` consecutive steps with `iterNormResetFold` maintains `‖W_T‖_∞ ≤ B_inf` and
-   `AccDecides I.A I.B_acc_sq u_T W_T` (`‖W_T‖₂² ≤ B_acc_sq`) for **ALL** `T : Nat`
-   (zero norm growth across unbounded chain length!).
-3. **Unbounded-Depth Chain Knowledge Extraction**:
-   Any accepting height-`T` tip receipt either extracts a full valid state-transition trace
-   `s_0 → s_1 → ... → s_T` with witnesses `(w_1, ..., w_T)` AND an invariant-norm tip
-   accumulator witness `AccDecides I.A I.B_acc_sq r.accInst W_tip`, OR exhibits an explicit
-   accumulator, step, or Module-SIS break at some slot `t ≤ T`.
-4. **Linear Wald Error Recurrence & Budget `(T + 1) * (ε_step + ε_acc)`** (zero square-root
-   compounding across height `T`).
-5. **Concrete `T = 10^9`-Block Corollary**: At `T = 1,000,000,000` slots and
-   `ε_step + ε_acc ≤ 2^{-160}`, total chain soundness error stays strictly `< 2^{-130} < 2^{-128}`! -/
-theorem pq_pickles_unbounded_ivc_knowledge_soundness {rank width : Nat}
-    (I : PqPicklesIvc rank width)
+/-- **Conditional extraction on a chain.** No object in the Rust satisfies the `StepVerify`
+hypotheses `hBaseExt`, `hStepExt`, and no error probability is bounded here. ASSUME that an
+accepting accumulator proof gives a witness the decider accepts or `BreakAcc`, that an
+accepting step at height `0` with such a witness has state `I.s0` or `BreakStep 0`, and that
+an accepting step at height `t + 1` with such a witness gives a previous state, a step
+witness, an accepting step at height `t` AND a previous accumulator witness that the decider
+accepts at the same bound, or `BreakStep` or `BreakMsis`. That last assumption is the one the
+norm-reset fold does not provide (`norm_reset_decider_accepts_every_target`). Then by induction
+on the height, an accepting tip at height `T` gives a `ValidChain` or one of the assumed
+exceptions. The `Break…` predicates are arbitrary. -/
+theorem chain_conditional_extraction {rank width : Nat}
+    (I : ChainScheme rank width)
     (BreakAcc : LatticeAccInst rank → I.AccProof → Prop)
     (BreakStep : Nat → I.State → LatticeAccInst rank → I.StepProof → Prop)
     (BreakMsis : Nat → LatticeAccInst rank → Prop)
@@ -2270,28 +3337,7 @@ theorem pq_pickles_unbounded_ivc_knowledge_soundness {rank width : Nat}
         I.StepVerify t s_prev u_prev π_prev = true ∧
         AccDecides I.A I.B_acc_sq u_prev W_prev) ∨
       BreakStep (t + 1) s u π ∨ BreakMsis (t + 1) u) :
-    -- (1) Strictly O(1) tip receipt size & tip verifier cost (independent of `T`)
-    (∀ (T : Nat) (s_tip : I.State) (r : IvcTipReceipt I),
-      tipBytes I r ≤ I.maxStepProofBytes + I.maxAccBytes ∧
-      tipVerifyWork I T s_tip r ≤ I.maxStepVerifyWork + I.maxAccVerifyWork) ∧
-    -- (2) Strictly invariant accumulator norm across arbitrary chain height `T : Nat`
-    (∀ (h L_q B_inf : Nat),
-      0 < h → (1 + L_q) * h ≤ B_inf → (1 + L_q) * B_inf ≤ 2 * h * h - h →
-      width * 64 * (B_inf * B_inf) ≤ I.B_acc_sq →
-      ∀ (u0 : LatticeAccInst rank) (W0 : Fin width → Fin 64 → Int)
-        (uStep : Nat → LatticeAccInst rank) (zStep : Nat → Fin width → Fin 64 → Int)
-        (qStep qReset : Nat → PM.Poly),
-        AccDecides I.A I.B_acc_sq u0 W0 →
-        (∀ col k, (W0 col k).natAbs ≤ B_inf) →
-        (∀ t r, dotR60 (I.A r) (vecToR60 (zStep t)) = (uStep t).U r) →
-        (∀ t col k, (zStep t col k).natAbs ≤ B_inf) →
-        (∀ t, polyL1 (qStep t) ≤ L_q) → (∀ t, polyL1 (qReset t) ≤ L_q) →
-        ∀ T : Nat,
-          let tip := iterNormResetFold I.A h u0 W0 uStep zStep qStep qReset T
-          (∀ col k, (tip.2 col k).natAbs ≤ B_inf) ∧
-          AccDecides I.A I.B_acc_sq tip.1 tip.2) ∧
-    -- (3) Unbounded-depth chain extraction for arbitrary `T : Nat`
-    (∀ (T : Nat) (s_tip : I.State) (r : IvcTipReceipt I),
+    ∀ (T : Nat) (s_tip : I.State) (r : ChainTipReceipt I),
       TipVerify I T s_tip r = true →
       (∃ (states : Fin (T + 1) → I.State) (wits : Fin T → I.Wit)
          (W_tip : Fin width → Fin 64 → Int),
@@ -2299,105 +3345,93 @@ theorem pq_pickles_unbounded_ivc_knowledge_soundness {rank width : Nat}
         AccDecides I.A I.B_acc_sq r.accInst W_tip) ∨
       BreakAcc r.accInst r.accProof ∨
       (∃ t, t ≤ T ∧ ∃ s u π, BreakStep t s u π) ∨
-      (∃ t, t ≤ T ∧ ∃ u, BreakMsis t u)) ∧
-    -- (4) Exact linear Wald additive error recurrence & slot bound
-    (∀ (T : Nat) (ε_step ε_acc : Frac),
-      Frac.eqv (ivcErr (T + 1) ε_step ε_acc) (ivcErr T ε_step ε_acc + (ε_step + ε_acc)) ∧
-      (∀ ε_slot : Frac, ε_step + ε_acc ≤ ε_slot →
-        ivcErr T ε_step ε_acc ≤ ((T + 1 : Nat) : Frac) * ε_slot)) ∧
-    -- (5) Concrete `T = 10^9`-block corollary: `< 2^{-130} < 2^{-128}` at `ε_step + ε_acc ≤ 2^{-160}`
-    (∀ (ε_step ε_acc : Frac), ε_step + ε_acc ≤ Frac.twoNeg 160 →
-      ivcErr 1000000000 ε_step ε_acc < Frac.twoNeg 130 ∧
-      Frac.twoNeg 130 < Frac.twoNeg 128) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro T s_tip r
-    exact ⟨Nat.add_le_add (I.stepBytes_le r.stepProof) (I.accBytes_le r.accProof),
-      Nat.add_le_add (I.stepWork_le T s_tip r.accInst r.stepProof)
-        (I.accWork_le r.accInst r.accProof)⟩
-  · intro h L_q B_inf hh hInv hRoom hSq u0 W0 uStep zStep qStep qReset
-      hAcc0 hW0 hStepA hStepInf hLq hLq' T
+      (∃ t, t ≤ T ∧ ∃ u, BreakMsis t u) := by
+  have hInd : ∀ (T : Nat) (s : I.State) (u : LatticeAccInst rank)
+      (π : I.StepProof) (W : Fin width → Fin 64 → Int),
+      I.StepVerify T s u π = true → AccDecides I.A I.B_acc_sq u W →
+      (∃ (states : Fin (T + 1) → I.State) (wits : Fin T → I.Wit),
+        ValidChain I T s states wits) ∨
+      (∃ t, t ≤ T ∧ ∃ s' u' π', BreakStep t s' u' π') ∨
+      (∃ t, t ≤ T ∧ ∃ u', BreakMsis t u') := by
+    intro T
     induction T with
-    | zero => exact ⟨hW0, hAcc0⟩
+    | zero =>
+      intro s u π W hVer hAcc
+      rcases hBaseExt s u π W hVer hAcc with rfl | hB
+      · left
+        refine ⟨fun _ => I.s0, fun t => absurd t.isLt (Nat.not_lt_zero _),
+          rfl, rfl, fun t => absurd t.isLt (Nat.not_lt_zero _)⟩
+      · right; left; exact ⟨0, Nat.le_refl 0, s, u, π, hB⟩
     | succ t ih =>
-      obtain ⟨hPrevInf, hPrevAcc⟩ := ih
-      have hStep := (split_accumulation_step_sound I.A).1 h L_q B_inf I.B_acc_sq
-        hh hInv hRoom hSq
-        (iterNormResetFold I.A h u0 W0 uStep zStep qStep qReset t).1 (uStep t)
-        (iterNormResetFold I.A h u0 W0 uStep zStep qStep qReset t).2 (zStep t)
-        (qStep t) (qReset t)
-        hPrevAcc.1 (hStepA t) hPrevInf (hStepInf t) (hLq t) (hLq' t)
-      exact ⟨hStep.2.1, hStep.2.2⟩
-  · have hInd : ∀ (T : Nat) (s : I.State) (u : LatticeAccInst rank)
-        (π : I.StepProof) (W : Fin width → Fin 64 → Int),
-        I.StepVerify T s u π = true → AccDecides I.A I.B_acc_sq u W →
-        (∃ (states : Fin (T + 1) → I.State) (wits : Fin T → I.Wit),
-          ValidChain I T s states wits) ∨
-        (∃ t, t ≤ T ∧ ∃ s' u' π', BreakStep t s' u' π') ∨
-        (∃ t, t ≤ T ∧ ∃ u', BreakMsis t u') := by
-      intro T
-      induction T with
-      | zero =>
-        intro s u π W hVer hAcc
-        rcases hBaseExt s u π W hVer hAcc with rfl | hB
+      intro s u π W hVer hAcc
+      rcases hStepExt t s u π W hVer hAcc with
+        ⟨s_prev, w_curr, u_prev, π_prev, W_prev, hRel, hVerP, hAccP⟩ | hBStep | hBMsis
+      · rcases ih s_prev u_prev π_prev W_prev hVerP hAccP with
+          ⟨stPrev, wtPrev, h0, hEnd, hTrans⟩ | ⟨t', ht', hb⟩ | ⟨t', ht', hb⟩
         · left
-          refine ⟨fun _ => I.s0, fun t => absurd t.isLt (Nat.not_lt_zero _),
-            rfl, rfl, fun t => absurd t.isLt (Nat.not_lt_zero _)⟩
-        · right; left; exact ⟨0, Nat.le_refl 0, s, u, π, hB⟩
-      | succ t ih =>
-        intro s u π W hVer hAcc
-        rcases hStepExt t s u π W hVer hAcc with
-          ⟨s_prev, w_curr, u_prev, π_prev, W_prev, hRel, hVerP, hAccP⟩ | hBStep | hBMsis
-        · rcases ih s_prev u_prev π_prev W_prev hVerP hAccP with
-            ⟨stPrev, wtPrev, h0, hEnd, hTrans⟩ | ⟨t', ht', hb⟩ | ⟨t', ht', hb⟩
-          · left
-            let states : Fin (t + 2) → I.State := fun idx =>
-              if hlt : idx.val < t + 1 then stPrev ⟨idx.val, hlt⟩ else s
-            let wits : Fin (t + 1) → I.Wit := fun idx =>
-              if hlt : idx.val < t then wtPrev ⟨idx.val, hlt⟩ else w_curr
-            refine ⟨states, wits, ?_, ?_, ?_⟩
-            · dsimp only [states]; rw [dite_eq_left (Nat.zero_lt_succ t)]; exact h0
-            · dsimp only [states]; rw [dite_eq_right (Nat.lt_irrefl (t + 1))]
-            · intro j
-              dsimp only [states, wits]
-              by_cases hjt : j.val < t
-              · have hj1 : j.val < t + 1 := Nat.lt_succ_of_lt hjt
-                have hj2 : j.val + 1 < t + 1 := Nat.succ_lt_succ hjt
-                rw [dite_eq_left hj1, dite_eq_left hj2, dite_eq_left hjt]
-                exact hTrans ⟨j.val, hjt⟩
-              · have hjeq : j.val = t := by have := j.isLt; omega
-                have hj1 : j.val < t + 1 := j.isLt
-                have hj2 : ¬ (j.val + 1 < t + 1) := by omega
-                rw [dite_eq_left hj1, dite_eq_right hj2, dite_eq_right hjt]
-                have hfin : (⟨j.val, hj1⟩ : Fin (t + 1)) = ⟨t, Nat.lt_succ_self t⟩ := Fin.ext hjeq
-                rw [hfin, hEnd]
-                exact hRel
-          · right; left; exact ⟨t', Nat.le_succ_of_le ht', hb⟩
-          · right; right; exact ⟨t', Nat.le_succ_of_le ht', hb⟩
-        · right; left; exact ⟨t + 1, Nat.le_refl _, s, u, π, hBStep⟩
-        · right; right; exact ⟨t + 1, Nat.le_refl _, u, hBMsis⟩
-    intro T s_tip r hTip
-    unfold TipVerify at hTip
-    obtain ⟨hStepV, hAccV⟩ := Bool.and_eq_true_iff.mp hTip
-    rcases hAccExt r.accInst r.accProof hAccV with ⟨W_tip, hAccDec⟩ | hBAcc
-    · rcases hInd T s_tip r.accInst r.stepProof W_tip hStepV hAccDec with
-        ⟨states, wits, hChain⟩ | hBS | hBM
-      · exact Or.inl ⟨states, wits, W_tip, hChain, hAccDec⟩
-      · exact Or.inr (Or.inr (Or.inl hBS))
-      · exact Or.inr (Or.inr (Or.inr hBM))
-    · exact Or.inr (Or.inl hBAcc)
+          let states : Fin (t + 2) → I.State := fun idx =>
+            if hlt : idx.val < t + 1 then stPrev ⟨idx.val, hlt⟩ else s
+          let wits : Fin (t + 1) → I.Wit := fun idx =>
+            if hlt : idx.val < t then wtPrev ⟨idx.val, hlt⟩ else w_curr
+          refine ⟨states, wits, ?_, ?_, ?_⟩
+          · dsimp only [states]; rw [dite_eq_left (Nat.zero_lt_succ t)]; exact h0
+          · dsimp only [states]; rw [dite_eq_right (Nat.lt_irrefl (t + 1))]
+          · intro j
+            dsimp only [states, wits]
+            by_cases hjt : j.val < t
+            · have hj1 : j.val < t + 1 := Nat.lt_succ_of_lt hjt
+              have hj2 : j.val + 1 < t + 1 := Nat.succ_lt_succ hjt
+              rw [dite_eq_left hj1, dite_eq_left hj2, dite_eq_left hjt]
+              exact hTrans ⟨j.val, hjt⟩
+            · have hjeq : j.val = t := by have := j.isLt; omega
+              have hj1 : j.val < t + 1 := j.isLt
+              have hj2 : ¬ (j.val + 1 < t + 1) := by omega
+              rw [dite_eq_left hj1, dite_eq_right hj2, dite_eq_right hjt]
+              have hfin : (⟨j.val, hj1⟩ : Fin (t + 1)) = ⟨t, Nat.lt_succ_self t⟩ := Fin.ext hjeq
+              rw [hfin, hEnd]
+              exact hRel
+        · right; left; exact ⟨t', Nat.le_succ_of_le ht', hb⟩
+        · right; right; exact ⟨t', Nat.le_succ_of_le ht', hb⟩
+      · right; left; exact ⟨t + 1, Nat.le_refl _, s, u, π, hBStep⟩
+      · right; right; exact ⟨t + 1, Nat.le_refl _, u, hBMsis⟩
+  intro T s_tip r hTip
+  unfold TipVerify at hTip
+  obtain ⟨hStepV, hAccV⟩ := Bool.and_eq_true_iff.mp hTip
+  rcases hAccExt r.accInst r.accProof hAccV with ⟨W_tip, hAccDec⟩ | hBAcc
+  · rcases hInd T s_tip r.accInst r.stepProof W_tip hStepV hAccDec with
+      ⟨states, wits, hChain⟩ | hBS | hBM
+    · exact Or.inl ⟨states, wits, W_tip, hChain, hAccDec⟩
+    · exact Or.inr (Or.inr (Or.inl hBS))
+    · exact Or.inr (Or.inr (Or.inr hBM))
+  · exact Or.inr (Or.inl hBAcc)
+
+/-- **Arithmetic on the definition `chainBudget`.** No probability is bounded.
+
+1. `chainBudget (T + 1) a b` equals `chainBudget T a b + (a + b)`, and
+   `chainBudget T a b ≤ (T + 1) * e` whenever `a + b ≤ e`.
+2. Numerals: if `a + b ≤ 2^-160` then `chainBudget 10^9 a b < 2^-130`, and `2^-130 < 2^-128`. -/
+theorem chainBudget_arithmetic :
+    (∀ (T : Nat) (ε_step ε_acc : Frac),
+      Frac.eqv (chainBudget (T + 1) ε_step ε_acc) (chainBudget T ε_step ε_acc + (ε_step + ε_acc)) ∧
+      (∀ ε_slot : Frac, ε_step + ε_acc ≤ ε_slot →
+        chainBudget T ε_step ε_acc ≤ ((T + 1 : Nat) : Frac) * ε_slot)) ∧
+    (∀ (ε_step ε_acc : Frac), ε_step + ε_acc ≤ Frac.twoNeg 160 →
+      chainBudget 1000000000 ε_step ε_acc < Frac.twoNeg 130 ∧
+      Frac.twoNeg 130 < Frac.twoNeg 128) := by
+  refine ⟨?_, ?_⟩
   · intro T ε_step ε_acc
     refine ⟨?_, ?_⟩
-    · unfold ivcErr Frac.eqv
+    · unfold chainBudget Frac.eqv
       let S := ε_step + ε_acc
       change ((T + 1 + 1) * S.num) * (1 * S.den * S.den) =
         ((T + 1) * S.num * S.den + S.num * (1 * S.den)) * (1 * S.den)
       simp only [Nat.one_mul, Nat.add_mul]
       repeat rw [Nat.mul_assoc]
     · intro ε_slot hle
-      unfold ivcErr
+      unfold chainBudget
       exact frac_mul_le_mul_local (Frac.le_refl _) hle
   · intro ε_step ε_acc hle
-    have h1 : ivcErr 1000000000 ε_step ε_acc ≤
+    have h1 : chainBudget 1000000000 ε_step ε_acc ≤
         ((1000000001 : Nat) : Frac) * Frac.twoNeg 160 :=
       frac_mul_le_mul_local (Frac.le_refl _) hle
     have h2 : ((1000000001 : Nat) : Frac) * Frac.twoNeg 160 < Frac.twoNeg 130 := by
@@ -2419,10 +3453,10 @@ theorem pq_pickles_unbounded_ivc_knowledge_soundness {rank width : Nat}
       have hlt : 1 * 2 ^ 128 < 2 ^ 2 * 2 ^ 128 :=
         Nat.mul_lt_mul_of_pos_right (by decide) (Nat.pow_pos (by decide))
       simpa only [Nat.one_mul] using hlt
-    have hlt130 : ivcErr 1000000000 ε_step ε_acc < Frac.twoNeg 130 := by
+    have hlt130 : chainBudget 1000000000 ε_step ε_acc < Frac.twoNeg 130 := by
       rw [Frac.le_def] at h1
       rw [Frac.lt_def] at h2 ⊢
-      let a := ivcErr 1000000000 ε_step ε_acc
+      let a := chainBudget 1000000000 ε_step ε_acc
       let b := ((1000000001 : Nat) : Frac) * Frac.twoNeg 160
       let c := Frac.twoNeg 130
       have hmul1 : a.num * b.den * c.den ≤ b.num * a.den * c.den :=
@@ -2443,12 +3477,53 @@ end Spliff.Recursion
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
-  Spliff.Recursion.decompose15_spec
-  Spliff.Recursion.recursive_pm60_limb15_v8_nowrap_sound
-  Spliff.Recursion.recursive_byte_square_norm_sound
+  Spliff.Recursion.bitsVal_range
+  Spliff.Recursion.bitsVal_complete
+  Spliff.Recursion.fitsSigned_iff_signed_bits
+  Spliff.Recursion.folded_wire_bound
+  Spliff.Recursion.folded_row_of_column_rows
+  Spliff.Recursion.folded_row_nowrap
+  Spliff.Recursion.recursion_stage_row_nowrap
+  Spliff.Recursion.centered_quotient_check
+  Spliff.Recursion.residueWeight_spec
+  Spliff.Recursion.residue_sound_complete
+  Spliff.Recursion.small_zero_sound_complete
+  Spliff.Recursion.radixDigit_spec
+  Spliff.Recursion.radix23_chain_sound
+  Spliff.Recursion.radix23_carry_fits
+  Spliff.Recursion.radix23_chain_complete
+  Spliff.Recursion.zero_radix23_sound_complete
+  Spliff.Recursion.digit20_spec
+  Spliff.Recursion.lattice_digit_matrix_check
+  Spliff.Recursion.lattice_slot_product_check
+  Spliff.Recursion.squareBase_eq
+  Spliff.Recursion.squareForm_value
+  Spliff.Recursion.norm_range_check
+  Spliff.Recursion.norm_chain_sound_complete
+  Spliff.Recursion.norm_cap_fits
+  Spliff.Recursion.dot60_moduli_facts
+  Spliff.Recursion.dot60_crt_exact
+  Spliff.Recursion.dot60_sound
+  Spliff.Recursion.ntt16_slot8_mul_sound
+  Spliff.Recursion.balDigit_contraction
+  Spliff.Recursion.norm_reset_equations_hold_for_any_opening
+  Spliff.Recursion.norm_reset_contraction
+  Spliff.Recursion.norm_reset_honest_fold_invariant
+  Spliff.Recursion.iter_norm_reset_honest_invariant
+  Spliff.Recursion.norm_reset_parameters_as_run
+  Spliff.Recursion.norm_reset_honest_fold_invariant_as_run
+  Spliff.Recursion.reset_targets_unmix_given_digit_openings
+  Spliff.Recursion.fold_targets_unmix_given_ring_openings
+  Spliff.Recursion.iter_norm_reset_equations_hold_for_any_openings
+  Spliff.Recursion.iter_norm_reset_contraction
+  Spliff.Recursion.reset_bound_three_steps_as_run
+  Spliff.Recursion.reset_bound_after_any_opening_as_run
+  Spliff.Recursion.identity_block_opens_every_target
+  Spliff.Recursion.norm_reset_decider_accepts_unopened_claim
+  Spliff.Recursion.norm_reset_decider_accepts_every_target
   Spliff.Recursion.geomNodes_eq_sum_pow
   Spliff.Recursion.geomNodes_closed
-  Spliff.Recursion.recursive_k_to_1_pcd_knowledge_soundness
-  Spliff.Recursion.ntt16_slot8_mul_sound
-  Spliff.Recursion.split_accumulation_step_sound
-  Spliff.Recursion.pq_pickles_unbounded_ivc_knowledge_soundness
+  Spliff.Recursion.tree_conditional_extraction
+  Spliff.Recursion.treeBudget_arithmetic
+  Spliff.Recursion.chain_conditional_extraction
+  Spliff.Recursion.chainBudget_arithmetic
