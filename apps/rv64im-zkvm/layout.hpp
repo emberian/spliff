@@ -5,6 +5,9 @@
 // A run is an interval in the public image ending at a control transfer,
 // a tile limit or the cycle limit. Only a capacity bucket is transmitted.
 // The state bus, including the clock, determines the order of instances.
+constexpr unsigned maxCycleBits = 24;
+constexpr u32 maxCycles = 1u << maxCycleBits;
+
 struct Run {
     u32 first, length, capacity;
     // Round to a whole 256-column strip or one eighth of the binade.
@@ -48,6 +51,11 @@ struct Layout {
         require(im.code.size() <= (1 << 20) && im.origin <= UINT64_MAX - 8 * romCells(), "static ROM extent");
         require(im.origin + 8 * romCells() <= 0x300000 || im.origin >= 0x300020, "ROM overlaps I/O page");
     }
+    // Start clocks and gaps are strictly below the retired count. RAM
+    // versions include the final timestamp. A byte can occur eight times
+    // per instruction, including eight identical pairs in a single shift.
+    unsigned clockBits() const { return std::max<unsigned>(20u, std::bit_width(u32(st.count - 1))); }
+    unsigned frequencyBits() const { return clockBits() + 4; }
     vector<Dec> decoded;
     void validate() {
         u64 cycles = 0, minimum = 0;
@@ -55,7 +63,7 @@ struct Layout {
         u64 extent = 0;
         for (size_t i = 0; i < runs.size(); i++) {
             auto [p, len, n] = runs[i];
-            require(n && n <= (1u << 20) && n == Run::bucket(n) && len && len <= maxRun && u64(p) + len <= im.code.size() &&
+            require(n && n <= maxCycles && n == Run::bucket(n) && len && len <= maxRun && u64(p) + len <= im.code.size() &&
                         (!i || std::pair{runs[i - 1].first, runs[i - 1].length} < std::pair{p, len}),
                     "run description");
             cycles += u64(n) * len;

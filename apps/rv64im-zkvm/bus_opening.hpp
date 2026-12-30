@@ -206,15 +206,12 @@ struct Bus {
                     for (int lane = 0; lane < h; lane++) {
                         int idx = k * h + lane, off = 0;
                         auto eval = [&](const Form &f) {
-                            u128 a = 0, b = 0, c = 0;
+                            paired::Dot dot;
                             for (int j = 0; j < int(f.parts.size()); j++, off++) {
                                 u64 value = (*aux.data)[size_t(off) * h * K + idx];
-                                auto x = coeff[off];
-                                a += u128(value) * x.a;
-                                b += u128(value) * x.b;
-                                c += u128(value) * x.c;
+                                dot.add(coeff[off], value);
                             }
-                            return F{red(a), red(b), red(c)};
+                            return dot.value();
                         };
                         int j = t.boff + lane;
                         for (auto &p : t.ports) {
@@ -321,6 +318,7 @@ struct Bus {
             }
         };
         product.run(b.c, actual, n, Load{*pairs});
+        pairs.reset();
 #else
         gkr.run(b, fault, [&] { cap.start(b, gkr, nullptr, nullptr); });
         product.run(b.c, actual, n, [](size_t, span<Pair>) {});
@@ -347,7 +345,7 @@ struct Bus {
                 auto x = g[start++];
                 if (port.frequency) {
                     auto a = combine * x.times(port.sign);
-                    for (int j = 0; j < 24; j++) {
+                    for (unsigned j = 0; j < layout.frequencyBits(); j++) {
                         bus.a[port.frequency + j] = bus.a[port.frequency + j] + a;
                         a = a + a;
                     }

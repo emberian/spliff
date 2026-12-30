@@ -18,7 +18,10 @@ template <class A> struct Scratch {
     Buf buffer(size_t n) {
         require(!disk && ::gpu, "device grid");
         if (!resident || resident->n < n) {
-            auto next = std::make_unique<::Shared<A>>(std::max<size_t>(H, std::bit_ceil(n)));
+            // The first large request reserves the entire known grid.
+            // Rounding it to a power of two can waste half a GiB.
+            size_t capacity = !resident && n > 64 * H ? n : std::max<size_t>(H, std::bit_ceil(n));
+            auto next = std::make_unique<::Shared<A>>(capacity);
             if (resident) {
 #ifdef RV_DISCRETE
                 next->b->prepare(false);
@@ -195,6 +198,9 @@ inline F openRounds(Wire &w, Messages &sc, size_t n, bool disk, const auto &load
     require(p.prod() + sc.mask.eval_at_point(sc.r) == sc.claim, "opening terminal");
     return p.x;
 }
+#ifdef RV_CPU_ONLY
+#include "cpu_rounds.hpp"
+#endif
 #ifdef RV_RUNS
 } // namespace paired
 #include "tucked.hpp"
@@ -234,7 +240,7 @@ struct Grid {
         put(s.off, a);
     }
     void fields(Section s, span<const F> v) {
-        set(s, {reinterpret_cast<const u64 *>(v.data()), v.size() * 3});
+        set(s, {reinterpret_cast<const u64 *>(v.data()), v.size() * extensionDegree});
     }
     void pad(int h) {
         size_t p = (h - n % h) % h;
@@ -289,16 +295,15 @@ struct Reset {
         par_for(count, [&](int j) {
             Poly p;
             for (int k = 0; k < D; ++k)
-                p[k] = fp61_from_signed(int(raw[j * D + k] % 5) - 2);
+                p[k] = signedField(int(raw[j * D + k] % 5) - 2);
             f[j] = fft(p);
         });
         // Preserve the sequential draw order even on a rejected ring.
         for (const auto &ring : f)
-            for (auto x : ring)
-                if (!(x.a | x.b)) {
-                    f = Fold(count, h).f;
-                    return;
-                }
+            if (!Fold::unit(ring)) {
+                f = Fold(count, h).f;
+                return;
+            }
     }
 };
 inline void contractColumns(Point &p, Section s, span<const Ring> c, span<const FR> f,
@@ -336,6 +341,7 @@ inline void deviceHom(System &eq, Section s, span<const Ring> c, span<const FR> 
         for(size_t i=0;i<c.size();++i)
             for(int j=0;j<3;j++) (*bias)[i*3+j]=basis(col[i],j);
     } else std::fill_n(bias->p,bias->n,F{});
+    s = eq.local(s);
     eq.deviceTerms.push_back({s,[=](Buf q){
         ::Batch b;
         b.run("rv_hom",ceildiv(s.n/D,4),1,1,128,
@@ -377,12 +383,12 @@ inline void evals(System &eq, Section e, span<const Ring> c, span<const F> col, 
 #endif
     hom(eq, e, c, eta);
     eq.ringsOf(e, [v = Weights(col.begin(), col.begin() + c.size())](int i, F *x) {
-        x[0] = basis(v[i / 3], i % 3);
+        x[0] = basis(v[i / extensionDegree], i % extensionDegree);
     });
 }
 // q for this row is the transpose of the evaluation map. The same 64
 // low coefficients apply in every ring, so a tensor never expands online.
-inline void rowTerm(System &eq, Section z, const array<FR, 3> &eta, const Weights &row) {
+inline void rowTerm(System &eq, Section z, const array<FR, extensionDegree> &eta, const Weights &row) {
     if (auto p = eq.point) {
         auto v = p->dualRow(eta);
         F sum{};
@@ -393,14 +399,14 @@ inline void rowTerm(System &eq, Section z, const array<FR, 3> &eta, const Weight
         eq.ringsOf(z, [eta, &row](int i, F *v) {
             auto y = spectra(row.data() + i * D);
             FR r{};
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < extensionDegree; ++k)
                 mac(r, y[k], eta[k]);
             decode(r, v);
         });
     }
 }
-inline array<FR, 3> randomEta(System &eq) {
-    array<FR, 3> r;
+inline array<FR, extensionDegree> randomEta(System &eq) {
+    array<FR, extensionDegree> r;
     for (auto &x : r)
         x = spectra(eq.random(D).data());
     return r;
@@ -409,7 +415,15 @@ struct Cascade {
     Wire &w;
     Transcript tr;
     bool disk;
-    Grid level[depth + 1];
+    // One more rank-20 split keeps the terminal grid within the
+    // bounded prefix profile for long traces. Its choice is public.
+#ifdef RV_RUNS
+    static constexpr int maxDepth = std::size(longHeights);
+#else
+    static constexpr int maxDepth = depth;
+#endif
+    int levels = depth;
+    Grid level[maxDepth + 1];
     int seq = 0;
 #ifdef RV_RUNS
     tucked::Opening opening;
@@ -417,12 +431,12 @@ struct Cascade {
     // A hop needs the preceding public evaluation only as the scalar
     // coefficient of the interpolation term. Compute affine functions
     // in parallel, then compose them in transcript order.
-    array<std::function<Pair()>, depth> jobs;
-    array<F, depth> evaluation{};
+    array<std::function<Pair()>, maxDepth> jobs;
+    array<F, maxDepth> evaluation{};
     void compute() {
-        array<Pair, depth> forms;
-        array<std::exception_ptr, depth> errors{};
-        par_for(depth, [&](int i) {
+        array<Pair, maxDepth> forms;
+        array<std::exception_ptr, maxDepth> errors{};
+        par_for(levels, [&](int i) {
             try {
                 forms[i] = jobs[i]();
             } catch (...) {
@@ -430,7 +444,7 @@ struct Cascade {
             }
         });
         F x{};
-        for (int i = 0; i < depth; ++i) {
+        for (int i = 0; i < levels; ++i) {
             if (errors[i])
                 std::rethrow_exception(errors[i]);
             evaluation[i] = x = forms[i].x + forms[i].y * x;
@@ -439,10 +453,16 @@ struct Cascade {
     // Contract state commitments can be regenerated by the state owner.
     // Only these two subtrees have deterministic, state-derived coins.
     const Digest *stateSeed = nullptr;
-    Cascade(Wire &w, Digest statement, bool disk = false) : w(w), disk(disk) {
+    Cascade(Wire &w, Digest statement, bool disk = false, int blocks = 0) : w(w), disk(disk) {
         tr.h.put("spliff/private-blocks/v1");
         tr.h.put(statement);
-        tr.h.put(splitHeights);
+#ifdef RV_RUNS
+        if (blocks > 24) {
+            levels = maxDepth;
+            tr.h.put(longHeights);
+        } else
+#endif
+            tr.h.put(splitHeights);
         tr.h.put(splitRank);
 #ifdef RV_RUNS
         opening.parameters(tr);
@@ -450,15 +470,22 @@ struct Cascade {
         for (auto &g : level)
             g.data.disk = disk;
     }
+    int heightsAt(int i) const {
+#ifdef RV_RUNS
+        if (levels == maxDepth)
+            return longHeights[i];
+#endif
+        return splitHeights[i];
+    }
     void seal(int i, size_t start, LibraMaskFp3 *mask = nullptr) {
         auto &g = level[i];
 #ifdef RV_RUNS
-        if (i == depth) {
+        if (i == levels) {
             opening.seal(w, tr, g, start, false);
             return;
         }
 #else
-        if (!mask && (g.n - start <= 16384 || i == depth)) {
+        if (!mask && (g.n - start <= 16384 || i == levels)) {
             auto b = g.take(splitBlind, 1);
             int count = int(g.n - start);
 
@@ -486,7 +513,7 @@ struct Cascade {
             return;
         }
 #endif
-        int h = splitHeights[i];
+        int h = heightsAt(i);
         if (w.prove)
             g.pad(h);
         else
@@ -520,7 +547,7 @@ struct Cascade {
         g.fixed = cols;
         if (mask) {
             int dim = dimension(g.n);
-            auto lib = next.take(dim * 6);
+            auto lib = next.take(dim * 2 * extensionDegree);
             if (w.prove) {
                 Span lap("hop.mask");
                 *mask = LibraMaskFp3(dim, os_urandom_32());
@@ -537,7 +564,7 @@ struct Cascade {
     }
     void descend(int i, const Equations &equations) {
         auto &g = level[i];
-        if (i == depth) {
+        if (i == levels) {
 #ifdef RV_RUNS
             if (!w.prove)
                 compute();
@@ -560,14 +587,14 @@ struct Cascade {
 #endif
             return;
         }
-        int h = splitHeights[i];
+        int h = heightsAt(i);
         auto &next = level[i + 1];
         LibraMaskFp3 mask;
         seal(i, 0, &mask);
         int m = g.fixed, dim = dimension(g.n);
         Span::mark("grid.n", g.n);
         Span::mark("grid.cols", m);
-        Section lib{g.commitments.back().off + g.commitments.back().len(), rings(dim * 6) * D, limbs};
+        Section lib{g.commitments.back().off + g.commitments.back().len(), rings(dim * 2 * extensionDegree) * D, limbs};
         Messages sc(tr, mask, w.prove);
         Transcript before = tr;
         F qr{};
@@ -587,9 +614,15 @@ struct Cascade {
                       [](auto &a,auto &b){return a.s.off<b.s.off;});
 #endif
             sc.claim = eq.rhs;
+#ifdef RV_CPU_ONLY
+            if (eq.omitted())
+                qr = hostRepeated(w, sc, g.n, g.data.mem.data(), eq);
+            else
+#endif
 #ifdef RV_METAL_PROVER
             if (::gpu && !disk && g.n >= 16384 && g.n <= INT_MAX)
-                qr = device::Rounds(w, sc, g.n / 2).linear(g.n, g.data.buffer(g.n), eq);
+                qr = device::Rounds(w, sc, eq.omitted() ? g.n - eq.omitted() : g.n / 2)
+                         .linear(g.n, g.data.buffer(g.n), eq);
             else
 #endif
             {
@@ -621,7 +654,7 @@ struct Cascade {
         // The expanded row tensor is needed only by host equation fills.
         Weights row;
         auto col = build_eq_fp3(span(sc.r).subspan(lg(h)));
-        auto e = next.take(m * 3 * D);
+        auto e = next.take(m * extensionDegree * D);
 #ifdef RV_METAL_PROVER
         std::shared_ptr<::Shared<Ring>> rowKey;
 #endif
@@ -636,17 +669,16 @@ struct Cascade {
 #endif
             {
                 row = build_eq_fp3(span(sc.r).first(lg(h)));
-                Matrix a(3, h / D);
+                Matrix a(extensionDegree, h / D);
                 par_for(a.n, [&](int j) {
                     auto y = spectra(row.data() + j * D);
-                    for (int u = 0; u < 3; ++u)
-                        for (int k = 0; k < 32; ++k)
-                            a.a[u * a.n + j][k] = y[u][k].bar();
+                    for (int u = 0; u < extensionDegree; ++u)
+                        a.a[u * a.n + j] = adjointRing(y[u]);
                 });
                 vector<i16> x(h);
                 for (int j = 0; j < m; ++j) {
                     g.data.io(false, size_t(j) * h, x.data(), h);
-                    next.set(e.sub(j * 3 * D, 3 * D), image(a, x.data()));
+                    next.set(e.sub(j * extensionDegree * D, extensionDegree * D), image(a, x.data()));
                 }
             }
         }
@@ -674,7 +706,7 @@ struct Cascade {
                     par_for(h / D, [&](int b) {
                         Poly r;
                         for (int k = 0; k < D; ++k)
-                            r[k] = fp61_from_signed(x[b * D + k]);
+                            r[k] = signedField(x[b * D + k]);
                         mac(acc[b], fft(r), beta->f[j]);
                     });
                 }
@@ -746,8 +778,8 @@ struct Cascade {
                 F coefficient{};
                 for (int j = 0; j < m; ++j) {
                     F t{};
-                    for (int u = 0; u < 3; ++u)
-                        t = t + p->scale(e, 3 * j + u) * basis(col[j], u);
+                    for (int u = 0; u < extensionDegree; ++u)
+                        t = t + p->scale(e, extensionDegree * j + u) * basis(col[j], u);
                     coefficient = coefficient + t;
                 }
                 p->slope = p->lo[0] * rho * coefficient;
@@ -764,8 +796,8 @@ struct Cascade {
                 auto r = span(sc.r).first(lg(h));
                 auto low = build_eq_fp3(r.first(6)), high = build_eq_fp3(r.subspan(6));
                 auto dual = p->dualRow(eta);
-                F table[3];
-                for (int j = 0; j < 3; ++j) {
+                F table[extensionDegree];
+                for (int j = 0; j < extensionDegree; ++j) {
                     F v[D];
                     for (int k = 0; k < D; ++k)
                         v[k] = basis(low[k], j);
@@ -775,7 +807,7 @@ struct Cascade {
                 for (int j = 0; j < h / D; ++j) {
                     auto a = high[j];
                     sum = sum +
-                          p->scale(z, j) * (table[0].times(a.a) + table[1].times(a.b) + table[2].times(a.c));
+                          p->scale(z, j) * linearComponents(table, a);
                 }
                 p->value = p->value + sum;
             } else if (!deviceWeights)

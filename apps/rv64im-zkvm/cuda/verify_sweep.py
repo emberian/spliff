@@ -1,7 +1,8 @@
-"""Check a run.ps1 bench capture with the standalone Mac checker before publishing CSV."""
+"""Compare a CUDA sweep with standalone reader processes before publishing CSV."""
 import argparse
 import csv
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -34,7 +35,7 @@ def capture(path, trials):
             yield guest, i, jobs[i], jobs[trials+1+i*5:trials+1+(i+1)*5]
 
 
-def verify(folder, log, trials):
+def verify(folder, log, trials, checker, repeats):
     records, seen, claims = [], set(), {}
     for guest, i, proof, checks in capture(log, trials):
         pub = folder / f"{guest}.claim-{i}"
@@ -49,28 +50,29 @@ def verify(folder, log, trials):
                 or proof["transcript"] in seen):
             raise ValueError(f"unexpected proof or statement for {blob}")
         seen.add(proof["transcript"])
-        mac = json.loads(subprocess.check_output([APP / "build/check", pub, blob], cwd=APP))
-        for v in [mac, *checks]:
-            if v["job"] != "verify" or any(v[k] != proof[k] for k in
+        standalone = [json.loads(subprocess.check_output([checker, pub, blob], cwd=APP))
+                      for _ in range(repeats)]
+        for v in [*standalone, *checks]:
+            if v["job"] != "verify" or not 0 < v["wall_ms"] < math.inf or any(v[k] != proof[k] for k in
                     ("bytes", "transcript", "image", "retired", "raw_bits", "committed_bits")):
                 raise ValueError(f"verifier mismatch for {blob}")
         row = dict(guest=guest, job="cuda-warm" if i else "cuda-cold", sample=i)
         row.update({k: proof[k] for k in FIELDS})
         row["bytes"] = size
         row.update({k+"_ms": proof["ms"][k] for k in STAGES})
-        row.update(verification_samples=len(checks),
-                   verify_median_ms=statistics.median(v["wall_ms"] for v in checks),
-                   mac_verify_ms=mac["wall_ms"], transcript=mac["transcript"])
+        times = [v["wall_ms"] for v in standalone]
+        row.update(verification_samples=len(times), verify_median_ms=statistics.median(times),
+                   verify_min_ms=min(times), verify_max_ms=max(times), transcript=proof["transcript"])
         records.append((pub, blob, row))
     print(f"Accepted {len(records)} distinct receipts on both platforms", flush=True)
     return records
 
 
-def tamper(record, timeout, probes):
+def tamper(record, timeout, probes, checker):
     pub, blob, row = record
     cmd = [sys.executable, "-B", APP.parents[1] / "scripts/test_proof_tampering.py",
            "--samples", str(probes - 17), "--multi", "4", "--tamper-public", "--timeout", str(timeout),
-           "--public", pub, "--proof", blob, "--", APP / "build/check"]
+           "--public", pub, "--proof", blob, "--", checker]
     out = subprocess.check_output(cmd, cwd=APP, text=True)
     if "0 false accepts" not in out or os.path.getsize(blob) != row["bytes"]:
         raise ValueError(f"tampering checks failed for {blob}")
@@ -84,16 +86,19 @@ def main():
     parser.add_argument("capture", type=Path, help="UTF-8 stdout of run.ps1 bench")
     parser.add_argument("csv", type=Path)
     parser.add_argument("--trials", type=int, default=7)
+    parser.add_argument("--checker", type=Path, default=APP / "build/check")
+    parser.add_argument("--checks", type=int, default=5, help="new reader processes per receipt")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=1, help="seconds per mutation check")
     parser.add_argument("--probes", type=int, choices=(25, 37), default=37,
                         help="frame, proof and public-claim mutations per control")
     args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
-    records = verify(args.folder.resolve(), args.capture, args.trials)
+    if min(args.timeout, args.checks, args.trials, args.workers) <= 0:
+        parser.error("counts and timeout must be positive")
+    checker = args.checker.resolve()
+    records = verify(args.folder.resolve(), args.capture, args.trials, checker, args.checks)
     with ThreadPoolExecutor(args.workers) as pool:
-        rows = list(pool.map(lambda record: tamper(record, args.timeout, args.probes), records))
+        rows = list(pool.map(lambda record: tamper(record, args.timeout, args.probes, checker), records))
     with args.csv.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

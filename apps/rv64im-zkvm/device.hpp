@@ -1,4 +1,7 @@
 #pragma once
+#ifdef RV_DISCRETE
+#include "plan.hpp"
+#endif
 // Used only by the RV prover. Other users of private.hpp retain the
 // portable in-memory and disk implementations.
 namespace paired::device {
@@ -92,25 +95,7 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
         static std::array<std::unique_ptr<::Shared<u32>>,batches> expanded;
         static bool ready=false;
         if(!ready) {
-            for(int j=0;j<729;j++){
-                int code=j/27+27*(j%27);
-                u64 m=~0ull;
-                for(int b=0;b<6;b++,code/=3)
-                    if(code%3!=2)
-                        for(int l=0;l<64;l++)
-                            if((l>>b&1)!=code%3) m&=~(1ull<<l);
-                plan[j]=m;
-            }
-            for(int k=0;k<24;k++){
-                u64 bits=0;
-                for(int j=0;j<27;j++){
-                    int v=k<8?image_plan::basis(j,3,k)-image_plan::basis(j,3,k+8)
-                             :image_plan::basis(j,3,k-8);
-                    require(std::abs(v)<=1,"Karatsuba basis");
-                    if(v) bits|=1ull<<(j+(v<0?32:0));
-                }
-                plan[729+k]=bits;
-            }
+            blockPlan(plan);
             ::Shared<Poly> coeff(key.size());
             par_for(key.size(),[&](int j){coeff[j]=ifft(key[j]);});
             ::Batch b;
@@ -188,7 +173,7 @@ inline void project(Buf w, int blocks, Hash seed, Buf dst, Section s) {
     ::Shared<u32> live(rings / 32);
     // The first four input rings go to Accelerate. The other 1020
     // remain packed on Metal. Both workers read the same shared W.
-    constexpr int shard=4, inner=shard*D;
+    constexpr int accel_rings=4, inner=accel_rings*D;
     vector<float> matrix(256*inner);
     for(int j=0;j<256;j++)
         for(int i=0;i<inner;i++){
@@ -203,7 +188,7 @@ inline void project(Buf w, int blocks, Hash seed, Buf dst, Section s) {
         ::Batch b;
         if(!first) b.run("rv_swizzle",rings/128,1,1,128,{w,reversed,live});
         b.run("rv_bin1",64,32,count,128,{reversed,key,dst,output.overflow,live},
-              {u32(blocks),shard,u32(s.off),u32(first)});
+              {u32(blocks),accel_rings,u32(s.off),u32(first)});
         b.waitWith([&]{
             for(int i=0;i<cols;i++){
                 auto src=bits+size_t((i%256)*blocks+first+i/256)*2048;

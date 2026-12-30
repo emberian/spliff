@@ -289,7 +289,7 @@ struct Planes {
             if(a.w>=0) st.destinations.push_back({i,(t.woff+a.w*h)/32,u32(s.m/32),0});
             if(a.op==Circuit::Raw){
                 if(a.y==0) st.inputs.push_back({u32(a.x),stream,0});
-                if(a.y%32==0) st.slots.push_back({stream,i,0,0});
+                if(a.y%32==0) st.slots.push_back({stream,i,0,u32((t.woff+a.w*h)/32)});
                 require(!st.inputs.empty() && st.inputs.back().slot==u32(a.x) &&
                         st.inputs.back().width==u32(a.y) && a.y<64,"raw input order");
                 st.slots.back()[2]++;
@@ -303,6 +303,14 @@ struct Planes {
         }
         for(u32 j=0;j<t.c.cone.size();j++)
             st.destinations.push_back({u32(t.c.cone[j]),(t.voff+j*h)/32,u32(s.n/32),1});
+#ifdef RV_DISCRETE
+        // Both output grids start cleared. Node zero is the constant
+        // zero in every instance, including padded rows.
+        // The CUDA unpacker writes contiguous raw inputs straight into W.
+        std::erase_if(st.destinations, [&](const Op4 &op) {
+            return op[0] == 0 || (!op[3] && t.c.nodes[op[0]].op == Circuit::Raw);
+        });
+#endif
         st.words=(stream+31)/32;
         return st;
     }
@@ -560,15 +568,21 @@ struct Planes {
             std::copy(v.begin(),v.end(),indices.p+32*j);
         }
         Batch b;
+#ifdef RV_DISCRETE
+        b.run("rv_unpack", n/128*(1+st.slots.size()), 1, 1, 128, {*resident,layout,bits,w},
+              {n,u32(offset),h/32,u32(s.m/32)});
+#else
         b.run("rv_unpack",n/128*(1+st.slots.size()),1,1,128,{*resident,layout,bits},{n,u32(offset)});
+#endif
         u32 first=0;
         for(auto &level:st.levels) if(!level.empty()) {
             b.run("rv_nodes",paired::ceildiv(pitch*level.size(),128),1,1,128,{ops,bits},
                   {pitch,first,u32(level.size())});
             first+=level.size();
         }
-        b.run("rv_planes",paired::ceildiv(pitch*dst.n,128),1,1,128,{bits,dst,w,v},
-              {pitch,u32(dst.n),h/32});
+        if (dst.n)
+            b.run("rv_planes",paired::ceildiv(pitch*dst.n,128),1,1,128,{bits,dst,w,v},
+                  {pitch,u32(dst.n),h/32});
         b.run("rv_taps",n/128*aux.parts.size(),1,1,128,{bits,indices,*aux.data},{n});
         b.wait();
     }
@@ -648,11 +662,22 @@ struct Planes {
         // Queue long runs first. On CUDA their work overlaps the short
         // tables and boundary data produced below on the host.
         Resident resident;
+        bool queued = false;
         if(gpu&&fault.empty()&&!uploaded&&std::count(onDevice.begin(),onDevice.end(),true)){
             Span lap("pack.replay");
             resident=replay(l,trace,log,streams,onDevice,true);
             require(!log.cutsOnly || bool(resident), "device replay unavailable");
             if(check&&resident) compare(l,trace,log,streams,onDevice,resident,"device");
+#ifdef RV_DISCRETE
+            // Device tables and host stripes have disjoint word ranges.
+            // Queue unpack and plane evaluation while the CPU fills the rest.
+            if (log.cutsOnly && resident) {
+                for (size_t i=0;i<s.tables.size();i++)
+                    if (onDevice[i])
+                        unpack(l,trace,log,fault,s.tables[i],taps[i],streams[i],resident.raw.get(),resident.offset[i]);
+                queued = true;
+            }
+#endif
         }
         // Tables packed on the host read their inputs from a host replay
         // once there are enough of them to repay the pass over the trace.
@@ -776,8 +801,10 @@ struct Planes {
         lap.emplace("pack.rest");
         if(gpu) for(size_t i=0;i<s.tables.size();i++){
             auto &t=s.tables[i];
-            if(taps[i].device)
-                unpack(l,trace,log,fault,t,taps[i],streams[i],resident?resident.raw.get():nullptr,resident.offset.empty()?0:resident.offset[i]);
+            if(taps[i].device) {
+                if (!queued)
+                    unpack(l,trace,log,fault,t,taps[i],streams[i],resident?resident.raw.get():nullptr,resident.offset.empty()?0:resident.offset[i]);
+            }
 #ifdef RV_DISCRETE
             else {
                 w.b->stripes(s.m/8,t.woff/8,paired::ceildiv(t.c.w*t.lanes,64)*8);

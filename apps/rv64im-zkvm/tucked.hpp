@@ -30,25 +30,29 @@ struct Opening {
         if (!start && w.prove)
             proof.coins.seed.put(os_urandom_32());
         int n = int(bound - start);
-        vector<i16> v(w.prove ? n : 0);
+        vector<i16> v;
+        u64 grid = 0;
         if (w.prove) {
 #ifdef RV_DISCRETE
             if (::gpu) {
-                // A prefix readback also retires outstanding kernels and checks
-                // the stream's sticky overflow flag before any challenge.
+                // The grid and cap use stream zero. Check the sticky replay
+                // and digit overflow flag before absorbing the root.
                 auto buf = g.data.buffer(bound);
                 ::Batch b;
-                b.prefix(buf, start * sizeof(i16), n * sizeof(i16));
-                std::copy_n(g.data.resident->p + start, n, v.data());
+                b.prefix();
+                grid = buf->device + start * sizeof(i16);
             } else
 #endif
+            {
+                v.resize(n);
                 g.data.io(false, start, v.data(), n);
+            }
         }
         array<u8, compact36::Opening::rootBytes> bytes{};
         w.flush();
         if (!w.prove)
             w.data(bytes.data(), bytes.size());
-        proof.append(w.prove, v.data(), n, int(start), 3, bytes.data());
+        proof.append(w.prove, v.data(), n, int(start), 3, bytes.data(), grid);
         if (w.prove)
             w.data(bytes.data(), bytes.size());
         tr.h.put(bytes);

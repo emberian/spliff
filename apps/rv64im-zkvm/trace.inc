@@ -27,7 +27,24 @@ using uint = unsigned;
 #define RV_ADD(a,b) ((a)+(b))
 #define RV_NEG residue
 #endif
+#ifndef __METAL_VERSION__
+// Exchange lane bits with coefficient bits. Applying this twice gives
+// the original 32 words. Each lane now owns a complete packed plane.
+RV_INLINE uint rv_transpose(uint value) {
+    uint lane = threadIdx.x & 31;
+#pragma unroll
+    for (uint step = 1; step <= 16; step *= 2) {
+        uint low = 0xffffffffu / ((1u << step) + 1);
+        uint peer = __shfl_xor_sync(~0u, value, step);
+        value = lane & step ? (value & ~low) | ((peer >> step) & low)
+                            : (value & low) | ((peer & low) << step);
+    }
+    return value;
+}
+RV_ENTRY rv_unpack(const uint *src, const uint4 *slots, uint *dst, uint *w, RV_CFG){
+#else
 RV_ENTRY rv_unpack(RV_ARG(const uint,src,0),RV_ARG(const uint4,slots,1),RV_ARG(uint,dst,2),RV_CFG){
+#endif
     uint row=id%cfg.x, idx=id/cfg.x;
     if(idx==0){
         if(row%32==0) { dst[row/32]=0; dst[(cfg.x+row)/32]=~0u; }
@@ -38,10 +55,19 @@ RV_ENTRY rv_unpack(RV_ARG(const uint,src,0),RV_ARG(const uint4,slots,1),RV_ARG(u
     uint word=s.x/32,shift=s.x%32;
     uint v=src[cfg.y+word*cfg.x+row]>>shift;
     if(shift+s.z>32) v|=src[cfg.y+(word+1)*cfg.x+row]<<(32-shift);
+#ifndef __METAL_VERSION__
+    uint plane = rv_transpose(v), bit = row % 32;
+    if (bit < s.z) {
+        dst[(s.y+bit)*(cfg.x/32)+row/32] = plane;
+        uint wordInTable = row/32;
+        w[(wordInTable/cfg.z)*cfg.w + s.w + bit*cfg.z + wordInTable%cfg.z] = plane;
+    }
+#else
     for(uint j=0;j<s.z;j++){
         uint b=RV_BALLOT((v>>j)&1);
-        if(row%32==0) dst[((s.y+j)*cfg.x+row)/32]=b;
+        if(row%32==0) dst[(s.y+j)*(cfg.x/32)+row/32]=b;
     }
+#endif
 }
 RV_ENTRY rv_nodes(RV_ARG(const uint4,ops,0),RV_ARG(uint,v,1),RV_CFG){
     uint j=id%cfg.x, t=id/cfg.x;
@@ -64,10 +90,15 @@ RV_ENTRY rv_planes(RV_ARG(const uint,v,0),RV_ARG(const uint4,rows,1),
 }
 RV_ENTRY rv_taps(RV_ARG(const uint,v,0),RV_ARG(const uint,bits,1),RV_ARG(uint,dst,2),RV_CFG){
     uint i=id/cfg.x,j=id%cfg.x,a=0;
+#ifndef __METAL_VERSION__
+    uint node = bits[32*i + j%32];
+    a = rv_transpose(v[node*(cfg.x/32)+j/32]);
+#else
     for(uint k=0;k<32;k++){
         uint b=bits[32*i+k];
-        a|=((v[(b*cfg.x+j)/32]>>(j%32))&1)<<k;
+        a|=((v[b*(cfg.x/32)+j/32]>>(j%32))&1)<<k;
     }
+#endif
     dst[id]=a;
 }
 RV_ENTRY rv_neutral(RV_ARG(RV_PAIR,tree,0),RV_CFG){

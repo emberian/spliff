@@ -40,21 +40,32 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     double start = ms();
     Timers tm;
     File f(proof, read);
-    u64 magic = 0x52473634494d000aull;
-    f.item(magic);
-    require(magic == 0x52473634494d000aull, "receipt header");
-    // Small programs stay inline. Larger public images precede the
-    // digest and final state in the claim. Both forms pin the image ID.
+    // ELF receipts take an explicit public program on both sides. Keep
+    // the existing self-contained flat-image format for small controls.
     File pub(statement, read);
     vector<u8> rom;
-    if (!read)
+    if (!path.empty())
         rom = Image::readImage(path);
-    u64 size = rom.size();
-    f.item(size);
-    require(size && size <= 1 << 26, "ROM length");
-    if (read)
-        rom.resize(size);
-    (size <= 4096 ? f : pub).vec(rom);
+    const bool external = read ? !path.empty() :
+        rom.size() >= 4 && !memcmp(rom.data(), "\177ELF", 4);
+#ifdef RV_PM60
+    require(external, "PM60 requires public ELF");
+    const u64 expected = 0x52473634494d000cull;
+#else
+    const u64 expected = external ? 0x52473634494d000bull : 0x52473634494d000aull;
+#endif
+    u64 magic = expected;
+    f.item(magic);
+    require(magic == expected, "receipt header");
+    if (!external) {
+        u64 size = rom.size();
+        f.item(size);
+        require(size && size <= 1 << 26, "ROM length");
+        if (read)
+            rom.resize(size);
+        (size <= 4096 ? f : pub).vec(rom);
+    } else
+        require(rom.size() >= 4 && !memcmp(rom.data(), "\177ELF", 4), "public ELF required");
     Image im(std::move(rom));
     Digest id = im.id;
     State st;
@@ -62,8 +73,13 @@ static void run(bool read, bool metal, const string &path, const string &stateme
 #ifndef CHECK_ONLY
     Log log;
     if (!read) {
-        if (metal && !gpu)
+        if (metal && !gpu) {
+#ifdef RV_DISCRETE
+            metalInit(count);
+#else
             metalInit();
+#endif
+        }
         // Negative controls execute and prove an internally consistent
         // alternate ROM while the original public image remains bound.
         if (inject == "fetch")
@@ -103,7 +119,7 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     pub.item(id);
     pub.item(st);
     pub.end();
-    require(id == im.id && st.count && st.count <= (1 << 20) && st.halt <= 2 && !st.reg[0],
+    require(id == im.id && st.count && st.count <= maxCycles && st.halt <= 2 && !st.reg[0],
             "statement image or state");
     Layout layout(im, st);
 #ifndef CHECK_ONLY
@@ -133,7 +149,11 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     static_assert(sizeof(Run) == 12);
     f.vec(layout.runs);
     layout.validate();
-    Hash h("rv64/rom-runs/v10");
+#ifdef RV_PM60
+    Hash h("rv64/public-elf/pm60/v12");
+#else
+    Hash h(external ? "rv64/public-elf/v11" : "rv64/rom-runs/v10");
+#endif
     h.put(magic);
     h.put(id);
     h.put(st);
@@ -228,7 +248,7 @@ int main(int argc, char **argv) {
             bool metal = string(argv[1]) == "metal";
             require(metal || string(argv[1]) == "cpu", "backend");
             u64 n = std::stoull(argv[5]);
-            require(n && n <= (1 << 20), "cycle limit");
+            require(n && n <= maxCycles, "cycle limit");
             int samples = argc == 7 ? std::stoi(argv[6]) : 10;
             require(samples > 0 && samples <= 30, "samples");
             for (int i = 0; i <= samples; i++) {
@@ -242,14 +262,14 @@ int main(int argc, char **argv) {
                 }
             }
 #elif defined(CHECK_ONLY)
-            require(argc == 3, "usage: build/check claim receipt");
-            run(true, false, "", argv[1], argv[2], 0, "");
+            require(argc == 3 || argc == 4, "usage: build/check [program.elf] claim receipt");
+            run(true, false, argc == 4 ? argv[1] : "", argv[argc - 2], argv[argc - 1], 0, "");
 #else
             require(argc == 6 || argc == 7, "usage: build/rv cpu|metal program claim receipt N [fault]");
             string mode = argv[1];
             require(mode == "cpu" || mode == "metal", "engine");
             u64 count = std::stoull(argv[5]);
-            require(count && count <= (1 << 20), "cycle limit");
+            require(count && count <= maxCycles, "cycle limit");
             run(false, mode == "metal", argv[2], argv[3], argv[4], count, argc == 7 ? argv[6] : "");
 #endif
         } catch (const std::exception &e) {

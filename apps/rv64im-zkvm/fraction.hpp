@@ -156,7 +156,7 @@ struct Gkr {
     explicit Gkr(int n) : levels(paired::lg(n)) {}
     void reserve(Sheet &b, int cut) {
         int count = 3 + 4 * (levels - cut) + levels * (levels - 1) - cut * (cut - 1) + (cut ? 2 : 0);
-        mask = b.g.take(3 * count);
+        mask = b.g.take(paired::extensionDegree * count);
         if (b.w.prove) {
             spliff::Hash h("rv64/fraction/pads/v7");
             h.put(spliff::os_urandom_32());
@@ -259,8 +259,8 @@ struct Gkr {
             coeff[i] = coeff[i] - w;
         V weights(mask.n);
         for (int i = 0; i < int(coeff.size()); i++)
-            for (int j = 0; j < 3; j++)
-                weights[3 * i + j] = paired::basis(coeff[i], j);
+            for (int j = 0; j < paired::extensionDegree; j++)
+                weights[paired::extensionDegree * i + j] = paired::basis(coeff[i], j);
         eq.table(mask, std::move(weights));
         eq.rhs = eq.rhs - x.apply(visible);
     }

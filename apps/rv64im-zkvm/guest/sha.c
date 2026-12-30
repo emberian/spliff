@@ -13,7 +13,7 @@ static volatile U block[16] = {0x61626380, [15] = 24};
 #define R(x, n) ((x) >> (n) | (x) << (32 - (n)))
 void guest(void) {
     volatile U *out = (volatile U *)0x300000;
-    for (int it = 0; it < 1000; it++) {
+    for (int it = 0; it < 4096; it++) {
         U w[64];
         for (int i = 0; i < 16; i++)
             w[i] = block[i];

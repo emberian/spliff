@@ -501,6 +501,22 @@ template <bool cutsOnly = false> static State execute(const Image &im, u32 lim, 
             } else
                 left = l.begin(im, rom, i, lim, reg, written);
         }
+        if constexpr (cutsOnly) {
+            // Inside a decoded run, integer additions need no log entries.
+            // Leave its final instruction to the normal retirement path so
+            // that the PC, cycle limit and restart cuts stay synchronized.
+            while (left > 1) {
+                const auto &add = decoded[rom];
+                if (add.op != ADD && add.op != ADDI)
+                    break;
+                if (add.rd)
+                    reg[add.rd] = reg[add.rs1] + (add.op == ADD ? reg[add.rs2] : add.imm);
+                --left;
+                ++rom;
+                ++i;
+                pc += 4;
+            }
+        }
         --left;
         const auto &d = decoded[rom];
         u64 x = reg[d.rs1], y = reg[d.rs2], b = d.imm;

@@ -2,7 +2,7 @@
 _start:
  li a0,0
  li a1,1
- li t0,1000000
+ li t0,4000000
 1:
  add t1,a0,a1
  mv a0,a1

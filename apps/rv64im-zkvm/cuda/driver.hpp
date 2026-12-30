@@ -44,12 +44,15 @@ struct Arena {
         slabs[p] = free[p] = n;
         budget -= n;
     }
-    void init() {
+    void init(u32 cycles) {
         size_t avail, total;
         driver(cuMemGetInfo(&avail, &total));
-        constexpr size_t margin = 512ull << 20;
-        budget = std::min<size_t>(6400000000ull, avail > margin ? avail - margin : 0);
-        grow(std::min<size_t>(budget, 1024ull << 20));
+        // A single slab lets the 32M-leaf fractional tree reuse the
+        // node workspace. Reserve headroom for the separate cap stream.
+        constexpr size_t margin = 768ull << 20;
+        budget = std::min<size_t>(8ull << 30, avail > margin ? avail - margin : 0);
+        size_t gib = cycles > (1u << 23) ? 8 : cycles > (1u << 20) ? 4 : 1;
+        grow(std::min<size_t>(budget, gib << 30));
     }
     CUdeviceptr take(size_t &n) {
         n = (n + 255) & ~size_t(255);
@@ -146,14 +149,14 @@ struct Stream {
 };
 static Stream stream;
 static std::map<string, CUfunction> functions;
-static void metalInit() {
+static void metalInit(u32 cycles) {
     driver(cuInit(0));
     CUcontext ctx;
     driver(cuDevicePrimaryCtxSetFlags(0, CU_CTX_SCHED_SPIN));
     driver(cuDevicePrimaryCtxRetain(&ctx, 0));
     driver(cuCtxSetCurrent(ctx));
     driver(cuModuleLoad(&module, "rv.cubin"));
-    arena.init();
+    arena.init(cycles);
     stream.init();
     gpu = true;
 }
@@ -258,11 +261,19 @@ struct Batch {
         copies.push_back({b, first, std::min(count, b->bytes - first)});
     }
     bool started = false;
-    void prefix(Buf buffer, size_t offset, size_t length) {
-        end = stream.start("prefix").end;
-        started = true;
-        readback(buffer, offset, length);
-        wait();
+    // A cap root is a challenge boundary. Retire all preceding device
+    // work and inspect the sticky flag without copying the prefix itself.
+    void prefix() {
+        if (!stream.check) {
+            stream.sync();
+            return;
+        }
+        u32 error;
+        driver(cuMemcpyDtoH(&error, stream.error, sizeof(error)));
+        stream.sync();
+        if (error)
+            throw std::runtime_error("device replay or digit overflow");
+        stream.check = false;
     }
     void run(const char *name, int x, int y, int z, int threads, std::initializer_list<Buf> buffers,
              array<u32, 4> cfg = {}) {
@@ -333,7 +344,12 @@ struct Batch {
             }
         } else if (op == "rv_contract")
             write = 8;
-        else if (op == "rv_image_weights")
+        else if (op == "rv_contract_blocks")
+            write = 8;
+        else if (op == "rv_expand_blocks") {
+            scalar = 16;
+            write = 32;
+        } else if (op == "rv_image_weights")
             write = 4;
         else if (op == "rv_hom")
             write = 16;

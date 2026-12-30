@@ -91,7 +91,7 @@ struct Table {
     // State = (tag, clock, pc, halt, registers written anywhere in this image).
     void state(int sign, Word clock, int offset, Word pc, int halt, const array<Word, 32> &reg) {
         auto &p = event(1, sign);
-        p.limb(1, clock, 20);
+        p.limb(1, clock, maxCycleBits);
         p.limb(1, Circuit::constant(offset));
         p.word(2, pc);
         p.number(4, halt);
@@ -106,11 +106,11 @@ struct Table {
         addr[0] = addr[1] = addr[2] = 0;
         p.word(1, addr);
         p.word(3, val);
-        p.limb(5, time, 21);
+        p.limb(5, time, maxCycleBits + 1);
         p.limb(5, Circuit::constant(offset));
         return p;
     }
-    Word access(int i, Dec d, Word clock, Word x, Word y) {
+    Word access(int i, Dec d, Word clock, Word x, Word y, unsigned bits) {
         auto addr = d.imm ? c.adder(x, Circuit::constant(d.imm)) : x;
         int width = d.width() * 8;
         Word pre = input(Before, i), lane = pre;
@@ -131,7 +131,7 @@ struct Table {
             if (d.op <= LD)
                 std::fill(z.begin() + width, z.end(), lane[width - 1]);
         }
-        ram(-1, addr, pre, clock, i).limb(5, input(Gap, i, 20), 20, 0, -1);
+        ram(-1, addr, pre, clock, i).limb(5, input(Gap, i, bits), bits, 0, -1);
         ram(1, addr, post, clock, i + 1);
         return z;
     }
@@ -241,7 +241,7 @@ struct Table {
         for (int j = 1; j < 32; j++)
             if (l.written >> j & 1)
                 reg[j] = input(Register, j);
-        auto time = input(Clock, 0, 20);
+        auto time = input(Clock, 0, l.clockBits());
         u64 pc = l.im.origin + 4 * first;
         state(-1, time, 0, Circuit::constant(pc), 0, reg);
         Word next = Circuit::constant(pc + 4 * len);
@@ -256,7 +256,7 @@ struct Table {
             if (d.mul())
                 z = multiply(i, op, x, y);
             else if (d.mem())
-                z = access(i, d, time, x, y);
+                z = access(i, d, time, x, y, l.clockBits());
             else if (d.branch() || op == SLTI || op == SLTIU || op == SLT || op == SLTU) {
                 Bit test;
                 if (op == BEQ || op == BNE) {
@@ -393,12 +393,12 @@ struct Table {
             std::copy_n(fixed.begin() + 8, 8, b.begin());
             std::copy_n(fixed.begin() + 16, 8, ab.begin());
             std::copy_n(fixed.begin() + 24, 16, shift.begin());
-            lookup(false, a, b, ab, 0, input(Frequency, 0, 24)[0]);
-            lookup(true, a, b, shift, 0, input(Frequency, 1, 24)[0]);
+            lookup(false, a, b, ab, 0, input(Frequency, 0, l.frequencyBits())[0]);
+            lookup(true, a, b, shift, 0, input(Frequency, 1, l.frequencyBits())[0]);
         }
         if (kind == Boundary) {
             auto addr = input(FixedAddr), initial = input(FixedData), value = input(Final),
-                 ts = input(Stamp, 0, 21);
+                 ts = input(Stamp, 0, l.clockBits() + 1);
             auto output = input(Output);
             auto io = input(Flag, 0, 1)[0];
             pins = {{FixedAddr, addr}, {FixedData, initial}, {Output, output}};
@@ -427,7 +427,7 @@ struct Table {
             };
             outside(l.im.origin, l.im.origin + 8 * l.romCells());
             outside(0x300000, 0x300020);
-            auto value = input(Final), stamp = input(Stamp, 0, 21);
+            auto value = input(Final), stamp = input(Stamp, 0, l.clockBits() + 1);
             ram(1, key, {});
             ram(-1, key, value, stamp);
         }

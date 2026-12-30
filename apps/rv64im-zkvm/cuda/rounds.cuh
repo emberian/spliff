@@ -161,3 +161,47 @@ ENTRY rv_capstart(const Pair *tree, const Pair *weights, Pair *list, Pair *parti
         partial[blockIdx.x] = sum;
     }
 }
+
+// c.x and c.y count the signed digits of one C and one Y block.
+// At most 2048 signed 16-bit terms per dot, below the signed limb bound.
+ENTRY rv_contract_blocks(const F *q, const short *digits, const F *weights, Pair *pairs, uint4 c) {
+    W i = IDX;
+    F v{};
+    if (i < c.x + c.y) {
+        W stride = i < c.x ? c.x : c.y;
+        W start = i < c.x ? i : i + (c.z - 1) * c.x;
+        Dot dot{};
+        for (W j = 0; j < c.z; ++j)
+            dot.mac(weights[j], digits[start + j * stride]);
+        v = dot.sum();
+    } else {
+        v.a = residue(digits[i + (c.x + c.y) * (c.z - 1)]);
+    }
+    pairs[i] = {q[i], v};
+}
+
+// Each warp reconstructs one physical ring after the six low bits.
+// The tail has no repeated weights and simply takes its sixth fold.
+ENTRY rv_expand_blocks(const Pair *src, const short *digits, const F *weights, const F *row,
+                       F r, Pair *dst, uint4 c) {
+    W i = IDX / 32, lane = threadIdx.x % 32;
+    W first = c.x / 64, second = c.y / 64, total = first + second;
+    if (i >= total * c.z) {
+        if (!lane) {
+            W j = i - total * (c.z - 1);
+            dst[i] = interp(src[2 * j], src[2 * j + 1], r);
+        }
+        return;
+    }
+    W offset = i < first * c.z ? i : i - first * c.z;
+    W stride = i < first * c.z ? first : second;
+    W j = offset % stride + (i < first * c.z ? 0 : first);
+    Dot dot{};
+    dot.mac(row[lane], digits[64 * i + lane]);
+    dot.mac(row[lane + 32], digits[64 * i + lane + 32]);
+    F v = warpSum(dot.sum());
+    if (!lane) {
+        F a = src[2 * j].x, b = src[2 * j + 1].x;
+        dst[i] = {(a + (b - a) * r) * weights[offset / stride], v};
+    }
+}

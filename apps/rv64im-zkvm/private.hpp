@@ -1,5 +1,10 @@
 #pragma once
 #include "cascade.hpp"
+#ifdef RV_PM60_IMMA
+#include "basis.hpp"
+#include "plan.hpp"
+extern "C" const char *pm60_commit(const void *, const void *, const void *, void *, int);
+#endif
 
 namespace paired {
 constexpr int width = 256, folds = 18, rank = blockRank;
@@ -121,12 +126,12 @@ struct Tensor {
         batch.wait();
     }
 #endif
-    void adjoint(System &s, Section z, const array<FR, 3> &eta) const {
+    void adjoint(System &s, Section z, const array<FR, extensionDegree> &eta) const {
         if (!s.point) {
 #ifdef RV_METAL_PROVER
             if (resident) {
                 require(z.d == 2, "fold digits");
-                s.deviceAdds.push_back([this, z, eta](Buf q) {
+                s.deviceAdds.push_back([this, z = s.local(z), eta](Buf q) {
                     auto &a = *resident;
                     ::Shared<FR> v(3);
                     std::copy(eta.begin(), eta.end(), v.p);
@@ -144,7 +149,7 @@ struct Tensor {
                     return;
                 auto x = spectra(w);
                 FR r{};
-                for (int j = 0; j < 3; ++j)
+                for (int j = 0; j < extensionDegree; ++j)
                     mac(r, x[j], eta[j]);
                 decode(r, v);
             });
@@ -154,13 +159,14 @@ struct Tensor {
         auto v = p.dualRow(eta);
         for (auto &t : terms) {
             int lanes = t.lane.size(), per = std::max(1, D / lanes), stride = std::max(1, lanes / D);
-            vector<array<F, 3>> table(per * stride);
+            vector<array<F, extensionDegree>> table(per * stride);
             for (int j = 0; j < per * stride; ++j)
-                for (int u = 0; u < 3; ++u) {
-                    F b[D]{};
+                for (int u = 0; u < extensionDegree; ++u) {
+                    F b[D];
+                    const int first = j % per * lanes;
                     for (int k = 0; k < std::min(lanes, D); ++k)
-                        b[j % per * lanes + k] = basis(t.lane[j % stride * D + k], u);
-                    table[j][u] = Point::rowDot(b, v);
+                        b[first + k] = basis(t.lane[j % stride * D + k], u);
+                    table[j][u] = Point::rowDot(b, v, first, first + std::min(lanes, D));
                 }
             // The low lane slices are aligned and share the high
             // factor for every gate. Collapse their transpose once.
@@ -172,10 +178,10 @@ struct Tensor {
                     aligned = false;
                 else {
                     auto reciprocal = inverse(base);
-                    array<F, 3> v{};
+                    array<F, extensionDegree> v{};
                     for (int j = 0; j < stride; ++j) {
                         auto x = reciprocal * p.scale({0, z.n, z.d}, j);
-                        for (int u = 0; u < 3; ++u)
+                        for (int u = 0; u < extensionDegree; ++u)
                             v[u] = v[u] + x * table[j][u];
                     }
                     table[0] = v;
@@ -191,7 +197,7 @@ struct Tensor {
                     for (int j = 0; j < (aligned ? 1 : stride); ++j) {
                         auto &y = table[i % per + j];
                         acc = acc + p.scale(z, t.start / D + i / per * stride + j) *
-                                        (y[0].times(a.a) + y[1].times(a.b) + y[2].times(a.c));
+                                        linearComponents(y.data(), a);
                     }
                 }
                 part[b] = acc;
@@ -214,7 +220,7 @@ struct Product {
     explicit Product(size_t n) : bits(dimension(n)) {}
     void reserve(Grid &g, bool prove) {
         int dim = bits + 1;
-        mask = g.take(3 * (3 + 2 * dim));
+        mask = g.take(extensionDegree * (3 + 2 * dim));
         if (!prove)
             return;
         libra = LibraMaskFp3(dim, os_urandom_32());
@@ -291,7 +297,7 @@ inline const auto &bitFFT() {
                     table[i * 256 + j] = fft(v);
                 } else {
                     auto &x = table[i * 256 + (j & (j - 1))], &y = table[i * 256 + (j & -j)];
-                    for (int k = 0; k < 32; ++k)
+                    for (int k = 0; k < slotCount; ++k)
                         table[i * 256 + j][k] = x[k] + y[k];
                 }
             }
@@ -305,7 +311,7 @@ inline Ring packedFFT(u64 x) {
     Ring v = tab[x & 255];
     for (int j = 1; j < 8; ++j) {
         auto &s = tab[j * 256 + u8(x >> (j * 8))];
-        for (int k = 0; k < 32; ++k)
+        for (int k = 0; k < slotCount; ++k)
             v[k] = v[k] + s[k];
     }
     return v;
@@ -337,7 +343,7 @@ inline Matrix projectionKey(Hash seed) {
     par_for(key.a.n, [&](int i) {
         auto [x, y] = bits[i];
         auto a = packedFFT(x), b = packedFFT(y);
-        for (int k = 0; k < 32; ++k)
+        for (int k = 0; k < slotCount; ++k)
             key.a[i][k] = a[k] - b[k];
     });
     return key;
@@ -357,6 +363,17 @@ inline void repeatedDevice(System &s, Section z, int rows, Section image, const 
     std::copy(f.begin(), f.end(), keys->p);
     std::copy(beta.f.begin(), beta.f.end(), challenges->p);
     std::copy(block.begin(), block.end(), blocks->p);
+    // C and Y are the leading two complete block arrays. Their
+    // transcript and physical digit layout stay unchanged.
+    auto imageFactors = blocks;
+    if (!s.blockWeights.empty()) {
+        require(image.n == int(block.size()) * n && block == s.blockWeights, "repeated image");
+        image.off /= block.size();
+        image.n = n;
+        imageFactors = std::make_shared<::Shared<F>>(1);
+        (*imageFactors)[0] = F::one();
+    }
+    z = s.local(z);
     if (!s.foldedKeys) {
         auto list = s.foldedKeys = std::make_shared<vector<std::function<void(::Batch &, Buf, u32)>>>();
         s.deviceTerms.push_back({z, [z, list, blocks](Buf q) {
@@ -379,7 +396,7 @@ inline void repeatedDevice(System &s, Section z, int rows, Section image, const 
                                  batch.run("rv_hom", ceildiv(n / D, 4), 1, 1, 128,
                                            {*keys, *challenges, bias, device::tw(), u},
                                            {u32(rows), 0, u32(n / D), 1});
-                                 batch.run("rv_image_weights", image.n / 128, 1, 1, 128, {u, *blocks, q},
+                                 batch.run("rv_image_weights", image.n / 128, 1, 1, 128, {u, *imageFactors, q},
                                            {u32(n), u32(image.d), u32(image.off), 1});
                                  batch.wait();
                              }});
@@ -437,8 +454,12 @@ inline void repeated(System &s, Section z, const Matrix &key, Section image, con
         decode(r, v->data() + j * D);
     });
     auto repeat = [&](Section t, auto w, bool neg) {
-        s.ringsOf(t, [w, neg, block](int j, F *dst) {
-            auto x = block[j * D / w->size()];
+        bool contracted = false;
+#ifdef RV_CPU_ONLY
+        contracted = neg && !s.blockWeights.empty();
+#endif
+        s.ringsOf(t, [w, neg, block, contracted](int j, F *dst) {
+            auto x = contracted ? F::one() : block[j * D / w->size()];
             if (neg)
                 x = F{} - x;
             auto q = w->data() + j * D % w->size();
@@ -467,6 +488,9 @@ struct Batch {
     // walk passes one H-by-K bit matrix in column order at a time.
     using Visit = std::function<void(int, const u64 *)>;
     using Walk = std::function<void(const Visit &)>;
+#ifdef RV_PM60_IMMA
+    const u32 *packedHost = nullptr;
+#endif
     Walk walk;
 #ifdef RV_METAL_PROVER
     Buf packed = nil;
@@ -501,7 +525,7 @@ struct Batch {
                       {count, u32(n), start, u32(a.records.n)});
                 if (start + count == a.records.n)
                     output.store(b, tmp, g.data.buffer(g.n), parts, width * 3,
-                                 E.off + m * width * 3 * D * limbs, limbs);
+                                 E.off + m * width * extensionDegree * D * limbs, limbs);
             });
 #endif
         }
@@ -509,7 +533,7 @@ struct Batch {
     }
 #endif
     Batch(Wire &w, Digest statement, int blocks, size_t rows, Walk walk, bool disk = false)
-        : c(w, statement, disk), g(c.level[0]), w(w), blocks(blocks), rows(rows), leaf(rows), walk(walk) {
+        : c(w, statement, disk, blocks), g(c.level[0]), w(w), blocks(blocks), rows(rows), leaf(rows), walk(walk) {
         c.tr.h.put(blocks);
         c.tr.h.put(rows);
         c.tr.h.put(rank);
@@ -528,6 +552,16 @@ struct Batch {
             Matrix a(rank, H / D);
             a.expand(128);
 #endif
+#ifdef RV_PM60_IMMA
+            require(packedHost && C.off == 0 && !g.data.disk, "PM60 IMMA input");
+            vector<Poly> key(a.a.n);
+            par_for(key.size(), [&](int i) { key[i] = ifft(a.a[i]); });
+            array<u64, 729 + 24> plan{};
+            blockPlan(plan);
+            g.data.mem.resize(C.len());
+            if (auto error = pm60_commit(key.data(), plan.data(), packedHost, g.data.mem.data(), blocks))
+                throw std::runtime_error(error);
+#else
 #ifdef RV_METAL_PROVER
 #ifdef RV_DISCRETE
             if (packed) {
@@ -545,6 +579,7 @@ struct Batch {
                     g.set(C.sub(b * v.size(), v.size()), v);
                 });
             }
+#endif
         }
         size_t saved = g.n;
         size_t start = C.off;
@@ -647,7 +682,7 @@ struct Batch {
         leaf.run(c, target, rows, load);
     }
     void evaluate() {
-        E = g.take(maps.size() * width * 3 * D);
+        E = g.take(maps.size() * width * extensionDegree * D);
         std::optional<Span> lap;
         lap.emplace("finish.evaluate");
 #ifdef RV_METAL_PROVER
@@ -677,18 +712,18 @@ struct Batch {
                             if (!bits)
                                 continue;
                             auto v = packedFFT(bits);
-                            for (int u = 0; u < 3; ++u)
+                            for (int u = 0; u < extensionDegree; ++u)
                                 mac(r[u], q[i][u], v, true);
                         }
                     });
                 }
             });
             for (int m = 0; m < int(maps.size()); ++m) {
-                Values v(width * 3 * D);
+                Values v(width * extensionDegree * D);
                 for (int j = 0; j < width; ++j)
-                    for (int u = 0; u < 3; ++u) {
+                    for (int u = 0; u < extensionDegree; ++u) {
                         auto y = ifft(acc[m * width + j][u]);
-                        std::copy(y.begin(), y.end(), v.begin() + (j * 3 + u) * D);
+                        std::copy(y.begin(), y.end(), v.begin() + (j * extensionDegree + u) * D);
                     }
                 g.set(E.sub(m * v.size(), v.size()), v);
             }
@@ -740,8 +775,23 @@ struct Batch {
             std::optional<Span> part;
             part.emplace("eq0.repeated");
             auto b = eq.random(blocks);
+#ifdef RV_CPU_ONLY
+            if (!eq.point && !g.data.disk && blocks > 24 && !C.off && Y.off == C.len() &&
+                G.off == Y.off + Y.len()) {
+                eq.blockWeights = b;
+                eq.firstStride = C.len() / blocks;
+                eq.secondStride = Y.len() / blocks;
+            }
+#endif
 #ifdef RV_METAL_PROVER
             if (eq.deviceLinear) {
+#ifdef RV_DISCRETE
+                if (blocks >= 4 && !C.off && Y.off == C.len() && G.off == Y.off + Y.len()) {
+                    eq.blockWeights = b;
+                    eq.firstStride = C.len() / blocks;
+                    eq.secondStride = Y.len() / blocks;
+                }
+#endif
                 auto &key = publicMatrix(128, rank, H / D);
                 Buf resident = device::keyBuffer({key.a.p, key.a.n});
                 repeatedDevice(eq, Z, rank, C, *beta, b, [resident](::Batch &batch, Buf f, Buf v, u32 add) {
@@ -786,7 +836,7 @@ struct Batch {
                 }
                 (*input)[4 * width] = initial;
                 (*input)[4 * width + 1] = gamma;
-                eq.deviceTerms.push_back({G, [input, G = G](Buf q) {
+                eq.deviceTerms.push_back({eq.local(G), [input, G = eq.local(G)](Buf q) {
                                               ::Batch batch;
                                               batch.run("rv_gramweights", width * width / 128, 1, 1, 128,
                                                         {*input, q}, {u32(width), u32(G.off), u32(G.d)});
@@ -810,7 +860,7 @@ struct Batch {
             part.emplace("eq0.maps");
             for (int m = 0; m < int(maps.size()); ++m) {
                 auto eta = randomEta(eq);
-                evals(eq, E.sub(m * width * 3 * D, width * 3 * D), beta->f, coeff[m], eta);
+                evals(eq, E.sub(m * width * extensionDegree * D, width * extensionDegree * D), beta->f, coeff[m], eta);
                 maps[m].adjoint(eq, Z, eta);
             }
         });
@@ -842,6 +892,9 @@ inline F total(span<const F> v) {
     return x;
 }
 inline F inverse(F x) {
+#ifdef RV_PM60
+    return x.inverse();
+#else
     F y{fp61_reduce(u128(x.a) * x.a + 5 * u128(P - x.b) * x.c),
         fp61_reduce(5 * u128(x.c) * x.c + u128(P - x.a) * x.b),
         fp61_reduce(u128(x.b) * x.b + u128(P - x.a) * x.c)};
@@ -854,5 +907,6 @@ inline F inverse(F x) {
         n = fp61_reduce(u128(n) * n);
     }
     return y.times(a);
+#endif
 }
 } // namespace paired

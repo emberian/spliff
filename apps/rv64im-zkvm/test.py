@@ -7,7 +7,11 @@ os.environ["RV_REPLAY"]="check"
 exe='build/rv'
 M=(1<<64)-1
 def child(args, reject=''):
-    cmd=['build/check',*args[2:]] if args[0]=='verify' else [exe,*args]
+    if args[0]=='verify':
+        first=1 if Path(args[1]).suffix=='.elf' else 2
+        cmd=['build/check',*args[first:]]
+    else:
+        cmd=[exe,*args]
     p=subprocess.run(list(map(str,cmd)),text=True,capture_output=True,pass_fds=fds)
     if reject:
         assert p.returncode==1 and any(reason in p.stderr for reason in reject.split('|')), (args,p.stderr,p.stdout)
@@ -240,6 +244,10 @@ def main():
                 compact_replay(image, cycles, left[1])
                 flat=cpu
             else:
+                assert Path(left[1]).stat().st_size==344
+                assert int.from_bytes(Path(left[2]).read_bytes()[:8],'little')==0x52473634494d000b
+                child(['verify','build/chain88.elf' if guest!='chain88' else 'build/fibonacci.elf',*left[1:]],
+                      'statement image')
                 assert all(flat[k]==cpu[k] for k in ["pc","halt","a0","io","m","div","load","store","branch","taken"])
             for pair in (left,right):Path(pair[2]).unlink()
     print("All checks passed")

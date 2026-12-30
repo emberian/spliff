@@ -5,13 +5,13 @@ namespace paired {
 using spliff::Hash;
 }
 #include "common.hpp"
-#ifndef CHECK_ONLY
+#if !defined(CHECK_ONLY) && !defined(RV_CPU_ONLY)
 #define RV_METAL_PROVER
 #endif
 #include "bus_opening.hpp"
 #include <iomanip>
 #include <limits>
-static_assert(sizeof(State) == 312 && sizeof(paired::Round) == 72);
+static_assert(sizeof(State) == 312 && sizeof(paired::Round) == 3 * sizeof(paired::F));
 struct File {
     std::fstream f;
     bool read;
@@ -60,7 +60,7 @@ struct LeafLoad {
                 dst[i] = paired::contracted(b, vf.p + (off + i) * T);
         });
     }
-#ifndef CHECK_ONLY
+#ifdef RV_METAL_PROVER
     void device(Buf dst) const {
         Shared<paired::Pair> mix(T), bias(1);
         bias[0] = {{}, b.gamma};
@@ -89,13 +89,16 @@ static void receipt(File &f, Hash &h, const Layout &layout, execution::Planes &t
         f.vec(wire.buf);
     }
     paired::Batch b(wire, h.digest(), s.m / H, s.n, paired::columns(tab.w.p, s.m));
-#ifndef CHECK_ONLY
-    b.packed = tab.w.b;
+#ifdef RV_METAL_PROVER
+    b.packed = gpu ? tab.w.b : nil;
     if (gpu) {
         // Reserve once for both images, masks, maps and folds.
         size_t perBlock = size_t(K) * paired::D * (4 * paired::rank + 2 * paired::projections) + 2 * H;
         b.g.data.buffer(perBlock * b.blocks + 56 * H);
     }
+#endif
+#ifdef RV_PM60_IMMA
+    b.packedHost = tab.w.p;
 #endif
     b.bind();
     Span::mark("wire.bind", wire.pos);

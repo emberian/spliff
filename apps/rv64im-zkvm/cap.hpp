@@ -2,7 +2,8 @@
 #include "fraction.hpp"
 
 namespace execution {
-// The small top of the tree occupies six base-field planes in the header.
+using paired::extensionDegree;
+// The small top of the tree occupies two sets of base-field planes in the header.
 // One batched quadratic relation checks all its gates, eliminating hundreds
 // of small sumcheck rounds. Below the cut there is no per-node commitment.
 struct Cap {
@@ -29,10 +30,10 @@ struct Cap {
             b.g.pad(H);
         else
             b.g.n = (b.g.n + H - 1) / H * H;
-        data = b.g.take(12 * size);
+        data = b.g.take(4 * extensionDegree * size);
         if (!b.w.prove)
             return;
-#ifndef CHECK_ONLY
+#ifdef RV_METAL_PROVER
         if (device) {
             Batch batch;
             batch.run("rv_capdigits", 12 * size / 128, 1, 1, 128, {device, b.g.data.buffer(b.g.n)},
@@ -42,10 +43,10 @@ struct Cap {
         }
 #endif
         vector<i16> dst(data.len());
-        par(6, [&](int j) {
+        par(2 * extensionDegree, [&](int j) {
             for (int i = 1; i < 2 * size; i++) {
-                auto f = j < 3 ? tree[i].x : tree[i].y;
-                i64 v = j % 3 == 0 ? f.a : j % 3 == 1 ? f.b : f.c;
+                auto f = j < extensionDegree ? tree[i].x : tree[i].y;
+                i64 v = paired::component(f, j % extensionDegree);
                 int p = j * 2 * size + i;
                 for (int d = 0; d < 4; d++) {
                     i16 digit = i16(v);
@@ -142,14 +143,14 @@ struct Cap {
         terms = terms + Linear(0) * rootX + Linear(1) * rootY + Linear(3) * edgeX + Linear(4) * edgeY;
         // Per-node linear weights for numerator and denominator.
         bool onDevice = false;
-#ifndef CHECK_ONLY
+#ifdef RV_METAL_PROVER
         onDevice = eq.deviceLinear;
         auto tensors = onDevice ? std::make_shared<Shared<Pair>>(5 * 17) : nullptr;
         u32 count = 0;
 #endif
         vector<Pair> coeff(eq.point || onDevice ? 0 : 2 * size);
         auto add = [&](Axes a, Pair c) {
-#ifndef CHECK_ONLY
+#ifdef RV_METAL_PROVER
             if (onDevice) {
                 require(count < 5 && a.size() == size_t(bits + 1) && bits < 16, "cap tensors");
                 std::copy(a.begin(), a.end(), tensors->p + 17 * count);
@@ -171,11 +172,11 @@ struct Cap {
                 u = u + low[j] * p->lo[j];
             for (int j = 0; j < 256; j++)
                 v = v + mid[j] * p->planes[1][4 * j];
-            for (int j = 0; j < 6; j++) {
+            for (int j = 0; j < 2 * extensionDegree; j++) {
                 F z{};
                 for (size_t k = 0; k < hi.size(); k++)
                     z = z + hi[k] * p->high[data.off / H + j * hi.size() + k];
-                p->value = p->value + u * v * z * paired::basis(j < 3 ? c.x : c.y, j % 3);
+                p->value = p->value + u * v * z * paired::basis(j < extensionDegree ? c.x : c.y, j % extensionDegree);
             }
         };
         Axes root(bits + 1, {one, {}});
@@ -195,9 +196,9 @@ struct Cap {
         add(parents, {init * weight, init * weight * rho});
         add(left, {x * high * weight * (one - r[0]), x * high * weight * r[0]});
         add(right, {y * high * r[0], y * high * (one - r[0] + rho * r[0])});
-#ifndef CHECK_ONLY
+#ifdef RV_METAL_PROVER
         if (onDevice) {
-            eq.deviceTerms.push_back({data, [tensors, count, width = 2 * size, off = data.off, n = bits + 1](Buf q) {
+            eq.deviceTerms.push_back({eq.local(data), [tensors, count, width = 2 * size, off = eq.local(data).off, n = bits + 1](Buf q) {
                                           Batch batch;
                                           batch.run("rv_capweights", width / 128, 1, 1, 128, {*tensors, q},
                                                     {u32(width), u32(off), u32(n), count});
@@ -212,7 +213,7 @@ struct Cap {
                 int plane = 64 * i / width;
                 for (int k = 0; k < 64; k++) {
                     auto a = c[(64 * i + k) % width];
-                    v[k] = paired::basis(plane < 3 ? a.x : a.y, plane % 3);
+                    v[k] = paired::basis(plane < extensionDegree ? a.x : a.y, plane % extensionDegree);
                 }
             });
         }

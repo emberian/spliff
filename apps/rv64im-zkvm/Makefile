@@ -34,7 +34,6 @@ build/%.elf: guest/%.S guest/link.ld | build
 	$(RV) $< -o $@
 build/%.bin: build/%.elf
 	$(LLVM)/llvm-objcopy -O binary $< $@
-	$(LLVM)/llvm-objdump -d $< > build/$*.asm
 build:
 	mkdir -p build tmp artifacts results
 .PRECIOUS: build/%.elf

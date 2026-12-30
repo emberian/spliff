@@ -1,4 +1,4 @@
-"""Stage a CUDA build for Windows or Linux x86-64 in a fresh directory. Share the checker, DAG and wire with Metal."""
+"""Stage the RV64IM CUDA or CPU build for Windows or Linux x86-64."""
 from pathlib import Path
 import argparse
 import shutil
@@ -22,9 +22,13 @@ def replace(s, first, last, value):
     return s.replace(part(s, first, last), value, 1)
 
 
-def stage(dst):
+def stage(dst, pm60=False):
     dst.mkdir(exist_ok=False)
-    subprocess.run([sys.executable, "-B", ampere/"compact36.py", dst/"compact36.hpp"], check=True)
+    if pm60:
+        shutil.copytree(rv/'pm60', dst/'pm60')
+        shutil.copy(here/'hybrid.ps1', dst)
+    else:
+        subprocess.run([sys.executable, "-B", ampere/"compact36.py", dst/"compact36.hpp"], check=True)
     for name in ('blake3.c', 'blake3.h', 'blake3_impl.h', 'blake3_portable.c', 'blake3_dispatch.c',
                  'blake3_avx2_x86-64_unix.S', 'blake3_sse41_x86-64_unix.S'):
         shutil.copy(prover.parent / 'third_party/blake3' / name, dst)
@@ -37,9 +41,16 @@ def stage(dst):
         impl=impl.replace(signature, '__attribute__((sysv_abi)) '+signature)
     headers.write_text(impl)
     shutil.copy(prover / 'wire_domains.h', dst)
-    for src in (ampere/'cap_keys.cpp', ampere/'cap_keys.S', here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', ampere/'slot.cuh', ampere/'compact36.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
+    for src in (ampere/'cap_keys.cpp', ampere/'cap_keys.S', here/'divide.hpp', here/'driver.hpp', here/'cpu.hpp', here/'cpu_kernels.hpp', here/'cpu_rounds.hpp', here/'imma.cuh', here/'plan.hpp', here/'rings.cuh', ampere/'slot.cuh', ampere/'compact36.cuh', here/'rounds.cuh', here/'build.cmd', here/'with_lock.ps1', here/'measure.py', here/'sweep.ps1', prover.parent/'scripts/test_proof_tampering.py', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
                 ampere/'portable.hpp', ampere/'leaf.cuh', ampere/'binary_tiles.cuh'):
         shutil.copy(src, dst)
+    params = dst / 'cap_keys.cpp'
+    # The third split creates two more prefixes on long traces. Include
+    # their public key rows in the offline directory as well.
+    source = params.read_text().replace('128, 256, 257}', '128, 256, 257, 258}')
+    source = source.replace('{2663, 743, 263, 503, 743, 1007, 887, 6167}',
+                            '{3143, 743, 263, 503, 743, 1007, 887, 6167, 995, 6167}')
+    params.write_text(source)
     # Linux links the system library, whose header declares the same helper.
     portable = (dst/'portable.hpp').read_text()
     helper = part(portable, 'static void OPENSSL_cleanse(void *p, size_t n) {\n    volatile', 'static void *alignedBuffer(size_t n) {\n    void *p')
@@ -48,6 +59,10 @@ def stage(dst):
     device = (ampere / 'kernels.cu').read_text()
     device = device.split('#include "')[0] + '#include "leaf.cuh"\n'
     device += part((ampere/'native_image.cuh').read_text(), 'FN void imageMma', '// One CTA processes')
+    if pm60:
+        mma = device[device.index('FN void imageMma'):]
+        mma += part((here/'rings.cuh').read_text(), 'FN void digits(', 'template <int rows,')
+        (dst/'pm60/image_mma.cuh').write_text(mma)
     plan=(ampere/'image_plan.hpp').read_text()
     (dst/'basis.hpp').write_text(part(plan,'namespace image_plan {','inline vector<u32> expand')+'}\n')
     (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "slot.cuh"\n#include "compact36.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
@@ -55,11 +70,11 @@ def stage(dst):
     # Only the host-side, scalar pieces are used. Omit unrelated NEON
     # code, Apple dispatch, sample statements and reference circuits.
     common = (lib/'common.hpp').read_text()
-    common = replace(common, '#include <arm_neon.h>', '#include <algorithm>', '#include "portable.hpp"\n')
+    common = replace(common, '#if defined(__aarch64__)', '#include <algorithm>', '#include "portable.hpp"\n')
     common = replace(common, '#include <sys/file.h>', '#include <utility>', '')
     common = replace(common, '#include "../../../../', 'namespace spliff {',
                      '#include "blake3.h"\n#include "wire_domains.h"\n')
-    common = replace(common, 'inline int g_max_threads', 'struct Hash {', '''
+    common = replace(common, 'inline int default_max_threads', 'struct Hash {', '''
 template<class Fn> inline void par_for(int n, Fn fn) {
 #pragma omp parallel for schedule(static) if(n>4)
     for (int i=0;i<n;i++) fn(i);
@@ -67,6 +82,16 @@ template<class Fn> inline void par_for(int n, Fn fn) {
 ''')
     common = replace(common, 'inline void bind_blob', 'inline u64 fp61_canonical', '')
     common = common[:common.index('inline void negacyclic_mul64_i64')] + '}\n'
+    if pm60:
+        # Reuse the generic pair, quadratic message and tensor constructors.
+        prefix = replace(common, "constexpr u64 PRIME61", "#define SPLIFF_CHECK", "")
+        prefix = prefix[:prefix.index("inline u64 fp61_canonical")]
+        pair = part(common, "struct PairFp3", "static_assert(sizeof(PairFp3)")
+        message = part(common, "struct RoundFp3", "    // Cubic evaluation")
+        message += part(common, "    bool valid() const { return at0", "static_assert(sizeof(RoundFp3)")
+        tensor = part(common, "inline vector<Fp3> build_eq_fp3", "// ====")
+        common = (prefix + '}\n#include "pm60/field.hpp"\nnamespace spliff {\nusing Fp3 = Extension;\n'
+                  + pair + message + tensor + '}\n')
     (dst/'scalar.hpp').write_text(common)
     gaussian = (lib/'zk_gaussian.hpp').read_text().replace('#include "common.hpp"', '#include "scalar.hpp"')
     gaussian = replace(gaussian, '    int fd = open(', '    return out;', '    SPLIFF_CHECK(RAND_priv_bytes(out.data(),out.size()));\n')
@@ -131,7 +156,11 @@ namespace spliff {
         return (embedded ? embedded : a.p)[k * n + j];
     }
 ''')
-    text += ring[ring.index('namespace paired {'):]
+    if pm60:
+        text = replace(text, 'struct Dot {', 'inline void normalize(', '')
+        text += '#include "pm60/ring.hpp"\n'
+    else:
+        text += ring[ring.index('namespace paired {'):]
     (dst/'ring.hpp').write_text(text)
     common = (rv/'common.hpp').read_text()
     common = replace(common, '#ifndef CHECK_ONLY', '#include <array>', '')
@@ -140,7 +169,7 @@ namespace spliff {
 static void checkLock(){}
 template<class Fn> void par(int n,Fn f){spliff::par_for(n,f);}
 ''')
-    common = common[:common.index('using Buf = id<MTLBuffer>')] + '#define nil nullptr\n#include "driver.hpp"\n#endif\n'
+    common = common[:common.index('using Buf = id<MTLBuffer>')] + '#define nil nullptr\n#ifdef RV_CPU_ONLY\n#include "cpu.hpp"\n#else\n#include "driver.hpp"\n#endif\n#endif\n'
     (dst/'common.hpp').write_text(common)
     blocks = (rv/'blocks.hpp').read_text()
     blocks = '#pragma once\n' + part(blocks,'constexpr int Rank', 'template <class U> static spliff::SharedBuf')
@@ -149,6 +178,9 @@ template<class Fn> void par(int n,Fn f){spliff::par_for(n,f);}
     (dst/'blocks.hpp').write_text(blocks)
     kernels = (rv/'kernels.hpp').read_text()
     kernels = replace(kernels, 'static void foldCPU', '#endif\n', '''
+#ifdef RV_CPU_ONLY
+#include "cpu_kernels.hpp"
+#else
 static void fold(Shared<u32>& w,int n,const Alpha &a,Shared<i16>& z){
     Shared<u32> packed(64*24);
     std::fill_n(packed.p,packed.n,0u);
@@ -169,6 +201,7 @@ static void gram(Shared<u32>& v,int n,Shared<u32>& g){
     b.wait();
     for(int i=0;i<256;i++)for(int j=0;j<i;j++)g[i*256+j]=g[j*256+i];
 }
+#endif
 ''')
     (dst/'kernels.hpp').write_text(kernels)
     for name in ('receipt', 'bus_opening', 'planes', 'cap', 'fraction', 'tables', 'layout', 'vm', 'cone',
@@ -188,11 +221,16 @@ static void gram(Shared<u32>& v,int n,Shared<u32>& g){
 ''')
         if name=='cascade':
             s=replace(s, '        if (!file) {', '    void clear()', '        throw std::runtime_error("disk backend unavailable");\n    }\n')
+        if name=='bus_opening':
+            s=s.replace('dst.contents', 'dst->contents')
         if name=='fraction':
             s=s.replace('src.contents','src->contents').replace('weights.contents','weights->contents')
+        if pm60 and name in ('field', 'response', 'tucked'):
+            include = {'field': 'vm.hpp', 'response': 'outer.hpp', 'tucked': 'pm60/opening.hpp'}[name]
+            s = f'#pragma once\n#include "{include}"\n'
         (dst/(name+'.hpp')).write_text(s)
     main = (rv/'main.mm').read_text().replace('@autoreleasepool','').replace('"metal"','"cuda"').replace('cpu|metal','cuda')
-    main = main.replace('mode == "cpu" || mode == "cuda"', 'mode == "cuda" || mode == "warm"')
+    main = main.replace('mode == "cpu" || mode == "cuda"', 'modeCPU ? mode == "cpu" : mode == "cuda" || mode == "warm"')
     main = main.replace('            run(false, mode == "cuda"', '''            if (mode == "warm") {
                 int trials = argc == 7 ? std::stoi(argv[6]) : 5;
                 require(trials >= 1 && trials <= 30, "warm trial count");
@@ -202,11 +240,22 @@ static void gram(Shared<u32>& v,int n,Shared<u32>& g){
                     run(false, true, argv[2], argv[3]+suffix, argv[4]+suffix, count, "");
                 }
             } else run(false, mode == "cuda"''')
+    main = main.replace('usage: build/rv cuda ', 'usage: build/rv cpu|cuda|warm ')
+    main = main.replace('bool compact = metal &&', 'bool compact = (metal || modeCPU) &&')
+    main = '#ifdef RV_CPU_ONLY\nconstexpr bool modeCPU = true;\n#else\nconstexpr bool modeCPU = false;\n#endif\n' + main
     main = '#include "portable.hpp"\n#ifdef _WIN32\n#include "divide.hpp"\n#include <psapi.h>\n#endif\n'+main
+    if pm60:
+        main = main.replace('modeCPU ? mode == "cpu" : mode == "cuda" || mode == "warm"',
+                            'mode == pmEngine').replace('metal ? "cuda" : "cpu"', 'pmEngine')
+        main = ('#ifdef RV_PM60_IMMA\nconstexpr auto pmEngine = "hybrid";\n#else\n'
+                'constexpr auto pmEngine = "cpu";\n#endif\n' + main)
+        main = main.replace('usage: build/rv cpu|cuda|warm', 'usage: build/rv cpu|hybrid')
     (dst/'main.cpp').write_text(main)
 
 
 if __name__=='__main__':
     args=argparse.ArgumentParser()
     args.add_argument('out',type=Path)
-    stage(args.parse_args().out)
+    args.add_argument('--pm60', action='store_true', help='stage the standalone CPU PM60 build')
+    options = args.parse_args()
+    stage(options.out, options.pm60)

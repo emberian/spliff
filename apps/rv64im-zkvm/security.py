@@ -1,7 +1,7 @@
-"""Check the actual v10 parameter and response layout against the shared R36 profile.
+"""Check the v10/v11 parameter and response layout against the shared R36 profile.
 
 The old v9 estimate used one p61 noise level and a single response length.
-Neither is a v10 parameter. This test exercises the public bound recurrence
+Both have changed. This test exercises the public bound recurrence
 and checks the compiled profile. It cannot certify end-to-end PQ security.
 """
 import argparse
@@ -33,24 +33,25 @@ def layout():
     check('constexpr int Limbs = 11, Reps = 5' in source, 'cross-field lift')
     check((cap.Root, cap.Blind, cap.Base, cap.Planes, cap.Small) == (6, 23, 149, 5, 42), 'prefix')
     check((cap.LeafRank, cap.LeafSecret, cap.ColumnOp) == (27, 24, 289), 'leaf')
-    check(cap.cols == [32, 12, 6, 4, 3] and cap.ranks == [5, 5, 5, 5, 27], 'hop keys')
+    check(cap.cols == [32, 12, 8, 6, 3] and cap.ranks == [5, 5, 5, 5, 27], 'hop keys')
     check(cap.planes == [3, 2, 2, 2, 0] and (cap.Wide, cap.WideDen) == (12, 1), 'schedule')
     check('static_assert(LogM == 289 && LogMDen == 288)' in source, 'rejection factor')
     check('3 * total <= 4 * u128(z.size()) * var' in source and 'sq > 196 * u128(var)' in source,
           'reader response bounds')
     outer = (HERE / 'outer.hpp').read_text().split('#ifdef RV_RUNS', 1)[1].split('#elif', 1)[0]
     check('splitHeights[] = {2 * H, H}' in outer, 'p61 heights')
+    check('longHeights[] = {2 * H, H, H}' in outer, 'long p61 heights')
     check('blockRank = 20;' in outer and 'splitRank = 20,' in outer, 'p61 ranks')
     check('proof.append(w.prove' in (HERE / 'tucked.hpp').read_text(), 'missing R36 prefix')
     return cap
 
 
 def shapes(path):
-    # Default covers the 1M-cycle guest set. --profile checks every
+    # The fixed profiles cover all twelve warm layouts. --profile checks every
     # distinct runtime shape from a CONE_PROFILE=1 capture.
     if not path:
-        for digits in (225792, 231680, 267008, 272896):
-            yield 3 * digits // 64 + 8 * 23 + 3 + 5, None
+        for rings in (9718, 10776, 11052, 11098, 12708, 12984, 13858):
+            yield rings, None
         return
     groups = []
     for line in path.read_text().splitlines():
@@ -70,9 +71,9 @@ def main():
     parser.add_argument('--profile', type=Path)
     args = parser.parse_args()
     cap = layout()
-    print('RV block and two split keys: p61 rank 20, D=64')
+    print('RV block and two or three split keys: p61 rank 20, D=64')
     print('R36 prefix and fold roots: rank 6, 23 blinding rings')
-    print('R36 columns: 32 -> 12 -> 6 -> 4 -> 3, ranks 5,5,5,5,27')
+    print('R36 columns: 32 -> 12 -> 8 -> 6 -> 3, ranks 5,5,5,5,27')
     print('R36 leaf: 51 blinding rings, 24 secret rings, operator bound 17')
     # Use the published 19,384-ring profile as a regression ceiling for
     # the absolute response limit. Check each proof's actual dimensions.

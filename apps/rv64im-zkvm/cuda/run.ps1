@@ -1,7 +1,7 @@
 # Run from a staged directory. No shared CUDA or compiler caches.
 param([ValidateSet("build","host","kernels","sample","bench","check","info","test")][string]$Task="info",
       [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Guest="fibonacci",
-      [ValidateRange(1,30)][int]$Trials=5,[ValidateRange(1,1048576)][int]$Cycles=1048576,[switch]$Spans,[ValidateSet("","check","host")][string]$Replay="")
+      [ValidateRange(1,30)][int]$Trials=5,[ValidateRange(1,16777216)][int]$Cycles=1048576,[switch]$Spans,[ValidateSet("","check","host")][string]$Replay="")
 $ErrorActionPreference="Stop"
 Set-Location -LiteralPath $PSScriptRoot
 $env:PATH="$env:ProgramFiles\LLVM\bin;"+$env:PATH

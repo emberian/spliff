@@ -1,22 +1,47 @@
 #pragma once
-// Shared CPU split opening. Use the same p61 ring, transpose convention,
-// Libra messages and quinary challenges as the Apple implementation.
+// Shared split opening and adjoint checks. The CPU PM60 specialization
+// uses degree-eight slots, the original backend uses quadratic slots.
 #include "../../prover/apple-metal/ring.hpp"
 #include "profile.hpp"
 #include <functional>
 #include <map>
 #include <fcntl.h>
 #include <climits>
+#ifdef __AVX512IFMA__
+#include <immintrin.h>
+#endif
 
 namespace paired {
+constexpr int extensionDegree = sizeof(F) / sizeof(u64);
+constexpr int slotCount = std::tuple_size_v<Ring>;
+inline u64 component(const F &x, int j) {
+    return std::bit_cast<array<u64, extensionDegree>>(x)[j];
+}
+inline F linearComponents(const F *table, const F &a) {
+    F sum{};
+    for (int i = 0; i < extensionDegree; ++i)
+        sum = sum + table[i].times(component(a, i));
+    return sum;
+}
+#ifdef RV_PM60
+inline u64 signedField(i128 x) { return pm::signed60(x); }
+#else
+inline u64 signedField(i128 x) { return fp61_from_signed(x); }
+inline Ring adjointRing(Ring x) {
+    for (auto &z : x)
+        z = z.bar();
+    return x;
+}
+#endif
 // Experimental parameters. See the binding and integer-lift caveats in README.md.
 // The height schedule is part of the wire format. Shared callers keep
 // the six-hop schedule unless the compact RV run format is selected.
 constexpr int maxVariables = 32;
 #ifdef RV_RUNS
-// The p61 intermediate images stay private. The wire carries only the
-// blinded prefix roots and the joint Q36 opening in tucked.hpp.
+// Intermediate images stay private. Short and long layouts have
+// distinct transcript domains and a common rank-20 block key.
 constexpr int splitHeights[] = {2 * H, H};
+constexpr int longHeights[] = {2 * H, H, H};
 constexpr int splitRank = 20, splitBlind = 36 * D;
 constexpr int blockRank = 20;
 constexpr int shiftRatio = 144;
@@ -42,14 +67,14 @@ extern "C" const Ring p61_rows[];
 static_assert(blockRank == 20 && splitRank == 20 && depth == 2 && H / D == 1024);
 #endif
 inline const Matrix &publicMatrix(int id,int h,int n) {
-    static std::array<std::unique_ptr<Matrix>,depth+1> cache;
-    auto &a=cache.at(id==128?depth:id-256);
+    static std::array<std::unique_ptr<Matrix>,depth+2> cache;
+    auto &a=cache.at(id==128?depth+1:id-256);
     if(!a){
 #if defined(CAP_EMBEDDED) && !defined(__APPLE__)
         require(h == 20 && n == (id == 256 ? 2048 : 1024) &&
-                (id == 128 || id == 256 || id == 257), "embedded key layout");
+                (id == 128 || id == 256 || id == 257 || id == 258), "embedded key layout");
         a = std::make_unique<Matrix>(h, n, false);
-        a->embedded = p61_rows + (id == 128 ? 0 : id == 256 ? 1 : 3) * 20 * 1024;
+        a->embedded = p61_rows + (id == 128 ? 0 : id == 256 ? 1 : id == 257 ? 3 : 4) * 20 * 1024;
 #else
         a=std::make_unique<Matrix>(h,n);
         a->expand(id);
@@ -125,14 +150,19 @@ struct Wire {
         pending = 0;
     }
     void field(F &x) {
+#ifdef RV_PM60
+        for (auto &v : x.v)
+            binary(v, 60);
+#else
         binary(x.a, 61);
         binary(x.b, 61);
         binary(x.c, 61);
+#endif
         require(x.valid(), "field encoding");
     }
     void values(Values &x) {
         for (auto &v : x) {
-            binary(v, 61);
+            binary(v, std::bit_width(P));
             require(v < P, "root encoding");
         }
     }
@@ -178,7 +208,7 @@ inline Values image(const Matrix &a, const auto *x) {
         for (int i = a.n * t / 16; i < a.n * (t + 1) / 16; ++i) {
             Poly v;
             for (int k = 0; k < D; ++k)
-                v[k] = fp61_from_signed(x[i * D + k]);
+                v[k] = signedField(x[i * D + k]);
             auto r = fft(v);
             for (int j = 0; j < a.h; ++j)
                 mac(partial[t * a.h + j], a.at(j, i), r);
@@ -188,7 +218,7 @@ inline Values image(const Matrix &a, const auto *x) {
     for (int j = 0; j < a.h; ++j) {
         auto &p = partial[j];
         for (int t = 1; t < 16; ++t)
-            for (int k = 0; k < 32; ++k)
+            for (int k = 0; k < slotCount; ++k)
                 p[k] = p[k] + partial[t * a.h + j][k];
         auto y = ifft(p);
         std::copy(y.begin(), y.end(), out.begin() + j * D);
@@ -245,11 +275,71 @@ struct Point {
             x = x.times(65536) + mid[(i + k) % 1024] * high[(i + k) / 1024];
         return x;
     }
+#ifdef __AVX512IFMA__
+    // For x=x0+2^52*x1 and y=y0+2^52*y1 the three accumulators
+    // collect the low, middle and high digits of x*y. Even across
+    // 64 products, their sums fit in 58, 60 and 25 bits. The full
+    // unreduced sum is strictly less than 64*2^122 = 2^128.
+    static u128 packedDot(const Ring &x, const Ring &y) {
+        static_assert(sizeof(Ring) == D * sizeof(u64));
+        auto lo = _mm512_setzero_si512(), mid = lo, high = lo;
+        for (int i = 0; i < 8; ++i) {
+#ifdef RV_PM60
+            int j = 7 - i;
+#else
+            int j = i;
+#endif
+            auto a = _mm512_loadu_si512(reinterpret_cast<const u8 *>(x.data()) + 64*i);
+            auto b = _mm512_loadu_si512(reinterpret_cast<const u8 *>(y.data()) + 64*j);
+            auto ah = _mm512_srli_epi64(a, 52), bh = _mm512_srli_epi64(b, 52);
+            lo = _mm512_madd52lo_epu64(lo, a, b);
+            mid = _mm512_madd52hi_epu64(mid, a, b);
+            mid = _mm512_madd52lo_epu64(mid, ah, b);
+            mid = _mm512_madd52lo_epu64(mid, a, bh);
+            high = _mm512_madd52hi_epu64(high, ah, b);
+            high = _mm512_madd52hi_epu64(high, a, bh);
+            high = _mm512_madd52lo_epu64(high, ah, bh);
+        }
+        return u64(_mm512_reduce_add_epi64(lo)) + (u128(_mm512_reduce_add_epi64(mid)) << 52) +
+               (u128(_mm512_reduce_add_epi64(high)) << 104);
+    }
+#endif
+#ifdef RV_PM60
+    FR dual(const FR &y) const {
+        FR v{};
+        for (int u = 0; u < extensionDegree; ++u)
+            for (int l = 0; l < extensionDegree; ++l) {
+                Ring t{};
+                mac(t, freq[u], y[l], true);
+                auto &out = v[(u + l) % extensionDegree];
+                for (int i = 0; i < slotCount; ++i)
+                    out[i] = out[i] + (u + l >= extensionDegree ? t[i].times(ZETA16) : t[i]);
+            }
+        return v;
+    }
+    // Sum the constant terms over reciprocal slots. The high seven
+    // within-slot products cancel the inverse-root scale of the adjoint.
+    static F dot(const Ring &x, const FR &y) {
+        F result;
+        for (int u = 0; u < extensionDegree; ++u) {
+#ifdef __AVX512IFMA__
+            auto total = packedDot(x, y[u]);
+#else
+            u128 total = 0;
+            for (int i = 0; i < slotCount; ++i)
+                for (int j = 0; j < 8; ++j)
+                    total += u128(x[i].v[j]) * y[u][7-i].v[j];
+#endif
+            result.v[u] = pm::mulp(pm::reduce60(total), P - (P - 1) / 8);
+        }
+        return result;
+    }
+#else
     // <b,A* y> = <A,b* y>. Parseval contributes 1/32. The stars
     // denote transpose (X -> X^-1) and A is in transform order.
     FR dual(const FR &y) const {
         FR v{};
-        for (int u = 0; u < 3; ++u)
+        for (int u = 0; u < extensionDegree; ++u)
             for (int l = 0; l < 3; ++l) {
                 int a = u + l;
                 for (int k = 0; k < 32; ++k) {
@@ -261,6 +351,10 @@ struct Point {
         return v;
     }
     static F dot(const Ring &x, const FR &y) {
+#ifdef __AVX512IFMA__
+        return {fp61_reduce(packedDot(x, y[0])), fp61_reduce(packedDot(x, y[1])),
+                fp61_reduce(packedDot(x, y[2]))};
+#else
         // 64 products < 2^122 each fit a single unsigned 128-bit sum.
         u128 a = 0, b = 0, c = 0;
         for (int i = 0; i < 32; ++i) {
@@ -270,7 +364,9 @@ struct Point {
             c += u * y[2][i].a + v * y[2][i].b;
         }
         return {fp61_reduce(a), fp61_reduce(b), fp61_reduce(c)};
+#endif
     }
+#endif
     void key(const Matrix &a, Section s, span<const FR> y) {
         vector<FR> trans(a.h);
         for (int k = 0; k < a.h; ++k)
@@ -291,24 +387,32 @@ struct Point {
             value = value + v;
     }
     // <lo, omega_u * eta_u> = <omega_u, eta_u^* lo>.
-    array<Weights, 3> dualRow(const array<FR, 3> &eta) const {
-        array<Weights, 3> v;
-        for (int u = 0; u < 3; ++u) {
+    array<Weights, extensionDegree> dualRow(const array<FR, extensionDegree> &eta) const {
+        array<Weights, extensionDegree> v;
+        for (int u = 0; u < extensionDegree; ++u) {
             auto p = dual(eta[u]);
             for (auto &r : p)
+#ifdef RV_PM60
+                r = adjointRing(r);
+#else
                 for (auto &z : r)
                     z = z.bar() * Cx{32, 0};
+#endif
             v[u].resize(D);
             decode(p, v[u].data());
         }
         return v;
     }
-    static F rowDot(const F *omega, const array<Weights, 3> &v) {
+    static F rowDot(const F *omega, const array<Weights, extensionDegree> &v, int first = 0, int end = D) {
         F x{};
-        for (int u = 0; u < 3; ++u) {
-            for (int h = 0; h < 64; h += 32) {
+        for (int u = 0; u < extensionDegree; ++u) {
+#ifdef RV_PM60
+            for (int k = first; k < end; ++k)
+                x = x + v[u][k].times(omega[k].v[u]);
+#else
+            for (int h = first; h < end; h += 32) {
                 u128 a = 0, b = 0, c = 0;
-                for (int k = h; k < h + 32; ++k) {
+                for (int k = h; k < std::min(h + 32, end); ++k) {
                     auto f = omega[k];
                     u128 t = u == 0 ? f.a : u == 1 ? f.b : f.c;
                     a += v[u][k].a * t;
@@ -317,6 +421,7 @@ struct Point {
                 }
                 x = x + F{fp61_reduce(a), fp61_reduce(b), fp61_reduce(c)};
             }
+#endif
         }
         return x;
     }
@@ -372,6 +477,15 @@ struct System {
         for (auto p = l.points.lower_bound(ring * D); p != l.points.end() && p->first < (ring + 1) * D; ++p)
             v[p->first % D] = v[p->first % D] + p->second;
     }
+#if defined(RV_METAL_PROVER) || defined(RV_CPU_ONLY)
+    // Repeated image weights separate into a within-block row and a
+    // block scalar. Only the row is materialized for the first six rounds.
+    Weights blockWeights;
+    u32 firstStride = 0, secondStride = 0;
+    size_t omitted() const {
+        return blockWeights.empty() ? 0 : (blockWeights.size() - 1) * (firstStride + secondStride);
+    }
+#endif
 #ifdef RV_METAL_PROVER
     // These sections have a single writer. Other sections (in particular
     // Z, which combines multiple adjoints) use the additive CPU fill.
@@ -380,6 +494,11 @@ struct System {
         std::function<void(Buf)> fill;
     };
     bool deviceLinear = false;
+    Section local(Section s) const {
+        require(s.off >= omitted(), "device section overlaps repeated images");
+        s.off -= omitted();
+        return s;
+    }
     // Key adjoints that share the witness fold. Each adds a base plane.
     std::shared_ptr<vector<std::function<void(::Batch &, Buf, u32)>>> foldedKeys;
     vector<DeviceTerm> deviceTerms;
@@ -425,8 +544,8 @@ struct System {
         }
     }
     void ext(Section s, int j, F x) {
-        for (int u = 0; u < 3; ++u)
-            add(s, 3 * j + u, basis(x, u));
+        for (int u = 0; u < extensionDegree; ++u)
+            add(s, extensionDegree * j + u, basis(x, u));
     }
     // fillRing supplies the coefficients before base-65536 expansion.
     void ringsOf(Section s, auto fillRing) {

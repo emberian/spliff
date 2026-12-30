@@ -17,7 +17,7 @@ _start:
  mv t3,a1
  addi t0,t0,-1
  bnez t0,1b
- li t0,500000
+ li t0,3000000
 2:
  ld a1,0(a1)
  ld a2,8(a1)

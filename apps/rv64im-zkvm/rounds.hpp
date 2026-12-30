@@ -43,7 +43,7 @@ inline void weights(Buf q, size_t n, const System &eq) {
     if (total) {
         ::Batch batch;
         for (size_t i = 0; i < eq.layers.size(); ++i) {
-            auto s = eq.layers[i].s;
+            auto s = eq.local(eq.layers[i].s);
             batch.run("rv_limbs", ceildiv(s.n, 128), 1, 1, 128, {base, q},
                       {u32(at[i]), u32(s.d), u32(s.off), u32(s.n)});
         }
@@ -124,7 +124,68 @@ struct Rounds {
         sendRound(wire, sc, msg);
         return finish(n);
     }
+#ifdef RV_DISCRETE
+    // For a row q and scalar b_j, each of the first six round
+    // polynomials is linear in x when q is fixed. Thus the sum for
+    // (q*b_j, x_j) equals the one for (q, sum_j b_j*x_j). Recover
+    // the individual folded pairs before any block indices mix.
+    F repeated(int n, Buf digits, const System &eq) {
+        int shortN = int(n - eq.omitted());
+        require(shortN % 1024 == 0 && n / 64 < shortN && eq.blockWeights.size() <= 2048,
+                "block reduction shape");
+        weights(b.b, shortN, eq);
+        ::Shared<F> factors(eq.blockWeights.size()), low(D);
+        std::copy(eq.blockWeights.begin(), eq.blockWeights.end(), factors.p);
+        array<u32,4> cfg{eq.firstStride, eq.secondStride, u32(factors.n), u32(n)};
+        ::Batch batch;
+        batch.run("rv_contract_blocks", shortN / 128, 1, 1, 128, {b, digits, factors, a}, cfg);
+        batch.wait();
+        auto start = [&](int length) {
+            int groups = ceildiv(length, 1024);
+            ::Batch b0;
+            b0.run("leaf_reduce", groups, 1, 1, 128, {a, partial}, {u32(length / 2)});
+            b0.wait();
+            Round result{};
+            for (int i = 0; i < groups; ++i)
+                result = add(result, partial[i]);
+            return result;
+        };
+        auto first = start(shortN);
+        auto actual = first.at0 + first.at1;
+        wire.consistent &= sc.claim == actual;
+        sc.claim = actual;
+        wire.field(sc.claim);
+        sc.tr.h.put(sc.claim);
+        sendRound(wire, sc, first);
+        auto in = &a, out = &b;
+        for (int length = shortN; length > shortN / 32; length /= 2) {
+            point[0] = sc.r.back();
+            auto msg = reduce(ceildiv(length, 512), [&](::Batch &fold, u32 begin, u32 count) {
+                fold.run("rv_next", count, 1, 1, 128, {*in, *out, point, partial},
+                         {u32(length), 0, 0, begin});
+            });
+            sendRound(wire, sc, msg);
+            std::swap(in, out);
+        }
+        auto row = build_eq_fp3(sc.r);
+        require(row.size() == D && in == &b, "folded block row");
+        std::copy(row.begin(), row.end(), low.p);
+        point[0] = sc.r.back();
+        ::Batch expand;
+        expand.run("rv_expand_blocks", n / (4 * D), 1, 1, 128,
+                   {b, digits, factors, low, point, a}, cfg);
+        expand.wait();
+        sendRound(wire, sc, start(n / D));
+        Pair p = finish(n / D);
+        require(p.prod() + sc.mask.eval_at_point(sc.r) == sc.claim, "block opening terminal");
+        return p.x;
+    }
+#endif
     F linear(int n, Buf digits, const System &eq) {
+#ifdef RV_DISCRETE
+        if (eq.omitted())
+            return repeated(n, digits, eq);
+#endif
         require(n % D == 0, "linear tiles");
         static_assert(sizeof(Pair) == 2 * sizeof(F));
         std::optional<Span> lap;
