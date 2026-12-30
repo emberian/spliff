@@ -6,6 +6,7 @@ pub(crate) struct Columns {
     rows: usize,
     ends: Vec<usize>,
     entries: Vec<(u32, i32)>,
+    wide: Vec<(u32, u32, i64)>,
 }
 
 impl Columns {
@@ -18,6 +19,7 @@ impl Columns {
         }
         let mut columns = vec![Vec::new(); width];
         let mut rows = 0u32;
+        let mut wide = Vec::new();
         for g in gates() {
             let mut terms = g.coefficients().peekable();
             while let Some((i, mut k)) = terms.next() {
@@ -26,9 +28,14 @@ impl Columns {
                     k = k.checked_add(extra)?;
                 }
                 if k != 0 {
-                    columns
-                        .get_mut(i as usize)?
-                        .push((rows, i32::try_from(k).ok()?));
+                    let col = columns.get_mut(i as usize)?;
+                    if let Ok(small) = i32::try_from(k) {
+                        col.push((rows, small));
+                    } else {
+                        // Signed radix carries can exceed 32 bits even where
+                        // every digit coefficient is at most 23 bits.
+                        wide.push((i, rows, k));
+                    }
                 }
             }
             rows = rows.checked_add(1u32)?;
@@ -53,6 +60,7 @@ impl Columns {
             rows: rows as usize,
             ends,
             entries,
+            wide,
         })
     }
 
@@ -83,6 +91,9 @@ impl Columns {
             })));
             start = end;
         }
+        for &(wire, row, k) in &self.wide {
+            add_scaled_i64(&mut dst[wire as usize], E4(powers[row as usize]), k);
+        }
     }
 }
 
@@ -107,6 +118,7 @@ mod tests {
                 (0..512).flat_map(|w| [(w, (w + i) as i8, 0), (w, -7, 16)]),
             ));
         }
+        spec.constraints.push(SparseRow::weighted([(1, -1, 34)]));
         let mut tr = Transcript::cascade();
         let gamma = tr.draw_e4(b"gamma");
         let mut power = tr.draw_e4(b"first");
@@ -120,7 +132,9 @@ mod tests {
             power = power.mul(gamma);
         }
         assert_eq!(got, want);
-        spec.constraints.push(SparseRow::weighted([(1, -1, 34)]));
+        for _ in 0..8 {
+            spec.constraints.push(SparseRow::weighted([(1, 1, 30)]));
+        }
         assert!(Columns::prepare(&spec).is_none());
     }
 }
