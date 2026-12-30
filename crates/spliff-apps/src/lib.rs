@@ -12,7 +12,6 @@ use planes::{Packed, Planes};
 pub mod co_spliff;
 pub mod hashes;
 pub mod osaka_evm;
-pub mod pq_pickles;
 pub mod pq_sigs;
 pub mod recursion;
 pub mod rv64im;
@@ -20,7 +19,6 @@ pub mod solana_slot;
 pub mod unsloth_gguf;
 pub mod zkml_and_contracts;
 
-pub use pq_pickles::payment_accumulator;
 pub use zkml_and_contracts::{contract, qwen};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -427,6 +425,11 @@ fn byte_carries(r: &mut Row, x: &[u8], y: &[u8]) {
         r.put(carry.into(), 1);
     }
 }
+
+// False claims that reach the verifier. Shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+pub(crate) mod reprove;
 
 #[cfg(test)]
 mod tests {

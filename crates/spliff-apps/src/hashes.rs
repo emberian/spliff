@@ -36,6 +36,18 @@ impl Hash {
     }
 }
 
+/// What a SHA-256 or BLAKE3 batch row says about its chaining value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chaining {
+    /// Eight weighted rows equate the chaining value with the initial value,
+    /// word by word.
+    PinnedIv,
+    /// The chaining value is a private input like the block. A row then
+    /// says only that its output lies in the image of the compression
+    /// function: some chaining value and some block are mapped to it.
+    Free,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub cv: [u32; 8],
@@ -166,9 +178,55 @@ pub(crate) fn simon([mut a, mut b]: [u64; 2]) -> [u64; 2] {
     [a, b]
 }
 
-// Reproducible, independently addressable rows. Compact and FastBool use the
-// same seed, order and public outputs. Keccak has different row counts.
+/// Reproducible, independently addressable rows for throughput runs. Compact
+/// and FastBool use the same seed, order and public outputs. Keccak has
+/// different row counts.
+///
+/// One row has a public output `D` and a private input. It proves that the
+/// prover knows an input with:
+///
+/// * `Sha256`: `D = compress(IV, B)` for sixteen 32-bit words `B`, where
+///   `compress` is the FIPS 180-4 compression function with its final
+///   addition of the chaining value, and `IV` the initial hash value. `B`
+///   is one raw 512-bit block. The relation fixes neither padding nor a
+///   length, so `D` is the SHA-256 state after the first block of any
+///   message that begins with `B`. It is the SHA-256 digest of a message
+///   only if `B` itself ends in the padding of a message of at most 55
+///   bytes, which the relation does not require and the generated blocks
+///   do not. The statement holds the eight words of `D` little-endian
+///   (a SHA-256 digest writes each word big-endian).
+/// * `Blake3`: `D = BLAKE3(B)`, the 32-byte hash of a 64-byte message `B`.
+///   That is one compression whose key words are the initial value, with
+///   counter 0, block length 64 and the flags CHUNK_START, CHUNK_END and
+///   ROOT, all constants of the table.
+/// * `Simon128`: `D = SIMON128/128(P)` for one 128-bit block `P` under the
+///   fixed key `0x0f0e..0100`. There is no chaining value. The key is a
+///   constant of the relation, so anyone can decrypt `D`.
+/// * `Keccak`: `D = Keccak-f[1600](S)` with all 1,600 bits of `D` public
+///   and the whole state `S` private. There is no chaining value, rate,
+///   capacity or padding: this is the permutation, and every `D` has one
+///   preimage that anyone can compute. It is not SHA-3 or SHAKE of a message.
+///
+/// For SHA-256 and BLAKE3 the chaining value is pinned ([Chaining::PinnedIv]).
+/// [compression_batch] leaves it free.
 pub fn batch(hash: Hash, n: usize, fast_bool: bool) -> Result<Witness> {
+    batch_with(hash, n, fast_bool, Chaining::PinnedIv)
+}
+
+/// The SHA-256 or BLAKE3 batch with a free chaining value: a row proves
+/// that some `(cv, B)` satisfies `D = compress(cv, B)`, which is a statement
+/// about the compression function and not about a hash. For BLAKE3 the
+/// counter, block length and flags stay the constants of [batch]. These are
+/// the tables of `srel/sha256.srel` and `srel/blake3.srel`. Inputs,
+/// outputs and statement bytes equal those of [batch].
+pub fn compression_batch(hash: Hash, n: usize, fast_bool: bool) -> Result<Witness> {
+    if !matches!(hash, Hash::Sha256 | Hash::Blake3) {
+        return Err(format!("{} has no chaining value", hash.name()).into());
+    }
+    batch_with(hash, n, fast_bool, Chaining::Free)
+}
+
+fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Result<Witness> {
     if !(1..=65536).contains(&n) {
         return Err("hash rows must be in 1..=65536".into());
     }
@@ -219,7 +277,7 @@ pub fn batch(hash: Hash, n: usize, fast_bool: bool) -> Result<Witness> {
     }
     let mut w = Witness::new(hash.name(), &[]);
     if !blocks.is_empty() {
-        compression_table(&mut w, hash, blocks, fast_bool, Some(stmt))?;
+        compression_table(&mut w, hash, blocks, fast_bool, Some(stmt), chaining)?;
     } else {
         permutation_table(&mut w, hash, states, fast_bool, Some(stmt))?;
     }
@@ -258,8 +316,45 @@ pub(crate) fn lamport(messages: &[u8]) -> Result<Witness> {
     Ok(w)
 }
 
+/// Private compressions with free chaining values. The caller binds each
+/// chaining value, by links to another row or by pinning a constant.
 pub(crate) fn compressions(w: &mut Witness, hash: Hash, blocks: Vec<Block>) -> Result<()> {
-    compression_table(w, hash, blocks, false, None)
+    compression_table(w, hash, blocks, false, None, Chaining::Free)
+}
+
+/// Eight weighted rows that equate the chaining value with `value`: row `i`
+/// is `sum_j 2^j (cv[32 i + j] - value[i]_j) = 0`. All wires are bits, so
+/// the only solution is the word itself.
+fn pin_rows(t: &TableSpec, value: [u32; 8]) -> Result<Vec<Vec<(u32, i8, u8)>>> {
+    let mut cv = [None; 256];
+    for op in &t.forward_schedule {
+        if let BitSliceOp::Hint { dst, hint_idx } = *op {
+            if let Some(slot) = cv.get_mut(hint_idx as usize) {
+                *slot = Some(dst);
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(8);
+    for (i, word) in value.into_iter().enumerate() {
+        let mut terms = Vec::with_capacity(64);
+        for j in 0..32 {
+            let wire = cv[32 * i + j].ok_or("chaining value is not a hint")?;
+            terms.push((wire, 1, j as u8));
+            if word >> j & 1 != 0 {
+                terms.push((1, -1, j as u8));
+            }
+        }
+        rows.push(terms);
+    }
+    Ok(rows)
+}
+
+fn pin_chaining_value(t: &mut TableSpec, value: [u32; 8]) -> Result<()> {
+    for terms in pin_rows(t, value)? {
+        t.constraints.push(SparseRow::weighted(terms));
+    }
+    t.name.push_str("-iv");
+    Ok(())
 }
 
 fn compression_table(
@@ -268,13 +363,14 @@ fn compression_table(
     blocks: Vec<Block>,
     fast: bool,
     outputs: Option<Vec<u8>>,
+    chaining: Chaining,
 ) -> Result<()> {
     // BLAKE3 uses a variable final block length and flags in a tree.
     let dynamic = hash == Hash::Blake3
         && blocks
             .iter()
             .any(|b| b.flags != 11 || b.len != 64 || b.counter != 0);
-    let (spec, fields) = if dynamic {
+    let (mut spec, fields) = if dynamic {
         let counter = blocks.iter().any(|b| b.counter != 0);
         (compact::tree(counter), if counter { 28 } else { 26 })
     } else {
@@ -282,6 +378,9 @@ fn compression_table(
     };
     if spec.num_hints != fields * 32 {
         return Err("unexpected compression hints".into());
+    }
+    if chaining == Chaining::PinnedIv {
+        pin_chaining_value(&mut spec, IV)?;
     }
     let source = Packed::new(blocks.len(), &spec, move |out| {
         out.words(fields as usize, |i, j| {
@@ -521,13 +620,20 @@ mod tests {
     #[test]
     fn weighted_rows_match_emission_and_reject_changed_wires() {
         for (hash, width) in [(Hash::Sha256, SHA_BITS), (Hash::Blake3, BLAKE_BITS)] {
+            let free = compression_batch(hash, 3, false).unwrap();
+            assert!(free.srel.tables[0] == compact::build(hash));
             let w = batch(hash, 3, false).unwrap();
             let t = &w.srel.tables[0];
             assert_eq!(t.num_wires, width);
-            assert!(t == &compact::build(hash));
+            // The pinned table is the emitted one followed by eight rows.
+            let (emitted, pins) = t.constraints.split_at(t.constraints.len() - 8);
+            assert!(emitted == free.srel.tables[0].constraints);
+            assert!(pins.iter().all(|row| row.is_linear()));
+            assert!(t.forward_schedule == free.srel.tables[0].forward_schedule);
             let b = w.srel.encode();
             assert!(SrelBundle::decode(&b).as_ref() == Some(&w.srel));
             assert_eq!(w.statement, batch(hash, 3, true).unwrap().statement);
+            assert_eq!(w.statement, free.statement);
             let mut p = [0u32; 8];
             let mut hints = vec![0; t.num_hints as usize];
             w.streams()[0].fill_batch(2, 1, &mut p, &mut hints);
@@ -540,6 +646,166 @@ mod tests {
                 row[j] = !row[j];
             }
         }
+    }
+
+    // One public row with chaining value `cv` in the free table.
+    fn chained(hash: Hash, cv: [u32; 8], fast: bool) -> Witness {
+        let mut b = Block::new(cv, &[0x3c; 64], if hash == Hash::Blake3 { 11 } else { 0 });
+        b.words[5] = 0x0123_4567;
+        let out = if hash == Hash::Blake3 { b.blake() } else { b.sha() };
+        let stmt = out.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut w = Witness::new(hash.name(), &[]);
+        compression_table(&mut w, hash, vec![b], fast, Some(stmt), Chaining::Free).unwrap();
+        w
+    }
+
+    fn other_iv(word: usize, bit: u32) -> [u32; 8] {
+        let mut cv = IV;
+        cv[word] ^= 1 << bit;
+        cv
+    }
+
+    // The matrix of the pinned table. A chaining value one bit away from
+    // the initial value satisfies every emitted row, and of the eight pin
+    // rows it breaks exactly the row of its word.
+    #[test]
+    fn pin_rows_fix_each_chaining_word() {
+        for hash in [Hash::Sha256, Hash::Blake3] {
+            for fast in [false, true] {
+                for (word, bit) in [(0, 0), (3, 17), (7, 31)] {
+                    let w = chained(hash, other_iv(word, bit), fast);
+                    let row = crate::tests::check_row(&w, 0, 0);
+                    let mut t = w.srel.tables[0].clone();
+                    pin_chaining_value(&mut t, IV).unwrap();
+                    assert_eq!(t.name, format!("{}-iv", w.srel.tables[0].name));
+                    assert!(!t.check_assignment(&row));
+                    let first = t.constraints.len() - 8;
+                    for i in 0..8 {
+                        let mut one = t.clone();
+                        one.constraints = vec![t.constraints[first + i].clone()];
+                        assert_eq!(one.check_assignment(&row), i != word, "{hash:?} word {i}");
+                    }
+                }
+                let w = batch(hash, 2, fast).unwrap();
+                let free = compression_batch(hash, 2, fast).unwrap();
+                assert_eq!(
+                    w.srel.tables[0].constraints.len(),
+                    free.srel.tables[0].constraints.len() + 8
+                );
+                crate::tests::check_row(&w, 0, 1);
+            }
+        }
+        assert!(compression_batch(Hash::Keccak, 1, false).is_err());
+        assert!(compression_batch(Hash::Simon128, 1, false).is_err());
+    }
+
+    // The verifier's pin rows. A witness whose chaining value is one bit
+    // away from the initial value, with the public output that belongs to
+    // it, never becomes a receipt: the honest prover refuses it with
+    // `InvalidRow`. So the row is put to the verifier's own linear equation
+    // (`spliff_verify::folded::linear_port_table`, see `linear_port_holds`).
+    // That equation holds for it under the free key and fails under the
+    // pinned key, and `pin_rows_fix_each_chaining_word` shows the two keys
+    // differ for this row in exactly the pin row of the changed word.
+    #[test]
+    fn verifier_rejects_a_chaining_value_other_than_the_iv() -> Result<()> {
+        use spliff_core::TerminalProfile::CompactZk;
+        use spliff_prover::{folded::prove_folded_standalone, ProveError};
+        use spliff_verify::VerifierKey;
+        for hash in [Hash::Sha256, Hash::Blake3] {
+            for fast in [false, true] {
+                let honest = chained(hash, IV, fast);
+                let mut pinned = honest.srel.clone();
+                pin_chaining_value(&mut pinned.tables[0], IV)?;
+                assert!(pinned == batch(hash, 1, fast)?.srel);
+                let port = |key: &SrelBundle, w: &Witness| {
+                    let rows = [crate::tests::check_row(w, 0, 0)];
+                    crate::reprove::linear_port_holds(key, &w.statement, &[1], 0, &rows)
+                };
+                assert!(port(&honest.srel, &honest) && port(&pinned, &honest));
+                for (word, bit) in [(0, 0), (2, 9), (7, 31)] {
+                    let tampered = chained(hash, other_iv(word, bit), fast);
+                    assert!(port(&tampered.srel, &tampered), "{hash:?} free key");
+                    assert!(!port(&pinned, &tampered), "{hash:?} word {word} bit {bit}");
+                }
+                let tampered = chained(hash, other_iv(6, 30), fast);
+                let key = VerifierKey::from_srel(pinned.clone());
+                let refused =
+                    prove_folded_standalone(&key, &tampered.statement, &tampered.streams(), CompactZk);
+                assert!(matches!(refused, Err(ProveError::InvalidRow)));
+                // The same row under the free key, and the honest row under
+                // the pinned key, are proved and verified.
+                for (key, w) in [(&tampered.srel, &tampered), (&pinned, &honest)] {
+                    assert!(crate::reprove::claim(key, &w.statement, &w.statement, &w.streams()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Key digests of the two weighted batches in each mode. The Vulkan and
+    // Metal engines pick their compiled trace kernels by the digests of the
+    // free tables (`spliff-vulkan/src/trace.rs`, `spliff-metal/src/plan.rs`)
+    // and trace any other table with their generic evaluator.
+    #[test]
+    fn key_digests_of_both_modes() -> Result<()> {
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for (hash, free, pinned) in [
+            (
+                Hash::Sha256,
+                "4ee378dc2d40a9077ecf3333e7a200543421f54c0d08eb2ff717c71d04762d97",
+                "b59020d2879b7ae50b633ead831006f71db03dfc458a38ae7bb39b220e3abba0",
+            ),
+            (
+                Hash::Blake3,
+                "5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960",
+                "1dac91cf5d61b2310fdfc3d5f0a0dcb2acb7a4a84431961b0dde15d903731115",
+            ),
+        ] {
+            assert_eq!(hex(compression_batch(hash, 1, false)?.srel.vk_digest()), free);
+            assert_eq!(hex(batch(hash, 1, false)?.srel.vk_digest()), pinned);
+        }
+        Ok(())
+    }
+
+    // A claim whose public output differs from the witness in one bit.
+    #[test]
+    fn verifier_ties_public_outputs() -> Result<()> {
+        for (hash, fast, bit) in [
+            (Hash::Sha256, false, 255),
+            (Hash::Blake3, false, 0),
+            (Hash::Simon128, false, 77),
+            (Hash::Keccak, false, 1599),
+            (Hash::Keccak, true, 24 * 1600 - 800),
+        ] {
+            let w = batch(hash, 1, fast)?;
+            crate::reprove::assert_public_ties_bind(&w.srel, &w.statement, &w.streams(), &[bit]);
+        }
+        Ok(())
+    }
+
+    // Lamport rows: one bit of the second public key, and the message bit.
+    #[test]
+    fn verifier_ties_lamport_keys_and_message() -> Result<()> {
+        let w = lamport(&[0x5a])?;
+        let row = 3 * 513;
+        crate::reprove::assert_public_ties_bind(
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            &[row + 256 + 19, row + 512],
+        );
+        Ok(())
+    }
+
+    // A receipt that declares fewer rows than its statement lists.
+    #[test]
+    fn verifier_rejects_dropped_rows() -> Result<()> {
+        let w = batch(Hash::Sha256, 4, false)?;
+        crate::reprove::assert_dropped_rows_rejected(&w.srel, &w.statement, &w.streams(), &[1]);
+        let w = lamport(&[0x5a])?;
+        crate::reprove::assert_dropped_rows_rejected(&w.srel, &w.statement, &w.streams(), &[1]);
+        Ok(())
     }
 
     #[test]

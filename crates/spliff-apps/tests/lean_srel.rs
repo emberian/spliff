@@ -1,5 +1,5 @@
 //! Check the v0.3 stream layout against the Lean-emitted bundles.
-use spliff_apps::hashes::{batch, Hash};
+use spliff_apps::hashes::{batch, compression_batch, Hash};
 use std::{fs, path::Path};
 
 #[test]
@@ -11,7 +11,8 @@ fn weighted_hashes_match_lean() {
                 .join(format!("{}.srel", hash.name())),
         )
         .unwrap();
-        let w = batch(hash, 33, false).unwrap();
+        // Lean emits the compression table with a free chaining value.
+        let w = compression_batch(hash, 33, false).unwrap();
         let encoded = w.srel.encode();
         assert!(
             encoded == bytes,
@@ -20,6 +21,15 @@ fn weighted_hashes_match_lean() {
             encoded.len(),
             bytes.len()
         );
+        // The default batch is that table followed by the eight rows that
+        // pin the chaining value. Wires, schedule and inputs are unchanged.
+        let pinned = batch(hash, 33, false).unwrap();
+        let (emitted, pin) = (&w.srel.tables[0], &pinned.srel.tables[0]);
+        assert!(pin.forward_schedule == emitted.forward_schedule);
+        assert_eq!(pin.num_wires, emitted.num_wires);
+        assert!(pin.constraints[..emitted.constraints.len()] == emitted.constraints[..]);
+        assert_eq!(pin.constraints.len(), emitted.constraints.len() + 8);
+        assert_eq!(pinned.statement, w.statement);
         // Straddle a plane boundary, including a partially occupied final word.
         let t = &w.srel.tables[0];
         let mut public = vec![0; 8 * 33];

@@ -323,36 +323,28 @@ fn verifier_shape_and_extra_squeeze() -> Result<()> {
     Ok(())
 }
 
+// One signature through the real prover and verifier. The verifier's key
+// and statement are rebuilt from the public key and the message alone.
+//
+// Public ties: a receipt whose claim names another message bit than the
+// public row holds is rejected.
+//
+// Challenge links: a challenge row that holds another c_tilde in both of
+// its copies is locally valid. The two links that bind those copies (the
+// seed absorbed for SampleInBall and the recomputed digest) must refuse
+// it: either the honest prover does, or its receipt does not verify.
 #[test]
-#[ignore = "standalone CPU proof and public-only verification"]
-fn standalone_receipt() -> Result<()> {
-    use spliff_core::{PrivacyMode, TerminalProfile};
-    use spliff_cpu::CpuEngine;
-    use spliff_verify::VerifierKey;
+fn one_signature_receipts() -> Result<()> {
+    use spliff_prover::{folded::prove_folded_standalone, ProveError};
     let w = batch(None, 1)?;
-    let profile = TerminalProfile::CompactZk;
-    let engine = CpuEngine::new();
-    let prove = |w: &Witness| {
-        spliff_prover::try_prove_relation_with_profile(
-            &engine,
-            &w.srel,
-            &w.statement,
-            &w.streams(),
-            PrivacyMode::ZkConstantTime,
-            profile,
-        )
-    };
-    let proof = prove(&w).map_err(|e| format!("ML-DSA proof failed {e:?}"))?;
-    let (s, mut statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
-    let vk = VerifierKey::from_srel(s);
-    assert!(vk.verify_with_profile(&statement, &proof, profile));
-    statement[1312] ^= 1;
-    assert!(!vk.verify(&statement, &proof));
+    let (key, statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
+    assert!(key == w.srel);
+    assert_eq!(statement, w.statement);
+    let streams = w.streams();
+    crate::reprove::assert_public_ties_bind(&key, &statement, &streams, &[8 * 1312]);
 
-    // Both copies of c_tilde still agree in the modified challenge row.
-    // The link protocol must refuse this locally valid table substitution.
-    struct Changed(Box<dyn TableInputStream>);
-    impl TableInputStream for Changed {
+    struct Changed<'a>(&'a dyn TableInputStream);
+    impl TableInputStream for Changed<'_> {
         fn total_rows(&self) -> u64 {
             1
         }
@@ -364,18 +356,26 @@ fn standalone_receipt() -> Result<()> {
             }
         }
     }
-    let mut w = w;
-    let ch = w
-        .srel
-        .tables
-        .iter()
-        .position(|t| t.name == "challenge")
-        .unwrap();
-    let original = w.streams.remove(ch);
-    w.streams.insert(ch, Box::new(Changed(original)));
-    check_row(&w, ch, 0);
-    if let Ok(invalid) = prove(&w) {
-        assert!(!vk.verify(&w.statement, &invalid));
+    let ch = key.tables.iter().position(|t| t.name == "challenge").unwrap();
+    let t = &key.tables[ch];
+    assert_eq!(streams[ch].total_rows(), 1);
+    let changed = Changed(streams[ch]);
+    let mut public = vec![0; t.public_ties.div_ceil(32) as usize];
+    let mut hints = vec![0; t.num_hints as usize];
+    changed.fill_batch(0, 1, &mut public, &mut hints);
+    let public: Vec<_> = (0..t.public_ties as usize)
+        .map(|i| public[i / 32] >> (i % 32) & 1 != 0)
+        .collect();
+    let hints: Vec<_> = hints.iter().map(|&x| x != 0).collect();
+    assert!(t.checked_row(&public, &hints).is_some());
+    let mut forged = streams.clone();
+    forged[ch] = &changed;
+    let vk = spliff_verify::VerifierKey::from_srel(key);
+    let profile = spliff_core::TerminalProfile::CompactZk;
+    match prove_folded_standalone(&vk, &statement, &forged, profile) {
+        Ok(invalid) => assert!(!vk.verify(&statement, &invalid)),
+        Err(ProveError::InvalidRow | ProveError::Sumcheck) => {}
+        Err(e) => panic!("unrelated prover failure: {e:?}"),
     }
     Ok(())
 }

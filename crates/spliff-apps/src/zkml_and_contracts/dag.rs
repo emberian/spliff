@@ -342,6 +342,8 @@ mod tests {
         Ok(())
     }
 
+    // The receiver's row is valid on its own, but its input differs from
+    // the sender's output in the first bit of the edge 3 -> 4.
     #[test]
     fn independently_valid_receiver_with_wrong_input_is_rejected() -> Result<()> {
         struct Change<'a>(&'a dyn TableInputStream);
@@ -368,7 +370,7 @@ mod tests {
                 PrivacyMode::ZkConstantTime,
             )
         };
-        let mut streams = w.streams();
+        let streams = w.streams();
         let proof = prove(&streams).unwrap();
         assert!(vk.verify(&w.statement, &proof));
         // Flipping the low input bit keeps the BLS encoding canonical.
@@ -379,9 +381,14 @@ mod tests {
         changed.fill_batch(0, 1, &mut public, &mut hints);
         let bits: Vec<_> = hints.iter().map(|&v| v == 1).collect();
         assert!(w.srel.tables[4].check_forward_satisfies_matrix(&[true], &bits));
-        streams[4] = &changed;
-        if let Ok(bad) = prove(&streams) {
-            assert!(!vk.verify(&w.statement, &bad));
+        let mut forged = streams.clone();
+        forged[4] = &changed;
+        // The link 3 -> 4 must refuse it: either the honest prover does,
+        // or its receipt does not verify.
+        match prove(&forged) {
+            Ok(bad) => assert!(!vk.verify(&w.statement, &bad)),
+            Err(spliff_prover::ProveError::InvalidRow | spliff_prover::ProveError::Sumcheck) => {}
+            Err(e) => panic!("unrelated prover failure: {e:?}"),
         }
         Ok(())
     }

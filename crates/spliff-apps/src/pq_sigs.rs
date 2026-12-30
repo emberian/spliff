@@ -1120,6 +1120,31 @@ mod tests {
         rec
     }
 
+    // An SLH-DSA-SHA2-128s signature made by another implementation, on a
+    // key pair published by NIST. The header of the file gives its origin.
+    const SLH_KAT: &str = include_str!("../fixtures/pq/slh-dsa-sha2-128s.kat");
+    const SLH_KAT_FILE_SHA256: &str =
+        "b1d87c90c3721adf27540b1534a9e0426fa1221b0b7b6c013b976dcee5620513";
+
+    fn slh_kat_record() -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(&Sha256::digest(SLH_KAT.as_bytes())),
+            SLH_KAT_FILE_SHA256,
+            "the known-answer file changed"
+        );
+        let digits: String = SLH_KAT.lines().filter(|l| !l.starts_with('#')).collect();
+        let record: Vec<u8> = (0..digits.len() / 2)
+            .map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(record.len(), 7920);
+        record
+    }
+
+    // The native check `slh` and the wiring `Wiring::slh` on a record this
+    // code did not produce: pure SLH-DSA-SHA2-128s, empty context, 32-byte
+    // message. One changed byte anywhere in the record must fail the root.
     #[test]
     fn strided_tree_template() -> Result<()> {
         let record = fixture("slh-dsa-64");
@@ -1138,6 +1163,62 @@ mod tests {
                 _ => unreachable!(),
             };
             assert_eq!(run.instance(2), Some(last));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slh_known_answer() -> Result<()> {
+        let record = slh_kat_record();
+        let w = tree_batch("slh-dsa-64", &record, Some(1))?;
+        assert_eq!(w.statement[..64], record[..64]);
+        check_chain(&w, false);
+        for (byte, part) in [
+            (3, "PK.seed"),
+            (20, "PK.root"),
+            (40, "message"),
+            (64, "R"),
+            (64 + 16, "first FORS secret"),
+            (64 + 16 + 16 * 5 + 7, "FORS authentication path"),
+            (64 + 16 + 2912 + 9, "first WOTS chain"),
+            (64 + 16 + 2912 + 35 * 16, "first XMSS authentication path"),
+            (7919, "last XMSS authentication path"),
+        ] {
+            let mut changed = record.clone();
+            changed[byte] ^= 1;
+            match tree_batch("slh-dsa-64", &changed, Some(1)) {
+                Err(e) => assert_eq!(e.to_string(), "signature root mismatch", "{part}"),
+                Ok(_) => panic!("accepted a record with a changed {part}"),
+            }
+        }
+        Ok(())
+    }
+
+    // One signature through the real prover and verifier. The receipt of
+    // the honest witness verifies. A receipt whose claim names another
+    // public-key bit, or another message bit, than the public row holds is
+    // rejected by the public tie of that wire: the witness is a valid
+    // signature, presented for a key or message it does not sign.
+    fn receipts(w: &Witness) {
+        let (key_bit, message_bit) = (128 + 77, 256);
+        crate::reprove::assert_public_ties_bind(
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            &[key_bit, message_bit],
+        );
+    }
+
+    #[test]
+    fn slh_known_answer_receipts() -> Result<()> {
+        receipts(&tree_batch("slh-dsa-64", &slh_kat_record(), Some(1))?);
+        Ok(())
+    }
+
+    #[test]
+    fn lean_receipts() -> Result<()> {
+        for profile in ["leanxmss-blake3", "leanxmss-sha256"] {
+            receipts(&tree_batch(profile, &fixture(profile), Some(1))?);
         }
         Ok(())
     }

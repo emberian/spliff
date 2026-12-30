@@ -4,6 +4,8 @@ use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_prover::try_prove_relation_with_profile;
 use spliff_verify::VerifierKey;
 
+mod support;
+
 #[test]
 fn standalone_compact_packets() -> Result<()> {
     let notes = contract("shielded-transfer", 1)?;
@@ -20,6 +22,12 @@ fn standalone_compact_packets() -> Result<()> {
         )
         .unwrap();
         let mut stmt = w.statement.clone();
+        // Claims that differ from the witness in the first or the last
+        // public bit must die on the public ties, in both receipt formats.
+        let streams = w.streams();
+        let public = support::public_bits(&w.srel, &streams);
+        support::assert_public_ties_bind(&w.srel, &stmt, &streams, &[0, public - 1]);
+        drop(streams);
         drop(w);
         let parsed = SpliffProof::from_bytes(&proof).unwrap();
         assert!(!parsed.needs_replay());
@@ -48,6 +56,8 @@ fn standalone_compact_packets() -> Result<()> {
                 times[95]
             );
         }
+        // The receipt holds the digest of the original statement, so these
+        // are rejected by the statement-digest compare.
         for i in [0, stmt.len() / 2, stmt.len() - 1] {
             stmt[i] ^= 1;
             assert!(!vk.verify(&stmt, &proof));
