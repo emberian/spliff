@@ -29,6 +29,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
   recursion  aggregate [--rows 1..64] [--levels 1] [--profile compact|zero-abort]
              [--slot-product ntt16|schoolbook] (default ntt16)
              Verify fresh direct product receipts in one folded proof.
+             --srel writes a generated product key for spliff verify.
              Large CPU workload even with one child. Defaults to compact.
   payment-accumulator chain [--steps N] | tree [--leaves K] [--tip FILE]
              Prove denomination counts and balances. The host verifies children.
@@ -327,8 +328,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         if args.next().is_some() {
             return Err(HELP.into());
         }
-        let relation = spliff_core::SrelBundle::decode(&bytes).ok_or("invalid .srel")?;
-        return verify(&VerifierKey::from_srel(relation), &statement, &proof, None);
+        let key = recursion::key::decode(&bytes).ok_or("invalid .srel")?;
+        return verify(&key, &statement, &proof, None);
     }
     let mut args = args.peekable();
     let name = if suite == "solana-vm" && args.peek().is_none_or(|s| s.starts_with('-')) {
@@ -452,7 +453,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             save(path, &w.statement)?;
         }
         if let Some(path) = srel {
-            save(path, &w.srel.encode())?;
+            let program = recursion::key::Program::Direct(product);
+            save(path, &program.encode(count, profile, w.srel.vk_digest())?)?;
         }
         return prove(
             w,

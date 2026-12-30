@@ -16,7 +16,6 @@ pub(super) fn lattice(
     key: &[Ring60],
     z: &[Bits],
     err: &[Bits],
-    image: Option<Vec<Bits>>,
 ) -> Vec<Bits> {
     let cols = z.len() / 64;
     let rank = profile.rank();
@@ -41,7 +40,7 @@ pub(super) fn lattice(
         .chunks_exact(64)
         .map(|v| call_ring_transform(g, tr, v, true, 0))
         .collect();
-    let image = image.unwrap_or_else(|| {
+    let image = {
         let inputs: Vec<Ring60> = zs.iter().map(|v| from_fn(|i| g.value(&v[i]))).collect();
         let mut u = Vec::with_capacity(64 * rank);
         for (row, e) in key.chunks_exact(cols).zip(err.chunks_exact(64)) {
@@ -53,7 +52,7 @@ pub(super) fn lattice(
             }
         }
         u
-    });
+    };
     let wrap = g.stage("matrix-wrap", 1, |k| {
         for t in TWISTS {
             let mut e = vec![];
@@ -101,7 +100,7 @@ pub(super) fn lattice(
         }
     }
     // Fuse digit recombination with the transform of u-e. Only the
-    // image on the split boundary has to be in canonical coefficient order.
+    // nonce check and the host reset need the coefficient order.
     let combine = g.stage("matrix-image", 1, |k| {
         let u = k.ext();
         let e: [Bits; 8] = from_fn(|_| k.input(32));

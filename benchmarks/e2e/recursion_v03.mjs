@@ -18,34 +18,22 @@ function run(name) {
   };
   const buffers = [read('child-key'), read('tags')];
   if (r.extra) buffers.push(read('links'));
+  const keys = [];
   for (let i = 0; i < r.srel.length; ++i) {
     const key = read(i + '.srel');
     assert.equal(key.length, r.srel[i]);
-    put(key);
-    assert.equal(w.prepare(), 1);
+    keys.push(key);
     const b = read(i + '.bin');
     assert.equal(r.proof[i], b.length);
     buffers.push(b);
   }
+  const startTime = performance.now();
+  put(Buffer.concat(keys));
+  assert.equal(w.prepare(), 1);
   const ptr = put(Buffer.concat(buffers));
   const verify = () => w.verify(r.n, r.extra, r.proof[0]);
   assert.equal(verify(), 1);
-  if (process.env.SPLIFF_WASM_TAMPER === '1') {
-    const start = ptr + 32 + r.n + r.extra;
-    const length = r.proof.reduce((a,b) => a+b, 0);
-    let rejected = 0;
-    for (let i = 0; i < 25; i++) {
-      const p = start + Math.floor(i * (length-1) / 24);
-      new Uint8Array(w.memory.buffer)[p] ^= 1 << (i % 8);
-      assert.equal(verify(), 0, 'accepted mutation ' + i);
-      new Uint8Array(w.memory.buffer)[p] ^= 1 << (i % 8);
-      ++rejected;
-    }
-    assert.equal(verify(), 1);
-    writeFileSync(join(dir, 'wasm-tamper.json'), JSON.stringify({ rejected }));
-    console.log(base, name, rejected, 'Wasm mutations rejected');
-    return;
-  }
+  const first_ms = performance.now() - startTime;
   const samples = [];
   for (let i = 0; i < 3; ++i) {
     const t = performance.now();
@@ -67,7 +55,22 @@ function run(name) {
     start += n;
   }
   samples.sort((a,b) => a-b);
-  writeFileSync(join(dir, 'wasm.json'), JSON.stringify({ ms:samples[1], node:process.version }));
+  writeFileSync(join(dir, 'wasm.json'), JSON.stringify({ ms:samples[1], first_ms, node:process.version }));
   console.log(name, samples);
+  if (process.env.SPLIFF_WASM_TAMPER === '1') {
+    const start = ptr + 32 + r.n + r.extra;
+    const length = r.proof.reduce((a,b) => a+b, 0);
+    let rejected = 0;
+    for (let i = 0; i < 25; i++) {
+      const p = start + Math.floor(i * (length-1) / 24);
+      new Uint8Array(w.memory.buffer)[p] ^= 1 << (i % 8);
+      assert.equal(verify(), 0, 'accepted mutation ' + i);
+      new Uint8Array(w.memory.buffer)[p] ^= 1 << (i % 8);
+      ++rejected;
+    }
+    assert.equal(verify(), 1);
+    writeFileSync(join(dir, 'wasm-tamper.json'), JSON.stringify({ rejected }));
+    console.log(base, name, rejected, 'Wasm mutations rejected');
+  }
 }
 for (const name of only.length ? only : ['direct','split','prefix1','prefix2','prefix3']) run(name);

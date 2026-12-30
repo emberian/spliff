@@ -31,6 +31,7 @@ fn save(
     fs::write(dir.join("child-key"), vk)?;
     let mut wires = vec![];
     let mut sizes = vec![];
+    let mut expanded = vec![];
     let mut lengths = vec![];
     let mut emit = |i: usize, k: &VerifierKey, b: &[u8]| -> Result<()> {
         let p = SpliffProof::from_bytes(b).ok_or("malformed outer proof")?;
@@ -43,7 +44,13 @@ fn save(
             .zip(&p.tables)
             .map(|(t, row)| u64::from(t.num_wires) * row.active_rows)
             .sum::<u64>();
-        let data = k.srel.encode();
+        let program = match (split.is_some(), i) {
+            (false, _) => key::Program::Direct(SlotProduct::Ntt16),
+            (true, 0) => key::Program::Step,
+            _ => key::Program::Matrix,
+        };
+        let data = program.encode(tags.len(), PROFILE, k.vk_digest)?;
+        expanded.push(k.srel.encode().len());
         sizes.push(data.len());
         wires.push(bits);
         lengths.push(b.len());
@@ -74,7 +81,7 @@ fn save(
     };
     let record = json!({
         "name":name, "n":tags.len(), "threads":rayon::current_num_threads(), "prove_ms":ms,
-        "wires":wires, "srel":sizes, "proof":lengths, "extra":extra,
+        "wires":wires, "srel":sizes, "expanded":expanded, "proof":lengths, "extra":extra,
         "norm":norm.map(|x|x.norm_sq.to_string()), "bound":norm.map(|x|x.bound_sq.to_string()),
         "max":norm.map(|x|x.max_abs)
     });
@@ -144,14 +151,15 @@ fn verify_case(dir: &Path) -> Result<()> {
         vec![]
     };
     let count = if meta.is_empty() { 1 } else { 2 };
-    let mut keys = vec![];
+    let mut data = vec![];
     let mut proofs = vec![];
     for i in 0..count {
-        let s =
-            SrelBundle::decode(&fs::read(dir.join(format!("{i}.srel")))?).ok_or("bad relation")?;
-        keys.push(VerifierKey::from_srel(s));
+        data.extend(fs::read(dir.join(format!("{i}.srel")))?);
         proofs.push(fs::read(dir.join(format!("{i}.bin")))?);
     }
+    let start = Instant::now();
+    let keys = key::decode_receipt_keys(&data).ok_or("bad relation")?;
+    assert_eq!(keys.len(), count);
     let verify = |tags: &[u8], proofs: &[Vec<u8>]| {
         if count == 1 {
             let d = tags.iter().fold([0; 32], |d, &tag| {
@@ -175,6 +183,7 @@ fn verify_case(dir: &Path) -> Result<()> {
         }
     };
     assert!(verify(&tags, &proofs));
+    let first_ms = start.elapsed().as_secs_f64() * 1e3;
     let mut samples = [0.; 3];
     for ms in &mut samples {
         let t = Instant::now();
@@ -199,7 +208,7 @@ fn verify_case(dir: &Path) -> Result<()> {
     }
     fs::write(
         dir.join("native.json"),
-        json!({"ms":samples[1],"rejected":25}).to_string(),
+        json!({"ms":samples[1],"first_ms":first_ms,"rejected":25}).to_string(),
     )?;
     eprintln!(
         "{:?} native ms {:?}, 25/25 rejected",

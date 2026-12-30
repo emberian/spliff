@@ -1,139 +1,219 @@
-//! Private split of the direct product verifier. One circuit checks the
-//! transcript, projection, bounds and u = high*2^drop + c*T. The other
-//! checks [A I](z,e) = u. Both commit to the exact same signed response,
-//! residual and canonical image. Neither proof alone is a receipt.
+//! The step verifies sumcheck and projection. The matrix verifies the
+//! opening, including its norm, both linear maps and the nonce. They
+//! commit to the incoming and outgoing BLAKE3 states and the projected
+//! rows. No response coefficient crosses this boundary.
 //!
-//! This is a one-level reference construction. The second circuit still
-//! pays for the private matrix check. Both outer proofs use folded PCS,
-//! so they cannot be fed to the direct product circuit as children.
-use super::*;
-
+//! A receipt requires both folded proofs. Only the original one-column
+//! product proofs can be children.
 use super::wire::{self, Digest};
+use super::*;
 mod chain;
 pub use chain::{Chain, Tip};
-const DOMAIN: Digest = *b"spliff/pm60/private-split/v1....";
+
+const DOMAIN: Digest = *b"spliff/pm60/private-split/v2....";
+const OPENING: Digest = *b"spliff/pm60/split-opening/v2....";
 
 #[derive(Default)]
-pub(super) struct Link {
+struct Link {
     z: Vec<u32>,
     err: Vec<u32>,
     image: Vec<u64>,
-    pub(super) digest_bits: Bits,
     joint: Digest,
-}
-
-fn commitment(
-    g: &mut Graph,
-    h: &Hashes,
-    vk: Digest,
-    profile: TerminalProfile,
-    z: &[Bits],
-    err: &[Bits],
-    image: &[Bits],
-) -> Bits {
-    let mut tr = Framed::new(&DOMAIN, bytes(&vk));
-    tr.add(1, b"profile", &bytes(&[profile as u8]));
-    tr.add(1, b"z", &z.concat());
-    tr.add(1, b"error", &err.concat());
-    tr.rings(b"image", image);
-    tr.squeeze(g, h, b"link")
+    #[cfg(test)]
+    boundary: Vec<u8>,
 }
 
 fn digest(g: &Graph, bits: &[u32]) -> Digest {
     from_fn(|i| g.value(&bits[8 * i..8 * i + 8]) as u8)
 }
 
-impl Link {
-    pub(super) fn capture(
-        &mut self,
-        g: &mut Graph,
-        h: &Hashes,
-        f: &Arithmetic,
-        p: &SpliffProof,
-        z: &[Bits],
-        err: &[Bits],
-        high: &[Ring60],
-        c: &Ring60,
-        roots: &[Ring60],
-    ) -> Vec<Bits> {
-        self.z = z.iter().map(|x| g.value(x) as u32).collect();
-        self.err = err.iter().map(|x| g.value(x) as u32).collect();
-        let drop = p.profile.rice(1) + 2;
-        for (w, t) in high.iter().zip(roots) {
-            let mut ct = inner60(std::slice::from_ref(c), std::slice::from_ref(t));
-            transform_ring60(&mut ct, true);
-            self.image
-                .extend(w.iter().zip(ct).map(|(&x, y)| add60(x << drop, y)));
-        }
-        let u: Vec<_> = self.image.iter().map(|&x| f.field(g, x)).collect();
-        self.digest_bits = commitment(g, h, p.vk_digest, p.profile, z, err, &u);
-        self.joint = digest(g, &self.digest_bits);
-        u
-    }
+// Append the exact same bit string on the two sides of a crossing.
+// Each circuit has its own wire numbering and independently hashes its
+// copy. Contents are private, lengths and directions are fixed in the key.
+fn transfer(from: &Graph, to: &mut Graph, src: &mut Bits, dst: &mut Bits, bits: &[u32]) -> Bits {
+    src.extend_from_slice(bits);
+    let start = to.values.len() as u32;
+    to.values
+        .extend(bits.iter().map(|&x| from.values[x as usize]));
+    let ids = start..to.values.len() as u32;
+    dst.extend(ids.clone());
+    ids.collect()
+}
 
-    fn matrix(
-        &self,
-        g: &mut Graph,
-        t: &TableSpec,
-        profile: TerminalProfile,
-        key: &[Ring60],
-        prev: Digest,
-    ) -> (Bits, Bits) {
-        let h = Hashes::new(g, t);
-        let iv = g.data(&prev);
-        let z: Vec<_> = self.z.iter().map(|&x| g.bits(x.into(), 32)).collect();
-        let err: Vec<_> = self.err.iter().map(|&x| g.bits(x.into(), 32)).collect();
-        let u: Vec<_> = self.image.iter().map(|&x| g.bits(x, 60)).collect();
-        let d = commitment(g, &h, child_relation().vk_digest(), profile, &z, &err, &u);
-        let out = h.short_hash(g, &[iv.clone(), d].concat());
-        lattice(g, profile, key, &z, &err, Some(u));
-        (iv, out)
+impl Framed {
+    // Domain key, chunk count and block count depend only on the
+    // transcript schema. Every other bit of live state must cross.
+    fn transfer(
+        &mut self,
+        from: &mut Graph,
+        h: &Hashes,
+        to: &mut Graph,
+        src: &mut Bits,
+        dst: &mut Bits,
+    ) {
+        self.flush(from, h);
+        for x in [&mut self.cv, &mut self.buf]
+            .into_iter()
+            .chain(&mut self.stack)
+        {
+            *x = transfer(from, to, src, dst, x);
+        }
     }
 }
 
-// Record one copy of the program. The other children execute exactly
-// the same graph with the preceding child's digest as their IV.
-fn component(
-    profile: TerminalProfile,
-    count: usize,
-    key_only: bool,
-    mut build: impl FnMut(usize, &mut Graph, &TableSpec, &[Ring60], Digest) -> Result<(Bits, Bits)>,
-) -> Result<Witness> {
-    dimensions(count, profile)?;
-    let vk = child_relation().vk_digest();
-    let key = terminal::expand(&vk, 1 + profile.secret_rings() + PADS);
-    let t = hash_table()?;
-    let mut prev = [0; 32];
-    let mut rows = vec![];
-    let mut layout = None;
-    for i in 0..if key_only { 1 } else { count } {
-        let mut g = Graph::new(i == 0, SlotProduct::Ntt16);
-        let (iv, out) = build(i, &mut g, &t, &key, prev)?;
-        prev = digest(&g, &out);
-        if i == 0 {
-            layout = Some((g.stages, iv, out));
-        }
-        if !key_only {
-            rows.push(g.values);
+pub(super) struct Step {
+    g: Graph,
+    h: Hashes,
+    iv: Bits,
+    out: Bits,
+    step_bits: Bits,
+    matrix_bits: Bits,
+    link: Link,
+}
+
+impl Step {
+    fn new(record: bool, t: &TableSpec, prev: Digest) -> Self {
+        let mut g = Graph::new(record, SlotProduct::Ntt16);
+        let h = Hashes::new(&mut g, t);
+        let iv = g.data(&prev);
+        Self {
+            g,
+            h,
+            iv,
+            out: vec![],
+            step_bits: vec![],
+            matrix_bits: vec![],
+            link: Link::default(),
         }
     }
-    let (stages, iv, out) = layout.unwrap();
-    let data = if key_only {
-        Assignments::KeyOnly(count)
-    } else {
-        Assignments::Private(rows)
-    };
-    lower(stages, data, vk, iv, out, prev)
+
+    pub(super) fn project(
+        &mut self,
+        matrix: &mut Graph,
+        h: &Hashes,
+        stmt: &[u32],
+        tr: &mut Framed,
+        p: &SpliffProof,
+    ) -> Result<[Projection; 3]> {
+        let (a, b) = (&mut self.step_bits, &mut self.matrix_bits);
+        let stmt = transfer(matrix, &mut self.g, b, a, stmt);
+        self.out = self
+            .h
+            .short_hash(&mut self.g, &[self.iv.clone(), stmt].concat());
+        tr.transfer(matrix, h, &mut self.g, b, a);
+        let f = Arithmetic::new(&mut self.g);
+        let mut rows = linear_rows(&mut self.g, &self.h, &f, tr, p)?;
+        tr.transfer(&mut self.g, &self.h, matrix, a, b);
+        for row in &mut rows {
+            for w in row
+                .data
+                .iter_mut()
+                .chain(&mut row.pads)
+                .chain([&mut row.rhs])
+            {
+                *w = transfer(&self.g, matrix, a, b, w);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        g: &mut Graph,
+        h: &Hashes,
+        p: &SpliffProof,
+        z: &[Bits],
+        err: &[Bits],
+        image: &[Bits],
+    ) -> Bits {
+        self.link.z = z.iter().map(|x| g.value(x) as u32).collect();
+        self.link.err = err.iter().map(|x| g.value(x) as u32).collect();
+        self.link.image = image.iter().map(|x| g.value(x)).collect();
+        // Commit once to the exact signed opening for prefix continuity.
+        // Its image is determined by [A I] and is checked in this same graph.
+        let mut opening = Framed::new(&OPENING, bytes(&p.vk_digest));
+        opening.add(1, b"profile", &bytes(&[p.profile as u8]));
+        opening.add(1, b"z", &z.concat());
+        opening.add(1, b"error", &err.concat());
+        let d = opening.squeeze(g, h, b"opening");
+        for bits in [&mut self.matrix_bits, &mut self.step_bits] {
+            bits.resize(bits.len().next_multiple_of(8), 0);
+        }
+        transfer(
+            g,
+            &mut self.g,
+            &mut self.matrix_bits,
+            &mut self.step_bits,
+            &d,
+        );
+        let commit = |g: &mut Graph, h: &Hashes, bits: &[u32]| {
+            let mut tr = Framed::new(&DOMAIN, bytes(&p.vk_digest));
+            tr.add(1, b"profile", &bytes(&[p.profile as u8]));
+            tr.add(1, b"boundary", bits);
+            tr.squeeze(g, h, b"link")
+        };
+        let a = commit(&mut self.g, &self.h, &self.step_bits);
+        let b = commit(g, h, &self.matrix_bits);
+        self.link.joint = digest(g, &b);
+        assert_eq!(digest(&self.g, &a), self.link.joint);
+        #[cfg(test)]
+        {
+            self.link.boundary = self
+                .matrix_bits
+                .chunks_exact(8)
+                .map(|x| g.value(x) as u8)
+                .collect();
+        }
+        self.out = self
+            .h
+            .short_hash(&mut self.g, &[std::mem::take(&mut self.out), a].concat());
+        b
+    }
+}
+
+#[derive(Default)]
+struct Component {
+    prev: Digest,
+    stages: Vec<Stage>,
+    iv: Bits,
+    out: Bits,
+    rows: Vec<Vec<u8>>,
+}
+
+impl Component {
+    fn append(&mut self, g: Graph, iv: Bits, out: Bits, private: bool) {
+        self.prev = digest(&g, &out);
+        if g.record {
+            self.stages = g.stages;
+            self.iv = iv;
+            self.out = out;
+        }
+        if private {
+            self.rows.push(g.values);
+        }
+    }
+    fn lower(self, count: usize, vk: Digest) -> Result<Witness> {
+        let data = if self.rows.is_empty() {
+            Assignments::KeyOnly(count)
+        } else {
+            Assignments::Private(self.rows)
+        };
+        lower(self.stages, data, vk, self.iv, self.out, self.prev)
+    }
 }
 
 fn steps(
     profile: TerminalProfile,
     count: usize,
     children: Option<&[Child]>,
-) -> Result<(Witness, Vec<Link>)> {
+) -> Result<([Witness; 2], Vec<Link>)> {
+    dimensions(count, profile)?;
     let vk = VerifierKey::from_srel(child_relation());
+    let key = terminal::expand(&vk.vk_digest, 1 + profile.secret_rings() + PADS);
+    let t = hash_table()?;
+    let (mut step, mut matrix) = (Component::default(), Component::default());
     let mut links = vec![];
-    let w = component(profile, count, children.is_none(), |i, g, t, key, prev| {
+    for i in 0..if children.is_some() { count } else { 1 } {
         let (p, statement) = if let Some(batch) = children {
             let child = &batch[i];
             let p = SpliffProof::from_bytes(&child.proof).ok_or("malformed child")?;
@@ -146,23 +226,20 @@ fn steps(
         } else {
             (empty_child(profile)?.1, [1])
         };
-        let mut link = Link::default();
-        let result = graph(g, &p, statement, key, prev, t, Some(&mut link))?;
-        links.push(link);
-        Ok(result)
-    })?;
-    Ok((w, links))
-}
-
-fn matrices(
-    profile: TerminalProfile,
-    count: usize,
-    links: &[Link],
-    key_only: bool,
-) -> Result<Witness> {
-    component(profile, count, key_only, |i, g, t, key, prev| {
-        Ok(links[i].matrix(g, t, profile, key, prev))
-    })
+        let mut g = Graph::new(i == 0, SlotProduct::Ntt16);
+        let mut s = Step::new(i == 0, &t, step.prev);
+        let (iv, out) = graph(&mut g, &p, statement, &key, matrix.prev, &t, Some(&mut s))?;
+        step.append(s.g, s.iv, s.out, children.is_some());
+        matrix.append(g, iv, out, children.is_some());
+        links.push(s.link);
+    }
+    Ok((
+        [
+            step.lower(count, vk.vk_digest)?,
+            matrix.lower(count, vk.vk_digest)?,
+        ],
+        links,
+    ))
 }
 
 /// Both component keys are derived without reading any child assignment.
@@ -188,15 +265,19 @@ pub struct BatchReceipt {
 }
 
 impl SplitKey {
+    pub(super) fn into_keys(self) -> [VerifierKey; 2] {
+        [self.step, self.matrix]
+    }
+
     pub fn new(profile: TerminalProfile) -> Result<Self> {
         Self::for_batch(1, profile)
     }
 
     pub fn for_batch(count: usize, profile: TerminalProfile) -> Result<Self> {
-        let (w, links) = steps(profile, count, None)?;
+        let ([step, matrix], _) = steps(profile, count, None)?;
         Ok(Self {
-            step: VerifierKey::from_srel(w.srel),
-            matrix: VerifierKey::from_srel(matrices(profile, count, &links, true)?.srel),
+            step: VerifierKey::from_srel(step.srel),
+            matrix: VerifierKey::from_srel(matrix.srel),
             profile,
             count,
         })
@@ -242,7 +323,7 @@ impl SplitKey {
 
 fn prove_parts(
     engine: &dyn FusedTableEngine,
-    step: Witness,
+    [step, matrix]: [Witness; 2],
     links: &[Link],
     profile: TerminalProfile,
     history: Option<[Digest; 2]>,
@@ -260,7 +341,7 @@ fn prove_parts(
         .map_err(|e| format!("split proof failed ({e:?})"))
     };
     let step_proof = prove_one(step)?;
-    let acc_proof = prove_one(matrices(profile, links.len(), links, false)?)?;
+    let acc_proof = prove_one(matrix)?;
     Ok(BatchReceipt {
         step_proof,
         acc_proof,
@@ -303,10 +384,10 @@ mod tests {
         let profile = TerminalProfile::CompactZk;
         let child = batch(&CpuEngine::new(), 1, profile)?.pop().unwrap();
         let p = SpliffProof::from_bytes(&child.proof).unwrap();
-        let (w, links) = steps(profile, 1, Some(std::slice::from_ref(&child)))?;
+        let ([w, matrix], links) = steps(profile, 1, Some(std::slice::from_ref(&child)))?;
         let private = &links[0];
         let joint = private.joint;
-        let mut tr = Transcript::new(&DOMAIN, &p.vk_digest);
+        let mut tr = Transcript::new(&OPENING, &p.vk_digest);
         tr.absorb_bytes(b"profile", &[profile as u8]);
         for (label, v) in [(b"z".as_slice(), &private.z), (b"error", &private.err)] {
             tr.absorb_bytes(
@@ -314,7 +395,13 @@ mod tests {
                 &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
             );
         }
-        tr.absorb_rings(b"image", private.image.as_chunks::<64>().0);
+        let opening = tr.squeeze_digest(b"opening");
+        let mut tr = Transcript::new(&DOMAIN, &p.vk_digest);
+        tr.absorb_bytes(b"profile", &[profile as u8]);
+        tr.absorb_bytes(b"boundary", &private.boundary);
+        assert_eq!(private.boundary[..32], p.statement_digest);
+        assert!(private.boundary.ends_with(&opening));
+        assert!(private.boundary.len() < 2048);
         assert_eq!(joint, tr.squeeze_digest(b"link"));
         let batch = combine([0; 32], p.statement_digest);
         assert_eq!(w.statement, [p.vk_digest, combine(batch, joint)].concat());
@@ -322,11 +409,8 @@ mod tests {
             .srel
             .tables
             .iter()
-            .all(|t| !matches!(t.name.as_str(), "terminal-image" | "terminal-matrix")));
-        for (name, w) in [
-            ("step", w),
-            ("matrix", matrices(profile, 1, &links, false)?),
-        ] {
+            .all(|t| !matches!(t.name.as_str(), "matrix-image" | "matrix-dot")));
+        for (name, w) in [("step", w), ("matrix", matrix)] {
             if name == "matrix" {
                 assert_eq!(w.statement, [p.vk_digest, combine([0; 32], joint)].concat());
             }

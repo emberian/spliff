@@ -2,7 +2,7 @@
 //! verifier. The harness supplies trusted keys and ordered tags separately.
 #[path = "../../crates/spliff-apps/src/recursion/wire.rs"]
 mod wire;
-use spliff_core::SrelBundle;
+use spliff_apps::recursion::key;
 use spliff_verify::{TerminalProfile, VerifierKey};
 use std::cell::RefCell;
 use wire::Digest;
@@ -22,12 +22,13 @@ pub extern "C" fn input(n: usize) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn prepare() -> bool {
     INPUT.with_borrow(|b| {
-        let Some(s) = SrelBundle::decode(b) else {
+        let Some(prepared) = key::decode_receipt_keys(b) else {
             return false;
         };
-        let vk = VerifierKey::from_srel_with_digest(s, *blake3::hash(b).as_bytes());
-        vk.warm_folded();
-        KEYS.with_borrow_mut(|keys| keys.push(vk));
+        for key in &prepared {
+            key.warm_folded();
+        }
+        KEYS.with_borrow_mut(|keys| *keys = prepared);
         true
     })
 }

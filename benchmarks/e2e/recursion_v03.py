@@ -11,7 +11,8 @@ def report(root):
                   "active_wires", "matrix_wires_in_total", "srel_bytes", "matrix_srel_in_total",
                   "prove_ms", "proof_bytes", "matrix_proof_in_total", "context_bytes",
                   "native_1core_ms", "wasm_1core_ms", "verify_trials", "native_rejected", "native_tested",
-                  "wasm_rejected", "wasm_tested",
+                  "wasm_rejected", "wasm_tested", "expanded_srel_bytes", "matrix_expanded_in_total",
+                  "native_first_ms", "wasm_first_ms",
                   "reset_norm_sq", "reset_bound_sq", "reset_max_abs", "node"))
     shapes = {}
     for threads in (16, 48):
@@ -24,18 +25,18 @@ def report(root):
             r, native, wasm = map(read, ("record", "native", "wasm"))
             assert (r["name"], r["n"], r["threads"]) == (name, n, threads)
             assert native["rejected"] == 25
-            wasm_flips = None
-            if name == "prefix3":
-                wasm_flips = read("wasm-tamper")["rejected"]
-                assert wasm_flips == 25
+            wasm_flips = read("wasm-tamper")["rejected"]
+            assert wasm_flips == 25
+            assert min(native["first_ms"], wasm["first_ms"]) > 0
             assert min(native["ms"], wasm["ms"], r["prove_ms"]) > 0
             parts = 1 if name == "direct" else 2
-            assert len(r["wires"]) == len(r["srel"]) == len(r["proof"]) == parts
+            assert len(r["wires"]) == len(r["srel"]) == len(r["expanded"]) == len(r["proof"]) == parts
             assert min(r["wires"]) > 0
             for i in range(parts):
                 assert r["srel"][i] == (folder / f"{i}.srel").stat().st_size
                 assert r["proof"][i] == (folder / f"{i}.bin").stat().st_size
-            assert shapes.setdefault(name, (r["wires"], r["srel"])) == (r["wires"], r["srel"])
+            shape = r["wires"], r["srel"], r["expanded"]
+            assert shapes.setdefault(name, shape) == shape
             if name.startswith("prefix"):
                 assert int(r["norm"]) <= int(r["bound"]) == 3264 * (129 << 21)**2
                 assert r["max"] <= 129 << 21
@@ -50,7 +51,8 @@ def report(root):
                 "CompactZk", "true", name, n, threads, *totals("wires"), *totals("srel"),
                 f'{r["prove_ms"]:.3f}', *totals("proof"), r["extra"],
                 f'{native["ms"]:.3f}', f'{wasm["ms"]:.3f}', 3, native["rejected"], 25,
-                wasm_flips, 25 if wasm_flips else None,
+                wasm_flips, 25, *totals("expanded"),
+                f'{native["first_ms"]:.3f}', f'{wasm["first_ms"]:.3f}',
                 r["norm"], r["bound"], r["max"], wasm["node"],
             ))
 
