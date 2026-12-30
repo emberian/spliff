@@ -74,9 +74,12 @@ pub fn less(u: &[F], t: &[F]) -> F {
     v
 }
 pub type Linear = Vec<(usize, F)>;
+pub type Limbs = Vec<(usize, usize, F)>;
 #[derive(Clone)]
 pub enum Factor {
     W(Linear),
+    /// Little-endian runs of bits, each weighted as an unsigned integer.
+    Limbs(Limbs),
     Eq(Vec<F>),
     /// Weighted public row selectors for a cohort of fixed links.
     Select(Linear),
@@ -87,7 +90,7 @@ pub enum Factor {
 impl Factor {
     fn public(&self, r: &[F]) -> Option<F> {
         Some(match self {
-            Self::W(_) => return None,
+            Self::W(_) | Self::Limbs(_) => return None,
             Self::Eq(x) => eq(r, x),
             Self::Select(weights) => weights
                 .iter()
@@ -562,6 +565,8 @@ fn twist(
     Some(claim)
 }
 
+mod fixed;
+
 // Batch fixed copies, constants and read consumers into the same row
 // sumcheck as the producers. Each fixed row has an equality selector,
 // each read uses the original random row point. Coins are drawn only
@@ -579,8 +584,22 @@ fn bindings(
     let Some(hw) = &s.hotwire else {
         return Some(F::ZERO);
     };
-    let mut grouped = BTreeMap::<(usize, Option<u32>), Linear>::new();
+    let mut grouped = BTreeMap::<(usize, Option<u32>), Limbs>::new();
     let mut columns = BTreeMap::<(usize, u32, u32), Linear>::new();
+    // All reads have been absorbed. There is no intervening prover
+    // message, even when fixed bindings alternate with read consumers.
+    // Only the fixed limbs share this XOF. Other challenges keep their tags.
+    let mut remaining = 1024usize;
+    let batch = hw.bindings.iter().any(|link| {
+        let bits = match *link {
+            WireLink::Copy(_, _, n) => usize::from(n),
+            WireLink::Pin(_, n, _) => usize::from(n),
+            _ => return false,
+        };
+        remaining = remaining.saturating_sub(bits.div_ceil(32));
+        remaining == 0
+    });
+    let mut coins = batch.then(|| fixed::Coins::new(tr));
     let mut expected = F::ZERO;
     for &link in &hw.bindings {
         let (a, other, bits) = match link {
@@ -600,9 +619,9 @@ fn bindings(
                 let t = usize::from(table);
                 let coin = tr.draw_e4(b"product-tie");
                 let operand = |wire, bits: u8| {
-                    let mut form = Linear::new();
+                    let mut form = Limbs::new();
                     limb(&mut form, wire, bits.into(), F::ONE);
-                    Factor::W(form)
+                    Factor::Limbs(form)
                 };
                 rows.push(Term {
                     t,
@@ -649,7 +668,10 @@ fn bindings(
         };
         for off in (0..bits).step_by(32) {
             let n = (bits - off).min(32);
-            let coin = tr.draw_e4(b"fixed-tie");
+            let coin = match &mut coins {
+                Some(stream) => stream.next(),
+                None => tr.draw_e4(b"fixed-tie"),
+            };
             let mut add = |Port(t, r, w), weight| {
                 let t = t as usize;
                 // Transpose tall tables. A distinct equality polynomial
@@ -672,12 +694,12 @@ fn bindings(
         }
     }
     for ((t, w, n), selectors) in columns {
-        let mut form = Linear::new();
+        let mut form = Limbs::new();
         limb(&mut form, w, n, F::ONE);
         rows.push(Term {
             t,
             coeff: F::ONE,
-            factors: vec![Factor::Select(selectors), Factor::W(form)],
+            factors: vec![Factor::Select(selectors), Factor::Limbs(form)],
         });
     }
     for ((t, row), form) in grouped {
@@ -691,14 +713,14 @@ fn bindings(
         rows.push(Term {
             t,
             coeff: F::ONE,
-            factors: vec![Factor::Eq(point), Factor::W(form)],
+            factors: vec![Factor::Eq(point), Factor::Limbs(form)],
         });
     }
     Some(expected)
 }
 
-fn limb(form: &mut Linear, base: u32, bits: u32, weight: F) {
-    form.extend((0..bits).map(|j| ((base + j) as usize, weight.scale(1 << j))));
+fn limb(form: &mut Limbs, base: u32, bits: u32, weight: F) {
+    form.push((base as usize, bits as usize, weight));
 }
 
 pub struct Opening {
@@ -762,12 +784,14 @@ pub fn links(
         let n = row_log(l, row.t);
         let mut term = row.coeff.mul(at(&r[n..], 0));
         for (j, factor) in row.factors.iter().enumerate() {
-            let x = if let Factor::W(form) = factor {
+            let x = if matches!(factor, Factor::W(_) | Factor::Limbs(_)) {
                 let x = send(io, tr, Query::At(i, j))?;
-                forms.push((row.t, form, x));
+                forms.push((row.t, factor, x));
                 x
             } else if let Factor::Select(weights) = factor {
-                if n <= 19 && (selectors[n].is_some() || weights.len() >= (1usize << n) / 4) {
+                if n <= 19
+                    && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)
+                {
                     let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
                     weights
                         .iter()
@@ -795,9 +819,26 @@ pub fn links(
         z: vec![],
     };
     let mut rhs = F::ZERO;
-    for (t, form, x) in forms {
+    let mut ordinary = Vec::new();
+    let mut runs = vec![false; s.tables.len()];
+    for (t, factor, x) in forms {
         let mix = tr.draw_e4(b"column-batch");
         rhs = rhs.add(mix.mul(x));
+        match factor {
+            Factor::Limbs(limbs) => {
+                runs[t] = true;
+                fixed::scatter(&mut op.weights[t], limbs, mix);
+            }
+            Factor::W(form) => ordinary.push((t, form, mix)),
+            _ => unreachable!(),
+        }
+    }
+    for (weights, used) in op.weights.iter_mut().zip(runs) {
+        if used {
+            fixed::expand(weights);
+        }
+    }
+    for (t, form, mix) in ordinary {
         for &(i, w) in form {
             op.weights[t][i] = op.weights[t][i].add(mix.mul(w));
         }

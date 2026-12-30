@@ -177,6 +177,20 @@ impl Matrix<'_> {
                 }
                 out
             }
+            Factor::Limbs(limbs) => {
+                let mut v = vec![F::ZERO; n];
+                for (i, dst) in v.iter_mut().take(self.l.n[t]).enumerate() {
+                    let row = self.row(t, i);
+                    for &(w, bits, c) in limbs {
+                        let x = row[w..w + bits]
+                            .iter()
+                            .rev()
+                            .fold(0u64, |x, &b| 2 * x + u64::from(b));
+                        *dst = dst.add(c.scale(x));
+                    }
+                }
+                v
+            }
             Factor::W(weights) => {
                 let mut v = vec![F::ZERO; n];
                 // Transpose the small wire alphabet before extension-field

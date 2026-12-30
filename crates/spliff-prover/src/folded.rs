@@ -1287,6 +1287,21 @@ impl<'a> LinkProver<'a> {
                 }
                 out
             }
+            Factor::Limbs(limbs) => {
+                let mut v = vec![E4::ZERO; n];
+                fill_link_rows(&mut v[..self.pw.l.n[t]], |(u, dst)| {
+                    let word = self.pw.link_row(t, u);
+                    for &(w, bits, c) in limbs {
+                        let shift = w % 64;
+                        let mut x = word(w / 64) >> shift;
+                        if shift + bits > 64 {
+                            x |= word(w / 64 + 1) << (64 - shift);
+                        }
+                        *dst = dst.add(c.scale(x & ((1 << bits) - 1)));
+                    }
+                });
+                v
+            }
             Factor::W(weights) => {
                 let mut v = vec![E4::ZERO; n];
                 fill_link_rows(&mut v[..self.pw.l.n[t]], |(u, dst)| {
