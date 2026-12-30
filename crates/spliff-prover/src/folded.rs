@@ -1028,13 +1028,13 @@ fn add_grid(a: [E4; 3], b: [E4; 3]) -> [E4; 3] {
 }
 
 fn prefix_grid(v: &[[E4; 2]]) -> [E4; 3] {
-    let mut sums = [E4::ZERO; 3];
-    for pair in v.chunks(2) {
-        let [f, g] = pair[0];
-        let [h, k] = pair.get(1).copied().unwrap_or([E4::ZERO; 2]);
-        sums[0] = sums[0].add(f.mul(g));
-        sums[1] = sums[1].add(h.mul(k));
-        sums[2] = sums[2].add(h.add(h).sub(f).mul(k.add(k).sub(g)));
+    let (pairs, tail) = v.as_chunks::<2>();
+    let mut sums = crate::pcs::pair_grid(pairs.iter().copied());
+    if let Some(&[a, b]) = tail.first() {
+        // Pairing the last entry with zero gives (1 - x)^2 ab.
+        let value = a.mul(b);
+        sums[0] = sums[0].add(value);
+        sums[2] = sums[2].add(value);
     }
     sums
 }
@@ -1642,188 +1642,73 @@ impl Channel for LinkProver<'_> {
     }
 }
 
-/// Subset sums across bytes of the `BIN1_R` all-`Bin1` projection rows.
-/// Each factor has `(nz, neg)` bitmasks so `keep = active & !flip` selects
-/// `s1 * s2 == +1` and `inv = active & flip` selects `s1 * s2 == -1`.
-struct Projection<'a> {
-    j: &'a TensorBin1,
-    eta: &'a [E4; BIN1_R],
-    sums: Vec<[E4; 256]>,
-    pos: Vec<[u8; BIN1_R / 8]>,
-    neg: Vec<[u8; BIN1_R / 8]>,
-    s1_nz: Vec<[u8; BIN1_R / 8]>,
-    s1_neg: Vec<[u8; BIN1_R / 8]>,
-    s2_nz: Vec<[u8; BIN1_R / 8]>,
-    s2_neg: Vec<[u8; BIN1_R / 8]>,
-}
-
-impl<'a> Projection<'a> {
-    fn new(j: &'a TensorBin1, eta: &'a [E4; BIN1_R]) -> Self {
-        let mask_pred = |axis: &[i8], pred: fn(i8) -> bool| {
-            let n = axis.len() / BIN1_R;
-            let mut out = vec![[0u8; BIN1_R / 8]; n];
-            for (r, row) in axis.chunks_exact(n).enumerate() {
-                for (dst, &v) in out.iter_mut().zip(row) {
-                    dst[r / 8] |= u8::from(pred(v)) << (r % 8);
-                }
-            }
-            out
-        };
-        let sums = eta
-            .chunks_exact(8)
-            .map(|chunk| {
-                let mut tab = [E4::ZERO; 256];
-                for (i, &e) in chunk.iter().enumerate() {
-                    for b in 0..1 << i {
-                        tab[b + (1 << i)] = tab[b].add(e);
-                    }
-                }
-                tab
-            })
-            .collect();
-        Self {
-            j,
-            eta,
-            sums,
-            pos: mask_pred(&j.b3, |v| v == 1),
-            neg: mask_pred(&j.b3, |v| v == -1),
-            s1_nz: mask_pred(&j.s1, |v| v != 0),
-            s1_neg: mask_pred(&j.s1, |v| v == -1),
-            s2_nz: mask_pred(&j.s2, |v| v != 0),
-            s2_neg: mask_pred(&j.s2, |v| v == -1),
-        }
-    }
-
-    fn ring(&self, x: u64) -> [E4; PM60_D] {
-        let j = self.j;
-        let mut out = [E4::ZERO; PM60_D];
-        if j.l3 < 6 {
-            for (r, &e) in self.eta.iter().enumerate() {
-                for (c, dst) in out.iter_mut().enumerate() {
-                    match j_entry(j, r, x + c as u64) {
-                        1 => *dst = dst.add(e),
-                        -1 => *dst = dst.sub(e),
-                        _ => {}
-                    }
-                }
-            }
-            return out;
-        }
-        let hi = (x >> (j.l3 + j.l2)) as usize;
-        let mid = (x >> j.l3) as usize & ((1 << j.l2) - 1);
-        let lo = x as usize & ((1 << j.l3) - 1);
-        for (i, tab) in self.sums.iter().enumerate() {
-            let active = self.s1_nz[hi][i] & self.s2_nz[mid][i];
-            if active == 0 {
-                continue;
-            }
-            let flip = self.s1_neg[hi][i] ^ self.s2_neg[mid][i];
-            let keep = active & !flip;
-            let inv = active & flip;
-            for (c, dst) in out.iter_mut().enumerate() {
-                let bp = self.pos[lo + c][i];
-                let bn = self.neg[lo + c][i];
-                let p = tab[usize::from((bp & keep) | (bn & inv))];
-                let n = tab[usize::from((bn & keep) | (bp & inv))];
-                *dst = dst.add(p).sub(n);
-            }
-        }
-        out
-    }
-}
-
-/// Coefficients of padded Z rings multiply zero through the six
-/// coefficient rounds. Ring rounds mix them with live neighbors, so
-/// restore their exact scalar evaluations at the coefficient challenge.
-/// Contract b3 once, then use only the two outer signs at each address.
-fn complete_projection(
-    fl: &FoldedLayout,
-    projection: &Projection<'_>,
-    eq: &[E4; PM60_D],
-    tables: &mut [Vec<E4>],
-) {
-    let (j, eta) = (projection.j, projection.eta);
-    let mut folded = Vec::new();
-    if j.l3 >= 6 {
-        folded =
-            j.b3.par_chunks_exact(PM60_D)
-                .enumerate()
-                .map(|(i, bits)| {
-                    let mut v = E4::ZERO;
-                    for (&b, &w) in bits.iter().zip(eq) {
-                        match b {
-                            1 => v = v.add(w),
-                            -1 => v = v.sub(w),
-                            _ => {}
-                        }
-                    }
-                    v.mul(eta[i >> (j.l3 - 6)])
-                })
-                .collect();
-    }
-    for (t, tab) in tables.iter_mut().enumerate() {
-        let wpr = fl.w_pad_rings[t];
-        if fl.w_rings[t] == wpr && fl.p_cnt[t] == fl.p_pad[t] {
-            continue;
-        }
-        *tab = (0..wpr * fl.p_pad[t])
-            .into_par_iter()
-            .map(|i| {
-                let (p, w) = (i / wpr, i % wpr);
-                if p < fl.p_cnt[t] && w < fl.w_rings[t] {
-                    return tab[p * fl.w_rings[t] + w];
-                }
-                let x = fl.j_base(t, p) + (w * PM60_D) as u64;
-                if j.l3 < 6 {
-                    return spliff_verify::pcs::e4_dot(&projection.ring(x), eq);
-                }
-                let hi = (x >> (j.l3 + j.l2)) as usize;
-                let mid = (x >> j.l3) as usize & ((1 << j.l2) - 1);
-                let lo = (x as usize & ((1 << j.l3) - 1)) / PM60_D;
-                (0..BIN1_R).fold(E4::ZERO, |acc, r| {
-                    let sign = j.s1[(r << j.l1) | hi] * j.s2[(r << j.l2) | mid];
-                    if sign == 0 {
-                        acc
-                    } else {
-                        let v = folded[(r << (j.l3 - 6)) | lo];
-                        if sign > 0 {
-                            acc.add(v)
-                        } else {
-                            acc.sub(v)
-                        }
-                    }
-                })
-            })
-            .collect();
-    }
-}
+mod projection;
+mod z_window;
+use projection::Projection;
 
 type CoeffRow = [[E4; 2]; PM60_D];
 
+/// Split each public residue into two 30-bit limbs. The inner products
+/// with signed 16-bit digits then use vectorizable 32 x 32 -> 64 MACs.
+/// Each accumulator takes up to 2^16 signed 16-bit digits or 2^18
+/// balanced base-181 digits.
+#[derive(Clone, Copy)]
+struct Weight([i32; 8]);
+
+impl Weight {
+    fn new(e: E4) -> Self {
+        Self(core::array::from_fn(|i| {
+            ((e.0[i % 4] >> (30 * (i / 4))) & ((1 << 30) - 1)) as i32
+        }))
+    }
+
+    #[inline(always)]
+    fn add(self, acc: &mut [i64; 8], digit: i32) {
+        debug_assert!(i16::try_from(digit).is_ok());
+        for (a, w) in acc.iter_mut().zip(self.0) {
+            *a += i64::from(w) * i64::from(digit);
+        }
+    }
+
+    fn finish(acc: [i64; 8]) -> E4 {
+        E4(core::array::from_fn(|i| {
+            let value = i128::from(acc[i]) + (i128::from(acc[i + 4]) << 30);
+            // Adding a multiple of P60 makes even the most negative
+            // accumulator nonnegative before pseudo-Mersenne reduction.
+            red128_p60((value + (i128::from(P60) << 32)) as u128)
+        }))
+    }
+}
+
 /// For a separable term L(i,c) = a(i)b(c), the first six rounds
 /// need only b(c) and sum_i a(i)W(i,c). W contains signed digits.
-/// Even 2^32 i32 digits times 60-bit residues fit signed i128.
 fn weighted_rings(
     entries: impl Iterator<Item = (usize, E4)>,
     read: &crate::pcs::RingReader<'_>,
 ) -> [E4; PM60_D] {
-    let mut sums = [[0i128; 4]; PM60_D];
-    for (i, weight) in entries {
-        let poly = read(i);
-        for (limbs, v) in sums.iter_mut().zip(poly) {
-            for (acc, x) in limbs.iter_mut().zip(weight.0) {
-                *acc += i128::from(x) * i128::from(v);
+    let mut sums = [[0i64; 8]; PM60_D];
+    let mut out = [E4::ZERO; PM60_D];
+    for (n, (i, weight)) in entries.enumerate() {
+        if n != 0 && n % (1 << 16) == 0 {
+            for (v, sum) in out.iter_mut().zip(sums) {
+                *v = v.add(Weight::finish(sum));
             }
+            sums.fill([0; 8]);
+        }
+        let w = Weight::new(weight);
+        for (acc, v) in sums.iter_mut().zip(read(i)) {
+            w.add(acc, v);
         }
     }
-    sums.map(|a| E4(a.map(signed60)))
+    core::array::from_fn(|i| out[i].add(Weight::finish(sums[i])))
 }
 
-fn z_dot(v: &Row, weights: &[E4; TAU]) -> E4 {
+fn z_dot<T: Copy + Into<i128>>(v: &[T; TAU], weights: &[E4; TAU]) -> E4 {
     let mut limbs = [0i128; 4];
     for (&z, e) in v.iter().zip(weights) {
+        let z: i128 = z.into();
         for (acc, &x) in limbs.iter_mut().zip(&e.0) {
-            *acc += i128::from(x) * i128::from(z);
+            *acc += i128::from(x) * z;
         }
     }
     E4(limbs.map(signed60))
@@ -1835,12 +1720,10 @@ pub(crate) enum RingOp {
         entries: Vec<(usize, E4)>,
         b: [E4; PM60_D],
     },
-    /// Per-wire/per-coeff vector `w[0..len_coords]` scaled by `panel_w[p]` and `plane_w[pl]` on `seg`.
+    /// Each of the `pack` consecutive panels has a separate wire basis.
     TensorZ {
-        seg_off: usize,
-        wpr: usize,
-        pp: usize,
-        p_cnt: usize,
+        t: usize,
+        pack: usize,
         panel_w: Vec<E4>,
         wire_w: Vec<E4>,
         tau_w: [E4; TAU],
@@ -1853,16 +1736,6 @@ pub(crate) enum RingOp {
         /// `(block_ring_offset_relative_to_seg_off, block_weight)`
         blocks: Vec<(usize, E4)>,
         base: Vec<[E4; PM60_D]>,
-    },
-    /// `J Z` (3-way `TensorBin1` on `z_seg[t]`):
-    TensorJ {
-        seg_off: usize,
-        t: usize,
-        wpr: usize,
-        pp: usize,
-        p_cnt: usize,
-        tau_w: [E4; TAU],
-        scale: E4,
     },
 }
 
@@ -2623,10 +2496,8 @@ pub(crate) fn prove_with_width(
             let panel_w: Vec<E4> = (0..fl.p_cnt[t]).map(|p| wt.mul(eq_gp[p])).collect();
             let wire_w = transpose_v_spec(spec, fl.has_partial[t], &eq_gv[..fl.v_cnt[t]]);
             ops.push(RingOp::TensorZ {
-                seg_off: z0_off + fl.z_segs[t].offset,
-                wpr: fl.w_pad_rings[t],
-                pp: fl.p_pad[t],
-                p_cnt: fl.p_cnt[t],
+                t,
+                pack: 1,
                 panel_w,
                 wire_w,
                 tau_w: tau_comb,
@@ -2665,10 +2536,8 @@ pub(crate) fn prove_with_width(
         target_0 = target_0.add(g_pow.mul(lin_rhs[t]));
         let eq_lp = eq_e4(&r_lin_p[t]);
         ops.push(RingOp::TensorZ {
-            seg_off: z0_off + fl.z_segs[t].offset,
-            wpr: fl.w_pad_rings[t],
-            pp: fl.p_pad[t],
-            p_cnt: fl.p_cnt[t],
+            t,
+            pack: 1,
             panel_w: eq_lp[..fl.p_cnt[t]].to_vec(),
             wire_w: lin_wire_w[t].clone(),
             tau_w: beta_lin,
@@ -2730,77 +2599,64 @@ pub(crate) fn prove_with_width(
                 .scale(DIGIT_OFFSET);
             target_0 = target_0.add(g_pow.mul(off_c));
 
-            // A panel in lane b uses A[:, b*wr..(b+1)*wr]. Wide
-            // tables always have a single lane and restart A at each block.
-            let plane_stride = fl.p_pad[t] * fl.w_pad_rings[t];
+            // A uses a separate key interval for each packed panel.
+            // Move its sub-block weight into the wire basis so both Z
+            // digits can be contracted together like the other Z forms.
             let pack = fl.c_pack[t];
+            let wpr = fl.w_pad_rings[t];
+            let mut wire_w = vec![E4::ZERO; pack * wpr * PM60_D];
             for lane in 0..pack {
-                let key_off = lane * fl.w_rings[t];
-                for sb in 0..fl.sb_cnt[t] {
-                    let start = sb * S1_BLOCK;
-                    let cols = (fl.w_rings[t] - start).min(S1_BLOCK);
-                    let mut blocks = Vec::new();
-                    for j in 0..TAU {
-                        for d in 0..2 {
-                            let sd = g_pow.mul(beta_c[j]).scale(if d == 0 { 1 } else { Z_BASE });
-                            let pl_off = (2 * j + d) * plane_stride;
-                            for p in (lane..fl.p_cnt[t]).step_by(pack) {
-                                blocks.push((
-                                    pl_off + p * fl.w_pad_rings[t] + start,
-                                    sd.mul(eq_cp[p / pack]).mul(eq_csb[sb]),
-                                ));
-                            }
-                        }
+                for w in 0..fl.w_rings[t] {
+                    let key = lane * fl.w_rings[t] + w % S1_BLOCK;
+                    let start = (lane * wpr + w) * PM60_D;
+                    let block = eq_csb[w / S1_BLOCK];
+                    for (dst, &v) in wire_w[start..].iter_mut().zip(&base_s1[key]) {
+                        *dst = v.mul(block);
                     }
-                    ops.push(RingOp::MatrixBlocks {
-                        seg_off: z0_off + fl.z_segs[t].offset,
-                        cols,
-                        blocks,
-                        base: base_s1[key_off..key_off + cols].to_vec(),
-                    });
                 }
             }
+            ops.push(RingOp::TensorZ {
+                t,
+                pack,
+                panel_w: (0..fl.p_cnt[t]).map(|p| eq_cp[p / pack]).collect(),
+                wire_w,
+                tau_w: beta_c,
+                scale: g_pow,
+            });
 
             // RHS on `X_C` (negative sign!):
             let c_plane_stride = fl.c_stride(t);
-            let mut c_entries = Vec::with_capacity(S1_GAMMA * fl.c_panels(t) * fl.sb_cnt[t] * fl.k);
+            // All k columns share one panel weight. Keep the column
+            // factors in the basis instead of expanding every ring.
+            let mut blocks = Vec::with_capacity(S1_GAMMA * fl.c_panels(t) * fl.sb_cnt[t]);
             for k in 0..S1_RANK {
                 let ek = E4::ZERO.sub(g_pow.mul(eta_c[k]));
                 for d in 0..PCS_DIGITS {
                     let sd = ek.scale(DIGIT_POWERS[d]);
-                    let pl_off = c0_off + fl.c_segs[t].offset + (4 * k + d) * c_plane_stride;
+                    let pl_off = (4 * k + d) * c_plane_stride;
                     for p in 0..fl.c_panels(t) {
                         let wp = sd.mul(eq_cp[p]);
                         for sb in 0..fl.sb_cnt[t] {
                             let ws = wp.mul(eq_csb[sb]);
                             let base_idx = pl_off + (p * fl.sb_pad[t] + sb) * fl.k;
-                            for a in 0..fl.k {
-                                c_entries.push((base_idx + a, ws.mul(alpha_bc[a])));
-                            }
+                            blocks.push((base_idx, ws));
                         }
                     }
                 }
             }
-            ops.push(RingOp::Sparse {
-                entries: c_entries,
-                b: u_c_vec,
+            ops.push(RingOp::MatrixBlocks {
+                seg_off: c0_off + fl.c_segs[t].offset,
+                cols: fl.k,
+                blocks,
+                base: alpha_bc.iter().map(|a| u_c_vec.map(|v| a.mul(v))).collect(),
             });
             g_pow = g_pow.mul(gamma_0);
         }
     }
-    // Eq (V5): `J Z - Y Alpha = 0`
+    // Eq (V5): `J Z - Y Alpha = 0`. All tables share one tensor
+    // contraction and a single set of column weights.
+    let j_weights = beta_j.map(|w| w.mul(g_pow));
     {
-        for t in 0..s.tables.len() {
-            ops.push(RingOp::TensorJ {
-                seg_off: z0_off + fl.z_segs[t].offset,
-                t,
-                wpr: fl.w_pad_rings[t],
-                pp: fl.p_pad[t],
-                p_cnt: fl.p_cnt[t],
-                tau_w: beta_j,
-                scale: g_pow,
-            });
-        }
         // RHS on `Y` inside `X_YGZ` (negative!):
         let mut y_base = vec![[E4::ZERO; PM60_D]; BIN1_R / PM60_D];
         for ki in 0..BIN1_R {
@@ -2846,10 +2702,8 @@ pub(crate) fn prove_with_width(
                     gwp = gwp.mul(gamma_pad);
                 }
                 ops.push(RingOp::TensorZ {
-                    seg_off: z0_off + fl.z_segs[t].offset,
-                    wpr: fl.w_pad_rings[t],
-                    pp: fl.p_pad[t],
-                    p_cnt: fl.p_cnt[t],
+                    t,
+                    pack: 1,
                     panel_w: eq_lp[..fl.p_cnt[t]].to_vec(),
                     wire_w: pad_ww,
                     tau_w: beta_lin,
@@ -2868,10 +2722,8 @@ pub(crate) fn prove_with_width(
                     dead_pw[p] = eq_lp[p];
                 }
                 ops.push(RingOp::TensorZ {
-                    seg_off: z0_off + fl.z_segs[t].offset,
-                    wpr: fl.w_pad_rings[t],
-                    pp: fl.p_pad[t],
-                    p_cnt: fl.p_pad[t],
+                    t,
+                    pack: 1,
                     panel_w: dead_pw,
                     wire_w: all_ww,
                     tau_w: beta_lin,
@@ -2892,10 +2744,8 @@ pub(crate) fn prove_with_width(
             let mut panel_w = eq_e4(&op.r[fl.log_k..protocol::row_log(&l, t)]);
             panel_w.truncate(fl.p_cnt[t]);
             ops.push(RingOp::TensorZ {
-                seg_off: z0_off + fl.z_segs[t].offset,
-                wpr: fl.w_pad_rings[t],
-                pp: fl.p_pad[t],
-                p_cnt: fl.p_cnt[t],
+                t,
+                pack: 1,
                 panel_w,
                 wire_w,
                 tau_w: beta_link,
@@ -2963,15 +2813,13 @@ pub(crate) fn prove_with_width(
     // Each linear operation supplies coefficient pairs for the first
     // six rounds and a small description of its remaining ring weights.
     let s_pad = fl.w0_total.next_power_of_two();
-    let chunk_size = 4096usize;
+    let chunk_size = crate::pcs::RING_CHUNK;
     let n_chunks = fl.w0_total.div_ceil(chunk_size);
     let mut sparse_by_chunk = vec![Vec::new(); n_chunks];
-    let mut mat_by_chunk = vec![Vec::new(); n_chunks];
-    let mut tensors = Vec::new();
-    let mut projections = Vec::new();
+    let mut mat_by_chunk = crate::pcs::RingBlocks::new(fl.w0_total);
+    let mut tensors: Vec<Vec<_>> = (0..s.tables.len()).map(|_| Vec::new()).collect();
+    let mut z_columns = vec![vec![j_weights]; s.tables.len()];
     let mut terms: Vec<CoeffRow> = Vec::new();
-    let mut j_terms: Vec<Vec<CoeffRow>> = Vec::new();
-    let projection = Projection::new(&j_mat, &eta_j);
 
     for op in ops {
         let offset = terms.len();
@@ -3003,93 +2851,74 @@ pub(crate) fn prove_with_width(
                     core::array::from_fn(|i| [base[rho][i], sums[i]])
                 }));
                 for (rel, weight) in blocks {
-                    let start = seg_off + rel;
-                    let end = (start + cols).min(fl.w0_total);
-                    for ci in start / chunk_size..end.div_ceil(chunk_size) {
-                        mat_by_chunk[ci].push((start, end, offset, weight));
-                    }
+                    mat_by_chunk.push(seg_off + rel, cols, offset, weight);
                 }
             }
             RingOp::TensorZ {
-                seg_off,
-                wpr,
-                pp,
-                p_cnt,
+                t,
+                pack,
                 panel_w,
                 mut wire_w,
                 tau_w,
                 scale,
             } => {
-                // Summing the two digit planes with weights 1 and Z_BASE
-                // recovers the signed Z value before any coefficient bind.
-                let t = fl
-                    .z_segs
-                    .iter()
-                    .position(|seg| seg.offset + z0_off == seg_off)
-                    .ok_or(ProveError::Layout)?;
+                let wpr = fl.w_pad_rings[t];
                 let nw = s.tables[t].num_wires as usize;
-                wire_w.resize(wpr * PM60_D, E4::ZERO);
-                let panel: Vec<_> = panel_w
+                wire_w.resize(pack * wpr * PM60_D, E4::ZERO);
+                let panel: Vec<_> = panel_w.iter().map(|&w| scale.mul(w)).collect();
+                let digits: Vec<_> = panel
                     .iter()
-                    .take(p_cnt)
-                    .map(|&w| {
-                        let factor = scale.mul(w);
-                        tau_w.map(|x| x.mul(factor))
-                    })
+                    .map(|&w| tau_w.map(|x| Weight::new(w.mul(x))))
                     .collect();
-                terms.par_extend((0..wpr).into_par_iter().map(|i| {
-                    let first = i * PM60_D;
-                    let mut row: CoeffRow = core::array::from_fn(|c| [wire_w[first + c], E4::ZERO]);
+                terms.par_extend((0..pack * wpr).into_par_iter().map(|i| {
+                    let first = i % wpr * PM60_D;
+                    let mut row: CoeffRow =
+                        core::array::from_fn(|c| [wire_w[i * PM60_D + c], E4::ZERO]);
                     if first < nw && row.iter().any(|x| x[0] != E4::ZERO) {
-                        for (p, weights) in panel.iter().take(fl.p_cnt[t]).enumerate() {
-                            if panel_w[p] == E4::ZERO {
-                                continue;
+                        // The two planes with weights 1 and Z_BASE recover Z.
+                        // Bound each partial sum even for very tall tables.
+                        const PANELS: usize = (1 << 16) / TAU;
+                        let lane = i / wpr;
+                        for start in (lane..fl.p_cnt[t]).step_by(pack * PANELS) {
+                            let mut sums = [[0i64; 8]; PM60_D];
+                            let end = fl.p_cnt[t].min(start + pack * PANELS);
+                            for p in (start..end).step_by(pack) {
+                                if panel_w[p] == E4::ZERO {
+                                    continue;
+                                }
+                                let z = &z_tables[t][p * nw + first..(p + 1) * nw];
+                                for (acc, v) in sums.iter_mut().zip(z) {
+                                    for (&d, &w) in v.iter().zip(&digits[p]) {
+                                        w.add(acc, i32::from(d));
+                                    }
+                                }
                             }
-                            let z = &z_tables[t][p * nw + first..(p + 1) * nw];
-                            for (pair, v) in row.iter_mut().zip(z) {
-                                pair[1] = pair[1].add(z_dot(v, weights));
+                            for (pair, sum) in row.iter_mut().zip(sums) {
+                                pair[1] = pair[1].add(Weight::finish(sum));
                             }
                         }
                     }
                     row
                 }));
-                tensors.push((seg_off, wpr, pp, panel, offset));
-            }
-            RingOp::TensorJ {
-                seg_off,
-                t,
-                wpr,
-                pp,
-                p_cnt,
-                tau_w,
-                scale,
-            } => {
-                let nw = s.tables[t].num_wires as usize;
-                let wr = fl.w_rings[t];
-                let weights = tau_w.map(|x| x.mul(scale));
-                let table = (0..p_cnt * wr)
-                    .into_par_iter()
-                    .map(|i| {
-                        let p = i / wr;
-                        let first = i % wr * PM60_D;
-                        let x = fl.j_base(t, p) + first as u64;
-                        let left = projection.ring(x);
-                        let mut row = left.map(|l| [l, E4::ZERO]);
-                        for (pair, z) in row
-                            .iter_mut()
-                            .zip(&z_tables[t][p * nw + first..(p + 1) * nw])
-                        {
-                            pair[1] = z_dot(z, &weights);
-                        }
-                        row
-                    })
-                    .collect();
-                debug_assert_eq!(t, j_terms.len());
-                j_terms.push(table);
-                projections.push((seg_off, wpr * pp, weights));
+                // The public port and its padding checks share beta_lin.
+                let column = z_columns[t]
+                    .iter()
+                    .position(|v| v == &tau_w)
+                    .unwrap_or_else(|| {
+                        z_columns[t].push(tau_w);
+                        z_columns[t].len() - 1
+                    });
+                tensors[t].push(z_window::Basis {
+                    pack,
+                    panel,
+                    column,
+                    term: offset,
+                });
             }
         }
     }
+    let projection = Projection::new(&j_mat, &eta_j);
+    let mut j_terms = projection.coefficients(&fl, &z_tables, &j_weights);
     let mut w0_claim = target_0;
     let mut r_0 = Vec::with_capacity(6 + s_pad.ilog2() as usize);
     let mut bind_round = |[zero, one, two]: [E4; 3], r_0: &mut Vec<E4>| -> Result<E4, ProveError> {
@@ -3109,23 +2938,80 @@ pub(crate) fn prove_with_width(
         let n = PM60_D >> round;
         let grid = terms
             .par_iter()
-            .chain(j_terms.par_iter().flatten())
+            .chain(j_terms.par_iter())
             .map(|v| prefix_grid(&v[..n]))
             .reduce(|| [E4::ZERO; 3], add_grid);
         let x = bind_round(grid, &mut r_0)?;
         terms
             .par_iter_mut()
-            .chain(j_terms.par_iter_mut().flatten())
+            .chain(j_terms.par_iter_mut())
             .for_each(|v| bind_pairs(&mut v[..n], x));
     }
     let left: Vec<_> = terms.into_iter().map(|v| v[0][0]).collect();
-    let mut j_cur: Vec<Vec<_>> = j_terms
-        .into_iter()
-        .map(|v| v.par_iter().map(|row| row[0][0]).collect())
-        .collect();
     let eq0_c: [E4; PM60_D] = eq_e4(&r_0).try_into().unwrap();
-    complete_projection(&fl, &projection, &eq0_c, &mut j_cur);
+    let j_cur = projection.complete(&fl, j_terms);
+    let eq_digits = eq0_c.map(Weight::new);
+    // A full aligned Z plane can be summed over columns and digits
+    // until the low ring bits have been bound. B4 has additional
+    // equations on these rings and uses the ordinary scatter.
+    let z_table = |t: usize| z_window::ZTable {
+        z: &z_tables[t],
+        nw: s.tables[t].num_wires as usize,
+        wpr: fl.w_pad_rings[t],
+        basis: &tensors[t],
+        weights: &z_columns[t],
+    };
+    let mut compact = vec![None; n_chunks];
+    // Aligned tree levels leave whole zero chunks between segments.
+    // These remain zero until the chunk index itself is challenged.
+    let mut occupied = vec![false; n_chunks];
+    let mut cover = |start: usize, len: usize| {
+        if len != 0 {
+            occupied[start / chunk_size..(start + len).div_ceil(chunk_size)].fill(true);
+        }
+    };
+    for (levels, ulo) in [
+        (&fl.w0_c_levels, fl.w0_c_ulo),
+        (&fl.w0_ygz_levels, fl.w0_ygz_ulo),
+        (&fl.w0_z_levels, fl.w0_z_ulo),
+    ] {
+        cover(ulo.offset, ulo.len);
+        for &(seg, len, _, _) in levels {
+            cover(seg.offset, len);
+        }
+    }
+    let mut active = fl.w0_total;
+    for (ci, used) in occupied.iter_mut().enumerate() {
+        *used |= !sparse_by_chunk[ci].is_empty() || !mat_by_chunk.is_empty(ci);
+        if !*used {
+            active -= chunk_size.min(fl.w0_total - ci * chunk_size);
+        }
+    }
+    if !use_b4 {
+        for (t, table) in j_cur.iter().enumerate() {
+            let stride = table.len();
+            if stride >= chunk_size {
+                let start = z0_off + fl.z_segs[t].offset;
+                debug_assert_eq!(start % chunk_size, 0);
+                let first = start / chunk_size;
+                let len = 2 * TAU * stride / chunk_size;
+                compact[first..first + len].fill(Some(t));
+                active -= (2 * TAU - z_columns[t].len()) * stride;
+            }
+        }
+    }
     let chunk = |ci: usize| {
+        if !occupied[ci] {
+            return Vec::new();
+        }
+        if let Some(t) = compact[ci] {
+            let first = ci * chunk_size - (z0_off + fl.z_segs[t].offset);
+            return if first < j_cur[t].len() {
+                z_table(t).pairs(first, &j_cur[t], &left, &eq_digits)
+            } else {
+                Vec::new()
+            };
+        }
         let start = ci * chunk_size;
         let end = (start + chunk_size).min(fl.w0_total);
         let mut values = vec![[E4::ZERO; 2]; end - start];
@@ -3133,52 +3019,55 @@ pub(crate) fn prove_with_width(
             let dst = &mut values[i - start][0];
             *dst = dst.add(w.mul(left[term]));
         }
-        for &(lo, hi, term, w) in &mat_by_chunk[ci] {
-            for i in start.max(lo)..end.min(hi) {
-                let dst = &mut values[i - start][0];
-                *dst = dst.add(w.mul(left[term + i - lo]));
-            }
-        }
-        for (seg, wpr, pp, panel, term) in &tensors {
-            let stride = wpr * pp;
-            for i in start.max(*seg)..end.min(seg + z_digits * TAU * stride) {
+        mat_by_chunk.scatter(ci, &left, |i, v| values[i][0] = values[i][0].add(v));
+        // The J and wire bases all repeat across the digit planes.
+        // Use the same combined scalar for both, scaling the high digit
+        // once after summing the contributions for a panel.
+        for (t, table) in j_cur.iter().enumerate() {
+            let seg = z0_off + fl.z_segs[t].offset;
+            let stride = table.len();
+            let wpr = fl.w_pad_rings[t];
+            let mut i = start.max(seg);
+            let stop = end.min(seg + z_digits * TAU * stride);
+            while i < stop {
                 let plane = (i - seg) / stride;
                 let p = (i - seg) % stride / wpr;
-                if let Some(weights) = panel.get(p) {
-                    let mut w = weights[plane / z_digits];
-                    if plane % z_digits == 1 {
-                        w = w.scale(Z_BASE);
+                let w = (i - seg) % wpr;
+                let n = (wpr - w).min(stop - i);
+                let col = plane / z_digits;
+                let dst = &mut values[i - start..][..n];
+                for (pair, &v) in dst.iter_mut().zip(&table[p * wpr + w..]) {
+                    pair[0] = pair[0].add(j_weights[col].mul(v));
+                }
+                for basis in &tensors[t] {
+                    if let Some(&panel) = basis.panel.get(p) {
+                        let weight = panel.mul(z_columns[t][basis.column][col]);
+                        let base = basis.term + (p % basis.pack) * wpr + w;
+                        for (pair, &v) in dst.iter_mut().zip(&left[base..]) {
+                            pair[0] = pair[0].add(weight.mul(v));
+                        }
                     }
-                    let dst = &mut values[i - start][0];
-                    *dst = dst.add(w.mul(left[term + (i - seg) % wpr]));
                 }
-            }
-        }
-        for (t, &(seg, stride, weights)) in projections.iter().enumerate() {
-            for i in start.max(seg)..end.min(seg + z_digits * TAU * stride) {
-                let plane = (i - seg) / stride;
-                let mut w = weights[plane / z_digits];
                 if plane % z_digits == 1 {
-                    w = w.scale(Z_BASE);
+                    for pair in dst {
+                        pair[0] = pair[0].scale(Z_BASE);
+                    }
                 }
-                let dst = &mut values[i - start][0];
-                *dst = dst.add(w.mul(j_cur[t][(i - seg) % stride]));
+                i += n;
             }
         }
         for (i, pair) in values.iter_mut().enumerate() {
             let poly = get_w0(start + i);
-            let mut limbs = [0i128; 4];
-            for (&v, e) in poly.iter().zip(&eq0_c) {
-                for (limb, &x) in limbs.iter_mut().zip(&e.0) {
-                    *limb += i128::from(v) * i128::from(x);
-                }
+            let mut acc = [0; 8];
+            for (v, &e) in poly.into_iter().zip(&eq_digits) {
+                e.add(&mut acc, v);
             }
-            pair[1] = E4(limbs.map(signed60));
+            pair[1] = Weight::finish(acc);
         }
         values
     };
     let mut early = Vec::new();
-    while fl.w0_total.div_ceil(1 << early.len()) > 1 << 27 {
+    while active.div_ceil(1 << early.len()) > 1 << 27 {
         let grid = (0..n_chunks)
             .into_par_iter()
             .map(|ci| {
@@ -3214,7 +3103,34 @@ pub(crate) fn prove_with_width(
         let x = bind_round(grid, &mut r_0)?;
         chunks.par_iter_mut().for_each(|v| bind_prefix(v, x));
     }
-    let mut top: Vec<_> = chunks.into_iter().map(|v| v[0]).collect();
+    let mut top: Vec<_> = chunks
+        .iter()
+        .map(|v| v.first().copied().unwrap_or_default())
+        .collect();
+    if compact.iter().any(Option::is_some) {
+        let eq: Vec<_> = eq_e4(&r_0[6..])
+            .into_par_iter()
+            .map(|x| eq0_c.map(|c| Weight::new(x.mul(c))))
+            .collect();
+        for (t, &wr) in fl.w_pad_rings.iter().enumerate() {
+            let n = wr * fl.p_pad[t] / chunk_size;
+            if n == 0 {
+                continue;
+            }
+            let start = (z0_off + fl.z_segs[t].offset) / chunk_size;
+            let table = z_table(t);
+            let restored: Vec<_> = (0..n)
+                .into_par_iter()
+                .map(|i| table.restore(i * chunk_size, &chunks[start + i], &eq))
+                .collect();
+            for (i, planes) in restored.into_iter().enumerate() {
+                for (d, value) in planes.into_iter().enumerate() {
+                    top[start + d * n + i] = value;
+                }
+            }
+        }
+    }
+    drop(chunks);
     for _ in local..s_pad.ilog2() as usize {
         let x = bind_round(prefix_grid(&top), &mut r_0)?;
         bind_prefix(&mut top, x);

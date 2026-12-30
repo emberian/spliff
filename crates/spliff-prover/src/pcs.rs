@@ -548,6 +548,10 @@ impl RingBlocks {
         }
     }
 
+    pub(crate) fn is_empty(&self, chunk: usize) -> bool {
+        self.chunks[chunk].is_empty()
+    }
+
     pub(crate) fn scatter(&self, chunk: usize, base: &[E4], mut add: impl FnMut(usize, E4)) {
         for &(offset, n, first, weight) in &self.chunks[chunk] {
             for (i, &v) in base[first..first + n].iter().enumerate() {
