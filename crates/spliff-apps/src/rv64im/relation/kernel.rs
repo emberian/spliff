@@ -161,6 +161,9 @@ fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, 
 
 fn branch(t: &mut TableSpec, x: Word, y: Word, f: u32) -> u32 {
     let (diff, lt) = sub(t, x, y);
+    if f == 1 {
+        return nonzero(t, diff);
+    }
     let test = match f & !1 {
         0 => zero(t, diff),
         4 => {
@@ -316,7 +319,7 @@ pub(super) fn install(
     rows: Vec<(u32, usize)>,
     ram: Option<memory::Ram>,
     bytes: Option<u16>,
-    products: &mut [(u32, multiply::Product, Port)],
+    products: Option<u16>,
 ) {
     let id = w.srel.tables.len() as u16;
     let t = circuit(layout, tag, offset);
@@ -339,7 +342,17 @@ pub(super) fn install(
                 192 + u16::from(layout.time),
             ));
         } else if tag & 2048 != 0 {
-            products[aux] = (cycle, data.trace.m[aux].1, here(base));
+            let product = |wire| Port(products.unwrap(), aux as u32, wire);
+            l.push(WireLink::Copy(
+                here(base),
+                product(2),
+                multiply::PRODUCT_BITS as u16,
+            ));
+            l.push(WireLink::Copy(
+                here(2 + layout.clock()),
+                product(multiply::CLOCK),
+                layout.time.into(),
+            ));
         } else if is_byte(tag) {
             for j in 0..8 {
                 l.push(WireLink::Copy(

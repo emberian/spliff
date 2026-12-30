@@ -27,11 +27,25 @@ theorem chunks_layout (base bits i : Nat) (hi : i < (chunks base bits).size) :
     change True ∧ base + 4*i + 2 = _
     exact ⟨trivial, by omega⟩
 
-def delta (base : Nat) : Array (Wire × Int64) :=
-  (Array.range 64).map fun i => (base+i,(2^i : Nat).toInt64)
-
 private def signed (x n : Nat) : Int64 :=
   if x.testBit (n-1) then (Int.ofNat x - 2^n).toInt64 else x.toInt64
+
+/-- Tags keep the opcode, significant funct3, subtraction / arithmetic
+    shift bit, and M selector. Zero is reserved for non-instructions. -/
+private def tag (op f hi : Nat) : Nat := Id.run do
+  let base := op + f*128
+  if [0x37,0x17,0x6f].contains op then return op
+  if op == 0x67 && f == 0 || op == 0x63 && f != 2 && f != 3 ||
+     op == 3 && f < 7 || op == 0x23 && f < 4 then return base
+  unless [0x13,0x1b,0x33,0x3b].contains op do return 0
+  let reg := op.testBit 5
+  let word := op.testBit 3
+  if reg && hi == 1 then return if word && 0 < f && f < 4 then 0 else base + 2048
+  if word && ![0,1,5].contains f then return 0
+  if !reg && f != 1 && f != 5 then return base
+  let top := if !reg && !word then hi/2*2 else hi
+  if top == 0 then return base
+  return if top == 32 && (f == 5 || reg && f == 0) then base + 1024 else 0
 
 /-- Decode into the five columns of the Rust program ROM. -/
 def decode (x : Nat) : Array Int64 :=
@@ -48,7 +62,8 @@ def decode (x : Nat) : Array Int64 :=
         (x >>> 20)%2*2048 + (x >>> 21)%1024*2) 21
     else signed (x >>> 20) 12
   let rd := if op == 0x23 || op == 0x63 then 0 else reg 7
-  #[(op + (x >>> 12)%8*128 + hi*1024).toInt64,rd.toInt64,(reg 15).toInt64,(reg 20).toInt64,imm]
+  #[(tag op ((x >>> 12)%8) hi).toInt64,rd.toInt64,(reg 15).toInt64,(reg 20).toInt64,
+    imm.toUInt64.toUInt32.toNat.toInt64]
 
 private def program (code : ByteArray) (width : Nat) : Array (Array Int64) := Id.run do
   let mut cols := Array.replicate 5 (Array.replicate (2^width) 0)
@@ -59,45 +74,387 @@ private def program (code : ByteArray) (width : Nat) : Array (Array Int64) := Id
     for k in [:5] do cols := cols.modify k (·.set! i values[k]!)
   return cols
 
+/-- The first limb packs AND, XOR, left and right. The second holds
+    arithmetic right and the two bytes carried into neighboring lanes. -/
 def bytePair (j : Nat) : Array Int64 :=
-  let x := j.toUInt8
-  let y := (j >>> 8).toUInt8
-  let s := y &&& 7
-  #[x &&& y, x ^^^ y, x <<< s, x >>> s, (x.toInt8 >>> s.toInt8).toUInt8].map (·.toNat.toInt64)
+  let x := j%256
+  let y := j/256
+  let s := y%8
+  let a := ((x.toUInt8.toInt8 >>> s.toInt8).toUInt8).toNat
+  #[((x &&& y) + (x ^^^ y)*256 + (x <<< s)%256*65536 + (x >>> s)*16777216).toInt64,
+    (a + (x <<< s)/256*256 + ((x*256 >>> s)%256)*65536).toInt64]
 
 private def byteColumns : Array (Array Int64) := Id.run do
-  let mut cols := Array.replicate 5 #[]
+  let mut lo := #[]
+  let mut hi := #[]
   for i in [:65536] do
-    let values := bytePair i
-    for j in [:5] do cols := cols.modify j (·.push values[j]!)
-  return cols
+    let v := bytePair i
+    lo := lo.push v[0]!
+    hi := hi.push v[1]!
+  return #[lo,hi]
+
+private abbrev Word := Array Wire
+private abbrev Terms := Array (Wire × Int8)
+
+private def wires (base : Wire) (n := 64) : Word := (Array.range n).map (base+·)
+private def lit (x : Nat) (n := 64) : Word := (Array.range n).map fun i => (x.testBit i).toNat
+private def sext (x : Word) : Word := x ++ Array.replicate (64-x.size) x.back!
+private def row (xs : Terms) (kind := RowKind.linear) : Gen Unit :=
+  modify fun t => {t with constraints := t.constraints.push ⟨xs,kind⟩}
+private def term (w : Wire) (k : Int8) (s := 0) := (w + (s <<< 24),k)
+private def op (o : BitSliceOp) : Gen Unit :=
+  modify fun t => {t with forwardSchedule := t.forwardSchedule.push o}
+private def alloc (n := 1) : Gen Wire := do
+  let w := (← get).numWires
+  modify fun t => {t with numWires := w+n}
+  return w
+
+private def same (x y : Word) : Gen Unit := do
+  for k in [:((x.size+31)/32)] do
+    let mut eq := #[]
+    for i in [:min 32 (x.size-32*k)] do
+      let j := 32*k+i
+      if x[j]! != y[j]! then eq := eq ++ #[term x[j]! 1 i,term y[j]! (-1) i]
+    unless eq.isEmpty do row eq .weighted
+
+private def digit (cs : Array OneHotChunkSpec) (base : Wire) : Gen Unit := do
+  let mut w := base
+  for c in cs do
+    for i in [:c.logWidth.toNat] do
+      let mut eq : Terms := #[]
+      for v in [:2^c.logWidth.toNat] do
+        if v.testBit i then eq := eq.push (c.baseWire+v,1)
+      row (eq.push (w,-1))
+      w := w+1
+
+private def inv (a : Wire) : Gen Wire := do
+  if a < 2 then return 1-a
+  let d ← alloc
+  op (.not d a)
+  row #[(d,1),(a,1),(1,-1)]
+  return d
+
+private def prod (a b : Wire) : Gen Wire := do
+  if a == 0 || b == 0 then return 0
+  if a == 1 then return b
+  if b == 1 || a == b then return a
+  let d ← alloc
+  op (.and d a b)
+  row #[(d,1)] (.product a b)
+  return d
+
+private def anyBit (x : Word) : Gen Wire := do
+  let mut a := x[0]!
+  for b in x.extract 1 x.size do
+    let d ← alloc
+    op (.maj3 d a b 1)
+    row #[(a,1),(b,1),(d,-1)] (.product a b)
+    a := d
+  return a
+
+private def merge (a b : Wire) : Gen Wire := do
+  if a == 0 || b == 0 then return a+b
+  let d ← alloc
+  op (.xor d a b)
+  row #[(a,1),(b,1),(d,-1)]
+  return d
+
+private def select (c : Wire) (x y : Word) : Gen Word := do
+  let nc ← inv c
+  let mut z := #[]
+  for a in x, b in y do
+    if a == b then z := z.push a
+    else z := z.push (← merge (← prod c a) (← prod nc b))
+  return z
+
+private def limb (x y z : Word) (cin : Option Wire) (cout : Wire) (start : Nat) : Gen Unit := do
+  let mut eq := #[term cout (-1) 32]
+  if let some b := cin then eq := eq.push (term b 1)
+  for i in [:32] do
+    let j := start+i
+    eq := eq ++ #[term x[j]! 1 i,term y[j]! 1 i,term z[j]! (-1) i]
+  row eq .weighted
+
+private def update (x delta z carry : Wire) : Gen Unit := do
+  limb (wires x) (wires delta) (wires z) none carry 0
+  limb (wires x) (wires delta) (wires z) (some carry) (carry+1) 32
+
+private def add (x y : Word) (cin := 0) : Gen (Word × Wire) := do
+  let scratch := (← get).numHints+2
+  let mut carry := cin
+  let mut z := #[]
+  for j in [:2] do
+    let d ← alloc 33
+    let mut eq := #[term carry 1,term (d+32) (-1) 32]
+    for i in [:32] do
+      let a := x[32*j+i]!
+      let b := y[32*j+i]!
+      let next := if i == 31 then d+32 else scratch
+      op (.skipAdd (d+i) next #v[a,a,b,b,carry,carry,0])
+      eq := eq ++ #[term a 1 i,term b 1 i,term (d+i) (-1) i]
+      carry := next
+      z := z.push (d+i)
+    row eq .weighted
+  return (z,carry)
+
+-- In this image the PC has nine bits and the clock has thirteen.
+-- The first 136 hints are the original packed retirement stream.
+private def ip := chunks 2 9
+private def rd := chunks 20 5
+private def cycles := chunks 94 13
+private def successor := chunks 120 9
+private def packet := 138
+private def size := 279
+private def write := packet + size
+
+private def retire : TableSpec :=
+  let t := {startTable "retire" (write+136-2) 0 with
+    onehotChunks := ip ++ rd ++ cycles ++ successor}
+  (do
+    digit ip (packet+248)
+    digit rd (write+1)
+    digit cycles (packet+266)
+    digit successor (packet+257)
+    row #[(packet+44,1),(packet+114,1)]
+    row #[(write,1),(1,-1)]
+    let enabled ← anyBit (wires (write+1) 5)
+    for i in [:64] do row #[(write+70+i,1)] (.product (packet+184+i) enabled)
+    update (write+6) 30 (write+70) (write+134) : Gen Unit).run t |>.2
+
+private def registers : TableSpec :=
+  let t := {startTable "registers" 144 0 with onehotChunks := chunks 136 5}
+  (do
+    digit t.onehotChunks 3
+    let read ← inv 2
+    for i in [:64] do
+      let saved ← prod read (8+i)
+      row #[(saved,1)] (.product read (72+i)) : Gen Unit).run t |>.2
+
+private def ram : TableSpec :=
+  let t := {startTable "ram" 309 0 with onehotChunks := chunks 2 19}
+  (do
+    update 106 40 170 104
+    digit t.onehotChunks 234
+    same (wires 253 45) (lit 0 45) : Gen Unit).run t |>.2
+
+private def bytes : TableSpec :=
+  let t := {startTable "byte_ops" 106 0 with onehotChunks := chunks 2 16}
+  (digit t.onehotChunks 34).run t |>.2
+
+private def lanes (name : String) (id width old : Nat)
+    (ptr : Array OneHotChunkSpec) : Array TwistMemSpec :=
+  #[0,32].map fun j =>
+    let delta := (Array.range 32).flatMap fun k =>
+      let bit := old+j+k
+      let v := (2^k : Nat).toInt64
+      #[(bit+64,v),(bit,-v)]
+    ⟨if j == 0 then name else name ++ "_hi",width.toUInt8,2,id,ptr,delta⟩
+
+-- This emitter is for the fixed SHA image. Only generate kernels for
+-- instructions used by its 7,000-step prefix.
+private def x := wires 52
+private def y := wires 122
+private def imm := sext (wires 14 32)
+private def pc (w : Wire) : Word :=
+  lit 0 2 ++ wires w 9 ++ lit 32 53
+private def extra := 2+size
+
+private def advance (opcode : Nat) : Gen Unit := do
+  if opcode == 0x67 then
+    let (dst,_) ← add x imm
+    same (dst.set! 0 0) (pc 259)
+    return
+  let mut take := 0
+  if opcode == 0xe3 then
+    let neg ← y.mapM inv
+    let (diff,ge) ← add x neg 1
+    let _ ← inv ge
+    take ← anyBit diff
+  let mut eq := #[term 1 1 2,term take (-1) 2]
+  for i in [:9] do
+    eq := eq ++ #[term (250+i) 1 (i+2),term (259+i) (-1) (i+2)]
+  if take != 0 then
+    for i in [:32] do
+      eq := eq.push (term (← prod take imm[i]!) (if i == 31 then -1 else 1) i)
+  row eq .weighted
+
+private def memoryResult (opcode offset : Nat) : Gen Word := do
+  let old := wires extra
+  let new := wires (extra+64)
+  let addr := wires (extra+128)
+  let width := if opcode.testBit 7 then 64 else 32
+  let start := offset*8
+  same (wires (extra+192) 13) (wires 268 13)
+  let (effective,_) ← add x imm
+  same effective (lit offset 3 ++ addr.extract 0 61)
+  same (addr.extract 61 64) (lit 0 3)
+  if opcode%128 == 0x23 then
+    same new (old.extract 0 start ++ y.extract 0 width ++ old.extract (start+width) 64)
+  else same new old
+  return sext (old.extract start (start+width))
+
+private def isByte (opcode : Nat) := [0x93,0x233,0x29b,0x333,0x3b3].contains opcode
+
+private def byteResult (opcode : Nat) : Gen Word := do
+  let byte := fun j k => extra + 74*j + 8*k
+  let left := opcode == 0x93
+  let shift := left || opcode == 0x29b
+  for j in [:8] do
+    same (wires (byte j 0) 8) (wires (52+8*j) 8)
+    same (wires (byte j 1) 8) (if shift then wires 14 3 ++ lit 0 5 else wires (122+8*j) 8)
+    for i in [:2] do
+      let k := 2*j+i
+      row #[(byte j 9+i,1),(if k < 13 then 268+k else 0,-1)]
+  let n := if opcode == 0x29b then 32 else 64
+  let mut z : Word := #[]
+  for i in [:64] do
+    let j := i/8
+    let b := i%8
+    if i ≥ n then z := z.push 0
+    else if opcode == 0x233 then z := z.push (byte j 3+b)
+    else if opcode == 0x3b3 then z := z.push (byte j 2+b)
+    else if opcode == 0x333 then z := z.push (← merge (byte j 2+b) (byte j 3+b))
+    else if left then z := z.push (← merge (byte j 4+b) (if j == 0 then 0 else byte (j-1) 7+b))
+    else z := z.push (← merge (byte j 5+b) (if j == 3 then 0 else byte (j+1) 8+b))
+  if shift then
+    for k in [3:n.log2] do
+      let moved := (Array.range 64).map fun i =>
+        if left then if i < 2^k then 0 else z[i-2^k]!
+        else if i+2^k ≥ n then 0 else z[i+2^k]!
+      z ← select imm[k]! moved z
+  return z
+
+private def kernel (opcode offset : Nat) : TableSpec :=
+  let mem := opcode%128 == 3 || opcode%128 == 0x23
+  let len := if mem then 205 else if isByte opcode then 592 else 0
+  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
+  let name := s!"isa_{hex (opcode/256)}{hex (opcode/16)}{hex opcode}_{offset}"
+  (do
+    let scratch ← alloc
+    same (wires 2 12) (lit opcode 12)
+    advance opcode
+    let mut out := lit 0
+    if mem then out ← memoryResult opcode offset
+    else if isByte opcode then out ← byteResult opcode
+    else if opcode == 0x37 then out := imm
+    else if opcode == 0x17 || opcode == 0x67 then
+      out := (← add (pc 250) (if opcode == 0x17 then imm else lit 4)).1
+    else if opcode != 0xe3 then out := (← add x (if opcode == 0x33 then y else imm)).1
+    if opcode == 0x1b || opcode == 0x29b then out := sext (out.extract 0 32)
+    same (wires 186) out
+    op (.xor scratch 0 0)
+    row #[(scratch,1)] : Gen Unit).run (startTable name (size+len) 0) |>.2
+
+-- The image digest is pinned independently of the witness.
+private def exitTable : TableSpec :=
+  (do
+    let digest := #[0x241a51831a2ec40f,0x57af8dc2efbf8dab,0x8e249ad33d2032e6,0xd98250da66a4d7d9]
+    for v in digest, i in [:4] do same (wires (2+64*i)) (lit v)
+    row (#[term 1 1 16] ++ ((Array.range 9).map fun i => term (2626+i) 1 (i+2)) ++
+        ((Array.range 32).map fun i => term (258+i) (-1) i)) .weighted
+    same (wires 290 32) (lit 0 32)
+    same (wires 322) (lit 0) : Gen Unit).run (startTable "exit" 9 2624) |>.2
+
+-- Only the route (kernel, subword lane and auxiliary row) is fixed.
+-- In both inner loops the address registers advance by four bytes.
+-- The branch outcomes and every effective address are still checked.
+private def route (cols : Array (Array Int64)) : Array (Nat × Nat × Nat × Nat) := Id.run do
+  let mut path := #[]
+  for i in [:48] do
+    if i != 3 then path := path.push (i,0)
+  for _ in [:2] do
+    for i in [48:81] do path := path.push (i,0)
+    for j in [:48] do
+      for i in [81:109] do path := path.push (i,j%2*4)
+    for i in [109:119] do path := path.push (i,0)
+    for j in [:64] do
+      for i in [119:172] do path := path.push (i,j%2*4)
+    for i in [172:203] do path := path.push (i,0)
+  let mut mem := 0
+  let mut pair := 0
+  let mut rows := #[]
+  for (pcIdx,lo) in path, cycle in [:7000] do
+    let opcode := cols[0]![pcIdx]!.toInt.toNat
+    if opcode%128 == 3 || opcode%128 == 0x23 then
+      let lane := (cols[4]![pcIdx]!.toInt.toNat+lo)%8
+      rows := rows.push (opcode,lane,cycle,mem)
+      mem := mem+1
+    else if isByte opcode then
+      rows := rows.push (opcode,0,cycle,pair)
+      pair := pair+1
+    else rows := rows.push (opcode,0,cycle,0)
+  return rows
 
 def rv64im (code : ByteArray) : Option SrelBundle := do
-  guard (code.size ≥ 8 && code.size % 4 == 0)
-  let pcBits := (code.size/4-1).log2+1
-  let time := (7000-1 : Nat).log2+1
-  let width := 2*pcBits
-  let ip := chunks 2 pcBits
-  let rd := chunks (2+width) 5
-  let clock := 2+width+10+64
-  let cycles := chunks clock time
-  let next := clock+2*time
-  let retire := { startTable "retire" (next+width-2) 0 with
-    onehotChunks := ip ++ rd ++ cycles ++ chunks next pcBits }
-  -- Only retirement uses a Hotwire pointer. The two auxiliary tables
-  -- preserve a binary cycle reference after their data fields.
-  let addr := chunks 2 19
-  let bytes := chunks 2 16
-  let ram := { startTable "ram" (38+64+time) 0 with onehotChunks := addr }
-  -- Each group of eight bytes holds one little-endian retirement number.
-  let ops := { startTable "byte_ops" (32+(time+7)/8) 0 with onehotChunks := bytes }
-  let region : Region := ⟨0,cycles,(Array.range width).map (2+·),(Array.range width).map (next+·)⟩
+  guard (code.size == 1192)
+  let cols := program code 9
+  let rows := route cols
+  let count := rows.size
+  let mut tables := #[retire,registers,ram,bytes]
+  let mut bindings : Array WireLink := #[
+    .pin ⟨0,0,packet+248⟩ 9 0,
+    .rom 0 0 packet 12,.rom 0 1 (write+1) 5,.rom 0 2 (packet+45) 5,
+    .rom 0 3 (packet+115) 5,.rom 0 4 (packet+12) 32]
+  for i in [:count] do
+    for (k,w,n) in [(0,packet+44,70),(1,packet+114,70),(2,write,134)] do
+      bindings := bindings.push (.copy ⟨0,i,w⟩ ⟨1,3*i+k,2⟩ n)
+  for i in [:32] do bindings := bindings.push (.pin ⟨1,3*count+i,2⟩ 6 (2*i).toUInt64)
+  bindings := bindings ++ #[.memory 0 8 32,.memory 1 40 32,.memory 2 (packet+266) 13]
+  let first := code.size/8
+  let last := first + (rows.filter fun r => r.1%128 == 3 || r.1%128 == 0x23).size
+  for i in [:last+4] do
+    if i < first || i ≥ last then
+      let address := if i < first then 0x10000/8+i else 0x300000/8+(i-last)
+      let mut v := 0
+      if i < first then
+        for j in [:8] do v := v + (code[8*i+j]!.toNat <<< (8*j))
+      bindings := bindings ++ #[.pin ⟨2,i,234⟩ 64 address.toUInt64,
+        .pin ⟨2,i,40⟩ 64 v.toUInt64,.pin ⟨2,i,298⟩ 13 0]
+  bindings := bindings ++ #[.memory 3 106 32,.memory 4 138 32,.rom 1 0 50 32,.rom 1 1 82 24]
+  let mut bound := 0
+  for opcode in [0x13,0x17,0x1b,0x33,0x37,0x67,0x93,0xe3,0x103,0x123,0x183,0x1a3,
+                 0x233,0x29b,0x333,0x3b3] do
+    for lane in [0,4] do
+      let id := tables.size
+      let mut rowIdx := 0
+      for (tagId,k,cycle,aux) in rows do
+        if tagId != opcode || k != lane then continue
+        bindings := bindings.push (.copy ⟨0,cycle,packet⟩ ⟨id,rowIdx,2⟩ size)
+        if opcode%128 == 3 || opcode%128 == 0x23 then
+          bindings := bindings.push (.copy ⟨id,rowIdx,extra⟩ ⟨2,first+aux,106⟩ 205)
+        else if isByte opcode then
+          for j in [:8] do
+            bindings := bindings.push (.copy ⟨id,rowIdx,extra+74*j⟩ ⟨3,8*aux+j,34⟩ 74)
+        rowIdx := rowIdx+1
+      if rowIdx > 0 then tables := tables.push (kernel opcode lane)
+      bound := bound + rowIdx
+  guard (bound == count && count == 7000)
+  let out := tables.size
+  bindings := bindings.push (.copy ⟨0,count-1,packet+257⟩ ⟨out,0,2626⟩ 9)
+  for i in [:32] do
+    bindings := bindings.push (.copy ⟨1,3*count+i,8⟩ ⟨out,0,322+64*i⟩ 64)
+  for i in [:4] do
+    bindings := bindings.push (.copy ⟨2,last+i,106⟩ ⟨out,0,2370+64*i⟩ 64)
+  let clock : TwistMemSpec := ⟨"retirement_index",1,1,0,#[⟨0,1⟩],#[(1,1)]⟩
+  let region : Region := ⟨0,cycles,wires 2 18,wires 120 18⟩
   return {
-    name := "rv64im/sha256", tables := #[retire,ram,ops]
-    shoutRoms := #[⟨"decoded_program",pcBits.toUInt8,program code pcBits,0,ip,0⟩,
-      ⟨"byte_pair",16,byteColumns,2,bytes,1⟩]
-    twistMemories := #[⟨"registers",5,1,0,rd,delta (12+width)⟩,
-      ⟨"ram",19,1,1,addr,delta 40⟩]
-    hotwire := some ⟨#[region],#[⟨0,0,0⟩],#[]⟩ }
+    name := "rv64im/sha256", tables := tables.push exitTable
+    shoutRoms := #[⟨"decoded_program",9,cols,0,ip,0⟩,⟨"byte_pair",16,byteColumns,3,chunks 2 16,1⟩]
+    twistMemories := lanes "registers" 1 5 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 106 (chunks 2 19)
+    hotwire := some ⟨#[region],#[],bindings⟩ }
+
+/-- Local smoke rows for each address port. The register write flag
+    is always one, including a discarded write to x0. The ROM and
+    temporal reads are tested on the full trace by the linked prover. -/
+def checkTables (vm : SrelBundle) : Bool := Id.run do
+  for t in vm.tables do
+    unless checkSchedule t && !t.constraints.isEmpty do return false
+    let some c := t.onehotChunks[0]? | continue
+    let mut hints := Array.replicate t.numHints false
+    for c in t.onehotChunks do hints := hints.set! (c.baseWire-2) true
+    if t.name == "retire" then hints := hints.set! (write-2) true
+    unless checkForwardSatisfiesMatrix t #[] hints do return false
+    if checkForwardSatisfiesMatrix t #[] (hints.set! (c.baseWire-2) false) then return false
+  return true
 
 end Spliff.Srel.Vm

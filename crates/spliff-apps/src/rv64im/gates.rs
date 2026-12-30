@@ -91,7 +91,7 @@ pub(super) fn xor(t: &mut TableSpec, a: u32, b: u32) -> u32 {
     linear(t, [(a, 1), (b, 1), (p, -2), (dst, -1)]);
     dst
 }
-pub(super) fn zero(t: &mut TableSpec, x: Word) -> u32 {
+pub(super) fn nonzero(t: &mut TableSpec, x: Word) -> u32 {
     let mut any = 0;
     for b in x {
         if b == 0 || b == any {
@@ -116,7 +116,11 @@ pub(super) fn zero(t: &mut TableSpec, x: Word) -> u32 {
         ));
         any = dst;
     }
-    not(t, any)
+    any
+}
+pub(super) fn zero(t: &mut TableSpec, x: Word) -> u32 {
+    let nz = nonzero(t, x);
+    not(t, nz)
 }
 
 // Two 32-bit equations. Only their outgoing carries survive. The kernel

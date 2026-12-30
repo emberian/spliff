@@ -19,7 +19,7 @@ Each verification key below is BLAKE3 of the complete file. Wire counts include 
 | `blake3.srel` | 1 | 16,090 | `5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960` |
 | `simon128.srel` | 1 | 15,457 | `d72395d398f0df56eba5c52e013332de74cc47895fcc99209e027e937611ae4d` |
 | `keccak.srel` | 1 | 18,997 | `d240f80f8e0720d2caf8395ddedfd49308362561acdbf42313ffd29e1f8dd27b` |
-| `rv64im.srel` | 3 | 291 | `69d8deb74991dfbe71208711a750ddd21231502d8167d9293e226d866c596efa` |
+| `rv64im.srel` | 23 | 14,863 | `7c10120abd801f5684eeef97d6957f495025c32add1c2c5ec584429a6634675f` |
 | `osaka_evm.srel` | 19 | 339,720 | `4465c76493c675c6af825074befeb558cc609dbc5c08451adcdf9bd3ffede80b` |
 
 ## Relation layouts
@@ -28,7 +28,7 @@ SHA-256 and BLAKE3 use 768 input hints and 256 public output bits. The compact L
 
 The Lean `keccak.srel` fixture uses 24 linked round rows per permutation. The application defaults to a Rust-built, unlinked 139,847-wire permutation row. Select this directory with `SPLIFF_SREL_DIR` to use the Lean fixture for public hash batches.
 
-The RV64IM fixture matches `rv64im::execute("sha256", 7000)`. It has retirement, RAM and byte-operation tables, the decoded program and byte-pair ROMs, register and RAM deltas, and a retirement clock linking the PC to its successor. The tables use 138, 117 and 36 wires respectively. The eight byte rows of each operation share one binary cycle number. Other guests and trace lengths can produce different layouts. The Lean mul-add-XOR circuit has its own regression in the emitter.
+The RV64IM fixture matches `rv64im::execute("sha256", 7000)` byte for byte. Lean builds the schedule for this image independently. The 23 tables include retirement, registers, RAM, byte operations, 18 instruction kernels and the public exit. The program and byte ROMs feed checked operands and results. Twist splits each 64-bit cell across two lanes. A separate counter ties its physical order to Hotwire. The exit binds the image digest, PC, 32 registers and 32 bytes of output. Other [guests and trace lengths](../crates/spliff-apps/guest/README.md) use their own keys. This SHA-256 prefix uses no M instructions. The general Rust multiplier has its own tests and the Lean mul-add-XOR circuit has a separate regression in the emitter.
 
 The Osaka file contains the 19 local templates from `allOsakaZkEvmTables` and the opcode ROM. Emission checks the 28 channel widths and both directions, the public input layout, three polynomial ports and all inactive rows. The application loads the six templates used directly by the replay, specializes the other streams from execution and adds block-specific memory and clock links. The resulting block has its own verification key. REVM still checks consensus rules. The template file alone does not attest to a block or enforce the original cross-table bus argument.
 

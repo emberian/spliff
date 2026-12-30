@@ -469,11 +469,7 @@ def run (dir : System.FilePath) (kernels : Option System.FilePath) : IO Unit := 
   check alu (bits 64 (unpack #[rvReference 5 7 11] 64)) (bits 192 (unpack #[5,7,11] 64))
   let code ← IO.FS.readBinFile "../crates/spliff-apps/guest/sha256_guest.bin"
   let some vm := Vm.rv64im code | throw (IO.userError "bad RV64IM image")
-  for t in vm.tables do
-    let mut hints := Array.replicate t.numHints false
-    for c in t.onehotChunks do hints := hints.set! (c.baseWire-2) true
-    require (checkForwardSatisfiesMatrix t #[] hints) s!"{t.name}: pointer row"
-    require (!checkForwardSatisfiesMatrix t #[] (hints.set! 0 false)) s!"{t.name}: empty pointer"
+  require (Vm.checkTables vm) "RV64IM schedule or address row"
   write dir kernels vm "rv64im"
   let (s,out) := Build.keccak
   let some t := s.tables[0]? | throw (IO.userError "missing Keccak table")

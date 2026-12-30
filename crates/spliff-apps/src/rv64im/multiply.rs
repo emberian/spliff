@@ -1,11 +1,11 @@
 //! One unsigned 64 × 64 → 128 product per M instruction. Both high
 //! halves and division consume all 128 bits. MULW truncates at writeback.
 use super::{gates::*, *};
-use spliff_core::srel::{Port, WireLink};
+use std::sync::Arc;
 
 pub(super) const PRODUCT_BITS: u32 = 256;
 const CARRIES: u32 = 2 + PRODUCT_BITS;
-const CLOCK: u32 = CARRIES + 3 * 6;
+pub(super) const CLOCK: u32 = CARRIES + 3 * 6;
 
 // The SREL product primitive has two bit inputs. Collect the schoolbook
 // products by weight before reducing, as in the Osaka multiplier. Each
@@ -27,8 +27,8 @@ fn product_table(time: u8) -> TableSpec {
                 eq.push((CARRIES + 6 * (limb - 1) + i, 1, i as u8));
             }
             if limb < 3 {
-                // SREL stores shifts through 34. Move the top three
-                // powers of two into the signed coefficient.
+                // SREL stores shifts through 34. Encode the carry
+                // weights in the signed coefficients instead.
                 eq.push((CARRIES + 6 * limb + i, -(1i8 << i), 32));
             }
         }
@@ -80,25 +80,17 @@ impl Product {
     }
 }
 
-pub(super) fn install(w: &mut Witness, time: u8, rows: Vec<(u32, Product, Port)>) {
-    if rows.is_empty() {
-        return;
+pub(super) fn install(w: &mut Witness, time: u8, data: Arc<relation::Data>) -> Option<u16> {
+    let n = data.trace.m.len();
+    if n == 0 {
+        return None;
     }
-    let id = w.srel.tables.len() as u16;
-    let links = &mut w.srel.hotwire.as_mut().unwrap().bindings;
-    for (i, &(cycle, _, src)) in rows.iter().enumerate() {
-        links.push(WireLink::Copy(
-            src,
-            Port(id, i as u32, 2),
-            PRODUCT_BITS as u16,
-        ));
-        links.push(WireLink::Pin(Port(id, i as u32, CLOCK), time, cycle.into()));
-    }
-    w.packed(product_table(time), rows.len(), move |out| {
+    Some(w.packed(product_table(time), n, move |out| {
+        let rows = &data.trace.m;
         out.generated::<4>(|i| rows[i].1.words());
         out.bits(18, |i| carries(rows[i].1.a, rows[i].1.b));
         out.bits(time as usize, |i| rows[i].0.into());
-    });
+    }))
 }
 
 // The caller supplies a contiguous pair of operands and the two product

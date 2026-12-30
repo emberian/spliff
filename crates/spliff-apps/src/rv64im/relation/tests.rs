@@ -121,7 +121,7 @@ impl TableInputStream for Changed<'_> {
         }
     }
 }
-fn check_public(w: &Witness, bytes: &[usize], reprove: bool) {
+fn check_public(w: &Witness, bytes: &[usize], reprove: &[usize]) {
     let engine = spliff_cpu::CpuEngine::scalar();
     let vk = VerifierKey::from_srel(w.srel.clone());
     let prove = |p: &[u8], s: &[&dyn TableInputStream]| {
@@ -133,15 +133,18 @@ fn check_public(w: &Witness, bytes: &[usize], reprove: bool) {
         let mut public = w.statement.clone();
         public[byte] ^= 1;
         assert!(!vk.verify(&public, &proof));
-        if reprove {
+        if reprove.contains(&byte) {
             let mut streams = w.streams();
             let changed = Changed {
                 src: *streams.last().unwrap(),
                 bit: 8 * byte,
             };
             *streams.last_mut().unwrap() = &changed;
-            if let Ok(other) = prove(&public, &streams) {
-                assert!(!vk.verify(&public, &other), "forged public byte {byte}");
+            use spliff_prover::ProveError;
+            match prove(&public, &streams) {
+                Ok(other) => assert!(!vk.verify(&public, &other), "forged public byte {byte}"),
+                Err(ProveError::InvalidRow | ProveError::Sumcheck) => (),
+                Err(e) => panic!("unexpected proving error for public byte {byte}: {e:?}"),
             }
         }
     }
@@ -154,14 +157,14 @@ fn final_ram_and_registers() -> Result<()> {
         &w.statement[296..304],
         &0x8f01cfea_ba7816bfu64.to_le_bytes()
     );
-    check_public(&w, &[0, 32, 40, 120, 296, 327], false);
+    check_public(&w, &[0, 32, 40, 120, 296, 327], &[296]);
     // Short image writes a nonzero result to the output region. Re-prove
     // each wrong claim against the same key and modified public input.
     let code = program(&[0x00300537, 0x01700593, 0x00b53023, 0x73]);
     let (m, t, rom) = run(&code, 3)?;
     let w = witness("store", &code, m, t, rom)?;
     assert_eq!(w.statement[296], 23);
-    check_public(&w, &[128, 296, 327], true);
+    check_public(&w, &[128, 296, 327], &[128, 296, 327]);
     Ok(())
 }
 
@@ -249,4 +252,135 @@ fn all_m_encodings_and_exceptions() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn signed_branch_jumps_and_subword_memory() -> Result<()> {
+    let mut words = vec![
+        0xfff00093, // x1 = -1
+        0x00100113, // x2 = 1
+        0x00300537, // x10 = output
+    ];
+    // Each branch skips one NOP when taken. Swap operands to exercise
+    // both signed orderings and the opposite unsigned ordering.
+    let mut n = words.len();
+    for f in [0, 1, 4, 5, 6, 7] {
+        for (a, b, take) in [
+            (2, 1, matches!(f, 1 | 5 | 6)),
+            (1, 2, matches!(f, 1 | 4 | 7)),
+            (1, 1, matches!(f, 0 | 5 | 7)),
+        ] {
+            words.extend([b << 20 | a << 15 | f << 12 | 0x463, 0x13]);
+            n += if take { 1 } else { 2 };
+        }
+    }
+    words.extend([
+        0x008002ef, 0x13, // JAL +8
+        0x00000297, 0x00d282e7, 0x13,       // AUIPC then odd JALR skips the NOP
+        0x00100033, // write to x0
+        0x401101b3, // x3 = x2 - x1
+        0x401101bb, // SUBW
+        0x0010a233, 0x0020b233, // SLT, SLTU
+        0x0000a213, 0xfff13213, // SLTI, SLTIU
+    ]);
+    n += 10;
+    // SD then narrower overlapping stores to nonzero lanes.
+    for (f, offset, src) in [(3, 0, 1), (2, 4, 2), (1, 2, 2), (0, 1, 2)] {
+        words.push(src << 20 | 10 << 15 | f << 12 | offset << 7 | 0x23);
+        n += 1;
+    }
+    for f in 0..7 {
+        words.push(10 << 15 | f << 12 | (11 + f) << 7 | 3);
+        n += 1;
+    }
+    words.push(0x73);
+    let code = program(&words);
+    let (m, t, rom) = run(&code, n)?;
+    assert_eq!(m.pc, START + code.len() as u64 - 4);
+    assert_eq!(m.regs[0], 0);
+    assert_eq!(m.regs[3], 2);
+    assert_eq!(m.regs[11], !0);
+    assert_eq!(m.regs[15], 255);
+    assert_eq!(m.ram[&0x300000], 0x0000_0001_0001_01ff);
+    let w = witness("control", &code, m, t, rom)?;
+    let id = table_id(&w, "isa_263_0");
+    let p = w.srel.shout_roms[0].log_entries as usize;
+    let mut h = inputs(&w, id, 0);
+    let field = PC as usize + p;
+    let next = (0..p).fold(0usize, |v, k| v | ((h[field + k] as usize) << k));
+    for bit in 0..p {
+        h[field + bit] = (next + 1) >> bit & 1 != 0;
+    }
+    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &h));
+    check_public(&w, &[40, 296], &[]);
+    Ok(())
+}
+
+#[test]
+fn shift_counts_and_m_routing() -> Result<()> {
+    let mut words = vec![0x89abc0b7, 0xdef08093];
+    for op in [0x33, 0x3b] {
+        for shift in 0..64 {
+            words.push(shift << 20 | 0x113);
+            for (top, f) in [(0, 1), (0, 5), (32, 5)] {
+                words.push(top << 25 | 2 << 20 | 1 << 15 | f << 12 | 3 << 7 | op);
+            }
+        }
+        for rhs in [0, 3, 0xfff] {
+            words.push(rhs << 20 | 0x113);
+            for f in 0..8 {
+                if op == 0x3b && matches!(f, 1..=3) {
+                    continue;
+                }
+                words.push(1 << 25 | 2 << 20 | 1 << 15 | f << 12 | 3 << 7 | op);
+            }
+        }
+    }
+    let n = words.len();
+    words.push(0x73);
+    let code = program(&words);
+    let (m, t, rom) = run(&code, n)?;
+    let w = witness("shifts", &code, m, t, rom)?;
+    check_public(&w, &[64], &[]);
+    Ok(())
+}
+
+#[test]
+fn noncanonical_division_witnesses() {
+    let layout = Layout {
+        pc_bits: 3,
+        time: 1,
+        rd_bits: 5,
+        delta_base: 0,
+        edge: None,
+    };
+    // Supply both halves of an internally consistent product and adjust
+    // the result too. Only the strict bound and zero rule distinguish them.
+    for f in [4, 5, 6, 7] {
+        let tag = 0x833 | (f << 7);
+        let t = kernel::circuit(layout, tag, 0);
+        for (d, q, r, valid) in [
+            (3u64, 3u64, 1u64, true),
+            (3, 2, 4, false),
+            (0, !0, 10, true),
+            (0, 0, 10, false),
+        ] {
+            assert_eq!(d * q + r, 10);
+            let mut h = vec![false; t.num_hints as usize];
+            let mut put = |base: u32, x: u64, n: u32| {
+                for b in 0..n {
+                    h[(base + b) as usize] = x >> b & 1 == 1;
+                }
+            };
+            put(0, tag.into(), 12);
+            put(RS1 + 6, 10, 64);
+            put(RS2 + 6, d, 64);
+            put(RESULT, if f < 6 { q } else { r }, 64);
+            put(layout.next(), 1, 3);
+            for (i, v) in [q, d, q * d, 0, r].into_iter().enumerate() {
+                put(layout.size() + 64 * i as u32, v, 64);
+            }
+            assert_eq!(t.check_forward_satisfies_matrix(&[], &h), valid);
+        }
+    }
 }

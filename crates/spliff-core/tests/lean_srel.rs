@@ -131,27 +131,73 @@ fn rv64im_program_memory_and_retirement_clock() {
     let bundle = SrelBundle::decode(raw).unwrap();
     assert_eq!(bundle.name, "rv64im/sha256");
     let names: Vec<_> = bundle.tables.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, ["retire", "ram", "byte_ops"]);
+    assert_eq!(&names[..4], ["retire", "registers", "ram", "byte_ops"]);
+    assert_eq!(names.last(), Some(&"exit"));
+    assert_eq!(bundle.tables.last().unwrap().public_ties, 328 * 8);
+    assert!(names[4..names.len() - 1]
+        .iter()
+        .all(|t| t.starts_with("isa_")));
+    assert!(bundle
+        .tables
+        .iter()
+        .all(|t| t.check_schedule() && !t.constraints.is_empty()));
     let hw = bundle.hotwire.as_ref().unwrap();
     assert_eq!(hw.regions.len(), 1);
     let (id, cycles, pc, next) = &hw.regions[0];
     assert_eq!(*id, 0);
     assert_eq!(cycles.iter().map(|c| c.log_width).sum::<u8>(), 13);
     assert_eq!(pc.len(), next.len());
-    assert_eq!(bundle.twist_memories[0].name, "registers");
-    assert_eq!(bundle.twist_memories[1].name, "ram");
-    assert_eq!(bundle.twist_memories[1].delta_wires[63].1, i64::MIN);
+    use spliff_core::srel::WireLink;
+    assert_eq!(
+        bundle
+            .twist_memories
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "registers",
+            "registers_hi",
+            "retirement_index",
+            "ram",
+            "ram_hi"
+        ]
+    );
+    for (j, mem) in bundle.twist_memories.iter().enumerate() {
+        if j == 2 {
+            assert_eq!(mem.delta_wires, [(1, 1)]);
+        } else {
+            assert_eq!(mem.delta_wires.len(), 64);
+            assert_eq!(mem.delta_wires[63].1, -(1i64 << 31));
+        }
+        assert!(hw
+            .bindings
+            .iter()
+            .any(|e| matches!(*e,WireLink::Memory(i,_,_) if i as usize==j)));
+    }
     assert_eq!(bundle.shout_roms[0].name, "decoded_program");
     let bytes = &bundle.shout_roms[1].value_cols;
     let i = 0x0180;
-    assert_eq!([bytes[3][i], bytes[4][i]], [64, 192]);
-    for t in &bundle.tables {
+    assert_eq!([bytes[0][i] >> 24, bytes[1][i] & 255], [64, 192]);
+    for (i, rom) in bundle.shout_roms.iter().enumerate() {
+        for j in 0..rom.value_cols.len() {
+            assert!(hw
+                .bindings
+                .iter()
+                .any(|e| matches!(*e,WireLink::Rom(r,c,_,_) if (r as usize,c as usize)==(i,j))));
+        }
+    }
+    println!("RV64IM verification key {}", blake3::hash(raw));
+    for t in &bundle.tables[..4] {
         let mut hints = vec![false; t.num_hints as usize];
         for c in &t.onehot_chunks {
             hints[(c.base_wire - 2) as usize] = true;
         }
+        if t.name == "retire" {
+            // Every destination port is a write, even the discarded x0.
+            hints[t.num_hints as usize - 136] = true;
+        }
         assert!(t.check_forward_satisfies_matrix(&[], &hints));
-        hints[0] = false;
+        hints[(t.onehot_chunks[0].base_wire - 2) as usize] = false;
         assert!(!t.check_forward_satisfies_matrix(&[], &hints));
     }
 }

@@ -11,7 +11,7 @@ mod memory;
 mod tests;
 
 // Normalized opcode, funct3, subtract/arithmetic-shift and M flags.
-// Reject reserved encodings. Padding, data and ECALL are never retireable.
+// Tag zero excludes padding, ECALL and unsupported encodings.
 pub(super) fn opcode(d: Decoded) -> u32 {
     let Decoded { op, f, high, .. } = d;
     let tag = op | (f << 7);
@@ -126,10 +126,12 @@ impl Layout {
         let p = self.pc_bits as u32;
         decode_pointer(t, &ip, base + PC);
         decode_pointer(t, &rd, write + 1);
-        linear(
-            t,
-            (write + 1 + self.rd_bits as u32..write + 6).map(|i| (i, 1)),
-        );
+        if self.rd_bits < 5 {
+            linear(
+                t,
+                (write + 1 + self.rd_bits as u32..write + 6).map(|i| (i, 1)),
+            );
+        }
         decode_pointer(t, &cycles, base + self.clock());
         if let Some((_, target)) = self.edge {
             // The omitted coordinate is the branch target.
@@ -156,8 +158,7 @@ impl Layout {
         }
         linear(t, [(base + RS1, 1), (base + RS2, 1)]);
         linear(t, [(write, 1), (1, -1)]);
-        let rd_zero = zero(t, extend(bits(write + 1), 5, false));
-        let enabled = not(t, rd_zero);
+        let enabled = nonzero(t, extend(bits(write + 1), 5, false));
         let old = write + 6;
         let new = old + 64;
         for j in 0..64 {
@@ -270,6 +271,8 @@ impl Layout {
         links(w).push(WireLink::Memory(counter, base + self.clock(), self.time));
         let ram = memory::ram(w, &data, code, chase, self.time)?;
         let bytes = kernel::byte_ops(w, &data, self.time);
+        // The route carries only indices. The address equation enforces
+        // the subword lane, and every opcode must match the fetched tag.
         let mut groups = BTreeMap::<(u32, u8), Vec<(u32, usize)>>::new();
         let mut mem = 0;
         let mut pair = 0;
@@ -296,22 +299,21 @@ impl Layout {
                 .or_default()
                 .push((i as u32, aux));
         }
-        let mut products = vec![(0, multiply::Product::new(0, 0, 0, false), Port(0, 0, 0)); mul];
+        assert_eq!(
+            (mem, pair, mul),
+            (
+                data.trace.mem.len(),
+                data.trace.pairs.len(),
+                data.trace.m.len()
+            )
+        );
+        let products = multiply::install(w, self.time, data.clone());
         for ((tag, offset), rows) in groups {
             kernel::install(
-                w,
-                self,
-                &data,
-                base,
-                tag,
-                offset,
-                rows,
-                ram,
-                bytes,
-                &mut products,
+                w, self, &data, base, tag, offset, rows, ram, bytes, products,
             );
         }
-        multiply::install(w, self.time, products);
+
         let id = w.srel.tables.len() as u16;
         let mut exit = table("exit", 0);
         exit.public_ties = 328 * 8;

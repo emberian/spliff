@@ -131,7 +131,12 @@ fn run_with_input(code: &[u8], n: usize, input: &[u32]) -> Result<(Machine, Trac
     interpret(code, n, input, false)
 }
 
-fn interpret(code: &[u8], n: usize, input: &[u32], record: bool) -> Result<(Machine, Trace, Vec<Decoded>)> {
+fn interpret(
+    code: &[u8],
+    n: usize,
+    input: &[u32],
+    record: bool,
+) -> Result<(Machine, Trace, Vec<Decoded>)> {
     if code.len() > 4 * (1 << 16) || code.len() % 4 != 0 {
         return Err("invalid RV64IM image length".into());
     }
@@ -237,8 +242,8 @@ fn interpret(code: &[u8], n: usize, input: &[u32], record: bool) -> Result<(Mach
                 let rhs = if reg { y } else { imm };
                 let shift = rhs & if word { 31 } else { 63 };
                 if reg && high == 1 {
-                    t.m.push((cycle, multiply::Product::new(x,y,f,word)));
-                    muldiv(x,y,f,word).0
+                    t.m.push((cycle, multiply::Product::new(x, y, f, word)));
+                    muldiv(x, y, f, word).0
                 } else {
                     if matches!(f, 1 | 4 | 5 | 6 | 7) {
                         t.pairs.push((
@@ -358,12 +363,18 @@ pub fn execute(guest: &str, n: usize) -> Result<Witness> {
     let (state, trace, rom) = if fused {
         interpret(code, n, &[], false)?
     } else {
-        run(code,n)?
+        run(code, n)?
     };
     witness(guest, code, state, trace, rom)
 }
 
-fn witness(guest: &str, code: &[u8], state: Machine, trace: Trace, rom: Vec<Decoded>) -> Result<Witness> {
+fn witness(
+    guest: &str,
+    code: &[u8],
+    state: Machine,
+    trace: Trace,
+    rom: Vec<Decoded>,
+) -> Result<Witness> {
     let n = trace.pc.len();
     let mut public = blake3::hash(code).as_bytes().to_vec();
     public.extend_from_slice(&state.pc.to_le_bytes());
@@ -452,7 +463,13 @@ fn witness(guest: &str, code: &[u8], state: Machine, trace: Trace, rom: Vec<Deco
             (next_base..next_base + width).collect(),
         )
     };
-    let layout = relation::Layout { pc_bits, time, rd_bits, delta_base, edge };
+    let layout = relation::Layout {
+        pc_bits,
+        time,
+        rd_bits,
+        delta_base,
+        edge,
+    };
     let packet = layout.retire(&mut w, &mut steps, &rom, ip, rd, cycles, start, end);
     if state.pc < START || state.pc % 4 != 0 {
         return Err("invalid successor PC".into());
@@ -461,10 +478,14 @@ fn witness(guest: &str, code: &[u8], state: Machine, trace: Trace, rom: Vec<Deco
     if final_pc >= 1 << pc_bits {
         return Err("successor PC outside decoded program".into());
     }
-    let data = std::sync::Arc::new(relation::Data { trace,rom,final_pc });
+    let data = std::sync::Arc::new(relation::Data {
+        trace,
+        rom,
+        final_pc,
+    });
     let rows = data.clone();
     w.packed(steps, n, move |out| {
-        let Trace {pc,delta,..} = &rows.trace;
+        let Trace { pc, delta, .. } = &rows.trace;
         let rom = &rows.rom;
         out.split(
             (delta_base - 2 + 64) as usize,
@@ -496,9 +517,16 @@ fn witness(guest: &str, code: &[u8], state: Machine, trace: Trace, rom: Vec<Deco
                 }
             },
         );
-        layout.write_retire(out,&rows);
+        layout.write_retire(out, &rows);
     });
-    layout.install(&mut w, data, packet, code, public, guest == "ram_pointer_chase")?;
+    layout.install(
+        &mut w,
+        data,
+        packet,
+        code,
+        public,
+        guest == "ram_pointer_chase",
+    )?;
     Ok(w)
 }
 
@@ -531,7 +559,9 @@ mod tests {
                     for (dst, plane) in args.iter_mut().zip(h.chunks_exact(pitch)) {
                         *dst = plane[i / 32] >> (i % 32) & 1 != 0;
                     }
-                    let row = t.checked_row(&[], &args).unwrap_or_else(||panic!("{g} {} row {i}", t.name));
+                    let row = t
+                        .checked_row(&[], &args)
+                        .unwrap_or_else(|| panic!("{g} {} row {i}", t.name));
                     if id == 0 {
                         let extract =
                             |ws: &[u32]| ws.iter().map(|&j| row[j as usize]).collect::<Vec<_>>();
@@ -561,17 +591,24 @@ mod tests {
                 } else {
                     time
                 };
-                let (first,rows) = match t.name.as_str() {
-                    "ram" => (if guest == "ram_pointer_chase" {0} else {image(guest)?.len().div_ceil(8)},trace.mem.len()),
-                    "byte_ops" => (0,8*trace.pairs.len()),
-                    "muldiv" => (0,trace.m.len()),
-                    _=>continue,
+                let (first, rows) = match t.name.as_str() {
+                    "ram" => (
+                        if guest == "ram_pointer_chase" {
+                            0
+                        } else {
+                            image(guest)?.len().div_ceil(8)
+                        },
+                        trace.mem.len(),
+                    ),
+                    "byte_ops" => (0, 8 * trace.pairs.len()),
+                    "muldiv" => (0, trace.m.len()),
+                    _ => continue,
                 };
-                assert!(w.streams()[id].total_rows() as usize >= first+rows);
+                assert!(w.streams()[id].total_rows() as usize >= first + rows);
                 let read = |i: usize| {
-                    let bits = crate::tests::check_row(&w, id, (first+i) as u64);
-                    let end=2+t.num_hints as usize;
-                    bits[end-digit..end]
+                    let bits = crate::tests::check_row(&w, id, (first + i) as u64);
+                    let end = 2 + t.num_hints as usize;
+                    bits[end - digit..end]
                         .iter()
                         .rev()
                         .fold(0u32, |a, b| (a << 1) | *b as u32)
