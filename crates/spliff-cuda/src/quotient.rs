@@ -77,9 +77,7 @@ pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]
         Ok(result)
     };
     let result = compute(gpu);
-    gpu.d.clear(gpu.compute, base, bytes).map_err(failure)?;
-    gpu.d.sync(gpu.compute).map_err(failure)?;
-    gpu.d.free(base).map_err(failure)?;
+    crate::driver::retire(gpu, &[base]).map_err(failure)?;
     Ok(result
         .map_err(failure)?
         .chunks_exact(1024)

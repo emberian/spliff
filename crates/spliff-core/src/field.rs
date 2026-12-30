@@ -148,10 +148,17 @@ pub const fn mul60(a: u64, b: u64) -> u64 {
     red128_p60(wide_mul(a, b))
 }
 
-#[inline(always)]
+/// `x mod P60` in `[0, P60)`. Reduces the magnitude and negates it under
+/// a mask: a 128-bit division would take time that depends on `x`.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline)]
 pub const fn signed60(x: i128) -> u64 {
-    let m = x.rem_euclid(P60 as i128);
-    m as u64
+    let sign = (x >> 127) as u128;
+    // The magnitude, which is 2^127 for the minimum.
+    let r = red128_p60(((x as u128) ^ sign).wrapping_sub(sign));
+    let negated = canon60(P60 - r);
+    let mask = sign as u64;
+    (r & !mask) | (negated & mask)
 }
 
 impl Slot8 {
@@ -737,6 +744,29 @@ mod tests {
                 let hi = high64(a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32);
                 assert_eq!(u128::from(hi), (u128::from(a) * u128::from(b)) >> 64);
             }
+        }
+    }
+
+    #[test]
+    fn signed_reduction_matches_euclidean_remainder() {
+        let p = P60 as i128;
+        let mut cases = alloc::vec![i128::MIN, i128::MIN + 1, i128::MAX, i128::MAX - 1];
+        for k in [0i128, 1, 2, 1 << 59, 1 << 60, 1 << 63, 1 << 64, 1 << 66, 1 << 126] {
+            for d in -2..=2 {
+                let kp = k.wrapping_mul(p);
+                cases.extend([kp + d, -kp + d, k + d, -k + d]);
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834u128;
+        for i in 0..20_000 {
+            x ^= x << 23;
+            x ^= x >> 37;
+            x ^= x << 51;
+            // Every magnitude, from a few bits to all 128.
+            cases.push((x as i128) >> (i % 128));
+        }
+        for v in cases {
+            assert_eq!(signed60(v), v.rem_euclid(p) as u64, "{v}");
         }
     }
 

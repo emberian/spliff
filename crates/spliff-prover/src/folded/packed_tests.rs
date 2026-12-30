@@ -2,7 +2,7 @@ use super::*;
 use spliff_core::{srel::SparseRow, TableSpec};
 use spliff_verify::links::fold::visit_v;
 
-fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_>)) {
+pub(super) fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_>)) {
     let s = SrelBundle {
         name: "packed".into(),
         tables: widths
@@ -116,7 +116,7 @@ fn m4r_images_cross_tile_boundary() {
         };
         let mut key = vec![[0; PM60_D]; S1_RANK * S1_BLOCK];
         key[0][0] = 1;
-        let images = witness.compute_images(&key);
+        let images = witness.images_with(Stage1Key::Tables(&key));
         let rows = fl.c_panels(0) * fl.k;
         for i in [0, 2047, 2048, rows - 1] {
             let word = witness.tables[0][i * fl.w_rings[0]];

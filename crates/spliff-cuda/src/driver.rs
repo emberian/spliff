@@ -169,8 +169,63 @@ pub struct Driver {
     module: Handle,
     streams: Vec<Stream>,
     events: Vec<Event>,
-    allocations: Vec<DevicePtr>,
-    pinned: Vec<Handle>,
+    /// Base address and size in bytes.
+    allocations: Vec<(DevicePtr, usize)>,
+    pinned: Vec<(Handle, usize)>,
+}
+
+/// The device steps of giving a buffer back, so that their order can be
+/// tested without a device.
+pub trait Retire {
+    /// Queue a zero fill of the whole allocation that starts at `ptr`.
+    fn wipe(&mut self, ptr: DevicePtr) -> Result<()>;
+    /// Wait until every queued fill has run.
+    fn settle(&mut self) -> Result<()>;
+    fn free(&mut self, ptr: DevicePtr) -> Result<()>;
+}
+
+/// Zero every buffer and wait. A failed fill does not stop the others.
+/// Returns which fills were queued and whether the wait succeeded.
+fn wipe_each(
+    dev: &mut impl Retire,
+    buffers: &[DevicePtr],
+    status: &mut Result<()>,
+) -> (Vec<bool>, bool) {
+    let mut note = |r: Result<()>| {
+        let ok = r.is_ok();
+        if status.is_ok() {
+            *status = r;
+        }
+        ok
+    };
+    let queued = buffers.iter().map(|&p| note(dev.wipe(p))).collect();
+    let settled = note(dev.settle());
+    (queued, settled)
+}
+
+/// Zero `buffers` in place. Every fill is attempted. Returns the first error.
+pub fn wipe_all(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
+    let mut status = Ok(());
+    wipe_each(dev, buffers, &mut status);
+    status
+}
+
+/// Zero `buffers`, wait, then free them. Every fill and every permitted
+/// free is attempted. A buffer is freed only after its fill has run: when
+/// the fill or the wait fails it stays allocated, and `Driver::drop`
+/// zeroes it again before the context goes away. Returns the first error.
+pub fn retire(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
+    let mut status = Ok(());
+    let (queued, settled) = wipe_each(dev, buffers, &mut status);
+    for (&ptr, queued) in buffers.iter().zip(queued) {
+        if queued && settled {
+            let freed = dev.free(ptr);
+            if status.is_ok() {
+                status = freed;
+            }
+        }
+    }
+    status
 }
 
 impl Driver {
@@ -250,25 +305,47 @@ impl Driver {
     pub fn alloc(&mut self, bytes: usize) -> Result<DevicePtr> {
         let mut p = 0;
         call!(self.api, cuMemAlloc_v2(&mut p, bytes))?;
-        self.allocations.push(p);
+        self.allocations.push((p, bytes));
         Ok(p)
     }
     /// Release a proof-local buffer after its last stream operation.
     /// On driver failure it stays registered for session teardown.
+    /// The contents are not cleared here: see `retire`.
     pub fn free(&mut self, ptr: DevicePtr) -> Result<()> {
         let i = self
             .allocations
             .iter()
-            .position(|&p| p == ptr)
+            .position(|&(p, _)| p == ptr)
             .ok_or("unknown allocation")?;
         call!(self.api, cuMemFree_v2(ptr))?;
         self.allocations.swap_remove(i);
         Ok(())
     }
+    /// Queue a zero fill of the whole allocation that starts at `ptr`.
+    pub fn wipe(&self, s: Stream, ptr: DevicePtr) -> Result<()> {
+        let &(_, bytes) = self
+            .allocations
+            .iter()
+            .find(|&&(p, _)| p == ptr)
+            .ok_or("unknown allocation")?;
+        self.clear(s, ptr, bytes)
+    }
+    /// Zero every pinned host page. A transfer still in flight on a page
+    /// would be corrupted, so the caller synchronizes first or has retired
+    /// the session.
+    pub fn wipe_pinned(&self) {
+        for &(p, bytes) in &self.pinned {
+            // The pages are released through the driver, never by Rust,
+            // so this store cannot be elided as dead.
+            unsafe {
+                std::ptr::write_bytes(p.cast::<u8>(), 0, bytes);
+            }
+        }
+    }
     pub fn pin(&mut self, bytes: usize) -> Result<*mut u32> {
         let mut p = null_mut();
         call!(self.api, cuMemHostAlloc(&mut p, bytes, 0))?;
-        self.pinned.push(p);
+        self.pinned.push((p, bytes));
         unsafe {
             std::ptr::write_bytes(p.cast::<u8>(), 0, bytes);
         }
@@ -348,16 +425,25 @@ impl Drop for Driver {
                 for s in &self.streams {
                     (self.api.cuStreamSynchronize)(s.0);
                 }
+                // Proof data must not outlive the context in device or
+                // pinned memory. Failures cannot be reported from here.
+                if let Some(s) = self.streams.first() {
+                    for &(p, bytes) in &self.allocations {
+                        (self.api.cuMemsetD8Async)(p, 0, bytes, s.0);
+                    }
+                    (self.api.cuStreamSynchronize)(s.0);
+                }
+                self.wipe_pinned();
                 for e in &self.events {
                     (self.api.cuEventDestroy_v2)(e.0);
                 }
                 for s in &self.streams {
                     (self.api.cuStreamDestroy_v2)(s.0);
                 }
-                for &p in &self.pinned {
+                for &(p, _) in &self.pinned {
                     (self.api.cuMemFreeHost)(p);
                 }
-                for &p in &self.allocations {
+                for &(p, _) in &self.allocations {
                     (self.api.cuMemFree_v2)(p);
                 }
                 if !self.module.is_null() {
@@ -368,5 +454,83 @@ impl Drop for Driver {
         unsafe {
             (self.api.cuDevicePrimaryCtxRelease_v2)(self.device);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Mock {
+        log: Vec<String>,
+        fail: Vec<&'static str>,
+    }
+    impl Mock {
+        fn step(&mut self, name: String) -> Result<()> {
+            let failed = self.fail.iter().any(|f| *f == name);
+            self.log.push(name.clone());
+            if failed {
+                Err(name)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Retire for Mock {
+        fn wipe(&mut self, ptr: DevicePtr) -> Result<()> {
+            self.step(format!("wipe {ptr}"))
+        }
+        fn settle(&mut self) -> Result<()> {
+            self.step("settle".into())
+        }
+        fn free(&mut self, ptr: DevicePtr) -> Result<()> {
+            self.step(format!("free {ptr}"))
+        }
+    }
+
+    #[test]
+    fn retire_zeroes_everything_before_the_first_free() {
+        let mut dev = Mock::default();
+        assert_eq!(retire(&mut dev, &[1, 2, 3]), Ok(()));
+        assert_eq!(
+            dev.log,
+            ["wipe 1", "wipe 2", "wipe 3", "settle", "free 1", "free 2", "free 3"]
+        );
+    }
+
+    #[test]
+    fn a_failed_step_never_stops_the_others() {
+        let mut dev = Mock {
+            fail: vec!["wipe 2", "free 1"],
+            ..Default::default()
+        };
+        // Buffer 2 was not zeroed, so it is kept for teardown. The failed
+        // free of buffer 1 does not stop buffer 3.
+        assert_eq!(retire(&mut dev, &[1, 2, 3]), Err("wipe 2".into()));
+        assert_eq!(
+            dev.log,
+            ["wipe 1", "wipe 2", "wipe 3", "settle", "free 1", "free 3"]
+        );
+    }
+
+    #[test]
+    fn nothing_is_freed_when_the_fills_did_not_run() {
+        let mut dev = Mock {
+            fail: vec!["settle"],
+            ..Default::default()
+        };
+        assert_eq!(retire(&mut dev, &[1, 2]), Err("settle".into()));
+        assert_eq!(dev.log, ["wipe 1", "wipe 2", "settle"]);
+    }
+
+    #[test]
+    fn wipe_all_attempts_every_fill_and_frees_nothing() {
+        let mut dev = Mock {
+            fail: vec!["wipe 1"],
+            ..Default::default()
+        };
+        assert_eq!(wipe_all(&mut dev, &[1, 2, 3]), Err("wipe 1".into()));
+        assert_eq!(dev.log, ["wipe 1", "wipe 2", "wipe 3", "settle"]);
     }
 }

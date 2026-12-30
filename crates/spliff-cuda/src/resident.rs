@@ -1,7 +1,10 @@
 //! Proof-local SPLF60 buffers. Hold the session lock and the calling
 //! thread's primary context through the challenge-dependent contractions.
 use super::*;
-use crate::{driver::ContextGuard, CudaAmpereEngine};
+use crate::{
+    driver::{retire, ContextGuard},
+    CudaAmpereEngine,
+};
 use spliff_core::{PrivacyMode, Ring60, SrelBundle};
 use spliff_prover::{
     folded::bin1_masks,
@@ -33,15 +36,31 @@ struct State<'a> {
 }
 
 impl Drop for State<'_> {
+    // Runs on every exit, including a failed trace. The W0 cache, the
+    // session scratch and this proof's own buffers are zeroed independently:
+    // a failure in one never skips the others.
     fn drop(&mut self) {
-        if self.w0.release(&mut self.gpu).is_ok() {
-            for ptr in self.buffers.drain(..).chain(self.spectrum.take()) {
-                if self.gpu.d.free(ptr).is_err() {
-                    return;
-                }
-            }
+        let w0 = self.w0.release(&mut self.gpu);
+        let scratch = self.gpu.scrub();
+        let buffers: Vec<_> = self
+            .buffers
+            .drain(..)
+            .chain(self.spectrum.take())
+            .collect();
+        let own = retire(&mut *self.gpu, &buffers);
+        if let Err(msg) = w0.and(scratch).and(own) {
+            eprintln!("CUDA standalone fold could not clear device memory: {msg}");
         }
     }
+}
+
+/// Zero a host copy of witness data before its allocation is returned.
+fn wipe_host(words: &mut [u32]) {
+    for word in words.iter_mut() {
+        // SAFETY: a valid, aligned and exclusive reference.
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn failure(msg: String) -> ProveError {
@@ -194,15 +213,21 @@ pub(crate) fn packed(
         .map_err(|_| ProveError::Unsupported)?;
     // SAFETY: u64 is aligned for u32 and its entire representation is initialized.
     let raw = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2) };
-    gpu.begin().map_err(failure)?;
-    gpu.setup_copy(ptr, raw).map_err(failure)?;
-    gpu.times.upload_bytes += std::mem::size_of_val(words) as u64;
-    gpu.complete();
-    let result = stacked_images(&mut gpu, fl, ptr);
-    if gpu.valid {
-        gpu.d.free(ptr).map_err(failure)?;
-    }
-    result.map_err(failure)
+    let upload = |gpu: &mut Session| {
+        gpu.begin()?;
+        gpu.setup_copy(ptr, raw)?;
+        gpu.times.upload_bytes += std::mem::size_of_val(words) as u64;
+        gpu.complete();
+        Ok(())
+    };
+    let result = upload(&mut gpu).and_then(|()| stacked_images(&mut gpu, fl, ptr));
+    // On every path: zero the session scratch, then the device copy of W
+    // before it is freed. A failure to clear fails the call.
+    let scratch = gpu.scrub();
+    let own = retire(&mut *gpu, &[ptr]);
+    let images = result.map_err(failure)?;
+    scratch.and(own).map_err(failure)?;
+    Ok(images)
 }
 
 fn stacked_images(gpu: &mut Session, fl: &FoldedLayout, src: DevicePtr) -> Result<Vec<u32>> {
@@ -428,14 +453,18 @@ impl State<'_> {
             gpu.setup_copy(gpu.program, &data)?;
             gpu.times.upload_bytes += 4 * data.len() as u64;
         }
-        let packed: Vec<_> = digits
+        let mut packed: Vec<_> = digits
             .as_flattened()
             .chunks_exact(2)
             .map(|v| v[0] as u16 as u32 | ((v[1] as u16 as u32) << 16))
             .collect();
-        let input = self.w0.stripe(gpu.ring, digits.len(), key.is_some())?;
-        gpu.setup_copy(input, &packed)?;
+        let uploaded = self
+            .w0
+            .stripe(gpu.ring, digits.len(), key.is_some())
+            .and_then(|input| gpu.setup_copy(input, &packed).map(|()| input));
         gpu.times.upload_bytes += 4 * packed.len() as u64;
+        wipe_host(&mut packed);
+        let input = uploaded?;
         let n = digits.len() / WIDTH;
         launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr);
         launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.program,gpu.tile);

@@ -30,21 +30,14 @@ struct Tree<'a> {
 
 impl Drop for Tree<'_> {
     fn drop(&mut self) {
-        let len = self.size as usize;
-        for (ptr, bytes) in [
-            (self.digits, len * 2 + HIST * 4),
-            (self.levels, len / 16 * 5 * NODE as usize),
-        ] {
-            if ptr == 0 {
-                continue;
-            }
-            let stream = self.gpu.compute;
-            if let Err(msg) = self.gpu.d.clear(stream, ptr, bytes)
-                .and_then(|_| self.gpu.d.sync(stream))
-                .and_then(|_| self.gpu.d.free(ptr))
-            {
-                eprintln!("CUDA range proof could not clear device memory: {msg}");
-            }
+        let scratch = self.gpu.scrub();
+        let buffers: Vec<_> = [self.digits, self.levels]
+            .into_iter()
+            .filter(|&p| p != 0)
+            .collect();
+        let own = crate::driver::retire(&mut *self.gpu, &buffers);
+        if let Err(msg) = scratch.and(own) {
+            eprintln!("CUDA range proof could not clear device memory: {msg}");
         }
     }
 }

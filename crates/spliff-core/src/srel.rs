@@ -15,12 +15,44 @@ use alloc::{string::String, vec::Vec};
 
 pub const SREL_MAGIC: &[u8; 8] = b"SREL\x01\x00\x00\x00";
 
-/// Explicit zero-skipping & side-channel hygiene policy.
+/// Which decisions the prover may take from witness values. Both modes
+/// produce the same commitments and the same transcript: the mode changes
+/// only the time and the memory accesses of the prover.
+///
+/// The mode acts in three places, listed under each variant. All other
+/// prover code is outside it, in particular:
+/// - Aborts. A witness that violates the relation or a digit bound ends
+///   proving with an error, and the terminal sampler retries by its own rule.
+/// - The host contractions that are not commitments: the Z fold (a
+///   256-entry table indexed by witness bits), the `Bin1` projection, the
+///   Gram matrix, and the Shout, Twist and Hotwire link provers, which read
+///   tables at witness addresses and skip zero terms.
+/// - Engine and device kernels (CPU, CUDA, Metal, Vulkan, TPU) beyond the
+///   mask of active rings, and the B4 column route built on them.
+/// - What the compiler and the CPU do with branch-free source: field
+///   reductions are written as compare and select, and nothing checks the
+///   emitted instructions or their latency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivacyMode {
-    /// Strict secret-independent control flow & memory access (no data-dependent ring skipping).
+    /// - The engines commit every ring of a panel.
+    /// - The host stage-1 images commit every witness word as a ring of
+    ///   zeros and ones through the dense block commitment of the PCS.
+    /// - The host PCS (tree commitment, partial evaluations, layer folds)
+    ///   transforms and multiplies every ring, zero or not, including rings
+    ///   that are zero by the public layout.
+    ///
+    /// In the two host paths no branch, skip or loop bound is taken from a
+    /// witness value and no table is indexed by one.
     ZkConstantTime,
-    /// Skips only publicly/structurally zero wire ranges (padding / public shape masks).
+    /// Faster, and its running time and cache footprint depend on the witness:
+    /// - The engines skip rings that the public table shape leaves zero.
+    /// - The host stage-1 images use byte tables indexed by witness bytes
+    ///   and skip zero witness words.
+    /// - The host PCS compares each ring with zero and skips it. That covers
+    ///   layout padding and equally a ring the witness happens to leave zero.
+    ///
+    /// Use it when the zero pattern of the witness is public or the prover's
+    /// timing cannot be observed.
     ZkStructuralZeroSkip,
 }
 
@@ -529,6 +561,10 @@ pub enum WireLink {
         a_bits: u8,
         b_bits: u8,
     },
+    /// Zero-sumcheck Off-Diagonal Gram column-equality invariant (`0` extra proof bytes):
+    /// enforces `sum_{a < L - 1} (G[a,a] + G[a+1,a+1] - 2*G[a+1,a]) == 0` over `Z`,
+    /// certifying every panel's active columns `0..L` are bit-for-bit identical.
+    UniformColumns,
 }
 
 impl WireLink {
@@ -615,6 +651,7 @@ impl WireLink {
                 f(Port(table, 0, b), b_bits.into());
                 f(Port(table, 0, out), width);
             }
+            Self::UniformColumns => {}
             _ => return None,
         }
         Some(())
@@ -684,6 +721,7 @@ impl WireLink {
                 out.extend(dst.to_le_bytes());
                 out.extend([a_bits, b_bits]);
             }
+            Self::UniformColumns => out.push(5),
             Self::Virtual { read_index, dst, bits } => {
                 out.push(6);
                 out.extend(read_index.to_le_bytes());
@@ -707,6 +745,7 @@ impl WireLink {
                 a_bits: r.u8()?,
                 b_bits: r.u8()?,
             },
+            5 => Self::UniformColumns,
             6 => Self::Virtual {
                 read_index: r.u32()?,
                 dst: port(r)?,
@@ -793,6 +832,45 @@ pub struct SrelBundle {
 }
 
 impl SrelBundle {
+    /// Enable the zero-sumcheck Off-Diagonal Gram cross-column equality check on this bundle.
+    pub fn with_uniform_columns(mut self) -> Self {
+        let hw = self.hotwire.get_or_insert_with(|| HotwireLinkSpec {
+            regions: Vec::new(),
+            virtual_reads: Vec::new(),
+            bindings: Vec::new(),
+        });
+        if !hw
+            .bindings
+            .iter()
+            .any(|l| matches!(l, WireLink::UniformColumns))
+        {
+            hw.bindings.push(WireLink::UniformColumns);
+        }
+        self
+    }
+
+    /// True iff this bundle requests the Off-Diagonal Gram cross-column equality check.
+    pub fn has_uniform_columns(&self) -> bool {
+        self.hotwire.as_ref().is_some_and(|hw| {
+            hw.bindings
+                .iter()
+                .any(|l| matches!(l, WireLink::UniformColumns))
+        })
+    }
+
+    /// True iff `hotwire` carries regions, virtual reads, or non-Gram `WireLink` bindings
+    /// that require the interactive link sumcheck protocol.
+    pub fn has_link_protocol(&self) -> bool {
+        self.hotwire.as_ref().is_some_and(|hw| {
+            !hw.regions.is_empty()
+                || !hw.virtual_reads.is_empty()
+                || hw
+                    .bindings
+                    .iter()
+                    .any(|l| !matches!(l, WireLink::UniformColumns))
+        })
+    }
+
     /// Deterministic 32-byte verification-key identity `vk_id = blake3(canonical_bytes)`.
     pub fn vk_digest(&self) -> [u8; 32] {
         let bytes = self.encode();
@@ -1122,7 +1200,7 @@ impl SrelBundle {
                 let mut bindings = Vec::new();
                 if tag == 2 {
                     let n = r.u32()? as usize;
-                    if n == 0 || n > r.rem() / 8 {
+                    if n == 0 || n > r.rem() {
                         return None;
                     }
                     for _ in 0..n {
@@ -1188,8 +1266,27 @@ impl SrelBundle {
             };
             r.take(skip)?;
         }
-        // Single-table unlinked verifier requires zero ROMs, zero Twist memories, and no Hotwire.
-        if r.u32()? != 0 || r.u32()? != 0 || r.u8()? != 0 || r.rem() != 0 {
+        // Single-table unlinked verifier requires zero ROMs, zero Twist memories, and either
+        // no Hotwire (tag 0) or a pure Off-Diagonal Gram UniformColumns marker (tag 2, 0 regions,
+        // 0 virtual_reads, 1 binding = WireLink::UniformColumns).
+        if r.u32()? != 0 || r.u32()? != 0 {
+            return None;
+        }
+        let hotwire = match r.u8()? {
+            0 => None,
+            2 => {
+                if r.u32()? != 0 || r.u32()? != 0 || r.u32()? != 1 || r.u8()? != 5 {
+                    return None;
+                }
+                Some(HotwireLinkSpec {
+                    regions: Vec::new(),
+                    virtual_reads: Vec::new(),
+                    bindings: alloc::vec![WireLink::UniformColumns],
+                })
+            }
+            _ => return None,
+        };
+        if r.rem() != 0 {
             return None;
         }
         let digest = *blake3::hash(bytes).as_bytes();
@@ -1206,7 +1303,7 @@ impl SrelBundle {
             }],
             shout_roms: Vec::new(),
             twist_memories: Vec::new(),
-            hotwire: None,
+            hotwire,
         };
         Some((bundle, digest))
     }
@@ -1901,6 +1998,7 @@ mod tests {
                 a_bits: 2,
                 b_bits: 3
             },
+            WireLink::UniformColumns,
         ];
         let mut with_edges = wired.encode();
         assert_eq!(SrelBundle::decode(&with_edges), Some(wired));
@@ -1910,6 +2008,24 @@ mod tests {
         }
         with_edges[first] = 9;
         assert!(SrelBundle::decode(&with_edges).is_none());
+        // Single-table Off-Diagonal Gram UniformColumns marker roundtrips through Wasm verifier decoder.
+        let uniform_single = SrelBundle {
+            name: String::from("uniform_single"),
+            tables: alloc::vec![bundle.tables[0].clone()],
+            shout_roms: Vec::new(),
+            twist_memories: Vec::new(),
+            hotwire: None,
+        }
+        .with_uniform_columns();
+        assert!(uniform_single.has_uniform_columns());
+        assert!(!uniform_single.has_link_protocol());
+        let uniform_bytes = uniform_single.encode();
+        assert_eq!(SrelBundle::decode(&uniform_bytes), Some(uniform_single.clone()));
+        let (decoded_single, digest) =
+            SrelBundle::decode_single_table_for_verify(&uniform_bytes).expect("single decode");
+        assert_eq!(digest, uniform_single.vk_digest());
+        assert!(decoded_single.has_uniform_columns());
+        assert!(!decoded_single.has_link_protocol());
         // There is only one canonical encoding of an empty binding list.
         with_edges.truncate(first);
         with_edges[encoded.len()..].fill(0);

@@ -1,4 +1,4 @@
-use crate::driver::{DevicePtr, Driver, Event, Function, Result, Stream};
+use crate::driver::{wipe_all, DevicePtr, Driver, Event, Function, Result, Retire, Stream};
 use crate::plan::*;
 use crate::Source;
 use spliff_cpu::composite::Fragment;
@@ -65,6 +65,8 @@ impl Queue {
 const TREE: usize = 65536;
 const PARENT_THREADS: u32 = 128;
 const SERIAL_WORDS: usize = 256 + 4 + MAX_K * (CM_WORDS + MAX_K + PROJECTIONS);
+/// `Session::serialized` points this many bytes into its allocation.
+const SERIAL_HEAD: u64 = 1024;
 
 // Hold 16 columns of both prime transforms for the widest stacked key.
 const STRIPE_BYTES: usize = 16 * KEY_BITS / 256 * 512 * 4;
@@ -142,6 +144,18 @@ macro_rules! launch {
     }}
 }
 
+impl Retire for Session {
+    fn wipe(&mut self, ptr: DevicePtr) -> Result<()> {
+        self.d.wipe(self.compute, ptr)
+    }
+    fn settle(&mut self) -> Result<()> {
+        self.d.sync(self.compute)
+    }
+    fn free(&mut self, ptr: DevicePtr) -> Result<()> {
+        self.d.free(ptr)
+    }
+}
+
 #[path = "range.rs"]
 pub(crate) mod range;
 #[path = "resident.rs"]
@@ -182,7 +196,7 @@ impl Session {
             cv: d.alloc(TREE * 32)?,
             subtrees: d.alloc(TREE * 32)?,
             seed: d.alloc(32)?,
-            serialized: d.alloc(SERIAL_WORDS * 4)? + 1024,
+            serialized: d.alloc(SERIAL_WORDS * 4)? + SERIAL_HEAD,
             fold: d.function(c"fold_int8_imma")?,
             smallval: d.function(c"slot8_smallval_sumcheck")?,
             key: d.alloc(
@@ -224,6 +238,55 @@ impl Session {
     }
     pub fn complete(&mut self) {
         self.valid = true;
+    }
+
+    /// Base addresses of the session buffers a proof writes. The B4 key
+    /// and its twiddles are public, survive across proofs and are not listed.
+    fn scratch(&self) -> Vec<DevicePtr> {
+        let mut buffers = vec![
+            self.queues[0].input,
+            self.queues[1].input,
+            self.check,
+            self.alpha,
+            self.invalid,
+            self.cv,
+            self.subtrees,
+            self.seed,
+            self.serialized - SERIAL_HEAD,
+            self.program,
+            self.projection,
+            self.ring,
+            self.live,
+            self.gram,
+            self.bin,
+            self.tile,
+            self.cm,
+            self.z,
+        ];
+        if let Some(imma) = &self.imma {
+            buffers.push(imma.bytes);
+        }
+        if let Some(hot) = &self.hot {
+            buffers.extend([hot.dense, hot.indices, hot.invalid]);
+        }
+        buffers
+    }
+
+    /// Zero what a proof left in the session: the device buffers of
+    /// `scratch` and the pinned staging pages. Every fill is attempted and
+    /// the first error is returned. The context must be bound. Buffers a
+    /// proof allocated for itself are zeroed by `retire` when it frees them.
+    pub fn scrub(&mut self) -> Result<()> {
+        let buffers = self.scratch();
+        let mut status = wipe_all(self, &buffers);
+        for q in 0..self.queues.len() {
+            let synced = self.d.sync(self.queues[q].transfer);
+            if status.is_ok() {
+                status = synced;
+            }
+        }
+        self.d.wipe_pinned();
+        status
     }
 
     pub fn load_key(&mut self, key: &[B4Ring], roots: [u32; 2]) -> Result<()> {

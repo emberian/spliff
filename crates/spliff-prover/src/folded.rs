@@ -169,191 +169,61 @@ impl M4rTile<'_> {
     }
 }
 
-/// Stage-1 key for the masked contraction, `[column][rank]`. Entry `63 + m`
-/// is the coefficient of `X^m` for `m >= 0` and minus the coefficient of
-/// `X^(64 + m)` for `m < 0`. Bit `j` of a word then adds entries
-/// `63 - j..127 - j` to coefficients `0..64`, the wrap `X^64 = -1` included.
-struct MaskedKey {
-    rings: Vec<[u64; 2 * PM60_D]>,
-}
-
-/// Rows contracted against one key column while it is cache resident.
-const MASKED_TILE: usize = 16;
-
-impl MaskedKey {
-    fn new(key: &[Ring60], cols: usize) -> Self {
-        let rings = (0..cols * S1_RANK)
-            .into_par_iter()
-            .map(|i| {
-                let a = &key[i % S1_RANK * S1_BLOCK + i / S1_RANK];
-                core::array::from_fn(|n| match n {
-                    0..=62 => sub60(0, a[n + 1]),
-                    63..=126 => a[n - 63],
-                    _ => 0,
-                })
-            })
-            .collect();
-        Self { rings }
-    }
-
-    /// `out[r][k] = sum_c key[k][c] * word(r, start + c)`. Every bit of
-    /// every word selects its key ring through a mask, so the operations
-    /// and the addresses read depend only on `cols` and `out.len()`.
-    fn commit_tile(
-        &self,
-        words: &[u64],
-        stride: usize,
-        start: usize,
-        cols: usize,
-        out: &mut [[Ring60; S1_RANK]],
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the feature check includes OS support for the register state.
-            return unsafe { self.tile_avx2(words, stride, start, cols, out) };
-        }
-        self.tile(words, stride, start, cols, out, add_masked)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn tile_avx2(
-        &self,
-        words: &[u64],
-        stride: usize,
-        start: usize,
-        cols: usize,
-        out: &mut [[Ring60; S1_RANK]],
-    ) {
-        self.tile(words, stride, start, cols, out, |sum, ext, masks| {
-            // SAFETY: this closure is only built with AVX2 enabled.
-            unsafe { add_masked_avx2(sum, ext, masks) }
+/// The stage-1 key is the first `S1_BLOCK` columns of the PCS key. The
+/// byte tables need it in coefficient order.
+fn stage1_key(key: &spliff_verify::pcs::PcsKey) -> Vec<Ring60> {
+    (0..S1_RANK * S1_BLOCK)
+        .into_par_iter()
+        .map(|i| {
+            let mut a = key.inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
+            transform_ring60(&mut a, true);
+            a
         })
-    }
-
-    #[inline(always)]
-    fn tile(
-        &self,
-        words: &[u64],
-        stride: usize,
-        start: usize,
-        cols: usize,
-        out: &mut [[Ring60; S1_RANK]],
-        add: impl Fn(&mut [u64; PM60_D], &[u64; 2 * PM60_D], &[u64; PM60_D]),
-    ) {
-        #[cfg(test)]
-        crate::pcs::ops::add(&crate::pcs::ops::IMAGE_WORDS, (cols * out.len()) as u64);
-        let mut acc = vec![[[0u64; PM60_D]; S1_RANK]; out.len()];
-        for (c, key) in self.rings.chunks_exact(S1_RANK).take(cols).enumerate() {
-            for (r, sums) in acc.iter_mut().enumerate() {
-                let word = words[r * stride + start + c];
-                let masks = core::array::from_fn(|j| ((word >> j) & 1).wrapping_neg());
-                for (sum, ext) in sums.iter_mut().zip(key) {
-                    add(sum, ext, &masks);
-                }
-            }
-        }
-        for (dst, sums) in out.iter_mut().zip(acc) {
-            // Each lane is below 2^60 + 2^13 < 2 P60. Subtract P60 and add
-            // it back under the sign mask.
-            *dst = sums.map(|ring| {
-                ring.map(|x| {
-                    let d = x.wrapping_sub(P60);
-                    d.wrapping_add(P60 & ((d as i64 >> 63) as u64))
-                })
-            });
-        }
-    }
-
-    /// All rank planes of one table, `images[(sb * S1_RANK + k) * rows + u]`.
-    fn images(&self, src: &[u64], stride: usize, rows: usize, images: &mut [Ring60]) {
-        // Rows are contracted for all ranks at once and then scattered
-        // into the planes. Bound that scratch to 24 MiB.
-        const BAND: usize = 4096;
-        let mut band = vec![[[0u64; PM60_D]; S1_RANK]; BAND.min(rows)];
-        for (sb, planes) in images.chunks_exact_mut(S1_RANK * rows).enumerate() {
-            let start = sb * S1_BLOCK;
-            let cols = S1_BLOCK.min(stride - start);
-            for first in (0..rows).step_by(BAND) {
-                let n = BAND.min(rows - first);
-                band[..n]
-                    .par_chunks_mut(MASKED_TILE)
-                    .enumerate()
-                    .for_each(|(tile, out)| {
-                        let words = &src[(first + tile * MASKED_TILE) * stride..];
-                        self.commit_tile(words, stride, start, cols, out);
-                    });
-                planes
-                    .par_chunks_mut(rows)
-                    .enumerate()
-                    .for_each(|(k, plane)| {
-                        for (dst, row) in plane[first..first + n].iter_mut().zip(&band) {
-                            *dst = row[k];
-                        }
-                    });
-            }
-        }
-    }
+        .collect()
 }
 
-/// `sum += ext * word`, where `masks[j]` is all ones iff bit `j` of the
-/// word is set. Every lane is below `2^60 + 2^13` on entry and on exit.
-#[inline(always)]
-fn add_masked(sum: &mut [u64; PM60_D], ext: &[u64; 2 * PM60_D], masks: &[u64; PM60_D]) {
-    const LOW: u64 = (1 << 60) - 1;
-    for (b, lanes) in sum.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let mut s = *lanes;
-        for (g, byte) in masks.as_chunks::<8>().0.iter().enumerate() {
-            for (t, &m) in byte.iter().enumerate() {
-                let src = &ext[63 + 8 * b - (8 * g + t)..][..8];
-                for (x, &y) in s.iter_mut().zip(src) {
-                    *x += y & m;
-                }
-            }
-            // Eight terms below 2^60 and a carry below 2^61 fit u64.
-            // 2^60 = 399 mod P60 folds the top four bits back.
-            for x in &mut s {
-                *x = (*x & LOW) + (*x >> 60) * 399;
-            }
-        }
-        *lanes = s;
-    }
-}
-
-/// `add_masked` with sixteen lanes in registers.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn add_masked_avx2(
-    sum: &mut [u64; PM60_D],
-    ext: &[u64; 2 * PM60_D],
-    masks: &[u64; PM60_D],
+/// Stage-1 images of one table, `images[(sb * S1_RANK + k) * rows + u]`,
+/// without any test of the witness. Every word becomes a ring of zeros and
+/// ones and every row goes through the dense block commitment of the PCS
+/// tree, so the operations and addresses depend only on the shape.
+fn dense_images(
+    key: &spliff_verify::pcs::PcsKey,
+    src: &[u64],
+    stride: usize,
+    rows: usize,
+    images: &mut [Ring60],
 ) {
-    use std::arch::x86_64::*;
-    let low = _mm256_set1_epi64x((1 << 60) - 1);
-    let fold = _mm256_set1_epi64x(399);
-    for b in 0..4 {
-        // SAFETY: lanes 16b..16b+16 of `sum`, and `ext[63 + 16b - j..]`
-        // for j < 64 and 16 lanes ends at most at index 127.
-        let p = sum.as_mut_ptr().add(16 * b).cast::<__m256i>();
-        let mut s: [__m256i; 4] = core::array::from_fn(|l| _mm256_loadu_si256(p.add(l)));
-        for (g, group) in masks.chunks(14).enumerate() {
-            for (t, &m) in group.iter().enumerate() {
-                let m = _mm256_set1_epi64x(m as i64);
-                let src = ext.as_ptr().add(63 + 16 * b - (14 * g + t)).cast::<__m256i>();
-                for (l, x) in s.iter_mut().enumerate() {
-                    *x = _mm256_add_epi64(*x, _mm256_and_si256(m, _mm256_loadu_si256(src.add(l))));
-                }
-            }
-            // Fourteen terms below 2^60 and a carry below 2^60 + 2^13
-            // stay under 2^64. The high part is below 16.
-            for x in &mut s {
-                let high = _mm256_srli_epi64(*x, 60);
-                *x = _mm256_add_epi64(_mm256_and_si256(*x, low), _mm256_mul_epu32(high, fold));
-            }
-        }
-        for (l, x) in s.into_iter().enumerate() {
-            _mm256_storeu_si256(p.add(l), x);
+    // Rows are committed for all ranks at once and then scattered into
+    // the rank planes. Bound that scratch to 24 MiB.
+    const BAND: usize = 4096;
+    let mut band = vec![[[0u64; PM60_D]; S1_RANK]; BAND.min(rows)];
+    for (sb, planes) in images.chunks_exact_mut(S1_RANK * rows).enumerate() {
+        let start = sb * S1_BLOCK;
+        let cols = S1_BLOCK.min(stride - start);
+        for first in (0..rows).step_by(BAND) {
+            let n = BAND.min(rows - first);
+            band[..n].par_iter_mut().enumerate().for_each(|(r, out)| {
+                let words = &src[(first + r) * stride + start..][..cols];
+                #[cfg(test)]
+                crate::pcs::ops::add(&crate::pcs::ops::IMAGE_WORDS, cols as u64);
+                let slots: Vec<Ring60> = words
+                    .iter()
+                    .map(|&word| {
+                        let mut ring = core::array::from_fn(|bit| (word >> bit) & 1);
+                        transform_ring60(&mut ring, false);
+                        ring
+                    })
+                    .collect();
+                *out = key.commit_block_coeff_dense(&slots);
+            });
+            planes
+                .par_chunks_mut(rows)
+                .enumerate()
+                .for_each(|(k, plane)| {
+                    for (dst, row) in plane[first..first + n].iter_mut().zip(&band) {
+                        *dst = row[k];
+                    }
+                });
         }
     }
 }
@@ -410,6 +280,15 @@ fn j_entry(j: &TensorBin1, r: usize, x: u64) -> i8 {
     let mid = (x >> j.l3) as usize & ((1 << j.l2) - 1);
     let lo = x as usize & ((1 << j.l3) - 1);
     j.s1[(r << j.l1) | hi] * j.s2[(r << j.l2) | mid] * j.b3[(r << j.l3) | lo]
+}
+
+/// How the stage-1 images are computed, with the key in the basis it needs.
+#[derive(Clone, Copy)]
+enum Stage1Key<'a> {
+    /// Slot order, for `dense_images`.
+    Dense(&'a spliff_verify::pcs::PcsKey),
+    /// Coefficient order `[rank * S1_BLOCK + column]`, for `m4r_commit_tile`.
+    Tables(&'a [Ring60]),
 }
 
 /// Compact bit-packed witness: `w_bits[t][p * K + a][w_ring]: u64` (`64` wires per `u64`!).
@@ -851,15 +730,25 @@ impl<'a> PackedWitness<'a> {
     }
 
     /// Stage-1 images of every table. The values do not depend on
-    /// `privacy`. Under `ZkConstantTime` each word is contracted with bit
-    /// masks. `ZkStructuralZeroSkip` uses the byte tables, which skip
-    /// zero witness words and are indexed by witness bytes.
-    fn compute_images(&self, key: &[Ring60], privacy: PrivacyMode) -> Vec<Vec<Ring60>> {
+    /// `privacy`. `ZkConstantTime` commits every word as a ring through
+    /// the dense PCS block commitment. `ZkStructuralZeroSkip` uses the
+    /// byte tables, which skip zero witness words and are indexed by
+    /// witness bytes.
+    fn compute_images(
+        &self,
+        key: &spliff_verify::pcs::PcsKey,
+        privacy: PrivacyMode,
+    ) -> Vec<Vec<Ring60>> {
+        match privacy {
+            PrivacyMode::ZkConstantTime => self.images_with(Stage1Key::Dense(key)),
+            PrivacyMode::ZkStructuralZeroSkip => {
+                self.images_with(Stage1Key::Tables(&stage1_key(key)))
+            }
+        }
+    }
+
+    fn images_with(&self, key: Stage1Key<'_>) -> Vec<Vec<Ring60>> {
         let fl = self.fl;
-        let masked = (privacy == PrivacyMode::ZkConstantTime).then(|| {
-            let widest = (0..self.tables.len()).map(|t| fl.w_rings[t] * fl.c_pack[t]);
-            MaskedKey::new(key, widest.max().unwrap_or(0).min(S1_BLOCK))
-        });
         (0..self.tables.len())
             .map(|t| {
                 let pack = fl.c_pack[t];
@@ -885,10 +774,13 @@ impl<'a> PackedWitness<'a> {
                     &packed
                 };
                 let mut images = vec![[0; PM60_D]; fl.sb_cnt[t] * S1_RANK * rows];
-                if let Some(key) = &masked {
-                    key.images(src, stride, rows, &mut images);
-                    return images;
-                }
+                let key = match key {
+                    Stage1Key::Dense(key) => {
+                        dense_images(key, src, stride, rows, &mut images);
+                        return images;
+                    }
+                    Stage1Key::Tables(key) => key,
+                };
                 images
                     .par_chunks_mut(rows)
                     .enumerate()
@@ -2084,18 +1976,9 @@ pub(crate) fn prove_with_width(
         };
         (Vec::new(), Some(cm))
     } else {
-        let key: Vec<Ring60> = (0..S1_RANK * S1_BLOCK)
-            .into_par_iter()
-            .map(|i| {
-                let mut a = pcs_key.inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
-                transform_ring60(&mut a, true);
-                a
-            })
-            .collect();
-        mark("key");
         let images = match &mut resident {
-            Some(state) => state.images(&key)?,
-            None => pw.compute_images(&key, privacy),
+            Some(state) => state.images(&stage1_key(pcs_key))?,
+            None => pw.compute_images(pcs_key, privacy),
         };
         if images.len() != s.tables.len()
             || images

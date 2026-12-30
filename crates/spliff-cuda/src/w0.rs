@@ -35,11 +35,19 @@ impl W0Contraction for Pending<'_> {
 }
 
 impl Drop for Pending<'_> {
+    // The contraction leaves its weights and results in the session
+    // scratch. Zero that and the retained digits independently.
     fn drop(&mut self) {
-        if let Ok(mut gpu) = self.engine.session.lock() {
-            if let Ok(_ctx) = gpu.d.bind() {
-                let _ = self.cache.release(&mut gpu);
-            }
+        let cleared = match self.engine.session.lock() {
+            Ok(mut gpu) => gpu.d.bind().and_then(|_ctx| {
+                let own = self.cache.release(&mut gpu);
+                let scratch = gpu.scrub();
+                own.and(scratch)
+            }),
+            Err(_) => Err("CUDA session poisoned".into()),
+        };
+        if let Err(msg) = cleared {
+            eprintln!("CUDA W0 cache could not clear device memory: {msg}");
         }
     }
 }
@@ -142,15 +150,17 @@ impl Cache {
         Ok(result)
     }
 
+    /// Zero the retained digits, then free them. See `retire` for what
+    /// happens to a buffer that could not be zeroed.
     pub fn release(&mut self, gpu: &mut Session) -> Result<()> {
-        for d in self.sources.iter().flatten() {
-            gpu.d.clear(gpu.compute, d.ptr, d.padded * RING)?;
-        }
-        gpu.d.sync(gpu.compute)?;
-        for d in self.sources.iter_mut().filter_map(Option::take) {
-            gpu.d.free(d.ptr)?;
-        }
-        Ok(())
+        self.active = None;
+        let buffers: Vec<_> = self
+            .sources
+            .iter_mut()
+            .filter_map(Option::take)
+            .map(|d| d.ptr)
+            .collect();
+        crate::driver::retire(gpu, &buffers)
     }
 }
 
