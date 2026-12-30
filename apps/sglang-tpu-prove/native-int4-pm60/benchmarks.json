@@ -1,0 +1,309 @@
+{
+  "scope": "layer31",
+  "checkpoint": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "relation": "Q4FOLD01 folded-vector opening",
+  "full_inference_proof": false,
+  "workload": "64 packet embedding rows directly into the layer 31 router and its selected experts",
+  "schedule_source": "layer 31 on embeddings, distinct from a full forward pass",
+  "lock": "exclusive host flock",
+  "gpu": false,
+  "full_layout": {
+    "quantized_bytes": 29950207672,
+    "legacy_blocks": 3656192,
+    "native_blocks": 878551,
+    "int4_blocks": 804096,
+    "byte_blocks": 74455,
+    "weight_bitness_rounds": 0
+  },
+  "full_measurements": null,
+  "full_status": "Incomplete private weights and no 40-layer trace. No CUDA kernel or GPU measurement.",
+  "setup_input": "stdin, quantized bytes",
+  "online_timer": "load key and index through receipt generation, excluding writes and self check",
+  "repeat": 3,
+  "verified_sample": 3,
+  "results": [
+    {
+      "cpu": "AMD Ryzen AI 9 HX PRO 370",
+      "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
+      "core": 2,
+      "setup": {
+        "scope": "layer31",
+        "seconds": 7.223008,
+        "peak_rss_bytes": 49913856,
+        "threads": 24,
+        "input_bytes": 406455552,
+        "blocks": 12812,
+        "blocks_per_s": 1773.78,
+        "mib_per_s": 53.665,
+        "model_bytes": 8233,
+        "model_root": "57e6b5a65fb1d3aba4d9b3a87c6befe933bfefb6b0358fb2eb637fe533acdff1"
+      },
+      "modes": {
+        "public": {
+          "samples": [
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.092684,
+              "total_open_s": 0.113439,
+              "peak_rss_bytes": 118497280,
+              "receipt_bytes": 42770,
+              "schedule_bytes": 512
+            },
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.094008,
+              "total_open_s": 0.108297,
+              "peak_rss_bytes": 118591488,
+              "receipt_bytes": 42755,
+              "schedule_bytes": 512
+            },
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.093786,
+              "total_open_s": 0.103433,
+              "peak_rss_bytes": 115871744,
+              "receipt_bytes": 42749,
+              "schedule_bytes": 512
+            }
+          ],
+          "native": {
+            "trials": 200,
+            "prepare_ms": 0.478612,
+            "median_ms": 0.585835,
+            "p95_ms": 0.589341,
+            "receipt_bytes": 42749,
+            "schedule_bytes": 512,
+            "rejected": 25
+          },
+          "replay_passed": true,
+          "median_open_s": 0.108297,
+          "max_rss_bytes": 118591488
+        },
+        "masked": {
+          "samples": [
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.111178,
+              "total_open_s": 0.124294,
+              "peak_rss_bytes": 118865920,
+              "receipt_bytes": 42767,
+              "schedule_bytes": 0
+            },
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.099692,
+              "total_open_s": 0.108942,
+              "peak_rss_bytes": 114487296,
+              "receipt_bytes": 42757,
+              "schedule_bytes": 0
+            },
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.095773,
+              "total_open_s": 0.133277,
+              "peak_rss_bytes": 111878144,
+              "receipt_bytes": 42744,
+              "schedule_bytes": 0
+            }
+          ],
+          "native": {
+            "trials": 200,
+            "prepare_ms": 0.476709,
+            "median_ms": 0.564054,
+            "p95_ms": 0.567289,
+            "receipt_bytes": 42744,
+            "schedule_bytes": 0,
+            "rejected": 25
+          },
+          "replay_passed": true,
+          "median_open_s": 0.124294,
+          "max_rss_bytes": 118865920
+        }
+      }
+    },
+    {
+      "cpu": "Intel Core i9-12900",
+      "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
+      "core": 2,
+      "setup": {
+        "scope": "layer31",
+        "seconds": 5.830627,
+        "peak_rss_bytes": 48029696,
+        "threads": 24,
+        "input_bytes": 406455552,
+        "blocks": 12812,
+        "blocks_per_s": 2197.36,
+        "mib_per_s": 66.481,
+        "model_bytes": 8233,
+        "model_root": "57e6b5a65fb1d3aba4d9b3a87c6befe933bfefb6b0358fb2eb637fe533acdff1"
+      },
+      "modes": {
+        "public": {
+          "samples": [
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.122047,
+              "total_open_s": 0.136924,
+              "peak_rss_bytes": 118771712,
+              "receipt_bytes": 42768,
+              "schedule_bytes": 512
+            },
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.124577,
+              "total_open_s": 0.16175,
+              "peak_rss_bytes": 117383168,
+              "receipt_bytes": 42761,
+              "schedule_bytes": 512
+            },
+            {
+              "mode": "public",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.126581,
+              "total_open_s": 0.152525,
+              "peak_rss_bytes": 116998144,
+              "receipt_bytes": 42776,
+              "schedule_bytes": 512
+            }
+          ],
+          "native": {
+            "trials": 200,
+            "prepare_ms": 1.172195,
+            "median_ms": 0.55919,
+            "p95_ms": 0.632299,
+            "receipt_bytes": 42776,
+            "schedule_bytes": 512,
+            "rejected": 25
+          },
+          "replay_passed": true,
+          "median_open_s": 0.152525,
+          "max_rss_bytes": 118771712
+        },
+        "masked": {
+          "samples": [
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.114253,
+              "total_open_s": 0.140918,
+              "peak_rss_bytes": 117694464,
+              "receipt_bytes": 42726,
+              "schedule_bytes": 0
+            },
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.12243,
+              "total_open_s": 0.130422,
+              "peak_rss_bytes": 115920896,
+              "receipt_bytes": 42774,
+              "schedule_bytes": 0
+            },
+            {
+              "mode": "masked",
+              "layers": 1,
+              "positions": 64,
+              "router_rows": 64,
+              "distinct_experts": 119,
+              "weight_bytes_read": 189289728,
+              "checked_matrices": 239,
+              "online_bytes": 6752256,
+              "replay_checks_s": 0.127993,
+              "total_open_s": 0.161192,
+              "peak_rss_bytes": 117657600,
+              "receipt_bytes": 42766,
+              "schedule_bytes": 0
+            }
+          ],
+          "native": {
+            "trials": 200,
+            "prepare_ms": 1.188582,
+            "median_ms": 0.556876,
+            "p95_ms": 0.640783,
+            "receipt_bytes": 42766,
+            "schedule_bytes": 0,
+            "rejected": 25
+          },
+          "replay_passed": true,
+          "median_open_s": 0.140918,
+          "max_rss_bytes": 117694464
+        }
+      }
+    }
+  ]
+}
