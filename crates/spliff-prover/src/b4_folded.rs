@@ -267,28 +267,48 @@ impl Responses {
                 }
                 Ok(())
             })?;
-        let mut hist = vec![0i64; B as usize];
-        let mut zeros = (1i64 << shape.log) - B;
-        let mut count = |v: i32| -> Result<(), ProveError> {
-            let i = (i64::from(v) + B / 2) as usize;
-            *hist
-                .get_mut(i)
-                .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
-            zeros -= 1;
-            Ok(())
-        };
-        for &v in &cm.0 {
-            for d in split(i64::from(v), C_BASE) {
-                count(d)?;
-            }
-        }
-        for &v in z.iter().flatten() {
-            count(i32::from(v))?;
-        }
-        for &v in aux.iter().flatten() {
-            count(v)?;
-        }
-        hist[B as usize / 2] += zeros;
+        // Bound memory by the worker count. Each shard visits a disjoint
+        // interval of every source, so only the final 32K-bin merge is shared.
+        let z = z.as_flattened();
+        let aux_digits = aux.as_flattened();
+        let count = cm.0.len() * C_DIGITS + z.len() + aux_digits.len();
+        let shards = rayon::current_num_threads()
+            .min(32)
+            .min(count.div_ceil(1 << 18))
+            .max(1);
+        let mut hist = (0..shards)
+            .into_par_iter()
+            .map(|i| {
+                let part = |len: usize| i * len / shards..(i + 1) * len / shards;
+                let mut bins = vec![0i64; B as usize];
+                let mut add = |v: i32| -> Result<(), ProveError> {
+                    let i = (i64::from(v) + B / 2) as usize;
+                    *bins
+                        .get_mut(i)
+                        .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
+                    Ok(())
+                };
+                for &v in &cm.0[part(cm.0.len())] {
+                    for d in split(i64::from(v), C_BASE) {
+                        add(d)?;
+                    }
+                }
+                for &v in &z[part(z.len())] {
+                    add(i32::from(v))?;
+                }
+                for &v in &aux_digits[part(aux_digits.len())] {
+                    add(v)?;
+                }
+                Ok::<_, ProveError>(bins)
+            })
+            .try_reduce_with(|mut a, b| {
+                for (dst, v) in a.iter_mut().zip(b) {
+                    *dst += v;
+                }
+                Ok(a)
+            })
+            .ok_or(ProveError::Layout)??;
+        hist[B as usize / 2] += (1i64 << shape.log) - B - count as i64;
         Ok(Self { aux, hist })
     }
 

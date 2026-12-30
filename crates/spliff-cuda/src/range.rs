@@ -22,6 +22,7 @@ struct Tree<'a> {
     pole: E4,
     size: u32,
     pairs: u32,
+    step: u32,
     quad: Function,
     sum: Function,
     bind: Function,
@@ -78,6 +79,7 @@ pub(crate) fn build<'a>(
         pole,
         size: len as u32,
         pairs: 0,
+        step: 0,
     };
     // Decline before any work is submitted if VRAM is insufficient.
     let alloc = |_: String| ProveError::Unsupported;
@@ -121,12 +123,13 @@ impl Tree<'_> {
             &counts.iter().map(|&x| x as u32).collect::<Vec<_>>(),
         )?;
         gpu.times.upload_bytes += (digits.len() * 2 + counts.len() * 4) as u64;
+        let square = self.pole.mul(self.pole);
         let mut src = 0u64;
         let mut n = self.size / 2;
         while n >= 2 {
             let dst = self.levels + NODE * u64::from(n);
             launch!(gpu,@parents,[n.div_ceil(128),1,1],128,
-                src,dst,n,self.digits,self.counts,self.start,self.pole.0);
+                src,dst,n,self.digits,self.counts,self.start,self.pole.0,square.0);
             src = dst;
             n /= 2;
         }
@@ -140,11 +143,16 @@ impl Tree<'_> {
         if n == 0
             || low.len().checked_mul(high.len()) != Some(n as usize)
             || low.len() + high.len() > 8192
+            || !low.len().is_power_of_two()
+            || !high.len().is_power_of_two()
         {
             return Err("invalid range weights".into());
         }
         let gpu = &mut *self.gpu;
-        let blocks = n.div_ceil(128).min(8192);
+        let blocks = n.div_ceil(128).max(high.len() as u32).min(8192);
+        let mr = m.mul(self.pole);
+        let constant = self.pole.add(self.pole).add(mr.mul(self.pole));
+        let slope = E4::ONE.add(mr);
         let (quad, sum) = (self.quad, self.sum);
         gpu.begin()?;
         let words = (low.len() + high.len()) * 8;
@@ -162,7 +170,7 @@ impl Tree<'_> {
         }
         gpu.times.upload_bytes += words as u64 * 4;
         launch!(gpu,@quad,[blocks,1,1],128,self.src,gpu.tile,n,
-            self.digits,self.counts,self.start,self.pole.0,m.0,u32::from(swap),gpu.program,low.len() as u32);
+            self.digits,self.counts,self.start,self.pole.0,m.0,u32::from(swap),gpu.program,low.len() as u32,self.step,constant.0,slope.0);
         launch!(gpu,@sum,[1,1,1],256,gpu.tile,gpu.ring,blocks);
         let v = gpu.read(gpu.ring, 16)?;
         gpu.complete();
@@ -183,9 +191,10 @@ impl Tree<'_> {
         let gpu = &mut *self.gpu;
         let bind = self.bind;
         launch!(gpu,@bind,[self.pairs.div_ceil(128),1,1],128,self.src,dst,self.pairs,
-            self.digits,self.counts,self.start,self.pole.0,x.0);
+            self.digits,self.counts,self.start,self.pole.0,x.0,self.step);
         self.src = dst;
         self.pairs /= 2;
+        self.step *= 2;
         Ok(())
     }
 }
@@ -197,6 +206,7 @@ impl RangeTree for Tree<'_> {
         }
         self.pairs = 1 << depth;
         let nodes = self.pairs * 2;
+        self.step = u32::from(nodes == self.size);
         self.src = if nodes == self.size {
             0
         } else {
