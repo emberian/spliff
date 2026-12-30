@@ -8,11 +8,11 @@ that PTX is unavailable. No CUDA runtime library is linked.
 
 ## Standalone SPLF60
 
-The prover requests one `FusedTableEngine::resident_fold` session for
-all tables. CUDA accepts K of 32, 64 or 128, tensor widths from 18 bits
-through `MAX_LOG_J`, and up to 4 GiB of packed rows, subject to the trace plan and
-available VRAM. A declined session falls back to packed host contractions.
-The transcript remains on the host.
+The prover requests `resident_fold` for PM60 or `resident_b4_fold` for
+a single unlinked B4 table. CUDA accepts power-of-two K from 32 through
+1,024, tensor widths from 18 bits through `MAX_LOG_J`, and up to 4 GiB
+of packed rows, subject to the trace plan and available VRAM. A declined
+session falls back to packed host contractions. The host owns the transcript.
 
 * The trace writes 64-wire words in panel and column order. Binary MMA
   accumulates the lower Gram triangle across tables, including active-bit
@@ -20,6 +20,10 @@ The transcript remains on the host.
 * The PM60 image kernel uses an 8 KiB shared nibble table. It reads a
   12 × 512 key of 64-coefficient rings, or 3 MiB in coefficient order.
   The host commits the images before drawing the tensor projection.
+* The B4 gather pads each panel row to a multiple of 256 bits and
+  stacks up to 32 panels per column. Groups reuse the same key prefix.
+  Tiled and IMMA kernels consume the same packed stripes. The host
+  inverse-transforms the spectra and commits the digits before J.
 * Projection uses disjoint positive and negative masks and 64-bit word
   addresses. After the Y and Gram commitment, the fold transposes words
   in registers and applies 18 signed byte-plane challenges. Only public
@@ -27,13 +31,20 @@ The transcript remains on the host.
 * The first levels of large C and Z trees use 16 MiB digit stripes and a
   reusable 128 MiB spectrum buffer. The host finishes each frequency dot
   product and reuses aligned subtree blocks for the combined commitment.
-  Subsequent sumchecks and the terminal opening run on the CPU.
+* The [range kernels](kernels/range.cuh) keep the signed leaves and
+  internal numerator/denominator pairs on the GPU. Each sumcheck round
+  returns two E4 coefficients. The host derives the missing endpoint,
+  absorbs the messages and supplies the next challenge. Layers finish
+  on the CPU once 512 pairs remain. For N digits the device uses 98N
+  bytes plus the 128 KiB multiplicity table, reusing earlier levels as
+  scratch. If this allocation fails, the host streams the original tree.
+  The Gram and linear sumchecks and terminal opening run on the CPU.
 
 Set `SPLIFF_FOLDED_TIMINGS=1` for elapsed times, tensor dimensions and
 host witness bytes. The trace interval includes the CUDA Gram computation.
 The `project` interval includes retrieval of Y and Gram. The `images` and
 `fold` intervals include output transfer. For end-to-end measurements see
-[the standalone runs](../../benchmarks/e2e/l1_blocks_and_gpu_folded.csv).
+[the standalone B4 and PM60 comparison](../../benchmarks/e2e/rtx3080_v03.md).
 
 ## Panel execution
 
@@ -53,9 +64,9 @@ Recreate the engine after a failed asynchronous operation.
   active 256-bit ring once for both primes. Warp shuffles select the two
   four-bit contributions to each eight-point transform. The remaining
   butterflies share one multiplication between the two outputs. Each
-  thread accumulates four ranks for one prime across four columns and
-  reduces every four rings with a 64-bit reciprocal. The initial key
-  prefix is 4 MiB. Wider layouts load more key blocks on first use.
+  thread accumulates two or three of the five ranks for one prime across
+  four columns and reduces every four rings with a 64-bit reciprocal.
+  Wider layouts load more key blocks on first use.
 * Panels with up to 128 columns and more than 32 rings split the rings
   between two blocks per column tile. The second partial sum uses the
   existing 2 MiB digest scratch area. Panel serialization adds the two
@@ -93,8 +104,8 @@ ptxas -v -arch=sm_86 ampere.ptx -o ampere.cubin
 cuobjdump -sass ampere.cubin
 ```
 
-CUDA 13.1 `ptxas` reported zero stack, spill stores and spill loads for
-all 24 entries. The standalone PM60 image kernel uses 40 registers. The IMMA multiply uses 78 registers and the byte-plane
+For the earlier 24-entry module, CUDA 13.1 `ptxas` reported zero stack,
+spill stores and spill loads. The standalone PM60 image kernel uses 40 registers. The IMMA multiply uses 78 registers and the byte-plane
 NTT uses 64. Disassembly shows 16 unsigned IMMA operations in the product loop.
 `b4_commit_tiled` uses 64 registers per thread and 48 KiB
 of shared memory at 1,024 threads per block. `compact_trace` uses 96
@@ -116,7 +127,7 @@ creating the engine to pack the key into unsigned byte planes at key load.
 `b4_commit_imma` warp owns a single frequency and prime. It multiplies
 16 columns by eight ranks, contracting the ring dimension in steps of 32.
 Each of the 16 byte pairs contributes to one of seven s32 diagonals.
-At 2,048 rings even the largest diagonal fits below 2^29. Carry the low
+At 4,096 rings even the largest diagonal fits below 2^30. Carry the low
 four diagonals into the high word, fold with the residues of 2^32 and
 2^64, then apply one reciprocal reduction per result.
 
@@ -133,7 +144,7 @@ before the pair, with 57% CPU load. These are single samples.
 
 This layout needs 21,846 × 238 × 512 × 8 = 21,296,529,408 independent
 rank products. Sixteen byte pairs give 340.74 billion MACs before padding.
-The 64 MiB scratch buffer is reused across stripes. Rounding columns to
+That run used 64 MiB of scratch. Stacked B4 now reserves 128 MiB for IMMA stripes. Rounding columns to
 16 and rings to 32 leads to 22.92 GB of logical intermediate stores and
 loads combined. This is separate from witness traffic. The measurement
 includes both kernels and cannot isolate the cost of the intermediate.
