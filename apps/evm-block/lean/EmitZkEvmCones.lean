@@ -1,4 +1,5 @@
 import ZkEvm
+import ZkEvm.Bitsliced
 
 open ZkEvm
 
@@ -12,12 +13,41 @@ private def pushNat48BE (b : ByteArray) (val : Nat) : ByteArray := Id.run do
     out := out.push (UInt8.ofNat ((val >>> shift) % 256))
   return out
 
+private structure Options where
+  dir : Option System.FilePath := none
+  kernels : Option System.FilePath := none
+  binary : Bool := false
+  binaryDir : Option System.FilePath := none
+
+private def options (o : Options) : List String → IO Options
+  | [] => pure o
+  | "--out-dir" :: d :: xs => options {o with dir := some d} xs
+  | "--emit-binary" :: xs =>
+    match xs with
+    | d :: rest =>
+      if d.startsWith "--" then options {o with binary := true} (d :: rest)
+      else options {o with binary := true, binaryDir := some d} rest
+    | [] => pure {o with binary := true}
+  | "--emit-bitsliced" :: d :: xs | "--emit-c-kernels" :: d :: xs =>
+    options {o with kernels := some d} xs
+  | _ => throw (IO.userError "usage: emit-zkevm-cones [--out-dir DIR] [--emit-binary [DIR]] [--emit-c-kernels DIR | --emit-bitsliced DIR]")
+termination_by args => args.length
+
+-- Hash both inputs to the generated code, including the nonlinear schedule.
+private def hashes (cone zm : System.FilePath) : IO (String × String) := do
+  let script := "import hashlib,sys\nfor p in sys.argv[1:]: print(hashlib.sha256(open(p,'rb').read()).hexdigest())"
+  let s ← IO.Process.run {cmd := "python3", args := #["-c",script,cone.toString,zm.toString]}
+  let [a,b] := s.trimAscii.toString.splitOn "\n" | throw (IO.userError "SHA-256 output")
+  require (a.length == 64 && b.length == 64) "SHA-256 length"
+  return (a,b)
+
 def main (args : List String) : IO Unit := do
-  let outDir : System.FilePath ← match args with
-    | [] => pure "../emitted"
-    | ["--out-dir", d] => pure d
-    | _ => throw (IO.userError "usage: emit-zkevm-cones [--out-dir PATH]")
+  let o ← options {} args
+  let outDir := o.dir.getD (o.kernels.getD (o.binaryDir.getD "../emitted"))
+  let binaryDir := o.binaryDir.getD outDir
   IO.FS.createDirAll outDir
+  if o.binary then IO.FS.createDirAll binaryDir
+  let mut header := Bitsliced.preamble
 
   let mut totalBits : Nat := 0
   let mut manifestLines : Array String := #["{", "  \"format\": \"CONE1+ZMETA1\","]
@@ -73,8 +103,15 @@ def main (args : List String) : IO Unit := do
       s!"{name}: decodeCone1 failed to reject trailing byte!"
 
     let metaBytes := encodeZMeta metaDesc
-    IO.FS.writeBinFile (outDir / (name ++ ".cone")) coneBytes
-    IO.FS.writeBinFile (outDir / (name ++ ".zmeta")) metaBytes
+    let conePath := outDir / (name ++ ".cone")
+    let metaPath := outDir / (name ++ ".zmeta")
+    IO.FS.writeBinFile conePath coneBytes
+    IO.FS.writeBinFile metaPath metaBytes
+    if o.binary then
+      IO.FS.writeBinFile (binaryDir / (name ++ ".bcone")) (← Bitsliced.binary cone)
+    if o.kernels.isSome then
+      let (a,b) ← hashes conePath metaPath
+      header := header ++ (← Bitsliced.kernel cone metaDesc a b)
 
     totalBits := totalBits + cone.n
     let comma := if idx + 1 < tables.length then "," else ""
@@ -120,4 +157,9 @@ def main (args : List String) : IO Unit := do
   manifestLines := manifestLines.push s!"  \"total_template_witness_bits\": {totalBits}"
   manifestLines := manifestLines.push "}\n"
   IO.FS.writeFile (outDir / "manifest.json") ("\n".intercalate manifestLines.toList)
+  if let some dir := o.kernels then
+    IO.FS.createDirAll dir
+    header := header ++ "}\n#undef ZKEVM_CONE_FN\n#define ZKEVM_FOR_EACH_CONE(F)"
+    for (name,_) in tables do header := header ++ s!" F({name})"
+    IO.FS.writeFile (dir / "emitted_zkevm_bitsliced.hpp") (header ++ "\n")
   IO.println s!"ALL {tables.length} SINGLE-SOURCE OSAKA ZKEVM CONES & 28 CLOSED BUS CHANNELS EMITTED (total template bits = {totalBits})"

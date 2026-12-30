@@ -62,7 +62,7 @@
       }
     }
   },
-  "evidence_sha256": "c3f6de6c49382b07f9dfe75b60ff9f25f5c723297e1999f3b699ef8c7c3bd5af",
+  "evidence_sha256": "964b94aa2f99067ea440a663de08c3b48c160b51b98df10438a0a697f6375fa2",
   "format": "CW1",
   "rv64im": {
     "compact_sha256": "034c571c7d3bab467eac9b8478edc584d7e6c382b27a5bb47703fed98fcdd419",
@@ -270,6 +270,8 @@
     }
   },
   "sources_sha256": {
+    "bitsliced_checker": "bdaef9db66d065f5a48f70899c9273b0c2d75c331505f809e7fa47114d3e72ad",
+    "bitsliced_emitter": "1d1bd0df736480a9ce1eb0177126a29240c920d3068345e683431f8f8469346c",
     "cuda-tensorcore": {
       "circuit.hpp": "ac1e08b01dd38ed77a82deec19caf7a2245f4fcb54a14341c04d42c734adccd1",
       "compiled_sections": "934f9c39097cac8805d4d957973fd724e0c6b8ac9399ccb42ffb80ec5571790c",
@@ -285,9 +287,9 @@
       "verifier_evaluator": "fd2b69e23ffee9aa4e10cb6d709f31428bef1a0a2b40000fa5d0180ba0e27e17"
     },
     "native_checker": "4fcffa867835fa566d8d397a9cfc4eabbebe188f5f27df434be16164cb96c40d",
-    "reference_checker": "cedceeb18d6b57602a0ffa61d8f02beaa237932e0cdeb3a7b89a200d63d91b23",
+    "reference_checker": "85d4ce6b0fee6be90d1bafe40b6b5e29e7808a5988d4437eb634ee69b8ebd3fb",
     "semvm-contracts": {
-      "compiled_sections": "e12b86a8b907b7806d8e98dec22d29443ddd62cf7430af9a26372610f21afb9c"
+      "compiled_sections": "ab52c077ae9065f85d129f079f123e0e61d8269e54b87a7c59123ac3819ae378"
     },
     "streaming-low-ram": {
       "register_fixture": "87a664ae50c092e028e70642f11bfb9cb107970407d15787927d2d413a3301ed"

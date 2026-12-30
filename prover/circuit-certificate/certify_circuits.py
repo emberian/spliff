@@ -25,6 +25,8 @@ SOURCES = {
 }
 GATES = HERE.parents[1] / "lean/PositiveConeGram/Gates.lean"
 MANIFEST = HERE / "manifest.json"
+LEAN = HERE.parents[1] / "lean"
+BITSLICED_TEST = HERE / "test_emitted_bitsliced.cpp"
 
 
 class Invalid(Exception):
@@ -110,6 +112,8 @@ def emitters():
     sources["semvm-contracts"] = {"compiled_sections": sha256(body.encode()).hexdigest()}
     sources["reference_checker"] = sha256(Path(__file__).read_bytes()).hexdigest()
     sources["native_checker"] = sha256((HERE / "certify_circuits.cpp").read_bytes()).hexdigest()
+    sources["bitsliced_checker"] = sha256(BITSLICED_TEST.read_bytes()).hexdigest()
+    sources["bitsliced_emitter"] = sha256((LEAN / "EmitCone.lean").read_bytes()).hexdigest()
     return "".join(headers), {"Gates.lean": gates, "sources_sha256": sources}
 
 
@@ -958,6 +962,59 @@ def check_compact(directory):
         print(f"PASS  {key} ordered descriptor, {n:,} rows and 64 output lanes")
 
 
+def test_bitsliced(directory, expected, flags):
+    """Authenticate the pins actually compiled into the C++ evaluation functions."""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "check"
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra",
+                        *flags, "-I", directory, BITSLICED_TEST, "-o", exe], check=True)
+        report = subprocess.check_output([exe, directory], text=True)
+    pins = {}
+    for line in report.splitlines():
+        if line.startswith("PIN "):
+            _, filename, digest = line.split()
+            require(filename not in pins, f"duplicate kernel pin {filename}")
+            pins[filename] = digest
+    check_manifest({name: sha256((directory / name).read_bytes()).hexdigest()
+                    for name in expected}, pins, "kernel pins")
+    for line in report.splitlines():
+        if not line.startswith("PIN "):
+            print(line, flush=True)
+
+
+def check_bitsliced():
+    """Generate from the Lean builders into private, separate include directories."""
+    for compact in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp).resolve()
+            mode = ["--compact"] if compact else []
+            subprocess.run(["lake", "exe", "emit-cone", *mode, "--emit-bitsliced", directory],
+                           cwd=LEAN, check=True)
+            if compact:
+                check_compact(directory)
+            expected = []
+            for name, filename in DESCRIPTORS.items():
+                if compact and name in ("sha256", "blake3"):
+                    filename = name + "-compact.cone"
+                else:
+                    require((directory / filename).read_bytes() ==
+                            (HERE.parent / "cones" / filename).read_bytes(), f"stale {filename}")
+                expected.append(filename)
+            test_bitsliced(directory, expected, ["-DTEST_COMPACT"] if compact else [])
+
+
+def check_osaka(directory):
+    issued = HERE.parents[1] / "apps/evm-block/emitted"
+    tables = json.loads((issued / "manifest.json").read_text())["tables"]
+    names = {table["name"] for table in tables}
+    require(len(names) == len(tables) == 19, "Osaka table count")
+    expected = [name + ext for name in names for ext in (".cone", ".zmeta")]
+    for filename in expected:
+        require((issued / filename).read_bytes() == (directory / filename).read_bytes(),
+                f"Osaka descriptor differs: {filename}")
+    test_bitsliced(directory, expected, ["-DTEST_ZKEVM"])
+
+
 def reference_cone(name):
     n, p, q, ties = {"sha256": (27648, 768, 256, 768), "simon": (8704, 128, 128, 0),
                      "rv64im": (4416, 192, 64, 192), "blake3": (18944, 768, 256, 768)}[name]
@@ -1033,12 +1090,20 @@ def main():
                         help="also save compact DAGs and CW1 operators in a new directory (~2.6 GB)")
     parser.add_argument("--compact-dir", type=Path, metavar="DIR",
                         help="also check separate descriptors from emit-cone --compact")
+    parser.add_argument("--bitsliced", action="store_true",
+                        help="generate, compile and test standard and compact Lean kernels")
+    parser.add_argument("--zkevm-bitsliced-dir", type=Path, metavar="DIR",
+                        help="check Osaka --emit-binary and --emit-c-kernels outputs in DIR")
     args = parser.parse_args()
     full = args.export or args.write_manifest or args.full
     if args.live and (args.native or full):
         parser.error("--live is for fast replay only")
     if args.compact_dir:
         check_compact(args.compact_dir)
+    if args.bitsliced or args.write_manifest:
+        check_bitsliced()
+    if args.zkevm_bitsliced_dir:
+        check_osaka(args.zkevm_bitsliced_dir.resolve())
     if not (args.native or full):
         replay(json.loads(MANIFEST.read_text()), args.live)
         return
