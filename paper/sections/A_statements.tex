@@ -62,8 +62,8 @@ Then every node opens, its planes are valid and a distinct digit-valid inner ope
 An alternative leaf opening differing modulo $p$ gives a collision with squared norm at most $B_c$.
 
 For the separate \code{LogUp12} tree, a multi-column leaf uses $\factLeafTotal{}$ rings before the profile bank.
-\code{receipt_sound} assumes consistent descendant planes, terminal ties, fraction-tree checks with vanishing unmasked root numerator, good draws, signs and exact selector and fold checks.
-It gives local validity and opening consistency or a collision.
+Given the opened coefficient equation, matching affine pads and claims, public round checks and draws outside the exceptional sets, \code{SessionEvidence.sound} derives the zero root numerator and the parent equation.
+For fixed padded rows and a causal schedule of at most 19 levels, \code{false_root_count} charges at most $608/|S'|$ for the fraction rounds with exact ledger and endpoint. Ledger batching and opening consistency are separate obligations.
 
 \paragraph{Direct conditional special soundness.}
 For profile tags 1--4, a true result of \code{sinterVerifySplf60V2} implies the conjunction of acceptance predicates for the supplied key, linear rows, targets and bytes.
@@ -73,7 +73,7 @@ Assume compiler coverage and headroom, at most $2^r-2$ values before padding, an
 Then the decoded tables of $x$ are valid or a bounded kernel vector exists.
 
 \paragraph{Consistency of openings.}
-For each rewind, \code{opened_root_sound} takes three digit-valid openings of the same roots, uniqueness or a PCS collision, sign checks, common data, exact basis checks (V5)--(V8) and the fold check (V4).
+\code{opened_root_sound} takes three digit-valid openings per root, uniqueness or a collision, sign checks, common data, exact basis checks (V5)--(V8) and (V4).
 The result gives the ranged openings, valid decoded tables and the response mixture or a collision.
 For \code{FoldedSplf60V2Receipt}, the range, Gram and fold trees supply those openings and binding.
 With the same sign, common-data and equation premises and the profile width and norm budgets, the centered extracted Gram vector equals the range witness $W$, the raw extraction is its ring encoding and the leaf budget fits \code{foldedTerminalSq}.
@@ -116,10 +116,9 @@ Under marginal uniformity the graph agrees, an edge binding fails, or all tests 
 With affine batching and a fresh isolating coefficient this last bound becomes $2p^{-4}<2^{-238}$.
 
 \paragraph{Recursion.}
-For any direct program, statement, proof, oracle and trace, \code{Direct.Circuit}, \code{Direct.Encoding} and \code{Direct.Matches} imply \code{Splf60V2Acceptance} for the key and the two components of \code{receiptProjection}.
-In the split history scheme, successful tip verification at length $t$ implies the existence of intermediate states and step witnesses forming a valid chain, and a witness satisfying the cursor accumulator.
-Each step checks the prefix by replay.
-The scalar norm-reset rule with challenge $\chi$ bounds the recomposed witness magnitude by $129\cdot2^{21}$ for $\norm{\chi}_1\le128$. The history step checks the full matrix relation.
+In the direct model, the circuit, encoding and matching predicates on one trace imply \code{Splf60V2Acceptance} for the key and both components of \code{receiptProjection}.
+A verified length-$t$ tip implies a valid chain of states and step witnesses and a cursor accumulator witness. Each step replays its prefix.
+For $\norm{\chi}_1\le128$, scalar norm reset bounds the recomposed witness magnitude by $129\cdot2^{21}$. Each step checks the full matrix relation.
 
 \begin{table*}[p]
 \caption{Integer circuits, projections and extraction. In the three declaration tables append \texttt{.lean} to filenames. Prefix paths and names with \texttt{PositiveConeGram} (\factLeanPcgMods{} modules) above the divider and \texttt{Spliff} (\factLeanSpliffMods{} modules) thereafter.}\label{tab:lean_core}
@@ -149,6 +148,8 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Tensor moment}{TensorCompleteness}{TensorCompleteness}{tensor_eighth}
 \entry{Joint guards}{TensorCompleteness}{TensorCompleteness}{combined_guard}
 \entry{Ideal rewinding}{InteractiveRewinding}{InteractiveRewinding}{theorem3_wald_linear_knowledge_soundness_of_clearing}
+\entry{Checked extraction}{WholeSystemSecurity.RewindBridge}{RewindBridge}{interactive_bundle_soundness}
+\entry{Joint codecs}{ProjectionCodec}{ProjectionCodec}{b4_joint}
 \entry{B4 runner}{ConfidenceTheorems}{ConfidenceTheorems}{explicit_b4_operational_rewinding}
 \entry{Response entry}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_per_coordinate_completeness}
 \entry{Response matrix}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_response_completeness}
@@ -188,7 +189,7 @@ Result & Namespace & File & Declaration\\\midrule
 \begin{table*}[p]
 \caption{Commitments and receipt verification. Source paths are relative to the library directory.}\label{tab:lean_ext}
 \fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
-\renewcommand{\arraystretch}{1.02}
+\renewcommand{\arraystretch}{.98}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
 \toprule
 Result & Namespace & File & Declaration\\\midrule
@@ -228,7 +229,8 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Narrow grids}{NarrowRange.Grid}{NarrowRange}{fork_sound}
 \entry{Decoded leaf}{TerminalBridge.Pair}{TerminalBridge}{opens_full}
 \entry{LogUp layout}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{profile}
-\entry{LogUp receipt}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{receipt_sound}
+\entry{LogUp rounds}{FastHidingPcs.LogUp.Rounds}{LogUpRounds}{false_root_count}
+\entry{LogUp batch}{WholeSystemSecurity.Radix.LogUp12}{FoldedComposition}{SessionEvidence.sound}
 \entry{Round error}{FastHidingPcs}{FastHidingPcs}{degreeDSumcheck_sound_count_le}
 \entry{Digit offsets}{FastHidingPcs}{FastHidingPcs}{layer_digits_exact}
 \entry{Stepped PCS extract}{FastHidingPcs.Stepped}{FastHidingPcs}{bottom_up}
@@ -236,14 +238,15 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Byte predicates}{SinterVerifier}{SinterVerifier}{sinterVerifySplf60V2_sound}
 \entry{B4 stage one}{WholeSystemSecurity.Folded.B4Domain}{B4Domain}{stage_one_agreement}
 \entry{Selector lifts}{WholeSystemSecurity.Radix}{StageOneLifts}{folded_field_tables_or_collision}
-\entry{PM60 block layout}{WholeSystemSecurity.ReceiptLayout}{ReceiptLayout}{mixed_layout_sound}
+\entry{PM60 field lifts}{WholeSystemSecurity.ReceiptLayout}{FieldLayout}{mixed_field_sound}
+\entry{PM60 linked receipt}{WholeSystemSecurity.LinkedLayout}{FoldedComposition}{linked_field_receipt}
 \entry{Opened links}{WholeSystemSecurity.Folded.Bundle.Grid}{BundleValidity}{opened_bundle_sound}
 \entry{Trailer row-count pin}{WholeSystemSecurity}{WholeSystemSecurity}{prefix_truncation_statement_rejected}
 \entry{Zero-skip functions}{WholeSystemSecurity}{WholeSystemSecurity}{zero_skip_byte_invariance}
 \entry{Gram oracle}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_gram_rom_extraction}
 \entry{Early query}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_any_order}
 \entry{Direct conditional forks}{WholeSystemSecurity.Direct}{WholeSystemSecurity}{receipt_tables_or_collision}
-\entry{Eight-plane leaf}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_terminal_parameters}
+\entry{Terminal budgets}{TerminalBridge}{TerminalBudget}{receipt_binding}
 \entry{Opened-root consistency}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{opened_root_sound}
 \entry{Folded special soundness}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_receipt_tables_or_msis_collision}
 \entry{Tag 2 multi-column}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{response_floor}

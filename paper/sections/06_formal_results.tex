@@ -48,11 +48,12 @@ Trace-specialized keys reveal the selected schedule.
 The finite version is \code{theorem3_operational_wald_linear_knowledge_soundness} (\cref{tab:lean_core}). It allows $K+1$ expected calls each for extraction and consistency and $2(K+1)$ for uniqueness, with slack \eqref{eq:fuel}.
 At $T\ge146\cdot255^{18}$ and $W_f+1\ge2^{136}$ the interactive statistical sum is below $2^{-133}$ for either projection law at the dimensions of \cref{sec:fold}.
 For shared dense blocks both the two-attempt and Wald bounds hold.
+In the clear game, checking the extracted matrix against the actual header and anchor responses preserves the per-key Wald bound. This route derives the selector equations without selector queries. Bundle validity additionally requires compiler alignment and separated link identities.
 \emph{Assumptions.} A nonempty finite key list, a resettable classical tape, the margins \eqref{eq:radii}, coprime nonzero differences and the stated independent coin laws.
 \emph{Not covered.} Wall time, quantum rewinding and an implementation of independent tensor draws by a concrete hash.
 
 \paragraph{Completeness.}
-\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. \code{combined_guard} adds the projection term of \cref{sec:fold} with threshold $523{,}776$.
+\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. For one zero-padded table, \code{b4_joint} combines both codecs at the threshold $523{,}776$ of \cref{sec:fold}.
 \emph{Assumptions.} Rows fixed before the challenges, independent signed-byte columns and independent bit-difference factors.
 \emph{Not covered.} A joint failure rate for all commitment layers and terminal retries, or privacy of a witness-dependent abort.
 
@@ -73,15 +74,16 @@ The quartic check costs $(6n+5)/p^4$. With a binary top plane and one fresh endp
 \paragraph{Stepped commitments.}
 \emph{Statement.} \code{Stepped.bottom_up} derives valid planes and opening equations throughout the tree. A different digit-valid inner opening gives a kernel vector with infinity norm at most $66{,}048<p/2$. The leaf alternative has a separate squared-norm budget.
 \emph{Assumptions.} Both child plane arrays agree with the corresponding fork inputs. Every internal node satisfies the subtracted commitment equation and coordinatewise $P_4=0$ after division by the challenge difference. Differences are nonzero with coefficient magnitudes at most four, including at the leaf. The leaf equations share a recovered high bin. Extracted data have magnitude at most $16{,}384$.
-\emph{Not covered.} \code{Pair.opens_full} handles decoded pairs up to 62 with a low-root correction. The collision budget above still requires four.
+For decoded leaf pairs with distinct residues modulo four, \code{receipt_binding} separately allows differences up to 62. Its tighter bound assumes the two convolution operator bounds.
+\emph{Not covered.} Deriving these operator bounds from the fixed-point verifier or substituting them throughout the tree.
 
 \paragraph{Direct and folded receipts.}
 \emph{Statement.} Successful direct execution implies the parsing, transcript, codec, sumcheck, lift and norm predicates in \code{Splf60V2Acceptance}.
 With rewinds, \code{receipt_tables_or_collision} yields valid direct tables or a short collision.
 For structured folded modes 3 and 5, \code{folded_receipt_tables_or_msis_collision} identifies the centered Gram extraction with the range witness, proves local table validity and the response mixture, or yields a PCS or initial-key collision.
 \emph{Assumptions.} Direct mode requires a bound statement, a short cleared fork, short same-image views, exact batched identities at more than $2^r$ distinct nonzero challenges for $r$ rounds, coverage and headroom.
-The folded result needs compatible trees, signs, common earlier data and exact selector and fold checks. Under a separate shape budget, \code{folded_field_tables_or_collision} lifts the selector field checks. For aligned panels, \code{opened_bundle_sound} adds public slices, copies, pins, products, uniform columns and memory links given separated identities on the same witness.
-\emph{Not covered.} Obtaining the selector rewinds, trees and link identities from an accepted folded transcript, or extraction from direct acceptance alone.
+The folded result needs compatible trees, signs, common earlier data and exact selector and fold checks. In a two-table PM60 instance, \code{linked_field_receipt} lifts field checks on selectors, aligns all 18 responses and recovers the public rows and their copy link given six block checks per response, padding checks and link forks.
+\emph{Not covered.} Constructing these rewinds from folded bytes, or extraction from direct acceptance alone.
 
 \paragraph{Parameters and estimator convention.}
 \emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring multi-column budget follow from the rank records and the separate \code{LogUp12} layout.
