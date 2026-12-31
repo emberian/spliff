@@ -1372,6 +1372,7 @@ impl Twist for LinkProver<'_> {
 /// This matters for the many independent 32-bit stack read points.
 enum LinkColumn {
     Dense(Vec<E4>),
+    Projected(std::sync::Arc<Vec<E4>>, usize),
     Indexed(Vec<u8>, Vec<E4>),
 }
 
@@ -1379,6 +1380,7 @@ impl LinkColumn {
     fn len(&self) -> usize {
         match self {
             Self::Dense(v) => v.len(),
+            Self::Projected(_, n) => *n,
             Self::Indexed(v, _) => v.len(),
         }
     }
@@ -1387,6 +1389,7 @@ impl LinkColumn {
     fn at(&self, index: usize) -> E4 {
         match self {
             Self::Dense(v) => v[index],
+            Self::Projected(v, _) => v.get(index).copied().unwrap_or(E4::ZERO),
             Self::Indexed(v, lookup) => lookup[usize::from(v[index])],
         }
     }
@@ -1403,6 +1406,14 @@ impl LinkColumn {
                     v[i] = fold(v[2 * i], v[2 * i + 1]);
                 }
                 v.truncate(half);
+            }
+            Self::Projected(v, _) => {
+                let mut dense = Vec::with_capacity(half);
+                for pair in v.chunks(2) {
+                    dense.push(fold(pair[0], pair.get(1).copied().unwrap_or(E4::ZERO)));
+                }
+                dense.resize(half, E4::ZERO);
+                *self = Self::Dense(dense);
             }
             Self::Indexed(v, lookup) => {
                 let width = lookup.len();
@@ -1468,6 +1479,11 @@ impl<'a> LinkProver<'a> {
         match f {
             Factor::Eq(pt) => eq_e4(pt),
             Factor::Stride(rows) => rows.dense(n),
+            Factor::Projected(weights) => {
+                let mut v = weights.to_vec();
+                v.resize(n, E4::ZERO);
+                v
+            }
             Factor::Select(weights) => {
                 let mut v = vec![E4::ZERO; n];
                 for &(i, k) in weights {
@@ -1638,7 +1654,15 @@ impl<'a> LinkProver<'a> {
         let mut polys = Vec::new();
         for term in terms {
             let mut cols = Vec::new();
+            // Projected terms are already grouped by signed port. Scanning
+            // all previous ports here is quadratic in the graph width.
+            let projected = matches!(term.factors.first(), Some(Factor::Projected(_)));
             for factor in &term.factors {
+                if projected {
+                    cols.push(factors.len());
+                    factors.push((term.t, factor));
+                    continue;
+                }
                 let index = factors
                     .iter()
                     .position(|&(t, prior)| {
@@ -1668,6 +1692,9 @@ impl<'a> LinkProver<'a> {
             .into_par_iter()
             .map(|(t, f)| {
                 let n = 1 << protocol::row_log(self.pw.l, t);
+                if let Factor::Projected(weights) = f {
+                    return LinkColumn::Projected(weights.clone(), n);
+                }
                 if let Factor::W(weights) = f {
                     if n >= 4096 && weights.len() <= 4 {
                         let mut lookup = Vec::with_capacity(n / 2);
@@ -3701,6 +3728,31 @@ mod privacy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_column_matches_padded_dense() {
+        let mut tr = Transcript::new(&[11; 32], &[12; 32]);
+        for n in [1, 3, 32, 127, 4095, 4096] {
+            let live = std::sync::Arc::new((0..n).map(|_| tr.draw_e4(b"row")).collect::<Vec<_>>());
+            let mut plain = live.to_vec();
+            plain.resize(4096, E4::ZERO);
+            let mut dense = LinkColumn::Dense(plain);
+            let mut projected = LinkColumn::Projected(live.clone(), 4096);
+            loop {
+                assert_eq!(projected.len(), dense.len());
+                for i in 0..dense.len() {
+                    assert_eq!(projected.at(i), dense.at(i));
+                }
+                if dense.len() == 1 {
+                    break;
+                }
+                let x = tr.draw_e4(b"bind");
+                dense.bind(x);
+                projected.bind(x);
+            }
+            assert_eq!(std::sync::Arc::strong_count(&live), 1);
+        }
+    }
 
     #[test]
     fn link_round_matches_literal_mixed_degrees() {

@@ -62,6 +62,8 @@ pub enum Factor {
     Eq(Vec<F>),
     /// Weighted public row selectors for a cohort of fixed links.
     Select(Selectors),
+    /// One coefficient per live row, implicitly zero at padded rows.
+    Projected(alloc::sync::Arc<Vec<F>>),
     /// Selected rows separated by constant strides, weighted by eq(rho, i).
     Stride(stride::Rows),
     /// Multilinearization of eq(x,u) eq(y,u) on Boolean u.
@@ -77,6 +79,9 @@ impl Factor {
             Self::Select(weights) => weights
                 .iter()
                 .fold(F::ZERO, |v, &(i, k)| v.add(k.mul(at(r, i)))),
+            Self::Projected(weights) => {
+                F::sum_products(weights.iter().enumerate().map(|(i, &k)| (k, at(r, i))))
+            }
             Self::Lt(t) => less(r, t),
             Self::Pair(x, y) => r.iter().zip(x).zip(y).fold(F::ONE, |v, ((&a, &b), &c)| {
                 v.mul(
@@ -920,15 +925,11 @@ fn run(
             {
                 return None;
             }
-            let mut selectors = Selectors::default();
-            for item in weights.into_iter().enumerate() {
-                selectors.push(item);
-            }
             rows.push(Term {
                 t,
                 coeff: F::ONE,
                 factors: vec![
-                    Factor::Select(selectors),
+                    Factor::Projected(alloc::sync::Arc::new(weights)),
                     Factor::Limbs(vec![
                         (wire, bits, F::ONE),
                         (wire + bits - 1, 1, F::from_scalar(P60 - (1 << bits))),
@@ -964,6 +965,13 @@ fn run(
                 continue;
             } else if let Factor::Stride(v) = factor {
                 v.eval(&r[..n], &mut strides)
+            } else if let Factor::Projected(weights) = factor {
+                if n <= 20 {
+                    let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
+                    F::sum_products(weights.iter().copied().zip(table.iter().copied()))
+                } else {
+                    factor.public(&r[..n])?
+                }
             } else if let Factor::Select(weights) = factor {
                 if n <= 20
                     && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)
@@ -1132,6 +1140,24 @@ pub fn projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projected_factor_matches_row_selectors() {
+        let mut tr = Transcript::new(&[9; 32], &[4; 32]);
+        let r = point(&mut tr, b"point", 8);
+        let table = eq_table(&r);
+        for n in [1, 16, 187, 256] {
+            let weights = point(&mut tr, b"weights", n);
+            let mut selectors = Selectors::default();
+            for (i, &x) in weights.iter().enumerate() {
+                selectors.push((i, x));
+            }
+            let value = F::sum_products(weights.iter().copied().zip(table.iter().copied()));
+            let projected = Factor::Projected(alloc::sync::Arc::new(weights));
+            assert_eq!(projected.public(&r), Some(value));
+            assert_eq!(Factor::Select(selectors).public(&r), Some(value));
+        }
+    }
+
     #[test]
     fn cycle_and_time_weights_match_enumeration() {
         let mut tr = Transcript::new(&[0; 32], &[3; 32]);

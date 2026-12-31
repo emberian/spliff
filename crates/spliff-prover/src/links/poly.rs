@@ -112,6 +112,11 @@ impl Matrix<'_> {
         match f {
             Factor::Eq(pt) => eq_table(pt),
             Factor::Stride(rows) => rows.dense(n),
+            Factor::Projected(weights) => {
+                let mut v = weights.to_vec();
+                v.resize(n, F::ZERO);
+                v
+            }
             Factor::Select(weights) => {
                 let mut v = vec![F::ZERO; n];
                 for &(i, k) in weights {
