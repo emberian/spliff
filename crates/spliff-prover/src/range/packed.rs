@@ -168,6 +168,18 @@ impl Point {
     }
 }
 
+// Each unbound coefficient indexes a consecutive block of codes. The
+// challenges already bound are its low bits, in little-endian order.
+#[inline]
+fn contracted(codes: &[u16; WIDTH], i: usize, prefix: &[E4], bound: &[Sample]) -> E4 {
+    E4::sum_products(
+        prefix
+            .iter()
+            .zip(&codes[i * prefix.len()..])
+            .map(|(&e, &k)| (e, bound[k as usize].w)),
+    )
+}
+
 struct Stream<'a> {
     codes: CodeSource<'a>,
     live: Vec<usize>,
@@ -232,23 +244,58 @@ impl<'a> Packed<'a> {
         self.rows.len() + self.stream.as_ref().map_or(0, |s| s.live.len())
     }
 
-    fn row(&self, j: usize, linear: &Linear<'_>) -> Row {
+    fn codes(&self, j: usize) -> [u16; WIDTH] {
         if let Some(s) = &self.stream {
             if let Some(&i) = s.live.get(j) {
-                return Row {
-                    index: i,
-                    codes: (s.codes.read)(i),
-                    eq: s.tau.at(i),
-                    l: if i < linear.shape.data {
-                        s.high.at(i).mul(linear.scale)
-                    } else {
-                        E4::ZERO
-                    },
-                };
+                return (s.codes.read)(i);
             }
-            return self.rows[j - s.live.len()];
+            return self.rows[j - s.live.len()].codes;
         }
-        self.rows[j]
+        self.rows[j].codes
+    }
+
+    fn weights(&self, j: usize, linear: &Linear<'_>) -> (usize, E4, E4) {
+        let row = if let Some(s) = &self.stream {
+            if let Some(&i) = s.live.get(j) {
+                let l = if i < linear.shape.data {
+                    s.high.at(i).mul(linear.scale)
+                } else {
+                    E4::ZERO
+                };
+                return (i, l, s.tau.at(i));
+            }
+            &self.rows[j - s.live.len()]
+        } else {
+            &self.rows[j]
+        };
+        (row.index, row.l, row.eq)
+    }
+
+    fn materialize(&self, bound: &[Sample], challenges: &[E4]) -> Vec<E4> {
+        if let &[x] = challenges {
+            if self.stream.is_some() {
+                return Vec::new();
+            }
+            return self
+                .rows
+                .par_iter()
+                .map(|row| {
+                    let at = |i: usize| bound[row.codes[i] as usize].w;
+                    core::array::from_fn(|j| lerp(at(2 * j), at(2 * j + 1), x))
+                })
+                .collect::<Vec<[E4; WIDTH / 2]>>()
+                .into_flattened();
+        }
+        debug_assert_eq!(challenges.len(), 3);
+        let prefix = eq_e4(challenges);
+        (0..self.len())
+            .into_par_iter()
+            .map(|j| {
+                let codes = self.codes(j);
+                core::array::from_fn(|i| contracted(&codes, i, &prefix, bound))
+            })
+            .collect::<Vec<[E4; 8]>>()
+            .into_flattened()
     }
 
     pub(super) fn new(digits: &[i8], linear: &Linear<'_>, high: &[E4], tau_hi: &[E4]) -> Self {
@@ -330,15 +377,15 @@ impl<'a> Packed<'a> {
                 let mut left = [E4::ZERO; WIDTH];
                 let mut eq = [E4::ZERO; WIDTH];
                 for j in worker * len / workers..(worker + 1) * len / workers {
-                    let row = self.row(j, linear);
-                    let l = if row.index < n {
-                        low.fill(row.l, &mut left);
+                    let (index, weight, tau) = self.weights(j, linear);
+                    let l = if index < n {
+                        low.fill(weight, &mut left);
                         &left
                     } else {
-                        &linear.pads[row.index - n]
+                        &linear.pads[index - n]
                     };
-                    tau_lo.fill(row.eq, &mut eq);
-                    scatter(&mut hist, &mut counts, &row.codes, l, &eq);
+                    tau_lo.fill(tau, &mut eq);
+                    scatter(&mut hist, &mut counts, &self.codes(j), l, &eq);
                 }
                 hist.into_iter().map(BucketSum::finish).collect::<Vec<_>>()
             })
@@ -402,9 +449,10 @@ impl<'a> Packed<'a> {
             .collect();
         // Only W varies independently across all coefficients. Keep L
         // and eq factored, with the small pad bank as the exception.
-        // Read the first round straight from the table. Materialize
-        // at most half a ring of E4 values after its challenge is known.
-        let mut values: Vec<[E4; WIDTH / 2]> = Vec::new();
+        // Normally digit-backed rows cache after one bind and streamed
+        // rows replay throughout. Pitch 8 caches both after three binds.
+        let pitch = crate::stage1::range_pitch(32);
+        let mut values: Vec<E4> = Vec::new();
         let n = linear.shape.data;
         let mut pads = linear.pads.clone();
         for k in &mut low {
@@ -421,8 +469,6 @@ impl<'a> Packed<'a> {
             }
             let left = Weights::new(&low[..width]);
             let right = Weights::new(&eq[..width / 2]);
-            // For large inputs regenerate the bound suffix from the
-            // codes instead of retaining 32 E4 elements per live ring.
             let prefix = eq_e4(&mask.r[3..]);
             let poly = (0..self.len().div_ceil(128))
                 .into_par_iter()
@@ -431,28 +477,19 @@ impl<'a> Packed<'a> {
                     let mut ls = [E4::ZERO; WIDTH];
                     let mut eqs = [E4::ZERO; WIDTH / 2];
                     for j in 128 * block..(128 * block + 128).min(self.len()) {
-                        let row = self.row(j, linear);
-                        let l = if row.index < n {
-                            left.fill(row.l, &mut ls);
+                        let (index, weight, tau) = self.weights(j, linear);
+                        let l = if index < n {
+                            left.fill(weight, &mut ls);
                             &ls
                         } else {
-                            &pads[row.index - n]
+                            &pads[index - n]
                         };
-                        right.fill(row.eq, &mut eqs);
-                        let at = |i: usize| {
-                            if width == WIDTH {
-                                bound[row.codes[i] as usize]
-                            } else if self.stream.is_some() {
-                                let codes = &row.codes[i * prefix.len()..];
-                                Sample::new(E4::sum_products(
-                                    prefix
-                                        .iter()
-                                        .zip(codes)
-                                        .map(|(&e, &k)| (e, bound[k as usize].w)),
-                                ))
-                            } else {
-                                Sample::new(values[j][i])
-                            }
+                        right.fill(tau, &mut eqs);
+                        let codes = values.is_empty().then(|| self.codes(j));
+                        let at = |i: usize| match &codes {
+                            None => Sample::new(values[j * pitch + i]),
+                            Some(c) if width == WIDTH => bound[c[i] as usize],
+                            Some(c) => Sample::new(contracted(c, i, &prefix, &bound)),
                         };
                         for j in 0..width / 2 {
                             let i = j * 2;
@@ -474,19 +511,10 @@ impl<'a> Packed<'a> {
                     w[j] = lerp(w[2 * j], w[2 * j + 1], x);
                 }
             };
-            if width == WIDTH && self.stream.is_none() {
-                values = self
-                    .rows
-                    .par_iter()
-                    .map(|row| {
-                        core::array::from_fn(|j| {
-                            let at = |i: usize| bound[row.codes[i] as usize].w;
-                            lerp(at(2 * j), at(2 * j + 1), x)
-                        })
-                    })
-                    .collect();
-            } else {
-                values.par_iter_mut().for_each(|w| bind(w));
+            if width / 2 == pitch {
+                values = self.materialize(&bound, &mask.r[3..]);
+            } else if !values.is_empty() {
+                values.par_chunks_exact_mut(pitch).for_each(bind);
             }
             bind(&mut low);
             bind(&mut tau_lo);
@@ -503,17 +531,19 @@ impl<'a> Packed<'a> {
             let item = |i: usize| {
                 let w = if i >= stream.codes.len {
                     pad
+                } else if !values.is_empty() {
+                    // Live indices are sorted and include every pad ring.
+                    // A missing index is a logical zero, never outer padding.
+                    stream
+                        .live
+                        .binary_search(&i)
+                        .map_or(zero, |j| values[j * pitch])
                 } else {
                     let row = (stream.codes.read)(i);
                     if row == self.rows[0].codes {
                         zero
                     } else {
-                        E4::sum_products(
-                            prefix
-                                .iter()
-                                .zip(row)
-                                .map(|(&e, k)| (e, bound[k as usize].w)),
-                        )
+                        contracted(&row, 0, &prefix, &bound)
                     }
                 };
                 Item {
@@ -568,8 +598,8 @@ impl<'a> Packed<'a> {
             );
         }
         let end = self.rows.len() - 2;
-        let zero = values[end][0];
-        let pad = values[end + 1][0];
+        let zero = values[end * pitch];
+        let pad = values[(end + 1) * pitch];
         let coeff = low[0].mul(linear.scale);
         let mut items: Vec<_> = tau_hi
             .par_iter()
@@ -584,7 +614,7 @@ impl<'a> Packed<'a> {
                 eq: t.mul(tau_lo[0]),
             })
             .collect();
-        for (r, w) in self.rows[..end].iter().zip(&values) {
+        for (r, w) in self.rows[..end].iter().zip(values.chunks_exact(pitch)) {
             items[r.index].w = w[0];
         }
         Some(items)
@@ -596,6 +626,45 @@ mod tests {
     use super::*;
     use spliff_core::P60;
     use spliff_verify::pcs::layers::Shape;
+
+    #[test]
+    fn eight_values_match_three_binds_for_digits_and_codes() {
+        use spliff_verify::pcs::{draw_e4_vec, layers::vars};
+        let shape = Shape::new(8, true).unwrap();
+        let len = shape.size / PLANES;
+        let mut tr = Transcript::cascade();
+        let point = draw_e4_vec(&mut tr, b"point", vars(shape.data));
+        let linear = Linear::new(shape, &point, E4::ONE, E4::ZERO);
+        let v = Vanish::draw(&mut tr, vars(shape.size), true);
+        let r = draw_e4_vec(&mut tr, b"bind", 3);
+        let read = |i: usize| {
+            if i % 3 == 0 || i >= shape.data {
+                [0xc000u16; WIDTH]
+            } else {
+                core::array::from_fn(|j| 0x8000 | (i * WIDTH + j) as u16)
+            }
+        };
+        let digits: Vec<_> = (0..len)
+            .flat_map(read)
+            .flat_map(|k| (0..PLANES).map(move |j| ((k >> (2 * j)) & 3) as i8 - 2))
+            .collect();
+        let packed = Packed::new(&digits, &linear, &eq_e4(&point[6..]), &eq_e4(&v.tau[9..]));
+        let stream = Packed::from_codes(CodeSource { len, read: &read }, &linear, &v);
+        // Skip three zero data rows, retain zero pad rings and two aggregate rows.
+        assert_eq!(packed.len(), len - 3 + 2);
+        let bound: Vec<_> = (0..CODES as u64)
+            .map(|k| Sample::new(E4([k, k * k, k + 7, 1])))
+            .collect();
+        assert!(stream.materialize(&bound, &r[..1]).is_empty());
+        let early = packed.materialize(&bound, &r[..1]);
+        let expected: Vec<_> = early
+            .chunks_exact(4)
+            .map(|w| lerp(lerp(w[0], w[1], r[1]), lerp(w[2], w[3], r[1]), r[2]))
+            .collect();
+        assert_eq!(expected.len(), 8 * packed.len());
+        assert_eq!(packed.materialize(&bound, &r), expected);
+        assert_eq!(stream.materialize(&bound, &r), expected);
+    }
 
     #[test]
     fn histogram_keeps_logical_zero_and_outer_padding_distinct() {

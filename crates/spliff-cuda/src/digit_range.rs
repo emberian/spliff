@@ -98,6 +98,13 @@ pub(super) fn prepare<'a>(
     let bins = extra + (3 * BYTES) as u64;
     let index = bins + (2 * CODES * BYTES) as u64;
     let slot = index + ((rings + 2) * 4) as u64;
+    // Factored or wide inputs normally regenerate one fold. The opt-in
+    // schedule regenerates two and first writes W at eight values per slot.
+    let default = if outer.is_some() || rings > 1 << 24 {
+        16
+    } else {
+        32
+    };
     let mut compact = Compact {
         input: Input {
             params: base,
@@ -107,7 +114,7 @@ pub(super) fn prepare<'a>(
             data: linear.shape.data as u32,
             padded: (physical * 64) as u32,
             pads: pads as u32,
-            pitch: 32,
+            pitch: spliff_prover::stage1::range_pitch(default) as u32,
         },
         index,
         slot,
@@ -171,17 +178,10 @@ pub(super) fn prepare<'a>(
         gpu.complete();
         Ok((active, quads))
     })?;
-    // On wide inputs regenerate the first low fold from the lookup table.
-    // Materialize only the second fold, at 16 field elements per live ring.
-    // Try the same plan before host replay on smaller cards under pressure.
     let bytes = |pitch: u32| (active as usize * pitch as usize + 3 * rings) * BYTES;
-    let normal = if outer.is_some() || rings > 1 << 24 {
-        Err(ProveError::Unsupported)
-    } else {
-        Allocation::new(engine, bytes(32))
-    };
-    let values = match normal {
-        Err(ProveError::Unsupported) => {
+    let values = match Allocation::new(engine, bytes(compact.input.pitch)) {
+        // Retry the smaller default before host replay on a crowded device.
+        Err(ProveError::Unsupported) if compact.input.pitch == 32 => {
             compact.input.pitch = 16;
             Allocation::new(engine, bytes(16))?
         }
@@ -222,16 +222,27 @@ impl DigitRange for Range<'_> {
         self.meta.phase("range", |gpu| {
             let third = gpu.d.function(c"digit_third")?;
             let low = gpu.d.function(c"digit_low")?;
-            let grid = gpu.d.function(c"digit_grid")?;
-            let fold = gpu.d.function(c"digit_bind")?;
+            let (grid, fold) = if pitch == 8 {
+                (c"digit_grid8", c"digit_bind8")
+            } else {
+                (c"digit_grid", c"digit_bind")
+            };
+            let grid = gpu.d.function(grid)?;
+            let fold = gpu.d.function(fold)?;
             let restore = gpu.d.function(c"digit_restore")?;
             let upper = gpu.d.function(c"range_grid")?;
             let upper_fold = gpu.d.function(c"range_bind")?;
             let reduce = gpu.d.function(c"range_reduce")?;
             gpu.begin()?;
             gpu.stage_u64s(self.meta.ptr, [limbs(table), limbs(factors.as_flattened())])?;
-            let mut fixed = [E4::ZERO; 6];
-            let fixed_len = if pitch == 16 { 6 } else { 5 };
+            // fixed[4] changes before digit_bind. Retain each skipped
+            // coefficient challenge separately for both grid and bind.
+            let mut fixed = [E4::ZERO; 7];
+            let fixed_len = match pitch {
+                8 => 7,
+                16 => 6,
+                _ => 5,
+            };
             let mut challenge = |gpu: &mut Session, blocks: u32, width: u32| -> Result<()> {
                 gpu.start_interval("range_reduce")?;
                 launch!(gpu,@reduce,[1,6,1],128,gpu.tile,blocks,gpu.ring);
@@ -248,6 +259,8 @@ impl DigitRange for Range<'_> {
                     fixed[4] = next[0];
                     if width == 64 {
                         fixed[5] = next[0];
+                    } else if width == 32 {
+                        fixed[6] = next[0];
                     }
                 }
                 gpu.stage_u64s(gpu.program, [limbs(&fixed[..fixed_len])])

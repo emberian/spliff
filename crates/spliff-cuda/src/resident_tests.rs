@@ -110,20 +110,30 @@ fn fused_tree_matches_cpu_dots_and_upload_sizes() {
 #[test]
 #[ignore = "requires CUDA and compiled PTX"]
 fn streamed_range_matches_resident_rounds() {
-    use spliff_prover::stage1::{DigitSource, Radix4Tail, Radix4Weights};
+    // Run both with the default schedule and with SPLIFF_RANGE_PITCH=8.
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    for narrow in [false, true] {
+        compare_streamed_range(&gpu, narrow);
+    }
+}
+
+fn compare_streamed_range(gpu: &CudaAmpereEngine, narrow: bool) {
+    use spliff_prover::stage1::{range_pitch, DigitSource, Radix4Tail, Radix4Weights};
     use spliff_verify::pcs::layers::{Linear, Shape};
 
-    let gpu = CudaAmpereEngine::try_new().unwrap();
     let mode = PrivacyMode::ZkStructuralZeroSkip;
-    let shape = Shape::new(1500, false).unwrap();
+    let shape = Shape::new(1500, narrow).unwrap();
     let source = DigitSource {
         rings: shape.size / 8,
-        narrow: false,
+        narrow,
         read: &|i| {
             if i % 7 == 0 {
                 [0; 64]
             } else {
-                std::array::from_fn(|k| (i * 64 + k) as i16 as i32)
+                std::array::from_fn(|k| {
+                    let x = ((i * 64 + k) * 40503) as i16;
+                    i32::from(if narrow { x >> 1 } else { x })
+                })
             }
         },
     };
@@ -173,7 +183,10 @@ fn streamed_range_matches_resident_rounds() {
     let (b, y, streamed) = run(false);
     assert_eq!(a, b);
     assert_eq!(x, y);
-    assert_eq!(streamed - resident, (digits.len() / 4) as u64);
+    // The resident eight-value schedule also stages two saved coins.
+    let saved = if range_pitch(32) == 8 { 2 } else { 0 };
+    let extra = saved * a.len() * std::mem::size_of::<E4>();
+    assert_eq!(streamed + extra as u64 - resident, (digits.len() / 4) as u64);
 }
 
 #[cfg(feature = "spliff-apps")]

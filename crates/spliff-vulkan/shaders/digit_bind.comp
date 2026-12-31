@@ -23,9 +23,9 @@ void main() {
     }
     uint stride=64/width,s=2*i/width,k=(2*i%width)*stride;
     if(p.high!=0) {
-        // TABLE was consumed when building BOUND. Save the first coin
-        // there for regeneration, outside the five-E4 challenge upload.
-        if(width==64 && i==0) a[TABLE]=a[4];
+        // TABLE was consumed when building BOUND. Save skipped binds'
+        // coins beyond the five-E4 challenge upload, once for all shards.
+        if(i==0 && width/2>p.pitch) a[TABLE+uint(width==32)]=a[4];
         // Update the common low factors only after all shards used them.
         uint q=(s==0 ? LOW : s==1 ? TAU : PADS+64*(s-2))+k;
         a[q]=interpolate(a[q],a[q+stride],a[4]);

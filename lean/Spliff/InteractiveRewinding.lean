@@ -197,7 +197,7 @@ theorem differences (s : Strict p) (h : Verified g A t) (ha : a < p.K) :
 private theorem modMul {q x y : Int} (d : Int) (h : x % q = y % q) :
     d * x % q = d * y % q := by rw [Int.mul_emod, h, ← Int.mul_emod]
 
-private theorem cancelMod {q : Nat} {d x y : Int} (hd : Nat.gcd d.natAbs q = 1)
+theorem cancelMod {q : Nat} {d x y : Int} (hd : Nat.gcd d.natAbs q = 1)
     (h : d * x % (q : Int) = d * y % (q : Int)) : x % (q : Int) = y % (q : Int) := by
   obtain ⟨k,hk⟩ := modInv_mul_dvd_sub_one d q hd
   have hi (u : Int) : modInv d q * (d * u) % (q : Int) = u % (q : Int) := by
@@ -269,7 +269,7 @@ def Matches (p : GramParams) (t : Transcript) (x : Nat → RefPair) :=
 def Cleared (p : GramParams) (t : Transcript) (W : Mat) :=
   ∀ a, a < p.K → ∀ i, i < p.M → dz t a i = delta t a * W a i
 
-private theorem clearRows {x : Nat → RefPair} (s : Strict p) (h : Verified g A t)
+theorem clearRows {x : Nat → RefPair} (s : Strict p) (h : Verified g A t)
     (ref : ∀ a, a < p.K → Reference p A (g.commit A a) (x a))
     (m : Matches p t x) (integ : Integral p x) :
     let W := integralCols x
@@ -357,7 +357,7 @@ theorem consistency {W : Mat} (s : Strict p) (h : Verified g A t)
 private theorem ipComm (n : Nat) (u v : Vec) : ip n u v = ip n v u :=
   sumR_congr_ext n _ _ (fun _ _ => Int.mul_comm _ _)
 
-private theorem foldedTests {W : Mat} (h : Verified g A t)
+theorem foldedTests {W : Mat} (h : Verified g A t)
     (ok : ∀ j, j < p.tau → ∀ i, i < p.M → t.Z j i = sumR p.K (fun a => W a i * t.M j a)) :
     let D := gramError g W (g.header A t.J).2
     IsSymm p.K D ∧
@@ -1424,7 +1424,7 @@ def won (p : GramParams) (A : Mat) (b : Int) : Option Vec → Bool
   | some e => msisCollisionLeBool p A b e
 
 omit law in
-private theorem consWins {c : Coins} (ok : complete g A c)
+theorem consWins {c : Coins} (ok : complete g A c)
     (cl : Cleared p (transcript g A c) (integralCols (candidates p (transcript g A c))))
     (ex : ∃ j, j < p.tau ∧ MSISCollisionLe p A (betaConsUncond p)
       (residual p (transcript g A c) (integralCols (candidates p (transcript g A c))) j)) :
@@ -1814,7 +1814,7 @@ private theorem frac_iff (p : GramParams) (x : RefPair) (J : Mat) :
     decide_eq_true_eq,Fractional,Pass]
 
 omit law in
-private theorem gram_iff (g : InteractiveResamplingGame p) (x : Nat → RefPair) (G M : Mat) :
+theorem gram_iff (g : InteractiveResamplingGame p) (x : Nat → RefPair) (G M : Mat) :
     gramTest g x G M ↔ Integral p x ∧ GramEscape p (gramError g (integralCols x) G) M := by
   simp only [gramTest,integralCheck,Integral,GramEscape,gramZeroBool,IsSymm,IsNonzeroMat,
     Bool.and_eq_true,allRangeBool_eq_true_iff,anyRangeBool_eq_true_iff,decide_eq_true_eq,and_assoc]
@@ -1998,7 +1998,7 @@ private theorem portBound (hs : ChallengeAlphabet p S) (g : InteractiveResamplin
 
 /-! ## Exhaustion of the accepting mass -/
 
-theorem accepting_attempt_cases (s : Strict p) (hs : ChallengeAlphabet p S)
+theorem accepting_attempt_cases [ProjectionLaw p] (s : Strict p) (hs : ChallengeAlphabet p S)
     {c : Coins} (hc : c ∈ (attempts S g A).support) (ac : accepts g A c) :
     let x := modalReference S g A
     (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
@@ -2885,13 +2885,20 @@ private theorem jointWaldOffLe (s : Strict p) (hs : ChallengeAlphabet p S)
       grind only
     exact Rat.le_trans (Rat.le_trans hle (leEq hpi0)) (valNN advWald)
 
-private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
+/-- An extractor can postcheck the same attempt, provided any failure
+is accounted for by that attempt's Gram or consistency event. The joint
+mode fixes the reference before the projection and fold draws. -/
+theorem perKeyWithPostcheck {num den : Nat} (clear : Clearing p num den)
     (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
-    (g : InteractiveResamplingGame p) (A : Mat) :
+    (g : InteractiveResamplingGame p) (A : Mat)
+    (success : Coins → Bool)
+    (cover : ∀ c ∈ (attempts S g A).support, (extract g A c).isSome →
+      success c ∨ gramTest g (candidates p (transcript g A c)) (g.header A c.J).2 c.M ∨
+      won p A (betaConsUncond p) (consVector g A c)) :
     let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
       Frac.ofDiv (p.K * num) den
     acceptance S g A ≤
-      (runExtractor S g A).prob Option.isSome + err +
+      (attempts S g A).prob success + err +
       (runBcons S g A).prob (won p A (betaConsUncond p)) +
       (runBuniqWald S g A).prob (won p A (betaUniq p)) := by
   dsimp only
@@ -2929,7 +2936,7 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
     rw [← hac]
     refine Rat.le_trans hrep (Rat.le_trans hrb ?_)
     simp only [vAdd]
-    have hnn1 := valNN ((runExtractor S g A).prob Option.isSome)
+    have hnn1 := valNN ((attempts S g A).prob success)
     have hnn2 := valNN (epsGramExact S.length p.tau)
     have hnn3 := valNN (Frac.ofDiv (p.K * num) den)
     have hnn4 := valNN ((runBcons S g A).prob (won p A (betaConsUncond p)))
@@ -2944,7 +2951,7 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
       (candidate_spec s (realized hs hc0 oc0)).1
     have hfrac := clearingUnion clear x href
     have hcases : ∀ c ∈ d.support, accepts g A c →
-        (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
+        success c ∨ repeated g A c ∨ anyFrac p x c.J ∨
         gramTest g x (g.header A c.J).2 c.M ∨ portTest g x c.M ∨
         won p A (betaConsUncond p) (consVector g A c) ∨ offJoint S g A c := by
       intro c hc ac
@@ -2969,9 +2976,13 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
       rw [heqX]
       rcases theorem2_strict_deterministic_affine_extraction s htC _ refs with
         ⟨_, cl, w⟩ | (⟨a, ha, col⟩ | ⟨integ, ex⟩) | ⟨a, ha, fr, pass⟩ | gram | port
-      · left
-        simp only [extract, oc, (cleared_iff ..).mpr cl, (check_iff ..).mpr w, Bool.and_self,
-          ↓reduceIte, Option.isSome_some]
+      · have ok : (extract g A c).isSome := by
+          simp only [extract, oc, (cleared_iff ..).mpr cl, (check_iff ..).mpr w, Bool.and_self,
+            ↓reduceIte, Option.isSome_some]
+        rcases cover c hc ok with z | gr | win
+        · exact .inl z
+        · exact .inr (.inr (.inr (.inl gr)))
+        · exact .inr (.inr (.inr (.inr (.inr (.inl win)))))
       · obtain ⟨i, hi, ne⟩ := col.1
         exact False.elim (ne (by unfold cross; rw [m a ha i hi, Int.sub_self]; exact Int.dvd_zero _))
       · have cl := (clearRows s htC refs m integ).1
@@ -2981,13 +2992,13 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
       · exact .inr (.inr (.inr (.inl ((gram_iff ..).mpr gram))))
       · exact .inr (.inr (.inr (.inr (.inl ((port_iff ..).mpr port)))))
     have hstep : d.E (fun c => hit (accepts g A c)) ≤ d.E (fun c =>
-        hit (extract g A c).isSome + hit (repeated g A c) + hit (anyFrac p x c.J) +
+        hit (success c) + hit (repeated g A c) + hit (anyFrac p x c.J) +
         hit (gramTest g x (g.header A c.J).2 c.M) + hit (portTest g x c.M) +
         hit (won p A (betaConsUncond p) (consVector g A c)) + hit (offJoint S g A c)) := by
       apply hd.mono
       intro c hc
       have hc' : accepts g A c →
-          (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
+          success c ∨ repeated g A c ∨ anyFrac p x c.J ∨
           gramTest g x (g.header A c.J).2 c.M ∨ portTest g x c.M ∨
           won p A (betaConsUncond p) (consVector g A c) ∨
           ∃ i : Nat, i < 1 ∧ offJoint S g A c := by
@@ -3010,26 +3021,26 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
     have hrb := valLE.mp (repeatBound hs g A)
     have hoffW := valLE.mp (jointWaldOffLe s hs g A)
     rw [hac, hd.add, hd.add, hd.add, hd.add, hd.add, hd.add] at hstep
-    have hext : d.E (fun c => hit (extract g A c).isSome) =
-        val ((runExtractor S g A).prob Option.isSome) := rfl
+    have hext : d.E (fun c => hit (success c)) =
+        val ((attempts S g A).prob success) := rfl
     have hcons : d.E (fun c => hit (won p A (betaConsUncond p) (consVector g A c))) =
         val ((runBcons S g A).prob (won p A (betaConsUncond p))) := rfl
     rw [hext, hcons] at hstep
     apply valLE.mpr
     simp only [vAdd]
     have htot := Rat.le_trans hstep
-      (plus (plus (plus (plus (plus (plus (Rat.le_refl (a := val ((runExtractor S g A).prob Option.isSome)))
+      (plus (plus (plus (plus (plus (plus (Rat.le_refl (a := val ((attempts S g A).prob success)))
         hrb) hfr) hgr) hpo) (Rat.le_refl (a := val ((runBcons S g A).prob (won p A (betaConsUncond p))))))
         hoffW)
     have hre :
-        val ((runExtractor S g A).prob Option.isSome) +
+        val ((attempts S g A).prob success) +
           val (Frac.ofDiv p.K (S.length ^ p.tau)) +
           val (Frac.ofDiv (p.K * num) den) +
           val (epsGramExact S.length p.tau) +
           val (Frac.ofDiv 1 (S.length ^ p.tau)) +
           val ((runBcons S g A).prob (won p A (betaConsUncond p))) +
           val ((runBuniqWald S g A).prob (won p A (betaUniq p))) =
-        val ((runExtractor S g A).prob Option.isSome) +
+        val ((attempts S g A).prob success) +
           (val (Frac.ofDiv (p.K + 1) (S.length ^ p.tau)) +
             val (epsGramExact S.length p.tau) +
             val (Frac.ofDiv (p.K * num) den)) +
@@ -3037,6 +3048,18 @@ private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
           val ((runBuniqWald S g A).prob (won p A (betaUniq p))) := by
       rw [← hK1]; ac_rfl
     exact Rat.le_trans htot (leEq hre)
+
+private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+    (g : InteractiveResamplingGame p) (A : Mat) :
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+      Frac.ofDiv (p.K * num) den
+    acceptance S g A ≤
+      (runExtractor S g A).prob Option.isSome + err +
+      (runBcons S g A).prob (won p A (betaConsUncond p)) +
+      (runBuniqWald S g A).prob (won p A (betaUniq p)) := by
+  exact perKeyWithPostcheck clear s hs ht g A (fun c => (extract g A c).isSome)
+    (fun _ _ ok => .inl ok)
 
 /-- Using the joint witness mode, the key-averaged bound charges
 the conditional uniqueness probability once. The cost bounds refer to

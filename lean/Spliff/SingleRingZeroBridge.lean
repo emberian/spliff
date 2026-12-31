@@ -368,7 +368,7 @@ private theorem semantics (G M Z W : Mat)
   have eq : integralCols (liftW W) = W := by funext a i; simp [integralCols,liftW]
   have intg : Integral (wide g) (liftW W) := by intro a _ i _; rw [eq]; simp [liftW]
   by_cases gram : IsNonzeroMat p.K (gramError u W G)
-  · right; left; apply (rewind% gram_iff _ _ _ _).mpr
+  · right; left; apply (InteractiveRewinding.gram_iff _ _ _ _).mpr
     exact ⟨intg, by rw [eq]; exact ⟨sym,gram,quad⟩⟩
   by_cases port : ∃ r, r < u.nPub ∧ IsNonzeroVec p.K (portError u W r)
   · right; right; apply (rewind% port_iff _ _ _).mpr
@@ -594,13 +594,13 @@ private theorem goodRows {u : InteractiveResamplingGame p}
     intro nd
     exact fr ((anyRangeBool_eq_true_iff ..).mpr ⟨a,ha,
       (rewind% frac_iff p (candidates p t a) c.J).mpr ⟨⟨i,hi,nd⟩,pass⟩⟩)
-  obtain ⟨cl,rs⟩ := rewind% clearRows s h ref m intg
+  obtain ⟨cl,rs⟩ := InteractiveRewinding.clearRows s h ref m intg
   refine ⟨fun a ha => ⟨fun k hk => by rw [Int.one_mul]; exact (rs a ha).1 k hk,
     (rs a ha).2.1⟩,fun j hj i hi => ?_⟩
   apply Int.sub_eq_zero.mp
   apply Classical.byContradiction
   intro ne
-  exact co (rewind% consWins ok cl ⟨j,hj,consistency s h rs j hj ⟨i,hi,ne⟩⟩)
+  exact co (InteractiveRewinding.consWins ok cl ⟨j,hj,consistency s h rs j hj ⟨i,hi,ne⟩⟩)
 
 private theorem partition (s : Strict p) (hs : ChallengeAlphabet p S)
     (x : Sample) (hc : c ∈ (dist g A S).support) (ac : accepts (base g) A c) :

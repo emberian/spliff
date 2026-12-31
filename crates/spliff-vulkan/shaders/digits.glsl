@@ -14,15 +14,26 @@ uint hotBase(uint id) { return 65536+((id>>14)*32+shard(id))*256; }
 uint original(uint s) { return codes[32*(s-2)+25]; }
 uint slotOf(uint r) { return codes[32*r+24]; }
 uint extra() { return p.n*4; }
-uint boundAt(uint s,uint k) { return extra()+4+s*16+k/4; }
+// Keep the original k coordinate. At first materialization consecutive
+// outputs are 64/pitch apart. Each later bind keeps its left slot.
+uint boundAt(uint s,uint k) { return extra()+4+s*p.pitch+(k*p.pitch>>6); }
+uint packedPair(uint s,uint k) {
+    if(s<2) return s==0 ? p.digits*0x10001u : 0xaaaaaaaau;
+    return d[32*original(s)+k/2];
+}
 uint pattern(uint s,uint k) {
-    if(s<2) return s==0 ? p.digits : 0xaaaau;
-    return bitfieldExtract(d[32*original(s)+k/2],int(16*(k&1)),16);
+    return bitfieldExtract(packedPair(s,k),int(16*(k&1)),16);
+}
+F firstBind(uint s,uint k) {
+    uint pair=packedPair(s,k);
+    return interpolate(a[BOUND+(pair&65535u)],a[BOUND+(pair>>16)],a[TABLE]);
 }
 F valueAt(uint s,uint k,uint width) {
     if(width==64) return a[BOUND+pattern(s,k)];
-    if(width==32) return interpolate(a[BOUND+pattern(s,k)],a[BOUND+pattern(s,k+1)],a[TABLE]);
-    return row[boundAt(s,k)];
+    if(width<=p.pitch) return row[boundAt(s,k)];
+    F x=firstBind(s,k);
+    if(width==32) return x;
+    return interpolate(x,firstBind(s,k+2),a[TABLE+1]);
 }
 void weights(uint s,uint k,out F l,out F eq) {
     if(s<2) {

@@ -210,18 +210,22 @@ kernel void range_low(constant Layer& s [[buffer(0)]],device const F* params [[b
 inline F digit(constant Layer& s,device const ushort* codes,device const F* lut,
                device const F* w,device const F* fixed,uint slot,uint r,uint k,uint step) {
     if(step==1) return lut[code(s,codes,r,k)];
-    if(step==2 && s.pitch==16)
-        return lerp4(lut[code(s,codes,r,k)],lut[code(s,codes,r,k+1)],fixed[5]);
-    return w[slot*s.pitch+(k*s.pitch)/64];
+    if(step*s.pitch>=64) return w[slot*s.pitch+(k*s.pitch)/64];
+    // The preceding bind did not fit. Replay its subtree in coefficient
+    // order, including the two synthetic slots handled by code().
+    F a=lerp4(lut[code(s,codes,r,k)],lut[code(s,codes,r,k+1)],fixed[5]);
+    if(step==2) return a;
+    F b=lerp4(lut[code(s,codes,r,k+2)],lut[code(s,codes,r,k+3)],fixed[5]);
+    return lerp4(a,b,fixed[6]);
 }
 
-// In coefficient rounds keep just W, at most 32 E4s per live ring.
-// After restore, all three fields are bound at their original ring offsets.
+// In coefficient rounds keep just W, with 8, 16 or 32 E4s per live ring.
+// After restore, hi holds L and equality at their original ring offsets.
 kernel void range_grid(constant Layer& s [[buffer(0)]],device const ushort* codes [[buffer(1)]],
         device const uint* indices [[buffer(2)]],device const F* hi [[buffer(3)]],
         device const F* low [[buffer(4)]],device const Pair* extra [[buffer(5)]],
         device const F* lut [[buffer(6)]],device const F* w [[buffer(7)]],
-        device const Row* rows [[buffer(8)]],device const F* fixed [[buffer(9)]],
+        device const F* ringW [[buffer(8)]],device const F* fixed [[buffer(9)]],
         constant Round& rnd [[buffer(10)]],device F* partial [[buffer(11)]],
         constant uint2& window [[buffer(12)]],
         uint id [[thread_position_in_grid]],uint n [[threads_per_grid]]) {
@@ -235,8 +239,9 @@ kernel void range_grid(constant Layer& s [[buffer(0)]],device const ushort* code
             x=Row{a.l,digit(s,codes,lut,w,fixed,slot,r,k,step),a.eq};
             y=Row{b.l,digit(s,codes,lut,w,fixed,slot,r,k+step,step),b.eq};
         } else {
-            uint j=i*2*(step/64);
-            x=rows[j]; y=rows[j+step/64];
+            uint j=i*2*(step/64),k=j+step/64;
+            x=Row{hi[j],ringW[j],hi[s.rings+j]};
+            y=Row{hi[k],ringW[k],hi[s.rings+k]};
         }
         // L*W, P=W(W-1) and Q=a(W+1)(W+2)+b are quadratic.
         // Advance all three by finite differences. Only eq*P*Q needs
@@ -269,9 +274,9 @@ kernel void range_grid(constant Layer& s [[buffer(0)]],device const ushort* code
 
 kernel void range_bind(constant Layer& s [[buffer(0)]],device const ushort* codes [[buffer(1)]],
         device const uint* indices [[buffer(2)]],device const F* lut [[buffer(3)]],
-        device F* w [[buffer(4)]],device Row* rows [[buffer(5)]],
-        device const F* fixed [[buffer(6)]],constant Round& rnd [[buffer(7)]],
-        constant uint2& window [[buffer(8)]],uint tid [[thread_position_in_grid]]) {
+        device F* w [[buffer(4)]],device F* hi [[buffer(5)]],device F* ringW [[buffer(6)]],
+        device const F* fixed [[buffer(7)]],constant Round& rnd [[buffer(8)]],
+        constant uint2& window [[buffer(9)]],uint tid [[thread_position_in_grid]]) {
     uint i=window.x+tid;
     if(i>=rnd.pairs) return;
     uint step=rnd.stride;
@@ -281,17 +286,19 @@ kernel void range_bind(constant Layer& s [[buffer(0)]],device const ushort* code
         F a=digit(s,codes,lut,w,fixed,slot,r,k,step),b=digit(s,codes,lut,w,fixed,slot,r,k+step,step);
         w[slot*s.pitch+(k*s.pitch)/64]=lerp4(a,b,x);
     } else {
-        uint j=i*2*(step/64);
-        Row a=rows[j],b=rows[j+step/64];
-        rows[j]=Row{lerp4(a.l,b.l,x),lerp4(a.w,b.w,x),lerp4(a.eq,b.eq,x)};
+        uint j=i*2*(step/64),k=j+step/64;
+        hi[j]=lerp4(hi[j],hi[k],x);
+        ringW[j]=lerp4(ringW[j],ringW[k],x);
+        hi[s.rings+j]=lerp4(hi[s.rings+j],hi[s.rings+k],x);
     }
 }
 
 kernel void range_restore(constant Layer& s [[buffer(0)]],device const uint* slots [[buffer(1)]],
-        device const F* hi [[buffer(2)]],device const F* low [[buffer(3)]],
-        device const F* w [[buffer(4)]],device Row* rows [[buffer(5)]],
+        device F* hi [[buffer(2)]],device const F* low [[buffer(3)]],
+        device const F* w [[buffer(4)]],device F* ringW [[buffer(5)]],
         uint i [[thread_position_in_grid]]) {
     if(i>=s.rings) return;
-    F l=i<s.data ? hi[i]*low[0]:(i<s.physical ? low[128+64*(i-s.data)]:F{});
-    rows[i]=Row{l,w[slots[i]*s.pitch],hi[s.rings+i]*low[64]};
+    hi[i]=i<s.data ? hi[i]*low[0]:(i<s.physical ? low[128+64*(i-s.data)]:F{});
+    hi[s.rings+i]=hi[s.rings+i]*low[64];
+    ringW[i]=w[slots[i]*s.pitch];
 }

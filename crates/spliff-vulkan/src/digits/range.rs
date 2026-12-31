@@ -17,9 +17,31 @@ const _: () =
 const _: () = assert!(3 * SRC + (1 << 20) <= ARENA_WORDS);
 
 // Four E4s for each high row and its maps, four for the two common
-// slots' weights, then 16 E4s per active slot after the second bind.
-pub(super) fn workspace_words(rows: usize, active: usize) -> usize {
-    (4 * rows + 4 + 16 * active) * 8
+// slots' weights, then one row per active slot at materialization.
+fn workspace_words(rows: usize, active: usize, pitch: usize) -> Proof<usize> {
+    if rows > MAX_SHARD || !(2..=rows + 2).contains(&active) || !matches!(pitch, 8 | 16) {
+        return Err(Unsupported);
+    }
+    // Even at MAX_SHARD the full workspace fits in 32-bit word offsets.
+    Ok((4 * rows + 4 + pitch * active) * 8)
+}
+
+pub(super) fn shard_capacity(
+    mut capacity: usize,
+    block: usize,
+    pitch: usize,
+    max_bytes: usize,
+) -> Proof<usize> {
+    if !capacity.is_power_of_two() || capacity > MAX_SHARD || block == 0 {
+        return Err(Unsupported);
+    }
+    while capacity >= block {
+        if workspace_words(capacity, capacity + 2, pitch)? <= max_bytes / 4 {
+            return Ok(capacity);
+        }
+        capacity /= 2;
+    }
+    Err(Unsupported)
 }
 
 struct Work<'a> {
@@ -31,6 +53,7 @@ struct Work<'a> {
     data: u32,
     pads: u32,
     zero: u32,
+    pitch: u32,
 }
 
 impl Work<'_> {
@@ -39,16 +62,16 @@ impl Work<'_> {
         gpu.bind_digits(self.digits);
     }
 
-    fn params(&self, step: u32, count: u32) -> [u32; 9] {
+    fn params(&self, step: u32, count: u32) -> [u32; 10] {
         [
-            self.n, step, count, 0, 0, self.data, self.pads, self.base, self.zero,
+            self.n, step, count, 0, 0, self.data, self.pads, self.base, self.zero, self.pitch,
         ]
     }
 
     fn bind(&self, gpu: &Gpu, width: u32, count: u32, low: bool) {
-        // The shared low pass saves the first coin. Grid 32 and bind 32
-        // regenerate each pair from the LUT without a width-64 output.
-        if width == 64 && !low {
+        // Only the low pass runs until the bind output fits a slot.
+        // It saves the coins needed to regenerate wider inputs from BOUND.
+        if !low && width / 2 > self.pitch {
             return;
         }
         let mut p = self.params(width, count);
@@ -149,10 +172,24 @@ fn factored_weights_match_dense_shards() {
         unreachable!()
     };
     assert_eq!(lo.len() + hi.len(), 12_288);
-    assert_eq!(
-        workspace_words(1 << 20, (1 << 20) + 2) * 4,
-        (640 << 20) + 1152
-    );
+}
+
+#[test]
+fn range_workspace_and_shard_limits() {
+    for (pitch, full) in [(16, (640 << 20) + 1152), (8, (384 << 20) + 640)] {
+        let words = workspace_words(MAX_SHARD, MAX_SHARD + 2, pitch).unwrap();
+        assert_eq!(words * 4, full);
+        let capacity = |bytes| shard_capacity(MAX_SHARD, 128, pitch, bytes);
+        assert_eq!(capacity(full).unwrap(), MAX_SHARD);
+        assert_eq!(capacity(full - 1).unwrap(), MAX_SHARD / 2);
+        assert!(matches!(capacity(0), Err(Unsupported)));
+    }
+    assert!(matches!(workspace_words(128, 131, 8), Err(Unsupported)));
+    assert!(matches!(workspace_words(128, 2, 4), Err(Unsupported)));
+    assert!(matches!(
+        shard_capacity(129, 128, 8, usize::MAX),
+        Err(Unsupported)
+    ));
 }
 
 pub(super) fn prepare<'a>(
@@ -209,7 +246,7 @@ pub(super) fn prepare<'a>(
             })
             .collect();
         let rows = gpu
-            .alloc(workspace_words(size, active as usize))
+            .alloc(workspace_words(size, active as usize, digits.pitch)?)
             .map_err(|_| Unsupported)?;
         let work = Work {
             rows,
@@ -220,6 +257,7 @@ pub(super) fn prepare<'a>(
             data: data as u32,
             pads: pads as u32,
             zero: if digits.narrow { 0xc000 } else { 0x8000 },
+            pitch: digits.pitch as u32,
         };
         work.select(&gpu);
         let clear = if j == 0 {
@@ -315,7 +353,10 @@ impl DigitRange for Range<'_> {
                     // The previous reduction must finish reading PARTIAL
                     // before the next shard overwrites that shared area.
                     gpu.barrier();
-                    self.sets.as_ref().expect("reserved shard sets").bind(&gpu, j - 1);
+                    self.sets
+                        .as_ref()
+                        .expect("reserved shard sets")
+                        .bind(&gpu, j - 1);
                 }
                 if round == 0 {
                     if j == 0 {
@@ -401,11 +442,15 @@ fn batched_shard_rounds_match_dense() {
                 }
             },
         };
-        let handle = upload_sharded(&engine, source, WIDTH, CAPACITY).unwrap();
-        let mut digits = vec![0; rings * 512];
-        handle.download(&mut digits).unwrap();
-        for factored in [false, true] {
-            crate::tests::digits::check_range(&*handle, &digits, rings, narrow, WIDTH, factored);
+        for pitch in [16, 8] {
+            let handle = upload_with_pitch(&engine, source, WIDTH, CAPACITY, pitch).unwrap();
+            let mut digits = vec![0; rings * 512];
+            handle.download(&mut digits).unwrap();
+            for factored in [false, true] {
+                crate::tests::digits::check_range(
+                    &*handle, &digits, rings, narrow, WIDTH, factored,
+                );
+            }
         }
     }
 }

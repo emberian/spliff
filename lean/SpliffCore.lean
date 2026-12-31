@@ -38,12 +38,27 @@ import Spliff.ReceiptLayout
 import Spliff.StageOneLifts
 import Spliff.BundleValidity
 import Spliff.AttentionRounding
+import Spliff.ProjectionCodec
+import Spliff.TerminalBudget
+import Spliff.FoldedComposition
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
 
 -- Hand-named declarations plus an exhaustive check for generated proofs.
 #assert_std_axioms
+  Spliff.ProjectionCodec.b4_joint
+  Spliff.ProjectionCodec.physical_readout
+  Spliff.TerminalBridge.receipt_binding
+  Spliff.FastHidingPcs.LogUp.Rounds.false_root_count
+  Spliff.FastHidingPcs.LogUp.Ledger.recover
+  Spliff.WholeSystemSecurity.Radix.LogUp12.SessionEvidence.sound
+  Spliff.WholeSystemSecurity.ReceiptLayout.mixed_field_sound
+  Spliff.WholeSystemSecurity.LinkedLayout.honest_check_iff
+  Spliff.WholeSystemSecurity.LinkedLayout.linked_field_receipt
+  Spliff.WholeSystemSecurity.LinkedLayout.linked_checked_output
+  Spliff.WholeSystemSecurity.RewindBridge.interactive_bundle_soundness
+  Spliff.WholeSystemSecurity.RewindBridge.deployed_tensor20
   Spliff.WholeSystemSecurity.ReceiptLayout.global_fold_consistency
   Spliff.TensorCompleteness.tensor_eighth
   Spliff.PaperExample.two_folds_accept

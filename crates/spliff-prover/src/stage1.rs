@@ -545,8 +545,30 @@ pub struct Radix4Tail<'a> {
 
 /// Send six evaluations to the host transcript. Receive the challenge
 /// and the three fixed polynomial factors for the remaining rounds.
-pub type Radix4Bind<'a> =
-    dyn FnMut([spliff_core::E4; 6]) -> Option<[spliff_core::E4; 4]> + 'a;
+pub type Radix4Bind<'a> = dyn FnMut([spliff_core::E4; 6]) -> Option<[spliff_core::E4; 4]> + 'a;
+
+/// Materialized E4 values per active row in the coefficient rounds.
+/// The eight-value schedule regenerates earlier folds from the code
+/// lookup and public challenges. It never changes the transcript order.
+/// Resolve this once per process so scratch sizing agrees with execution.
+pub fn range_pitch(default: usize) -> usize {
+    static EIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compact = EIGHT.get_or_init(|| {
+        let enabled = std::env::var_os("SPLIFF_RANGE_PITCH").is_some_and(|v| v == "8");
+        #[cfg(feature = "folded-profile")]
+        if std::env::var_os("SPLIFF_FOLDED_ROUTES").is_some_and(|v| v == "1") {
+            use std::io::Write;
+            let policy = if enabled { "8" } else { "auto" };
+            let _ = writeln!(std::io::stderr().lock(), "range_policy={policy}");
+        }
+        enabled
+    });
+    if *compact {
+        8
+    } else {
+        default
+    }
+}
 
 /// A logical layer, including its pads. Engines can decline without
 /// invoking the reader or allocating an expanded host digit array.

@@ -10,8 +10,8 @@ use crate::{
 use spliff_core::{PrivacyMode, E4};
 use spliff_prover::{
     stage1::{
-        BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind, W0Gram,
-        W0Linear, S1_RANK,
+        range_pitch, BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind,
+        W0Gram, W0Linear, S1_RANK,
     },
     ProveError::{Layout, Response, Unsupported},
 };
@@ -44,6 +44,7 @@ struct Digits<'a> {
     width: u32,
     narrow: bool,
     capacity: usize,
+    pitch: usize,
     live: Vec<bool>,
 }
 
@@ -51,11 +52,10 @@ fn allocate<'a>(
     engine: &'a VulkanRdnaEngine,
     rings: usize,
     width: usize,
-    mut capacity: usize,
+    capacity: usize,
+    pitch: usize,
 ) -> Proof<(usize, Vec<Storage<'a>>)> {
     if !matches!(width, 1024 | 2048 | 4096 | 8192)
-        || !capacity.is_power_of_two()
-        || !(width / 8..=MAX_SHARD).contains(&capacity)
         || !(1..=MAX_LOGICAL_RINGS).contains(&rings)
         || rings > width / 8 * MAX_BLOCKS
     {
@@ -67,9 +67,7 @@ fn allocate<'a>(
     if !gpu.int64 {
         return Err(Unsupported);
     }
-    while range::workspace_words(capacity, capacity + 2) * 4 > gpu.storage_limit() {
-        capacity /= 2;
-    }
+    let capacity = range::shard_capacity(capacity, width / 8, pitch, gpu.storage_limit())?;
     let storage = (0..rings)
         .step_by(capacity)
         .map(|i| {
@@ -124,7 +122,17 @@ pub(super) fn upload_sharded<'a>(
     width: usize,
     limit: usize,
 ) -> Proof<Box<dyn DigitsHandle + 'a>> {
-    let (capacity, storage) = allocate(engine, source.rings, width, limit)?;
+    upload_with_pitch(engine, source, width, limit, range_pitch(16))
+}
+
+fn upload_with_pitch<'a>(
+    engine: &'a VulkanRdnaEngine,
+    source: DigitSource<'_>,
+    width: usize,
+    limit: usize,
+    pitch: usize,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    let (capacity, storage) = allocate(engine, source.rings, width, limit, pitch)?;
     // The reader uses Rayon and can re-enter an engine. Do not hold the
     // queue while reading and validating the signed coefficients.
     // Materialize only one shard, even when the full layer spans millions
@@ -167,6 +175,7 @@ pub(super) fn upload_sharded<'a>(
         width: width as u32,
         narrow: source.narrow,
         capacity,
+        pitch,
         live,
     }))
 }

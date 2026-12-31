@@ -37,16 +37,20 @@ struct Range<'a> {
     grid: Buffer,
     lut: Buffer,
     w: Buffer,
-    rows: Buffer,
+    ring_w: Buffer,
     rounds: Vec<Round>,
     windows: Vec<Buffer>,
     rings: usize,
-    compact: bool,
+    first_store: usize,
 }
 
 // The low-index halves replace the dense high and tau_hi slices when
 // these outer factors are supplied. The points may have different lengths.
 type Outer<'a> = Option<(&'a [E4], &'a [E4])>;
+
+fn coefficient_pitch(tau_rows: usize, factored: bool) -> usize {
+    spliff_prover::stage1::range_pitch(if factored || tau_rows > 1 << 24 { 16 } else { 32 })
+}
 
 fn physical_rings(w: &Radix4Weights<'_>, outer: Outer<'_>) -> Proof<usize> {
     let rings = w.tau_hi.len() * outer.map_or(1, |(_, t)| t.len());
@@ -122,6 +126,7 @@ pub(crate) fn radix4_tail(
         weights,
         None,
         false,
+        coefficient_pitch(input.tau_hi.len(), false),
     )?;
     range.tail(&input.table, &input.factors, bind)
 }
@@ -163,6 +168,7 @@ pub(super) fn prepare<'a>(
     {
         return Err(ProveError::Unsupported);
     }
+    let pitch = coefficient_pitch(weights.tau_hi.len(), outer.is_some());
     build(
         &digits.job,
         &digits.codes,
@@ -170,6 +176,7 @@ pub(super) fn prepare<'a>(
         weights,
         outer,
         true,
+        pitch,
     )
 }
 
@@ -180,7 +187,9 @@ fn build<'a>(
     weights: Radix4Weights<'_>,
     outer: Outer<'_>,
     prefix: bool,
+    pitch: usize,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
+    assert!(matches!(pitch, 8 | 16 | 32));
     let Radix4Weights {
         linear,
         high,
@@ -208,10 +217,6 @@ fn build<'a>(
             active += 1;
         }
     }
-    // The first low fold has 32 E4s per live ring. On the factored
-    // path evaluate it from the code lookup instead, retaining only 16.
-    let compact = outer.is_some() || rings > 1 << 24;
-    let pitch = if compact { 16 } else { 32 };
     let shape = d.upload(&[
         data as u32,
         (data + pads) as u32,
@@ -335,15 +340,18 @@ fn build<'a>(
         quads,
         tile,
         params: alloc((256 + 18) * 8)?,
-        fixed: alloc(6 * 8)?,
+        fixed: alloc(7 * 8)?,
         grid: alloc(6 * 8)?,
         lut: alloc(CODES * 8)?,
         w: alloc(active * pitch * 8)?,
-        rows: alloc(rings * 3 * 8)?,
+        // Restore converts hi in place to the L and equality planes.
+        // W needs a separate destination because slots can be shared.
+        ring_w: alloc(rings * 8)?,
         rounds,
         windows,
         rings,
-        compact,
+        // Each coefficient bind leaves 32 / stride values per slot.
+        first_store: 32 / pitch,
     }))
 }
 
@@ -364,7 +372,7 @@ impl DigitRange for Range<'_> {
         let d = self.job;
         self.params.write(words(table));
         self.params.write_at(256 * 8, words(factors.as_flattened()));
-        let mut fixed = [E4::ZERO; 6];
+        let mut fixed = [E4::ZERO; 7];
         let mut ms = 0.;
         // Bind the previous challenge and produce the next grid in one
         // command. A final bind yields W at the transcript point.
@@ -376,7 +384,7 @@ impl DigitRange for Range<'_> {
             unsafe {
                 if i != 0 {
                     let prev = &self.rounds[i - 1];
-                    if prev.stride != 0 && !(self.compact && prev.stride == 1) {
+                    if prev.stride >= self.first_store {
                         // Binding costs much less per pair than a grid,
                         // but a dense first round can still have over 2^30 pairs.
                         for start in (0..prev.pairs).step_by(8 * WINDOW) {
@@ -394,7 +402,8 @@ impl DigitRange for Range<'_> {
                                     &self.indices,
                                     &self.lut,
                                     &self.w,
-                                    &self.rows,
+                                    &self.hi,
+                                    &self.ring_w,
                                     &self.fixed,
                                     &prev.shape,
                                     &self.windows[start / WINDOW],
@@ -431,7 +440,7 @@ impl DigitRange for Range<'_> {
                                 &self.hi,
                                 &self.low,
                                 &self.w,
-                                &self.rows,
+                                &self.ring_w,
                             ],
                             [self.rings / 128, 1, 1],
                         );
@@ -442,7 +451,7 @@ impl DigitRange for Range<'_> {
                     if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
                         eprintln!("metal range_tail rounds={i} gpu_ms={ms:.3}");
                     }
-                    return Ok(fields(&self.rows, 3)[1]);
+                    return Ok(fields(&self.ring_w, 1)[0]);
                 };
                 if i == 0 {
                     cmd.dispatch(
@@ -467,7 +476,7 @@ impl DigitRange for Range<'_> {
                                 &self.extra,
                                 &self.lut,
                                 &self.w,
-                                &self.rows,
+                                &self.ring_w,
                                 &self.fixed,
                                 &next.shape,
                                 &self.tile,
@@ -491,12 +500,80 @@ impl DigitRange for Range<'_> {
                 fixed[..4].copy_from_slice(&next);
             } else {
                 fixed[4] = next[0];
-                if i == 1 {
-                    fixed[5] = next[0];
+                // Preserve the first two coefficient challenges so digit()
+                // can regenerate either skipped bind after fixed[4] changes.
+                if i <= 2 {
+                    fixed[4 + i] = next[0];
                 }
             }
             self.fixed.write(words(&fixed));
         }
         unreachable!()
     }
+}
+
+#[test]
+fn range_pitches_match_with_zero_rows_and_pads() {
+    use spliff_core::{PrivacyMode, Transcript};
+    use spliff_verify::pcs::layers::{Linear, Shape};
+
+    let engine = crate::MetalAmxEngine::try_new().unwrap();
+    let job = engine.device.job(PrivacyMode::ZkStructuralZeroSkip);
+    let shape = Shape::new(128, true).unwrap();
+    let source = DigitSource {
+        rings: shape.size / 8,
+        narrow: shape.narrow,
+        // Logical zeros can share slot 0. All-zero pads still need their
+        // own linear weights, and the literal zero extension uses slot 1.
+        read: &|i| {
+            if i >= shape.data || i % 3 == 0 {
+                [0; 64]
+            } else {
+                std::array::from_fn(|k| ((i * 313 + k * 7321) % 32768) as i32 - 16384)
+            }
+        },
+    };
+    let mut codes = allocate(&job, source, 2048).unwrap();
+    let mut live = vec![false; source.rings];
+    fill_host(source, &mut codes, &mut live, 0).unwrap();
+    let mut tr = Transcript::cascade();
+    let mut draw = || tr.draw_e4(b"range-pitch");
+    let linear = Linear {
+        shape,
+        point: &[],
+        scale: draw(),
+        target: E4::ZERO,
+        pads: (shape.data..source.rings)
+            .map(|_| std::array::from_fn(|_| draw()))
+            .collect(),
+    };
+    let low = std::array::from_fn::<_, 64, _>(|_| draw());
+    let tau_lo = std::array::from_fn::<_, 64, _>(|_| draw());
+    let high: Vec<_> = (0..shape.data).map(|_| draw()).collect();
+    let tau_hi: Vec<_> = (0..source.rings.next_power_of_two()).map(|_| draw()).collect();
+    let table = std::array::from_fn(|_| draw());
+    let factors = std::array::from_fn(|_| std::array::from_fn(|_| draw()));
+    let run = |pitch| {
+        let weights = Radix4Weights {
+            linear: &linear,
+            high: &high,
+            low: &low,
+            tau_hi: &tau_hi,
+            tau_lo: &tau_lo,
+        };
+        let range = build(&job, &codes, live.iter().copied(), weights, None, true, pitch).unwrap();
+        let quads = range.quads().to_vec();
+        let mut grids = Vec::new();
+        let mut coins = Transcript::cascade();
+        let end = range
+            .tail(&table, &factors, &mut |grid| {
+                grids.push(grid);
+                Some(std::array::from_fn(|_| coins.draw_e4(b"coin")))
+            })
+            .unwrap();
+        (quads, grids, end)
+    };
+    let dense = run(32);
+    assert_eq!(run(16), dense);
+    assert_eq!(run(8), dense);
 }

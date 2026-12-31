@@ -2,7 +2,7 @@
 """Compare verified whole proofs across engines and host thread counts.
 
 cargo build --locked --release -p spliff-cli --features folded-profile --example fleet_profile
-python3 benchmarks/e2e/folded_sweep.py --engines cpu metal --threads 4 8 \
+python3 benchmarks/e2e/folded_sweep.py --engines cpu metal --threads 4 8 --pitch auto 8 \
     --case sha256:1024:b4 --case rv64im:1024:pm60 --output samples.jsonl
 python3 benchmarks/e2e/folded_sweep.py --report samples.jsonl --rss-mib 512 --bytes 102400
 
@@ -12,6 +12,8 @@ and cold verification. Verify ms uses a prepared key and fresh projections.
 RSS is the process high-water mark. Device allocations are separate. Measured
 limits filter completed runs; they do not constrain the allocator. Times
 inside a span can overlap other spans. Never add arbitrary spans together.
+Pitch 8 delays materializing bound row values until eight remain. Auto
+uses the original schedule of each engine. Both keep the wire format.
 """
 
 import argparse
@@ -68,6 +70,7 @@ def sample(binary, directory, cfg):
     env = dict(
         os.environ,
         SPLIFF_ENGINE=cfg["engine"],
+        SPLIFF_RANGE_PITCH=cfg["pitch"],
         SPLIFF_FOLDED_ROUTES="1",
         RAYON_NUM_THREADS=str(cfg["threads"]),
         SPLIFF_FRESH_POINTS="1",
@@ -88,6 +91,8 @@ def sample(binary, directory, cfg):
     ):
         raise ValueError("profile, mode or worker count mismatch")
     selected = record(out, "selected")["selected"]
+    if cfg["pitch"] != "auto" and f"range_policy={cfg['pitch']}" not in out.splitlines():
+        raise ValueError("this proof did not enter the requested range schedule")
     times = record(out, "prove_ms")
     routes = [fields(s) for s in out.splitlines() if s.startswith("folded_route ")]
     if not routes or not all(r["requested"] == selected for r in routes):
@@ -127,7 +132,7 @@ def sample(binary, directory, cfg):
 
 def run(args):
     binary = args.binary.resolve(strict=True)
-    configs = list(itertools.product(args.engines, args.threads))
+    configs = list(itertools.product(args.engines, args.threads, args.pitch))
     if len(configs) != len(set(configs)):
         raise ValueError("duplicate schedule")
     cases = args.case or ["sha256:1024:b4"]
@@ -144,11 +149,18 @@ def run(args):
         for case in cases:
             job, count, mode = case.split(":")
             for i in range(args.repeats):
-                for engine, threads in configs if i % 2 == 0 else reversed(configs):
+                for engine, threads, pitch in configs if i % 2 == 0 else reversed(configs):
                     cfg = dict(
-                        common, job=job, count=count, mode=mode, engine=engine, threads=threads, trial=i
+                        common,
+                        job=job,
+                        count=count,
+                        mode=mode,
+                        engine=engine,
+                        threads=threads,
+                        pitch=pitch,
+                        trial=i,
                     )
-                    print(job, count, mode, engine, threads, i + 1, file=sys.stderr, flush=True)
+                    print(job, count, mode, engine, threads, pitch, i + 1, file=sys.stderr, flush=True)
                     with tempfile.TemporaryDirectory() as d:
                         try:
                             row = sample(binary, Path(d), cfg)
@@ -207,7 +219,7 @@ def report(args, paths):
     for path in paths:
         for line in path.read_text().splitlines():
             r = json.loads(line)
-            label = f"{r['engine']}/{r['threads']}"
+            label = f"{r['engine']}/{r['threads']}/{r.get('pitch', 'auto')}"
             if "error" in r:
                 print(r["host"], r["job"], label, r["error"], file=sys.stderr)
                 failed = True
@@ -230,13 +242,13 @@ def report(args, paths):
                 print(label, e, file=sys.stderr)
                 failed = True
         print(
-            "Engine/threads  Prove ms  First ms  Verify ms  Max MiB  Max bytes  Leaf %   Largest spans (% prove)   Host routes outside leaf"
+            "Engine/jobs/pitch   Prove ms  First ms  Verify ms  Max MiB  Max bytes  Leaf %   Largest spans (% prove)   Host routes outside leaf"
         )
         eligible = []
         for label, s in sorted(stats.items(), key=lambda item: item[1][args.goal]):
             hot = " ".join(f"{name}={pct:.1f}" for pct, name in s["hot"])
             print(
-                f"{label:<15} {s['prove']:8.1f} {s['first']:9.1f} {s['verify']:10.2f} "
+                f"{label:<19} {s['prove']:8.1f} {s['first']:9.1f} {s['verify']:10.2f} "
                 f"{s['peak']:8.1f} {s['size']:10} {s['leaf']:7.1f}   {hot}   {s['fallback']}"
             )
             if (args.rss_mib is None or s["peak"] <= args.rss_mib) and (
@@ -263,6 +275,7 @@ def main():
     )
     p.add_argument("--engines", nargs="+", default=["cpu"])
     p.add_argument("--threads", type=positive, nargs="+", default=[4])
+    p.add_argument("--pitch", nargs="+", choices=("auto", "8"), default=["auto"])
     p.add_argument("--case", action="append", help="JOB:COUNT:b4|pm60|wide, repeat for multiple workloads")
     p.add_argument("--repeats", type=positive, default=3)
     p.add_argument("--tag", type=int, choices=range(1, 5), default=2)

@@ -4,7 +4,7 @@ layout(std430,binding=0) buffer Arena { F a[]; };
 layout(std430,binding=1) buffer Rows { F row[]; };
 layout(std430,binding=1) buffer Codes { uint codes[]; };
 layout(push_constant) uniform Params {
-    uint n,step,count,high,tau,data,pads,base,digits;
+    uint n,step,count,high,tau,data,pads,base,digits,pitch;
 } p;
 const uint TABLE=5, FACTORS=261, LOW=279, TAU=343, SCALE=407, PADS=408;
 const uint BOUND=8192, PARTIAL=73728, OUT=98304;

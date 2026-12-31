@@ -43,7 +43,8 @@ pub(crate) fn cached<'a>(
         end = first + n;
     }
 
-    let (capacity, storage) = allocate(engine, source.rings, width, MAX_SHARD)?;
+    let pitch = range_pitch(16);
+    let (capacity, storage) = allocate(engine, source.rings, width, MAX_SHARD, pitch)?;
     let mut live = Vec::with_capacity(source.rings);
     let mut shards = Vec::with_capacity(storage.len());
     for bytes in storage {
@@ -110,6 +111,7 @@ pub(crate) fn cached<'a>(
         width: width as u32,
         narrow: true,
         capacity,
+        pitch,
         live,
     }))
 }

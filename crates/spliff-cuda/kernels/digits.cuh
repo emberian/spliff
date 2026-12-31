@@ -219,23 +219,35 @@ extern "C" __global__ void digit_low(Params *p,const F *fixed,U pads,U width,F *
     *q=mix(*q,q[stride],fixed[4]);
 }
 
+D F digit_pair(Compact c,const F *lut,F coin,U s,U k) {
+    return mix(lut[c.code(s,k)],lut[c.code(s,k+1)],coin);
+}
+
+// Keep the four-code reconstruction out of the default kernels' register
+// budget. At width 16, k is a multiple of four even for the right operand.
+template<bool Pitch8>
 D F value(Compact c,const F *lut,const F *w,const F *fixed,U s,U k,U width) {
     if (width==64) return lut[c.code(s,k)];
-    if (width==32 && c.in.pitch==16)
-        return mix(lut[c.code(s,k)],lut[c.code(s,k+1)],fixed[5]);
+    if (width==32 && (Pitch8 || c.in.pitch==16))
+        return digit_pair(c,lut,fixed[5],s,k);
+    if (Pitch8 && width==16) {
+        F a=digit_pair(c,lut,fixed[5],s,k);
+        F b=digit_pair(c,lut,fixed[5],s,k+2);
+        return mix(a,b,fixed[6]);
+    }
     return w[s*c.in.pitch+(k*c.in.pitch)/64];
 }
 
 // Read a pair once for all six evaluations. Affine increments replace
 // three extension-field interpolations per grid point.
-extern "C" __global__ void digit_grid(Compact c,const F *lut,const F *w,const F *fixed,
-                                      U width,U pairs,F *out) {
+template<bool Pitch8>
+D void digit_grid_impl(Compact c,const F *lut,const F *w,const F *fixed,U width,U pairs,F *out) {
     F sums[6]={};
     U stride=64/width;
     for (U i=blockIdx.x*128+threadIdx.x;i<pairs;i+=gridDim.x*128) {
         U s=(2*i)/width,k=(2*i%width)*stride;
-        Row x={c.weight(s,k,false),value(c,lut,w,fixed,s,k,width),c.weight(s,k,true)};
-        Row d={c.weight(s,k+stride,false)-x.l,value(c,lut,w,fixed,s,k+stride,width)-x.w,
+        Row x={c.weight(s,k,false),value<Pitch8>(c,lut,w,fixed,s,k,width),c.weight(s,k,true)};
+        Row d={c.weight(s,k+stride,false)-x.l,value<Pitch8>(c,lut,w,fixed,s,k+stride,width)-x.w,
                c.weight(s,k+stride,true)-x.eq};
 #pragma unroll 1
         for (U t=0;t<6;t++) {
@@ -249,13 +261,31 @@ extern "C" __global__ void digit_grid(Compact c,const F *lut,const F *w,const F 
         __syncthreads();
     }
 }
-extern "C" __global__ void digit_bind(Compact c,const F *lut,F *w,const F *fixed,
-                                      U width,U pairs) {
+template<bool Pitch8>
+D void digit_bind_impl(Compact c,const F *lut,F *w,const F *fixed,U width,U pairs) {
     U i=blockIdx.x*128+threadIdx.x;
     if (i>=pairs) return;
     U stride=64/width,s=(2*i)/width,k=(2*i%width)*stride;
-    F a=value(c,lut,w,fixed,s,k,width),b=value(c,lut,w,fixed,s,k+stride,width);
+    F a=value<Pitch8>(c,lut,w,fixed,s,k,width);
+    F b=value<Pitch8>(c,lut,w,fixed,s,k+stride,width);
     w[s*c.in.pitch+(k*c.in.pitch)/64]=mix(a,b,fixed[4]);
+}
+
+extern "C" __global__ void digit_grid(Compact c,const F *lut,const F *w,const F *fixed,
+                                      U width,U pairs,F *out) {
+    digit_grid_impl<false>(c,lut,w,fixed,width,pairs,out);
+}
+extern "C" __global__ void digit_grid8(Compact c,const F *lut,const F *w,const F *fixed,
+                                       U width,U pairs,F *out) {
+    digit_grid_impl<true>(c,lut,w,fixed,width,pairs,out);
+}
+extern "C" __global__ void digit_bind(Compact c,const F *lut,F *w,const F *fixed,
+                                      U width,U pairs) {
+    digit_bind_impl<false>(c,lut,w,fixed,width,pairs);
+}
+extern "C" __global__ void digit_bind8(Compact c,const F *lut,F *w,const F *fixed,
+                                       U width,U pairs) {
+    digit_bind_impl<true>(c,lut,w,fixed,width,pairs);
 }
 
 extern "C" __global__ void digit_restore(Compact c,const F *w,Row *rows) {
