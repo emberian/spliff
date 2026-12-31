@@ -14,13 +14,37 @@ impl<'a> Receipt<'a> {
         Ok(prefix.as_chunks::<32>().0)
     }
 
+    /// Reconstruct the expected statement and router key for this receipt's domain.
+    pub fn router_key(self, model: &[u8], request: &[u8]) -> Result<(VerifierKey, Vec<u8>)> {
+        let count = LAYERS * 64 + 2;
+        let old = has_statement_name(self.statement, count, choices::OLD_ROUTERS);
+        choices::routers_key(model, request, self.digests(count)?, old)
+    }
+
+    /// Reconstruct the expected statement and greedy key for this receipt's domain.
+    pub fn greedy_key(
+        self,
+        model: &[u8],
+        request: &[u8],
+        outputs: std::ops::Range<usize>,
+    ) -> Result<(VerifierKey, Vec<u8>)> {
+        if outputs.is_empty() || outputs.end > 16 {
+            return Err("expected output indices in 0..16".into());
+        }
+        let count = outputs.len();
+        let old = has_statement_name(self.statement, count, choices::OLD_GREEDY);
+        choices::greedy_key(model, request, outputs, self.digests(count)?, old)
+    }
+
     fn check(self, (vk, expected): (VerifierKey, Vec<u8>)) -> Result<()> {
         if expected != self.statement {
             return Err("unexpected statement metadata".into());
         }
         let profile = SpliffProof::profile_from_bytes(self.proof).ok_or("invalid SPLF60 header")?;
-        if !matches!(profile, TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk)
-            || !vk.verify_hiding(&expected, self.proof, profile)
+        if !matches!(
+            profile,
+            TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk
+        ) || !vk.verify_hiding(&expected, self.proof, profile)
         {
             return Err("standalone receipt rejected".into());
         }
@@ -42,16 +66,14 @@ pub struct Components<'a> {
 /// not certify the missing FP32 operations or a prompt-to-logit path.
 pub fn verify_components(model: &[u8], request: &[u8], set: &Components<'_>) -> Result<()> {
     let ranks = set.routers.digests(LAYERS * 64 + 2)?;
-    let scores = set.greedy.digests(16)?;
     for (i, r) in set.layer0_moe.iter().enumerate() {
         if r.digests(43)?[0] != ranks[47 + i] {
             return Err("inconsistent layer-zero router digest".into());
         }
     }
-    set.routers
-        .check(routers_verifier(model, request, ranks)?)?;
+    set.routers.check(set.routers.router_key(model, request)?)?;
     set.greedy
-        .check(greedy_verifier(model, request, 0..16, scores)?)?;
+        .check(set.greedy.greedy_key(model, request, 0..16)?)?;
     for (i, r) in set.layer0_moe.iter().enumerate() {
         let projection = Projections {
             layer: 0,

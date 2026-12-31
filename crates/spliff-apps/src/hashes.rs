@@ -7,8 +7,8 @@ pub(crate) const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 /// Committed row widths, including public inputs, constants and cleared scratch.
-pub const SHA_BITS: u32 = 20_562;
-pub const BLAKE_BITS: u32 = 16_090;
+pub const SHA_BITS: u32 = 20_465;
+pub const BLAKE_BITS: u32 = 15_962;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hash {
     Sha256,
@@ -178,17 +178,25 @@ pub(crate) fn sha_chain(
     from_fn(|i| cv[i / 4].to_be_bytes()[i % 4])
 }
 
+const SIMON_KEYS: [u64; 68] = {
+    let mut keys = [0; 68];
+    keys[0] = 0x0706050403020100;
+    keys[1] = 0x0f0e0d0c0b0a0908;
+    let mut i = 0;
+    while i < 66 {
+        let k: u64 = keys[i + 1];
+        let z = ((0x17369f885192c0ef5u128 >> i) & 1) as u64;
+        keys[i + 2] = keys[i] ^ k.rotate_right(3) ^ k.rotate_right(4) ^ !3 ^ z;
+        i += 1;
+    }
+    keys
+};
+
 pub(crate) fn simon([mut a, mut b]: [u64; 2]) -> [u64; 2] {
-    let (mut k, mut next) = (0x0706050403020100u64, 0x0f0e0d0c0b0a0908u64);
-    for i in 0..68 {
+    for k in SIMON_KEYS {
         (a, b) = (
             b ^ (a.rotate_left(1) & a.rotate_left(8)) ^ a.rotate_left(2) ^ k,
             a,
-        );
-        let z = ((0x17369f885192c0ef5u128 >> i) & 1) as u64;
-        (k, next) = (
-            next,
-            k ^ next.rotate_right(3) ^ next.rotate_right(4) ^ (!3) ^ z,
         );
     }
     [a, b]
@@ -266,7 +274,8 @@ fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Resu
                         let mut data = [0; 64];
                         inputs.set_position((i * 64) as u64);
                         inputs.fill(&mut data);
-                        let mut b = Block::new(IV, &data, if hash == Hash::Blake3 { 11 } else { 0 });
+                        let mut b =
+                            Block::new(IV, &data, if hash == Hash::Blake3 { 11 } else { 0 });
                         if hash == Hash::Sha256 {
                             b.words = b.words.map(u32::swap_bytes);
                         }
@@ -304,7 +313,10 @@ fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Resu
 pub(crate) fn lamport(messages: &[u8]) -> Result<Witness> {
     use zeroize::Zeroizing;
 
-    let n = messages.len().checked_mul(8).ok_or("too many Lamport bits")?;
+    let n = messages
+        .len()
+        .checked_mul(8)
+        .ok_or("too many Lamport bits")?;
     let mut public = Vec::with_capacity(n.checked_mul(68).ok_or("Lamport output too large")?);
     let mut signatures = Zeroizing::new(vec![[0u8; 64]; n]);
     // Fill a batch of key pairs at once. Only the selected openings
@@ -381,6 +393,51 @@ fn pin_chaining_value(t: &mut TableSpec, value: [u32; 8]) -> Result<()> {
     Ok(())
 }
 
+// Transpose each immutable field once. The stream retains only the
+// sliced data, so repeated passes and unaligned reads need no row buffers.
+fn sliced(
+    rows: usize,
+    spec: &TableSpec,
+    load: impl Fn(usize, usize) -> u32 + Sync,
+) -> impl TableInputStream + 'static {
+    use rayon::prelude::*;
+    let width = spec.num_hints as usize;
+    assert!(width != 0 && width % 32 == 0);
+    let mut groups = zeroize::Zeroizing::new(vec![0u64; rows.div_ceil(64) * width]);
+    let pack = |(group, dst): (usize, &mut [u64])| {
+        let start = 64 * group;
+        let live = (rows - start).min(64);
+        for (field, tile) in dst.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            for (i, x) in tile.iter_mut().take(live).enumerate() {
+                *x = u64::from(load(start + i, field));
+            }
+            for (i, x) in tile.iter_mut().take(live.saturating_sub(32)).enumerate() {
+                *x |= u64::from(load(start + 32 + i, field)) << 32;
+            }
+            super::planes::transpose_pair(tile);
+        }
+    };
+    if rows >= 512 {
+        groups
+            .par_chunks_exact_mut(width)
+            .enumerate()
+            .for_each(pack);
+    } else {
+        groups.chunks_exact_mut(width).enumerate().for_each(pack);
+    }
+    Packed::new(rows, spec, move |out| out.copy_groups(width, &groups))
+}
+
+fn sliced_states<const N: usize>(
+    states: Vec<[u64; N]>,
+    spec: &TableSpec,
+) -> impl TableInputStream + 'static {
+    assert_eq!(spec.num_hints as usize, 64 * N);
+    sliced(states.len(), spec, move |i, j| {
+        (states[i][j / 2] >> (32 * (j % 2))) as u32
+    })
+}
+
 fn compression_table(
     w: &mut Witness,
     hash: Hash,
@@ -407,9 +464,7 @@ fn compression_table(
         pin_chaining_value(&mut spec, IV)?;
     }
     let blocks = zeroize::Zeroizing::new(blocks);
-    let source = Packed::new(blocks.len(), &spec, move |out| {
-        out.words(fields as usize, |i, j| blocks[i].field(j));
-    });
+    let source = sliced(blocks.len(), &spec, move |i, j| blocks[i].field(j));
     w.with_outputs(spec, source, outputs, 1);
     Ok(())
 }
@@ -452,13 +507,19 @@ fn simon_table(
     outputs: Option<Vec<u8>>,
 ) -> Result<()> {
     let spec = relation(Hash::Simon128, fast, outputs.is_some())?;
-    let output = spec.num_hints == 256;
-    let source = Packed::new(states.len(), &spec, move |out| {
-        out.generated(|i| states[i]);
-        if output {
-            out.generated(|i| simon(states[i]));
-        }
-    });
+    if spec.num_hints == 256 {
+        let pairs: Vec<_> = states
+            .into_iter()
+            .map(|s| {
+                let [a, b] = simon(s);
+                [s[0], s[1], a, b]
+            })
+            .collect();
+        let source = sliced_states(pairs, &spec);
+        w.with_outputs(spec, source, outputs, 1);
+        return Ok(());
+    }
+    let source = sliced_states(states, &spec);
     w.with_outputs(spec, source, outputs, 1);
     Ok(())
 }
@@ -479,10 +540,14 @@ fn keccak_table(
         let mut bundle = emitted(Hash::Keccak)?.ok_or("missing Keccak fixture")?;
         let spec = bundle.tables.remove(0);
         if let Some(links) = bundle.hotwire {
-            if spec.num_hints != 3234 || spec.public_ties != 1600 || links.regions.len() != 1 {
+            let include_output = spec.num_hints == 3234;
+            if (!include_output && spec.num_hints != 1634)
+                || spec.public_ties != 1600
+                || links.regions.len() != 1
+            {
                 return Err("Keccak round ABI".into());
             }
-            return round_table(w, states, outputs, spec, links, true);
+            return round_table(w, states, outputs, spec, links, include_output);
         }
         if spec.num_hints != 1600 || spec.public_ties != 1600 {
             return Err("Keccak permutation ABI".into());
@@ -491,7 +556,7 @@ fn keccak_table(
     } else {
         compact::keccak(outputs.is_some())
     };
-    let source = Packed::new(states.len(), &spec, move |out| out.generated(|i| states[i]));
+    let source = sliced_states(states, &spec);
     w.with_outputs(spec, source, outputs, 1);
     Ok(())
 }
@@ -564,7 +629,7 @@ fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
     }
     let mut t = match emitted(hash)? {
         Some(mut bundle) => bundle.tables.remove(0),
-        None if hash == Hash::Simon128 => return Ok(circuit::build(hash, false, public)),
+        None if hash == Hash::Simon128 => return Ok(circuit::simon_compact(public)),
         None => compact::build(hash),
     };
     let (inputs, outputs) = match hash {
@@ -593,7 +658,7 @@ fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
 
 mod circuit;
 mod compact;
-pub(crate) use compact::{blake3_keyed_block, keccak, xof_block};
+pub(crate) use compact::{blake3_keyed_block, keccak, xof_block, TreeNodes};
 
 #[cfg(test)]
 mod tests {
@@ -690,7 +755,11 @@ mod tests {
     fn chained(hash: Hash, cv: [u32; 8], fast: bool) -> Witness {
         let mut b = Block::new(cv, &[0x3c; 64], if hash == Hash::Blake3 { 11 } else { 0 });
         b.words[5] = 0x0123_4567;
-        let out = if hash == Hash::Blake3 { b.blake() } else { b.sha() };
+        let out = if hash == Hash::Blake3 {
+            b.blake()
+        } else {
+            b.sha()
+        };
         let stmt = out.into_iter().flat_map(u32::to_le_bytes).collect();
         let mut w = Witness::new(hash.name(), &[]);
         compression_table(&mut w, hash, vec![b], fast, Some(stmt), Chaining::Free).unwrap();
@@ -768,13 +837,22 @@ mod tests {
                 }
                 let tampered = chained(hash, other_iv(6, 30), fast);
                 let key = VerifierKey::from_srel(pinned.clone());
-                let refused =
-                    prove_folded_standalone(&key, &tampered.statement, &tampered.streams(), CompactZk);
+                let refused = prove_folded_standalone(
+                    &key,
+                    &tampered.statement,
+                    &tampered.streams(),
+                    CompactZk,
+                );
                 assert!(matches!(refused, Err(ProveError::InvalidRow)));
                 // The same row under the free key, and the honest row under
                 // the pinned key, are proved and verified.
                 for (key, w) in [(&tampered.srel, &tampered), (&pinned, &honest)] {
-                    assert!(crate::reprove::claim(key, &w.statement, &w.statement, &w.streams()));
+                    assert!(crate::reprove::claim(
+                        key,
+                        &w.statement,
+                        &w.statement,
+                        &w.streams()
+                    ));
                 }
             }
         }
@@ -791,16 +869,19 @@ mod tests {
         for (hash, free, pinned) in [
             (
                 Hash::Sha256,
-                "4ee378dc2d40a9077ecf3333e7a200543421f54c0d08eb2ff717c71d04762d97",
-                "b59020d2879b7ae50b633ead831006f71db03dfc458a38ae7bb39b220e3abba0",
+                "a8fe6369e37c6f4dbc50d8dbe867187cf3eadc4d2350dab0b6ad84468334271c",
+                "18e2a9c0eff1b438e84eb2b3752f1f4e09c2989d888c03500342dbe55ea5e376",
             ),
             (
                 Hash::Blake3,
-                "5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960",
-                "1dac91cf5d61b2310fdfc3d5f0a0dcb2acb7a4a84431961b0dde15d903731115",
+                "03cf69dae44ed847c7eb5465074d4376cf8f65c991073925bbd7ba3edafdc397",
+                "5f4d6060c4a0bc2493f71500ed59d55ed07f6dea73a41742c9b8e1ba61b9367d",
             ),
         ] {
-            assert_eq!(hex(compression_batch(hash, 1, false)?.srel.vk_digest()), free);
+            assert_eq!(
+                hex(compression_batch(hash, 1, false)?.srel.vk_digest()),
+                free
+            );
             assert_eq!(hex(batch(hash, 1, false)?.srel.vk_digest()), pinned);
         }
         Ok(())
@@ -899,27 +980,96 @@ mod tests {
 }
 
 #[test]
-fn hash_rows_match_outputs() {
+fn hash_rows_match_outputs() -> Result<()> {
     for h in [Hash::Sha256, Hash::Blake3, Hash::Simon128, Hash::Keccak] {
         for fast in [true, false] {
-            let w = batch(h, 1, fast).unwrap();
+            let w = batch(h, 67, fast)?;
             let t = &w.srel.tables[0];
-            let mut planes = vec![0; t.num_hints as usize];
-            let mut p = vec![0; t.public_ties.div_ceil(32) as usize];
-            let stream = w.streams()[0];
-            stream.fill_batch(stream.total_rows() - 1, 1, &mut p, &mut planes);
-            let hints: Vec<_> = planes.iter().map(|&v| v != 0).collect();
-            let mut public: Vec<_> = (0..t.public_ties as usize)
-                .map(|j| p[j / 32] >> (j % 32) & 1 != 0)
-                .collect();
-            assert!(
-                t.check_forward_satisfies_matrix(&public, &hints),
-                "{h:?} {fast}"
-            );
-            public[0] ^= true;
-            assert!(!t.check_forward_satisfies_matrix(&public, &hints));
+            let stream = w.streams[0].as_ref();
+            let width = t.num_hints as usize;
+            let words = t.public_ties.div_ceil(32) as usize;
+            let mut planes = vec![!0; width * 3];
+            let mut p = vec![!0; words * 65];
+            for (start, n) in [(0, 64usize), (32, 32), (stream.total_rows() - 65, 65)] {
+                let pitch = n.div_ceil(32);
+                stream.fill_batch(start, n, &mut p, &mut planes);
+                assert!(planes[width * pitch..].iter().all(|&v| v == 0));
+                let lane = n - 1;
+                let hints: Vec<_> = planes[..width * pitch]
+                    .chunks_exact(pitch)
+                    .map(|v| v[lane / 32] >> (lane % 32) & 1 != 0)
+                    .collect();
+                if n == 65 {
+                    assert!(planes.chunks_exact(3).all(|v| v[2] <= 1));
+                }
+                let mut public: Vec<_> = (0..t.public_ties as usize)
+                    .map(|j| p[lane * words + j / 32] >> (j % 32) & 1 != 0)
+                    .collect();
+                let mut row = t.checked_row(&public, &hints).expect("honest hash row");
+                if n != 65 {
+                    continue;
+                }
+                let carry = row.len() - 1;
+                row[carry] ^= true;
+                assert!(!t.check_assignment(&row), "{h:?} {fast} final wire");
+                public[0] ^= true;
+                assert!(!t.check_forward_satisfies_matrix(&public, &hints));
+                if !fast && w.srel.hotwire.is_none() {
+                    let private = if h == Hash::Keccak {
+                        compact::keccak(false)
+                    } else {
+                        relation(h, false, false)?
+                    };
+                    if private.num_hints == t.num_hints {
+                        let private_row = private.checked_row(&[], &hints).unwrap();
+                        assert_eq!(private_row[2..2 + words * 32], row[2..2 + words * 32]);
+                    }
+                }
+            }
+            if !fast && h != Hash::Keccak {
+                let free = if h == Hash::Simon128 {
+                    w
+                } else {
+                    compression_batch(h, 1, false)?
+                };
+                let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../srel")
+                    .join(format!("{}.srel", h.name()));
+                assert!(
+                    free.srel.encode() == std::fs::read(file)?,
+                    "{h:?} Lean bytes"
+                );
+            }
         }
     }
+    let raw = include_bytes!("../../../srel/keccak.srel");
+    let mut bundle = SrelBundle::decode(raw).unwrap();
+    assert!(bundle.encode() == raw);
+    let t = bundle.tables.remove(0);
+    let links = bundle.hotwire.unwrap();
+    let mut w = Witness::new("keccak", &[]);
+    let mut zero = [0; 25];
+    keccak::f1600(&mut zero);
+    let public = zero
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(2);
+    round_table(&mut w, vec![[0; 25]; 2], Some(public), t, links, false)?;
+    let (_, _, start, end) = &w.srel.hotwire.as_ref().unwrap().regions[0];
+    let mut prev = vec![false; start.len()];
+    for i in 0..48 {
+        let row = crate::tests::check_row(&w, 0, i);
+        assert!(start
+            .iter()
+            .map(|&id| row[id as usize])
+            .eq(prev.iter().copied()));
+        for (bit, &id) in prev.iter_mut().zip(end) {
+            *bit = row[id as usize];
+        }
+    }
+    assert!(prev.iter().all(|&bit| !bit));
+    Ok(())
 }
 
 #[test]
@@ -984,8 +1134,15 @@ fn compact_keccak_known_answers_and_links() -> Result<()> {
         assert_eq!(w.streams[0].total_rows(), states.len() as u64);
         assert!(w.srel.hotwire.is_none());
         assert!(t.check_schedule());
-        assert_eq!((t.num_wires, t.num_hints), (103_047, 1600));
-        assert_eq!(spliff_verify::folded::table_v_count(t, false), 157_767);
+        assert_eq!((t.num_wires, t.num_hints), (102_724, 1600));
+        assert_eq!(
+            t.forward_schedule
+                .iter()
+                .filter(|op| matches!(op, BitSliceOp::And { .. }))
+                .count(),
+            24 * 1600
+        );
+        assert_eq!(spliff_verify::folded::table_v_count(t, false), 157_764);
         assert_eq!(
             t.constraints
                 .iter()

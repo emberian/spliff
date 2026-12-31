@@ -96,13 +96,13 @@ void main() {
                 x=u^v^w;
                 if((carry^(u&v)^((u^v)&w))!=0) atomicOr(a[p.invalid],1u);
             } else if((second>>31)!=0) {
-                // Four bit planes, two's-complement coefficients mod 16.
-                // The host proved |sum| <= 14 from the public descriptor.
-                uvec4 s=uvec4(0);
+                // Eight bit planes, two's-complement coefficients mod 256.
+                // |sum| <= 254 excludes every alias of zero and one.
+                uint s[8]=uint[](0,0,0,0,0,0,0,0);
                 for(uint i=0;i<(second&0x7fffffffu);i++) {
                     uint t=a[off+i], bits=a[base+(t&0xffffffu)*stride];
                     uint carry=0;
-                    for(uint d=0;d<4;d++) {
+                    for(uint d=0;d<8;d++) {
                         uint b=bits&(0u-((t>>(24+d))&1u));
                         uint y=s[d]^b;
                         uint next=(s[d]&b)|(y&carry);
@@ -110,8 +110,8 @@ void main() {
                         carry=next;
                     }
                 }
-                x=s.x;
-                if((s.y|s.z|s.w)!=0) atomicOr(a[p.invalid],1u);
+                x=s[0];
+                if((s[1]|s[2]|s[3]|s[4]|s[5]|s[6]|s[7])!=0) atomicOr(a[p.invalid],1u);
             } else {
                 // Signed bit-sliced addition. A modulus > 128*terms+1
                 // keeps every negative sum distinct from zero and one.

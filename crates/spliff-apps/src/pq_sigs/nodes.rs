@@ -1,0 +1,287 @@
+//! In-row node hashes. A SHA message starts after the seeded CV. BLAKE3
+//! uses a fixed IV and puts the seed in the first four message words.
+use super::*;
+
+pub(super) const WOTS_ROWS: usize = 7 * 35 * 5;
+pub(super) const WOTS_KEY: u32 = 130;
+pub(super) const WOTS_ADDR: u32 = WOTS_KEY + 256;
+pub(super) const WOTS_TAG: u32 = WOTS_ADDR + 54 + 9;
+pub(super) const WOTS_ACTIVE: u32 = WOTS_TAG + 21;
+pub(super) const WOTS_OUT: u32 = WOTS_ACTIVE + 3;
+pub(super) const STEP_KEY: u32 = VALUE + 130;
+
+pub(super) fn key_bits(sha: bool) -> u32 {
+    if sha {
+        256
+    } else {
+        128
+    }
+}
+
+// A mask product has an extra, necessarily zero high bit. The link
+// checks all bits of each 1 x n -> n+1 unsigned product, including it.
+// For p = s*a, z = a-p+s*b iff s+b-2*(z+p-a) is a bit: the unique
+// integer q with s+b-2q in {0,1} is floor((s+b)/2). The child of an
+// interior path step already exists as the preceding digest.
+pub(super) fn choose(
+    t: &mut TableSpec,
+    links: &mut Vec<WireLink>,
+    table: u16,
+    a: u32,
+    b: u32,
+    s: u32,
+    z: u32,
+    compute: bool,
+) {
+    for (start, len) in [(0, 48), (48, 48), (96, 32)] {
+        let out = t.num_wires;
+        t.num_wires += len + 1;
+        links.push(WireLink::Product {
+            table,
+            a: s,
+            b: a + start,
+            out,
+            a_bits: 1,
+            b_bits: len as u8,
+        });
+        for j in 0..len {
+            let i = start + j;
+            let (a, b, z, p) = (a + i, b + i, z + i, out + j);
+            if compute {
+                // Doubling the inputs yields their XOR and AND together.
+                // If a and b differ, the third vote selects the child.
+                t.forward_schedule.extend([
+                    BitSliceOp::SkipAdd {
+                        dst_lo: z,
+                        dst_hi: p,
+                        inputs: [s, s, a, a, 0, 0, 0],
+                    },
+                    BitSliceOp::Maj3 { dst: z, a, b, c: z },
+                ]);
+            } else {
+                t.forward_schedule.push(BitSliceOp::And { dst: p, a, b: s });
+            }
+            t.constraints.push(SparseRow::affine_bit(vec![
+                (s, 1),
+                (b, 1),
+                (z, -2),
+                (p, -2),
+                (a, 2),
+            ]));
+        }
+        t.forward_schedule.push(BitSliceOp::Xor {
+            dst: out + len,
+            a: 0,
+            b: 0,
+        });
+    }
+}
+
+// The first 256 entries are the CV. Byte offsets below are relative to
+// the message. SHA reverses the four bytes within each compression word.
+struct BlockWires {
+    wires: [u32; 768],
+    flip: usize,
+}
+
+impl BlockWires {
+    fn new(sha: bool, key: u32, bytes: usize) -> Self {
+        let mut block = Self {
+            wires: [0; 768],
+            flip: if sha { 24 } else { 0 },
+        };
+        if sha {
+            for i in 0..256 {
+                block.wires[i] = key + i as u32;
+            }
+            block.put(bytes * 8 + 7, 1);
+            for i in 0..32 {
+                block.wires[736 + i] = (((64 + bytes) * 8 >> i) & 1) as u32;
+            }
+        } else {
+            assert_eq!(bytes, 64);
+            for i in 0..256 {
+                block.wires[i] = IV[i / 32] >> (i % 32) & 1;
+            }
+            block.node(0, key, 128);
+        }
+        block
+    }
+
+    fn put(&mut self, bit: usize, wire: u32) {
+        self.wires[256 + (bit ^ self.flip)] = wire;
+    }
+
+    fn be(&mut self, last: usize, base: u32, n: usize) {
+        for i in 0..n {
+            self.put(8 * (last - i / 8) + i % 8, base + i as u32);
+        }
+    }
+
+    fn node(&mut self, byte: usize, base: u32, n: usize) {
+        for i in 0..n {
+            self.put(8 * byte + (i ^ self.flip), base + i as u32);
+        }
+    }
+
+    fn lean(sha: bool, key: u32, pos: u32, shift: usize, layer: u32) -> Self {
+        let mut b = Self::new(sha, key, if sha { 48 } else { 64 });
+        let offset = if sha { 0 } else { 128 };
+        for i in shift..32 {
+            b.put(offset + i - shift, pos + i as u32);
+        }
+        b.put(offset + 55, layer);
+        b.put(offset + 56, 1);
+        b
+    }
+
+    fn slh(key: u32, addr: u32, tag: u32, bytes: usize) -> Self {
+        let mut b = Self::new(true, key, bytes);
+        b.be(0, tag, 3);
+        b.be(8, addr, 54);
+        b.be(13, addr + 54, 9);
+        b
+    }
+}
+
+// One private leanXMSS clock tick. The same chain and stage bits enter
+// both the live Hotwire state and the compression's domain separation.
+pub(super) fn lean_step(t: TableSpec, sha: bool) -> (TableSpec, u32) {
+    let index = STEP_KEY + key_bits(sha);
+    let mut b = BlockWires::lean(sha, STEP_KEY, index, 0, GROUP);
+    let offset = if sha { 0 } else { 128 };
+    b.put(offset + 61, STAGE);
+    b.put(offset + 62, STAGE + 1);
+    b.node((offset + 128) / 8, VALUE, 128);
+    for i in 0..6 {
+        b.put(offset + 256 + i, CHAIN + i as u32);
+    }
+    let mut nodes = hashes::TreeNodes::new(t, sha);
+    let output = nodes.reserve_node();
+    nodes.compress(&b.wires, output);
+    (nodes.finish(), output)
+}
+
+pub(super) fn wots_tag(layer: usize, chain: usize, first: usize) -> u64 {
+    (layer | chain << 3 | first << 9 | (first + 1) << 13 | (first + 2) << 17) as u64
+}
+
+pub(super) fn wots_table(links: &mut Vec<WireLink>) -> TableSpec {
+    let mut t = table("slh_wots_3", WOTS_OUT - 2);
+    t.num_wires += 128;
+    let mut nodes = hashes::TreeNodes::new(t, true);
+    let mut a = 2;
+    for j in 0..3 {
+        let mut b = BlockWires::slh(WOTS_KEY, WOTS_ADDR, WOTS_TAG, 38);
+        b.be(17, WOTS_TAG + 3, 6);
+        b.be(21, WOTS_TAG + 9 + 4 * j, 4);
+        b.node(22, a, 128);
+        let hash = nodes.reserve_node();
+        nodes.compress(&b.wires, hash);
+        let next = if j == 2 {
+            WOTS_OUT
+        } else {
+            nodes.reserve_node()
+        };
+        choose(
+            nodes.table(),
+            links,
+            WOTS,
+            a,
+            hash,
+            WOTS_ACTIVE + j,
+            next,
+            true,
+        );
+        a = next;
+    }
+    nodes.finish()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PathLayout {
+    pub slh: bool,
+    pub sha: bool,
+    pub levels: usize,
+    pub key: u32,
+    pub pos: u32,
+    pub addr: u32,
+    pub tag: u32,
+    pub child: u32,
+}
+
+impl PathLayout {
+    pub fn new(slh: bool, sha: bool) -> Self {
+        let levels = if slh { 3 } else { 2 };
+        let key = 2 + 256 * levels as u32;
+        let pos = key + key_bits(sha);
+        let addr = pos + if slh { 16 } else { 32 };
+        let tag = addr + if slh { 63 } else { 0 };
+        let child = tag + if slh { 16 } else { 11 };
+        Self {
+            slh,
+            sha,
+            levels,
+            key,
+            pos,
+            addr,
+            tag,
+            child,
+        }
+    }
+
+    pub fn code(self, layer: usize, fors: bool, height: usize) -> u64 {
+        let tag = if self.slh {
+            layer | (fors as usize) << 3 | height << 4 | (height + 1) << 8 | (height + 2) << 12
+        } else {
+            layer | height << 1 | (height + 1) << 6
+        };
+        tag as u64
+    }
+
+    pub fn table(self, links: &mut Vec<WireLink>) -> TableSpec {
+        let mut t = table("merkle_path", self.child - 2);
+        t.num_wires += 256;
+        let mut nodes = hashes::TreeNodes::new(t, self.sha);
+        let mut child = self.child;
+        for j in 0..self.levels {
+            let pair = 2 + 256 * j as u32;
+            choose(
+                nodes.table(),
+                links,
+                PATH,
+                pair,
+                pair + 128,
+                self.pos + j as u32,
+                child,
+                j == 0,
+            );
+            let shift = j + 1;
+            let b = if self.slh {
+                let mut b = BlockWires::slh(self.key, self.addr, self.tag, 54);
+                b.put(72, self.tag + 3);
+                b.put(73, 1);
+                b.be(17, self.tag + 4 + 4 * j as u32, 4);
+                b.be(21, self.pos + shift as u32, 16 - shift);
+                b.node(22, pair, 256);
+                b
+            } else {
+                let mut b = BlockWires::lean(self.sha, self.key, self.pos, shift, self.tag);
+                let offset = if self.sha { 0 } else { 128 };
+                b.put(offset + 57, 1);
+                for i in 0..5 {
+                    b.put(offset + 32 + i, self.tag + 1 + (5 * j + i) as u32);
+                }
+                b.node((offset + 128) / 8, pair, 256);
+                b
+            };
+            child = if shift == self.levels {
+                self.child + 128
+            } else {
+                nodes.reserve_node()
+            };
+            nodes.compress(&b.wires, child);
+        }
+        nodes.finish()
+    }
+}

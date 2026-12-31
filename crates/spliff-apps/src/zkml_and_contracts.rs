@@ -24,7 +24,10 @@ pub use masks::{m_mask, MaskRing, MaskWidth};
 pub use router::RouterPrivacy;
 pub(crate) use router::Decision;
 use router::{EXPERTS, LAYERS, SLOTS};
-pub use shielded::{shielded_transfers, shielded_transfers_with_paths, Note, ShieldedTransfer};
+pub use shielded::{
+    shielded_joins, shielded_joins_with_paths, shielded_transfers, shielded_transfers_with_paths,
+    Note, ShieldedJoin, ShieldedTransfer,
+};
 pub const QWEN_PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 
 #[path = "zkml_and_contracts/qwen4_descriptor.rs"]

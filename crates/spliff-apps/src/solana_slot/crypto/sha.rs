@@ -5,30 +5,87 @@ type Word = [u32; 64];
 fn constant(v: u64) -> Word {
     from_fn(|i| (v >> i) as u32 & 1)
 }
-// One partial sum and up to four serial carries. Their final values are
-// cleared after the schedule, so only limb results enter the matrix.
-const SCRATCH: u32 = 2 + 768;
-const TEMPS: u32 = 5;
 
-fn add(t: &mut TableSpec, args: &[Word]) -> Word {
+const SCRATCH: u32 = 2 + 768;
+const TEMP: u32 = SCRATCH + 6;
+const TEMPS: u32 = 7;
+
+#[derive(Clone, Copy)]
+enum Operand<'a> {
+    Input(&'a Word),
+    Complement(&'a Word),
+    Sigma(&'a Word, [usize; 3], bool),
+}
+use Operand::*;
+
+impl Operand<'_> {
+    // Only the carry of a three-bit parity is committed. Its low bit
+    // lives in TEMP until the adder consumes it in this same column.
+    fn bit(self, t: &mut TableSpec, j: usize, terms: &mut Vec<(u32, i8, u8)>) -> u32 {
+        let shift = (j % 32) as u8;
+        match self {
+            Input(x) => {
+                terms.push((x[j], 1, shift));
+                x[j]
+            }
+            Complement(x) => {
+                t.forward_schedule
+                    .push(BitSliceOp::Not { dst: TEMP, a: x[j] });
+                terms.extend([(1, 1, shift), (x[j], -1, shift)]);
+                TEMP
+            }
+            Sigma(x, [a, b, c], logical) => {
+                let a = x[(j + a) % 64];
+                let b = x[(j + b) % 64];
+                let c = if logical && j + c >= 64 {
+                    0
+                } else {
+                    x[(j + c) % 64]
+                };
+                let carry = t.num_wires;
+                t.num_wires += 1;
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo: TEMP,
+                    dst_hi: carry,
+                    inputs: [a, a, b, b, c, c, 0],
+                });
+                let parity = vec![(a, 1), (b, 1), (c, 1), (carry, -2)];
+                terms.extend(parity.iter().map(|&(w, k)| (w, k, shift)));
+                t.constraints.push(SparseRow::affine_bit(parity));
+                TEMP
+            }
+        }
+    }
+}
+
+// Each half-word equation binds its result and the population of its
+// serial carries. Complement plus the low carry implements subtraction.
+fn add(t: &mut TableSpec, args: &[Operand<'_>], digest: Option<u32>) -> Word {
     let n = args.len() - 1;
-    assert!((1..=4).contains(&n));
+    assert!(matches!(args[0], Input(_)) && matches!(n, 1 | 3 | 5));
     let mut out = [0; 64];
-    let mut carry = [0; 4];
+    let mut carry = [0; 5];
+    carry[0] = args.iter().filter(|v| matches!(v, Complement(_))).count() as u32;
+    assert!(carry[0] <= 1);
     let mut previous = None;
     for start in [0, 32] {
-        let mut terms = Vec::with_capacity(32 * (args.len() + 1) + 8);
-        if let Some(base) = previous {
-            terms.extend((0..4).map(|i| (base + i, 1, i as u8)));
+        let mut terms = Vec::with_capacity(384);
+        if let Some((base, bits)) = previous {
+            terms.extend((0..bits).map(|i| (base + i, 1, i as u8)));
+        } else if carry[0] == 1 {
+            terms.push((1, 1, 0));
         }
-        for i in 0..32 {
-            let j = start + i;
-            let dst = t.num_wires;
-            t.num_wires += 1;
+        for j in start..start + 32 {
+            let dst = if let Some(base) = digest {
+                base + (j ^ 56) as u32
+            } else {
+                t.num_wires += 1;
+                t.num_wires - 1
+            };
             out[j] = dst;
-            let mut a = args[0][j];
+            let mut a = args[0].bit(t, j, &mut terms);
             for (k, w) in args[1..].iter().enumerate() {
-                let b = w[j];
+                let b = w.bit(t, j, &mut terms);
                 let c = carry[k];
                 let lo = if k + 1 == n { dst } else { SCRATCH };
                 let hi = SCRATCH + 1 + k as u32;
@@ -40,51 +97,41 @@ fn add(t: &mut TableSpec, args: &[Word]) -> Word {
                 a = lo;
                 carry[k] = hi;
             }
-            terms.extend(args.iter().map(|w| (w[j], 1, i as u8)));
-            terms.push((dst, -1, i as u8));
+            terms.push((dst, -1, (j % 32) as u8));
         }
-        // The high limb needs the sum of the individual carries. The
-        // weighted equation fixes all four PopCount digits, including zeros.
         let dst = t.num_wires;
-        t.num_wires += 4;
-        t.forward_schedule.push(BitSliceOp::PopCount {
-            dst,
-            inputs: carry[..n].to_vec(),
-        });
-        terms.extend((0..4).map(|i| (dst + i, -1, 32 + i as u8)));
+        let bits = match n {
+            1 => {
+                t.forward_schedule.push(BitSliceOp::Xor {
+                    dst,
+                    a: carry[0],
+                    b: 0,
+                });
+                1
+            }
+            3 => {
+                let [a, b, c, _, _] = carry;
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo: dst,
+                    dst_hi: dst + 1,
+                    inputs: [a, a, b, b, c, c, 0],
+                });
+                2
+            }
+            _ => {
+                t.forward_schedule.push(BitSliceOp::PopCount {
+                    dst,
+                    inputs: carry.to_vec(),
+                });
+                4
+            }
+        };
+        t.num_wires += bits;
+        terms.extend((0..bits).map(|i| (dst + i, -1, 32 + i as u8)));
         t.constraints.push(SparseRow::weighted(terms));
-        previous = Some(dst);
+        previous = Some((dst, bits));
     }
     out
-}
-
-fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
-    let dst = t.num_wires;
-    t.num_wires += 1;
-    t.forward_schedule.push(BitSliceOp::Maj3 { dst, a, b, c });
-    t.constraints.push(SparseRow::affine_bit(vec![
-        (a, 1),
-        (b, 1),
-        (c, 1),
-        (dst, -2),
-    ]));
-    dst
-}
-
-fn sigma(t: &mut TableSpec, x: Word, a: usize, b: usize, c: usize, shift: bool) -> Word {
-    from_fn(|i| {
-        full(
-            t,
-            x[(i + a) % 64],
-            x[(i + b) % 64],
-            if shift && i + c >= 64 {
-                0
-            } else {
-                x[(i + c) % 64]
-            },
-        )
-        .0
-    })
 }
 
 // One SHA-512 block for R || A || root. Public bytes start with R,S,
@@ -106,59 +153,52 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
         .collect();
     m.extend([1 << 63, 0, 0, 768].map(constant));
     for i in 16..80 {
-        let s0 = sigma(&mut t, m[i - 15], 1, 8, 7, true);
-        let s1 = sigma(&mut t, m[i - 2], 19, 61, 6, true);
-        m.push(add(&mut t, &[m[i - 16], s0, m[i - 7], s1]));
+        m.push(add(
+            &mut t,
+            &[
+                Input(&m[i - 16]),
+                Sigma(&m[i - 15], [1, 8, 7], true),
+                Input(&m[i - 7]),
+                Sigma(&m[i - 2], [19, 61, 6], true),
+            ],
+            None,
+        ));
     }
     let init = H512_512.map(constant);
     let mut state = init;
     for (k, w) in K64.into_iter().zip(m) {
         let [a, b, c, d, e, f, g, h] = state;
         let ch = from_fn(|i| {
-            let ef = and(&mut t, e[i], f[i]);
             let dst = t.num_wires;
             t.num_wires += 1;
-            t.forward_schedule.push(BitSliceOp::Xor {
-                dst: SCRATCH,
-                a: e[i],
-                b: g[i],
-            });
-            t.forward_schedule.push(BitSliceOp::Maj3 {
-                dst,
-                a: f[i],
-                b: g[i],
-                c: SCRATCH,
-            });
-            // Choose = g + e*f - e*g.
-            t.constraints.push(SparseRow::product(
-                vec![(ef, 1), (g[i], 1), (dst, -1)],
-                e[i],
-                g[i],
-            ));
+            choose(&mut t, TEMP, dst, e[i], f[i], g[i]);
             dst
         });
         let maj = from_fn(|i| majority(&mut t, a[i], b[i], c[i]));
-        let s1 = sigma(&mut t, e, 14, 18, 41, false);
-        let s0 = sigma(&mut t, a, 28, 34, 39, false);
-        let common = add(&mut t, &[h, s1, ch, constant(k), w]);
-        state = [
-            add(&mut t, &[common, s0, maj]),
-            a,
-            b,
-            c,
-            add(&mut t, &[d, common]),
-            e,
-            f,
-            g,
-        ];
-    }
-    // Preserve a contiguous digest for a single cross-row copy.
-    let mut digest = Vec::with_capacity(512);
-    for i in 0..8 {
-        let out = add(&mut t, &[init[i], state[i]]);
-        for byte in out.chunks_exact(8).rev() {
-            digest.extend_from_slice(byte);
-        }
+        // E' = D + T1, so A' = E' - D + T2 modulo 2^64.
+        let next_e = add(
+            &mut t,
+            &[
+                Input(&h),
+                Sigma(&e, [14, 18, 41], false),
+                Input(&ch),
+                Input(&constant(k)),
+                Input(&w),
+                Input(&d),
+            ],
+            None,
+        );
+        let next_a = add(
+            &mut t,
+            &[
+                Input(&next_e),
+                Complement(&d),
+                Sigma(&a, [28, 34, 39], false),
+                Input(&maj),
+            ],
+            None,
+        );
+        state = [next_a, a, b, c, next_e, e, f, g];
     }
     let bound = (Nat::from(1u8) << 256usize) - l;
     let mut carry = 0;
@@ -166,23 +206,21 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
         carry = majority(&mut t, 258 + i, bound.bit(i as u64) as u32, carry);
     }
     linear(&mut t, [(carry, 1)]);
+    // Reserve the sixteen overflow bits before the contiguous digest.
+    let digest = t.num_wires + 16;
+    for i in 0..8 {
+        add(
+            &mut t,
+            &[Input(&init[i]), Input(&state[i])],
+            Some(digest + i as u32 * 64),
+        );
+    }
+    assert_eq!(t.num_wires, digest);
+    t.num_wires += 512;
     for dst in SCRATCH..SCRATCH + TEMPS {
         t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
     }
     linear(&mut t, (SCRATCH..SCRATCH + TEMPS).map(|w| (w, 1)));
-    for limb in digest.chunks_exact(32) {
-        let base = t.num_wires;
-        t.num_wires += 32;
-        for (i, &a) in limb.iter().enumerate() {
-            let dst = base + i as u32;
-            t.forward_schedule.push(BitSliceOp::Xor { dst, a, b: 0 });
-        }
-        t.constraints.push(SparseRow::weighted(
-            limb.iter().enumerate().flat_map(|(i, &a)| {
-                [(a, 1, i as u8), (base + i as u32, -1, i as u8)]
-            }),
-        ));
-    }
     t
 }
 
@@ -224,7 +262,10 @@ impl Xmd {
         let b0 = self.start + 2;
         for i in 0..9 {
             let n = if i == 0 { 3 } else { 2 };
-            c.pin(Port(t, off as u32, 258), IV.map(u32::to_le_bytes).as_flattened());
+            c.pin(
+                Port(t, off as u32, 258),
+                IV.map(u32::to_le_bytes).as_flattened(),
+            );
             for j in 1..n {
                 c.copy(
                     Port(t, (off + j - 1) as u32, 2),
@@ -234,14 +275,25 @@ impl Xmd {
             }
             // Pin the XMD prefix, counter, DST, SHA padding and bit length.
             // Leave only the vote bytes or the preceding digest variable.
-            for j in 0..n * 64 {
-                let dst = sha_byte(t, off, 514, j);
-                if i == 0 && (64..107).contains(&j) {
-                    c.copy(at(msg, 8 * (j - 64)), dst, 8);
-                } else if i == 0 || j >= 32 {
-                    let block = &self.blocks[off - self.start + j / 64];
-                    c.pin(dst, &[block.words[j % 64 / 4].to_be_bytes()[j % 4]]);
-                }
+            for j in 0..n {
+                let block = &self.blocks[off - self.start + j];
+                let words = block.words.map(u32::to_le_bytes);
+                let first = match (i, j) {
+                    (0, 1) => {
+                        for byte in 0..43 {
+                            c.copy(at(msg, 8 * byte), sha_byte(t, off + j, 514, byte), 8);
+                        }
+                        c.pin(sha_byte(t, off + j, 514, 43), &words[10][..1]);
+                        44
+                    }
+                    (0, _) => 0,
+                    (_, 0) => 32,
+                    _ => 0,
+                };
+                c.pin(
+                    Port(t, (off + j) as u32, 514 + 8 * first as u32),
+                    &words.as_flattened()[first..],
+                );
             }
             if i > 0 {
                 if i == 1 {

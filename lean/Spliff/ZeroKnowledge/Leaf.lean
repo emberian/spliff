@@ -224,6 +224,66 @@ def readRows (n : Nat) (u a : Nat → E4) (rows : Nat → Row) :=
   total n fun t => total 64 fun i => u i * a t *
     embedE4 (rows t ⟨i%64, Nat.mod_lt _ (by decide)⟩)
 
+private theorem split_at (a b : Nat) (f : Nat → E4) :
+    total (a+b) f = total a f + total b (fun i => f (a+i)) := by
+  induction b with
+  | zero => rw [Nat.add_zero, total, Semiring.add_zero]
+  | succ b ih => rw [Nat.add_succ, total, ih, total, Semiring.add_assoc]
+
+/-- The verifier's 244 functional rows. The last 12 rings in the
+opening carry the low remainders and are outside this functional. -/
+def terminalWeights (r : List E4) (x : E4) (u : Nat → E4) (wide : Nat → Nat → E4)
+    (t i : Nat) : E4 :=
+  if t < 64 then u i * eqBasis r t
+  else if t < 88 then u i * (x * weight (t-64))
+  else if t < 214 then 0
+  else wide (t-214) i
+
+def functional (n : Nat) (w : Nat → Nat → E4) (z : Nat → Row) :=
+  total n fun t => total 64 fun i => w t i * embedE4 (z t ⟨i%64, Nat.mod_lt _ (by decide)⟩)
+
+/-- No restriction on the 126 shared blind rows, including after
+addition of the independent mask bank. The wide Libra bank starts at
+214. Its weights already incorporate the batching challenge. -/
+theorem terminal_layout (r : List E4) (x : E4) (u : Nat → E4)
+    (wide : Nat → Nat → E4) (z : Nat → Row) :
+    functional 244 (terminalWeights r x u wide) z =
+      readRows 64 u (eqBasis r) z +
+      readRows 24 u (fun t => x * weight t) (fun t => z (64+t)) +
+      functional 30 wide (fun t => z (214+t)) := by
+  let f := fun t => total 64 fun i => terminalWeights r x u wide t i *
+    embedE4 (z t ⟨i%64, Nat.mod_lt _ (by decide)⟩)
+  have data : total 64 f = readRows 64 u (eqBasis r) z := by
+    apply total_congr
+    intro t ht
+    simp only [f, terminalWeights, ite_eq_left ht]
+  have pads : total 24 (fun t => f (64+t)) =
+      readRows 24 u (fun t => x * weight t) (fun t => z (64+t)) := by
+    apply total_congr
+    intro t ht
+    simp only [f, terminalWeights, ite_eq_right (show ¬64+t < 64 by omega),
+      ite_eq_left (show 64+t < 88 by omega), Nat.add_sub_cancel_left]
+  have zeros (n : Nat) : total n (fun _ => (0:E4)) = 0 := by
+    induction n with
+    | zero => rfl
+    | succ n ih => rw [total, ih, Semiring.add_zero]
+  have blind : total 126 (fun t => f (88+t)) = 0 := by
+    refine Eq.trans ?_ (zeros 126)
+    apply total_congr
+    intro t ht
+    simp only [f, terminalWeights, ite_eq_right (show ¬88+t < 64 by omega),
+      ite_eq_right (show ¬88+t < 88 by omega), ite_eq_left (show 88+t < 214 by omega),
+      Semiring.zero_mul, zeros]
+  have masks : total 30 (fun t => f (214+t)) = functional 30 wide (fun t => z (214+t)) := by
+    apply total_congr
+    intro t _
+    simp only [f, terminalWeights, ite_eq_right (show ¬214+t < 64 by omega),
+      ite_eq_right (show ¬214+t < 88 by omega), ite_eq_right (show ¬214+t < 214 by omega),
+      Nat.add_sub_cancel_left]
+  exact (split_at 214 30 f).trans (by
+    rw [show total 214 f = _ from split_at 88 126 f, blind, Semiring.add_zero,
+      show total 88 f = _ from split_at 64 24 f, data, pads, masks])
+
 private theorem scale_total (x : E4) (n : Nat) (f : Nat → E4) :
     x * total n f = total n (fun i => x * f i) := by
   induction n with
@@ -292,6 +352,42 @@ theorem finish_leaf (n : Nat) (coins : Nat → Row) (rows : Nat → Nat → Row)
 
 abbrev Blind := Fin 377 → Fin 64 → Fin 4
 abbrev Bank := Fin 126 → Fin 64 → Int
+
+abbrev Tape := Fin 377 → Fin 16 → Fin 256
+
+/-- Low two bits first within each byte of a 16-byte ring. This order
+is independent of the most-significant-ring-first accumulation below. -/
+def readTape (b : Tape) (r : Fin 377) (k : Fin 64) : Fin 4 :=
+  ⟨(b r ⟨k.val/4, by omega⟩).val / 4^(k.val%4) % 4, Nat.mod_lt _ (by decide)⟩
+
+def writeTape (s : Blind) (r : Fin 377) (j : Fin 16) : Fin 256 :=
+  let d := fun (i : Fin 4) => (s r ⟨4*j.val+i.val, by omega⟩).val
+  ⟨d 0 + 4*d 1 + 16*d 2 + 64*d 3, by unfold d; omega⟩
+
+theorem blind_bytes_exact :
+    (∀ b, writeTape (readTape b) = b) ∧ (∀ s, readTape (writeTape s) = s) := by
+  constructor
+  · intro b
+    funext r j
+    apply Fin.ext
+    have idx (i : Fin 4) : (⟨(4*j.val+i.val)/4, by omega⟩ : Fin 16) = j := by
+      apply Fin.ext; simp; omega
+    have pos (i : Fin 4) : (4*j.val+i.val)%4 = i.val := by omega
+    simp only [writeTape, readTape, idx, pos]
+    simp [show (3 : Fin 4).val = 3 by decide]
+    omega
+  · intro s
+    funext r k
+    apply Fin.ext
+    have idx (i : Fin 4) (he : k.val%4 = i.val) :
+        (⟨4*(k.val/4)+i.val, by omega⟩ : Fin 64) = k := by apply Fin.ext; simp; omega
+    have h : k.val%4 = 0 ∨ k.val%4 = 1 ∨ k.val%4 = 2 ∨ k.val%4 = 3 := by omega
+    simp only [readTape, writeTape]
+    rcases h with h|h|h|h
+    · rw [idx 0 h, h]; omega
+    · rw [idx 1 h, h]; omega
+    · rw [idx 2 h, h]; omega
+    · rw [idx 3 h, h]; omega
 
 /-- `blind` reads four two-bit draws per byte. In each output word
 the first ring is the most significant digit. The last chunk consists
@@ -368,6 +464,47 @@ theorem blind_bank_exact :
       simp +decide [packBlind, unpackBlind] at h ⊢
       change 4 * max ((b 125 k + 8) / 4 % 4) 0 + max ((b 125 k + 8) % 4) 0 - 8 = b 125 k
       omega
+
+local macro:max "uprot% " n:ident : term =>
+  pure (Lean.mkIdentFrom n (Lean.mkPrivateNameCore `Spliff.UnifiedProtocol
+    (`Spliff.UnifiedProtocol ++ n.getId)))
+
+private theorem fold_limit (n : Nat) (c v : Nat → Row) (k : Fin 64) (b : Nat)
+    (hc : ∀ j, j < n → ∀ i, (c j i).natAbs ≤ 2)
+    (hv : ∀ j, j < n → ∀ i, (v j i).natAbs ≤ b) :
+    (foldInt n c v k).natAbs ≤ n * (64 * (2 * b)) := by
+  unfold foldInt
+  induction n with
+  | zero => simp [sumR]
+  | succ n ih =>
+    rw [sumR, Nat.succ_mul]
+    apply Nat.le_trans (Int.natAbs_add_le ..)
+    exact Nat.add_le_add (ih (fun j hj => hc j (by omega)) (fun j hj => hv j (by omega)))
+      (uprot% mulPoly64Int_bound _ _ 2 b (hc n (by omega)) (hv n (by omega)) k)
+
+/-- The integer-to-i32 cast in open_columns and the subsequent addition
+of the independent mask blind are exact even with worst-case quinary
+coins. A leaf of at most 131072 rings has at most 2048 columns. -/
+theorem folded_rows_fit_i32 (n : Nat) (hn : n ≤ 2048) (c : Nat → Row)
+    (hc : ∀ j, j < n → ∀ i, (c j i).natAbs ≤ 2)
+    (raw : Nat → Nat → E4) (data : Nat → Blind) (mask : Blind)
+    (r : Fin 24) (t : Fin 126) (k : Fin 64) :
+    (foldInt n c (fun j => padRows (raw j) r.val) k).natAbs < 2^31 ∧
+    (foldInt n c (fun j => packBlind (data j) t) k).natAbs < 2^31 ∧
+    (foldInt n c (fun j => packBlind (data j) t) k + packBlind mask t k).natAbs < 2^31 := by
+  have pad := fold_limit n c (fun j => padRows (raw j) r.val) k 512 hc (by
+    intro j _ i
+    unfold padRows
+    rw [(partial_codec.2.2.2 _ _ _ i.isLt r.isLt).2.2]
+    have := partial_codec.1 (raw j i.val) r.val
+    omega)
+  have small (s : Blind) (i : Fin 64) : (packBlind s t i).natAbs ≤ 32 := by
+    have h := (blind_bank_exact.1 s).1 t i
+    dsimp only at h
+    split at h <;> omega
+  have bank := fold_limit n c (fun j => packBlind (data j) t) k 32 hc (fun j _ => small (data j))
+  have := small mask k
+  omega
 
 open Spliff.PaperProofs V4
 

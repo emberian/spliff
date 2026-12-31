@@ -14,8 +14,7 @@ const ZETAS: Poly = {
     values
 };
 
-// Native forward/inverse for witness generation. The matrix below
-// instead combines pairs of butterfly layers into four-term sums.
+// Native transforms for public-key expansion and signature verification.
 pub(super) fn forward(mut a: Poly) -> Poly {
     let mut k = 1;
     for level in (0..8).rev() {
@@ -89,8 +88,7 @@ impl Key {
 }
 
 const POLY: u32 = 23 * 256;
-const STAGE: u32 = POLY + 7 * 256;
-const OUTPUT: u32 = 2 + POLY + 3 * STAGE;
+const OUTPUT: u32 = 2 + POLY;
 
 // Reduce each public bit weight modulo Q before forming the integer sum.
 // Even five 23-bit inputs contribute <115 Q. Seven quotient bits suffice,
@@ -111,60 +109,89 @@ fn constrain_dot<const N: usize>(t: &mut TableSpec, inputs: [(u32, i64); N], out
             weight(&mut terms, base + j, (k << j) % Q);
         }
     }
-    reduce(t, terms, out, q, 7);
+    t.constraints.push(reduce(terms, out, q, 7));
 }
-fn reduce(t: &mut TableSpec, mut terms: Vec<(u32, i8, u8)>, out: u32, q: u32, width: u32) {
+fn reduce(mut terms: Vec<(u32, i8, u8)>, out: u32, q: u32, width: u32) -> SparseRow {
     for j in 0..23 {
         terms.push((out + j, -1, j as u8));
     }
     for j in 0..width {
         weight(&mut terms, q + j, -(Q << j));
     }
-    t.constraints.push(SparseRow::weighted(terms));
+    SparseRow::weighted(terms)
 }
 
-fn butterfly(stage: usize, i: usize) -> [(usize, i64); 4] {
-    let stride = 64 >> (2 * stage);
-    let group = 64 / stride + i / (4 * stride);
-    let start = i - i % (4 * stride) + i % stride;
-    let a = ZETAS[group] * if i & (2 * stride) == 0 { 1 } else { -1 };
-    let b = ZETAS[group * 2 + (i / (2 * stride)) % 2] * if i & stride == 0 { 1 } else { -1 };
-    let factors = [1, b, a, a * b];
-    from_fn(|j| (start + j * stride, factors[j].rem_euclid(Q)))
-}
+// Output i evaluates at 1753^(2*BitRev8(i)+1). Consecutive outputs
+// evaluate at x and -x, sharing their even and odd integer sums. Lift
+// each 6-bit limb separately so all 256 terms fit a single reduction.
+// Each half is < 128*(63+63+63+31)*Q. Bias only the difference by
+// 2^15 Q, leaving both quotients unsigned and strictly below 2^16.
+const _: () = assert!(128 * (3 * 63 + 31) < 1 << 15);
+const BIAS: i64 = Q << 15;
+static LIFTS: [[i64; 4]; 512] = {
+    let mut powers = [[0; 4]; 512];
+    let (mut i, mut x) = (0, 1i64);
+    while i < 512 {
+        powers[i] = [x, (x << 6) % Q, (x << 12) % Q, (x << 18) % Q];
+        x = x * 1753 % Q;
+        i += 1;
+    }
+    powers
+};
 
 fn transform() -> TableSpec {
-    let mut t = table("ntt256", POLY + 4 * STAGE);
-    let mut src = 2;
-    for stage in 0..4 {
-        let dst = 2 + POLY + stage as u32 * STAGE;
-        for i in 0..256 {
-            let terms = butterfly(stage, i).map(|(j, k)| (src + 23 * j as u32, k));
-            constrain_dot(
-                &mut t,
-                terms,
-                dst + 23 * i as u32,
-                dst + POLY + 7 * i as u32,
-            );
-        }
-        src = dst;
+    let mut t = table("ntt256", 2 * POLY + (16 + 8) * 256);
+    t.constraints = (0..256u32)
+        .into_par_iter()
+        .map(|i| {
+            let root = 2 * ((i as u8 & !1).reverse_bits() as usize) + 1;
+            let mut terms = Vec::with_capacity(256 * 23 * 4 + 96);
+            for j in 0..256 {
+                let sign = if i & j as u32 & 1 == 0 { 1 } else { -1 };
+                let factors = &LIFTS[(root * j) & 511];
+                for bit in 0..23 {
+                    let k = sign * factors[bit / 6];
+                    weight(&mut terms, 2 + (23 * j + bit) as u32, k << (bit % 6));
+                }
+            }
+            if i & 1 != 0 {
+                weight(&mut terms, 1, BIAS);
+            }
+            reduce(terms, OUTPUT + 23 * i, OUTPUT + POLY + 16 * i, 16)
+        })
+        .collect();
+    // Exclude a second quotient with r + Q in the 23-bit overlap.
+    for i in 0..256 {
+        coeff::canonical(&mut t, OUTPUT + 23 * i, OUTPUT + POLY + 16 * 256 + 8 * i);
     }
     t
 }
 
-pub(super) fn write_transform(row: &mut Row, mut a: Poly) {
-    for x in a {
+pub(super) fn write_transform(row: &mut Row, a: &Poly) {
+    for &x in a {
         row.put(x as u64, 23);
     }
-    for stage in 0..4 {
-        let sums: Poly = from_fn(|i| dot(butterfly(stage, i).map(|(j, k)| (a[j], k))));
-        a = sums.map(|s| s % Q);
-        for x in a {
-            row.put(x as u64, 23);
+    let mut sums = [0; 256];
+    for (i, pair) in sums.chunks_exact_mut(2).enumerate() {
+        let root = 2 * ((2 * i) as u8).reverse_bits() as usize + 1;
+        let mut halves = [0i64; 2];
+        for (j, &v) in a.iter().enumerate() {
+            let [k0, k1, k2, k3] = LIFTS[(root * j) & 511];
+            halves[j & 1] +=
+                k0 * (v & 63) + k1 * ((v >> 6) & 63) + k2 * ((v >> 12) & 63) + k3 * (v >> 18);
         }
-        for x in sums {
-            row.put((x / Q) as u64, 7);
-        }
+        let [even, odd] = halves;
+        pair[0] = even + odd;
+        pair[1] = BIAS + even - odd;
+    }
+    for x in sums {
+        row.put((x % Q) as u64, 23);
+    }
+    for x in sums {
+        row.put((x / Q) as u64, 16);
+    }
+    for x in sums {
+        row.put(coeff::slack(x % Q) as u64, 8);
     }
 }
 
@@ -183,11 +210,14 @@ fn fixed(key: &Key) -> TableSpec {
     t
 }
 
-// For heterogeneous batches use one reusable scalar product table.
-// Both operands are physical here. Only the public key side is pinned.
-const KEY: u32 = 2 + 6 * 23;
-const DIV: u32 = KEY + 5 * 23;
-const PRODUCTS: u32 = DIV + 16;
+// Share the four z polynomials and c across all four outputs at a
+// frequency. Contiguous frequency runs need only nine input copies.
+const RUN: usize = 8;
+pub(super) const RUNS: usize = 256 / RUN;
+const DOTS: u32 = 4 * RUN as u32;
+const KEY: u32 = 2 + 9 * 23 * RUN as u32;
+const DIV: u32 = KEY + DOTS * 5 * 23;
+const PRODUCTS: u32 = DIV + DOTS * 16;
 
 // Each 46-bit product is exact in the link field. Fold it once using
 // 2^23 = 2^13 - 1 modulo Q. The sum of five folded products is below
@@ -195,66 +225,95 @@ const PRODUCTS: u32 = DIV + 16;
 const _: () = assert!(5 * (1i64 << 36) < (Q << 16) && Q == (1 << 23) - (1 << 13) + 1);
 
 fn mixed() -> TableSpec {
-    let mut t = table("ntt_product_mixed", PRODUCTS + 5 * 46 - 2);
-    let mut terms = Vec::with_capacity(5 * 69 + 23 + 16 * 4);
-    for j in 0..5 {
-        let lo = PRODUCTS + 46 * j;
-        for i in 0..23 {
-            let hi = lo + 23 + i;
-            terms.extend([(lo + i, 1, i as u8), (hi, 1, 13 + i as u8), (hi, -1, i as u8)]);
+    let mut t = table("ntt_product_mixed", PRODUCTS + DOTS * 5 * 46 - 2);
+    for d in 0..DOTS {
+        let mut terms = Vec::with_capacity(5 * 69 + 23 + 16 * 4);
+        for j in 0..5 {
+            let lo = PRODUCTS + 46 * (5 * d + j);
+            for i in 0..23 {
+                let hi = lo + 23 + i;
+                terms.extend([
+                    (lo + i, 1, i as u8),
+                    (hi, 1, 13 + i as u8),
+                    (hi, -1, i as u8),
+                ]);
+            }
         }
+        t.constraints.push(reduce(
+            terms,
+            2 + 23 * (5 * RUN as u32 + d),
+            DIV + 16 * d,
+            16,
+        ));
     }
-    reduce(&mut t, terms, 2 + 5 * 23, DIV, 16);
     t
 }
 
-fn write_mixed(row: &mut Row, rec: &Record, i: usize) {
-    let factors = rec.key.factors(i);
-    let products: [i64; 5] = from_fn(|j| {
-        let v = rec.hat[j][i % 256];
-        row.put(v as u64, 23);
-        v * factors[j]
-    });
-    row.put(rec.hat[5 + i / 256][i % 256] as u64, 23);
-    for k in factors {
-        row.put(k as u64, 23);
+fn factors(key: &Key, start: usize, d: usize) -> [i64; 5] {
+    key.factors((d / RUN) * 256 + start + d % RUN)
+}
+
+fn write_mixed(row: &mut Row, rec: &Record, start: usize) {
+    for p in &rec.hat {
+        for &x in &p[start..start + RUN] {
+            row.put(x as u64, 23);
+        }
     }
-    let sum: i64 = products
-        .iter()
-        .map(|&p| (p & 0x7f_ffff) + (p >> 23) * 8191)
-        .sum();
-    row.put((sum / Q) as u64, 16);
-    for p in products {
+    let products: [[i64; 5]; DOTS as usize] = from_fn(|d| {
+        let k = factors(&rec.key, start, d);
+        from_fn(|j| {
+            row.put(k[j] as u64, 23);
+            k[j] * rec.hat[j][start + d % RUN]
+        })
+    });
+    for values in &products {
+        let sum: i64 = values
+            .iter()
+            .map(|&p| (p & 0x7f_ffff) + (p >> 23) * 8191)
+            .sum();
+        row.put((sum / Q) as u64, 16);
+    }
+    for &p in products.as_flattened() {
         row.put(p as u64, 46);
     }
 }
 
 pub(super) fn attach(
     w: &mut Witness,
-    records: &Arc<Vec<Record>>,
+    records: &[Record],
     params: &[Parameters],
     links: &mut Vec<WireLink>,
 ) -> u16 {
     let n = params.len();
-    let r = records.clone();
-    let ntt = w.table(transform(), n * 9, move |i, row| {
-        write_transform(row, r[i / 9].polys[i % 9])
-    });
-    let r = records.clone();
+    let ntt = packed_rows(
+        w,
+        transform(),
+        n * 9,
+        None,
+        !records.is_empty(),
+        |i, row| write_transform(row, &records[i / 9].polys[i % 9]),
+    );
     if params.iter().all(|p| Arc::ptr_eq(&p.key, &params[0].key)) {
-        let product = w.table(fixed(&params[0].key), n, move |i, row| {
-            let rec = &r[i];
-            for p in &rec.hat {
-                for &x in p {
-                    row.put(x as u64, 23);
+        let product = packed_rows(
+            w,
+            fixed(&params[0].key),
+            n,
+            None,
+            !records.is_empty(),
+            |i, row| {
+                let rec = &records[i];
+                for p in &rec.hat {
+                    for &x in p {
+                        row.put(x as u64, 23);
+                    }
                 }
-            }
-            for j in 0..1024 {
-                let k = rec.key.factors(j);
-                let sum = dot(from_fn::<_, 5, _>(|l| (rec.hat[l][j % 256], k[l])));
-                row.put((sum / Q) as u64, 7);
-            }
-        });
+                for j in 0..1024 {
+                    let k = rec.key.factors(j);
+                    let sum = dot(from_fn::<_, 5, _>(|l| (rec.hat[l][j % 256], k[l])));
+                    row.put((sum / Q) as u64, 7);
+                }
+            },
+        );
         let first = links.len();
         for j in 0..9 {
             links.push(Copy(
@@ -265,39 +324,54 @@ pub(super) fn attach(
         }
         repeat_links(&mut links[first..], n, w);
     } else {
-        let product = w.table(mixed(), 1024 * n, move |i, row| {
-            write_mixed(row, &r[i / 1024], i % 1024)
+        let product = packed_rows(w, mixed(), RUNS * n, None, !records.is_empty(), |i, row| {
+            write_mixed(row, &records[i / RUNS], (i % RUNS) * RUN)
         });
-        links.extend((0..5).map(|j| WireLink::Product {
-            table: product,
-            a: 2 + 23 * j,
-            b: KEY + 23 * j,
-            out: PRODUCTS + 46 * j,
-            a_bits: 23,
-            b_bits: 23,
-        }));
-        let mut copies = Vec::with_capacity(6 * 1024);
+        for d in 0..DOTS {
+            for j in 0..5 {
+                links.push(WireLink::Product {
+                    table: product,
+                    a: 2 + 23 * (RUN as u32 * j + d % RUN as u32),
+                    b: KEY + 23 * (5 * d + j),
+                    out: PRODUCTS + 46 * (5 * d + j),
+                    a_bits: 23,
+                    b_bits: 23,
+                });
+            }
+        }
+        let first = links.len();
+        for run in 0..RUNS as u32 {
+            for poly in 0..9 {
+                links.push(Copy(
+                    Port(ntt, poly, OUTPUT + 23 * RUN as u32 * run),
+                    Port(product, run, 2 + 23 * RUN as u32 * poly),
+                    23 * RUN as u16,
+                ));
+            }
+        }
+        repeat_links(&mut links[first..], n, w);
         for (i, rec) in params.iter().enumerate() {
-            for j in 0..1024 {
-                let p = (1024 * i + j) as u32;
-                for (l, k) in rec.key.factors(j).into_iter().enumerate() {
-                    links.push(Pin(Port(product, p, KEY + 23 * l as u32), 23, k as u64));
+            for run in 0..RUNS {
+                let mut data = [0; ((DIV - KEY) as usize).div_ceil(64)];
+                let mut row = Row {
+                    data: &mut data,
+                    pos: 0,
+                };
+                for d in 0..DOTS as usize {
+                    for k in factors(&rec.key, run * RUN, d) {
+                        row.put(k as u64, 23);
+                    }
                 }
-                if i != 0 {
-                    continue;
-                }
-                for l in 0..6 {
-                    let poly = if l == 5 { 5 + j / 256 } else { l };
-                    copies.push(Copy(
-                        Port(ntt, poly as u32, OUTPUT + 23 * (j % 256) as u32),
-                        Port(product, p, 2 + 23 * l as u32),
-                        23,
+                for (j, word) in data.into_iter().enumerate() {
+                    let wire = KEY + 64 * j as u32;
+                    links.push(Pin(
+                        Port(product, (RUNS * i + run) as u32, wire),
+                        (DIV - wire).min(64) as u8,
+                        word,
                     ));
                 }
             }
         }
-        repeat_links(&mut copies, n, w);
-        links.extend(copies);
     }
     ntt
 }

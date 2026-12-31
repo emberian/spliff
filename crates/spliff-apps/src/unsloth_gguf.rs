@@ -1,10 +1,10 @@
 //! Public preprocessing and standalone integer claims for Unsloth UD-Q4_K_M.
 //! The GGUF shards stay immutable. `verifier()` reads `ud-q4km.pub` (checked
 //! against the pinned catalog digest) and, for `Scope::Layer`, reads the 27
-//! active expert and shared weight slices from the GGUF shards to pin their
-//! catalog-verified integer fields into the key; it never opens a trace or
-//! runs inference. Routing scores and deduplicated quantized activation blocks
-//! are public endpoints of the claim; floating-point ops stay external.
+//! active expert and shared weight slices from the GGUF shards. It binds the
+//! verified integer fields to projection rows through fixed-address Shout
+//! ROMs without opening a trace or running inference. Routing scores and
+//! deduplicated activation blocks are public. Floating-point ops stay external.
 use crate::{Result, Witness};
 use std::{
     collections::BTreeMap,

@@ -55,9 +55,15 @@ pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]
         gpu.times.upload_bytes += 4096;
         let blocks = blocks as u32;
         let batch = batch as u32;
+        gpu.start_interval("quotient_key")?;
         launch!(gpu,@key,[blocks,2*B4_RANK as u32,1],128,gpu.key,gpu.program,base,blocks,u32::from(gpu.imma.is_some()));
+        gpu.end_interval()?;
+        gpu.start_interval("quotient_z")?;
         launch!(gpu,@transform,[blocks,batch,2],128,input,gpu.program,freq,width as u32,np as u32,pack as u32,blocks,sparse);
+        gpu.end_interval()?;
+        gpu.start_interval("quotient_dot")?;
         launch!(gpu,@dot,[8*B4_RANK as u32,batch,1],256,base,freq,gpu.ring,blocks);
+        gpu.end_interval()?;
         let result = gpu
             .read(gpu.ring, words)?
             .chunks_exact(1024)

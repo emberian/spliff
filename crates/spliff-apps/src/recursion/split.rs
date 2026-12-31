@@ -73,9 +73,9 @@ pub(super) struct Step {
 }
 
 impl Step {
-    fn new(record: bool, t: &TableSpec, prev: Digest) -> Self {
+    fn new(record: bool, prev: Digest) -> Self {
         let mut g = Graph::new(record, SlotProduct::Ntt16);
-        let h = Hashes::new(&mut g, t);
+        let h = Hashes::new(&mut g);
         let iv = g.data(&prev);
         Self {
             g,
@@ -214,23 +214,17 @@ impl Component {
     }
 }
 
-// The fixed child relation with its expanded terminal key and the
-// compression table every stage reuses.
+// The fixed child relation and its expanded terminal key.
 struct Setup {
     vk: VerifierKey,
     key: Vec<Ring60>,
-    t: TableSpec,
 }
 
 impl Setup {
     fn new(profile: TerminalProfile) -> Result<Self> {
         let vk = VerifierKey::from_srel(child_relation());
         let key = terminal::expand(&vk.vk_digest, columns(profile));
-        Ok(Self {
-            vk,
-            key,
-            t: hash_table()?,
-        })
+        Ok(Self { vk, key })
     }
 
     // Verify a supplied child natively. Without one, return the
@@ -262,7 +256,7 @@ fn steps(
 ) -> Result<([Witness; 2], Vec<Link>)> {
     dimensions(count, profile)?;
     let setup = Setup::new(profile)?;
-    let Setup { vk, key, t } = &setup;
+    let Setup { vk, key } = &setup;
     let (mut step, mut matrix) = (Component::default(), Component::default());
     let mut links = vec![];
     for i in 0..if children.is_some() { count } else { 1 } {
@@ -270,8 +264,8 @@ fn steps(
             .child(profile, children.map(|batch| &batch[i]))
             .map_err(|e| format!("child {i}: {e}"))?;
         let mut g = Graph::new(i == 0, SlotProduct::Ntt16);
-        let mut s = Step::new(i == 0, t, step.prev);
-        let (iv, out) = graph(&mut g, &p, statement, key, matrix.prev, t, Some(&mut s))?;
+        let mut s = Step::new(i == 0, step.prev);
+        let (iv, out) = graph(&mut g, &p, statement, key, matrix.prev, Some(&mut s))?;
         step.append(s.g, s.iv, s.out, children.is_some());
         matrix.append(g, iv, out, children.is_some());
         links.push(s.link);
@@ -443,6 +437,39 @@ mod tests {
                 assert_eq!(w.statement, [p.vk_digest, combine([0; 32], joint)].concat());
             }
             let wires = super::super::tests::check_witness_and_bindings(&w);
+            // The projection and the fused tie stage both constrain every
+            // output bit and the 30 × 2 links at the top of each product.
+            let (stage, output) = if name == "step" {
+                ("projection", 16 * 60)
+            } else {
+                ("tie-ntt16", 32 * 60)
+            };
+            let id = w.srel.tables.iter().position(|t| t.name == stage).unwrap();
+            let t = &w.srel.tables[id];
+            let mut h = vec![0; t.num_hints as usize];
+            w.streams()[id].fill_batch(0, 1, &mut [], &mut h);
+            let mut bits: Vec<_> = h.into_iter().map(|x| x == 1).collect();
+            let mut row = t.checked_row(&[], &bits).unwrap();
+            bits[output + 59] ^= true;
+            assert!(t.checked_row(&[], &bits).is_none());
+            let links = &w.srel.hotwire.as_ref().unwrap().bindings;
+            let top = links
+                .iter()
+                .find_map(|link| match *link {
+                    WireLink::Product {
+                        table,
+                        out,
+                        a_bits: 30,
+                        b_bits: 2,
+                        ..
+                    } if table == id as u16 => Some(out + 31),
+                    _ => None,
+                })
+                .unwrap();
+            row[top as usize] ^= true;
+            assert!(!super::super::tests::product_links_hold(
+                &row, id as u16, links
+            ));
             eprintln!(
                 "{name} {wires} wires ({} tables, {} bindings)",
                 w.srel.tables.len(),

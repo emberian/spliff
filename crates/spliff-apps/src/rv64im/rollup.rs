@@ -76,6 +76,8 @@ struct Block {
     next: [u32; 2],
 }
 fn run_block(
+    machine: &mut Machine,
+    rom: &[Decoded],
     pcs: &[u16],
     prev: Digest,
     sibling: Digest,
@@ -93,7 +95,7 @@ fn run_block(
     ) {
         *dst = v;
     }
-    let (machine, _, _) = interpret(CODE, pcs.len(), &input[..], Some(pcs))?;
+    interpret(machine, CODE, rom, pcs.len(), &input[..], Some(pcs))?;
     let pc = usize::try_from(machine.pc.checked_sub(START).ok_or("bad exit PC")?)?;
     if CODE.get(pc..).and_then(|tail| tail.get(..4)) != Some(&0x73u32.to_le_bytes())
         || machine.regs[10] != 0
@@ -127,7 +129,7 @@ pub struct Execution {
 
 fn relation(image: compile::Image, n: usize) -> Result<SrelBundle> {
     let compile::Image {
-        mut table,
+        table,
         cycles,
         rom,
         balances,
@@ -137,10 +139,14 @@ fn relation(image: compile::Image, n: usize) -> Result<SrelBundle> {
         return Err(format!("unsupported compiled schedule ({} wires)", table.num_wires).into());
     }
     let mut bindings = vec![WireLink::Rom(0, 0, 2 + 800 + 384, CAP_BITS as u8)];
-    let mut twist_memories = vec![];
-    // Initialize Twist on the first row. For subsequent rows its exact
-    // before-read must equal the balance loaded by the guest. Pin all
-    // heights to physical order since Twist uses accessor order.
+    // The balances travel across the very same junction as the root.
+    // Height pins tie the public block order to physical rows.
+    let mut start: Vec<u32> = (2..258).collect();
+    let mut end: Vec<u32> = (258..514).collect();
+    for [before, after] in balances {
+        start.extend(before);
+        end.extend(after);
+    }
     for i in 0..n {
         bindings.push(WireLink::Pin(
             spliff_core::srel::Port(0, i as u32, 770),
@@ -148,61 +154,13 @@ fn relation(image: compile::Image, n: usize) -> Result<SrelBundle> {
             i as u64,
         ));
     }
-    let mut populated = 0;
-    for c in &cycles {
-        let bit = c.base_wire + 1;
-        let dst = table.num_wires;
-        table.num_wires += 1;
-        table.forward_schedule.push(BitSliceOp::Maj3 {
-            dst,
-            a: populated,
-            b: bit,
-            c: 1,
-        });
-        table.constraints.push(SparseRow::product(
-            vec![(populated, 1), (bit, 1), (dst, -1)],
-            populated,
-            bit,
-        ));
-        populated = dst;
-    }
-    for (i, [before, after]) in balances.into_iter().enumerate() {
-        let old = table.num_wires;
-        bindings.push(WireLink::Memory(i as u16, old, 32));
-        for bit in before {
-            let dst = table.num_wires;
-            table.num_wires += 1;
-            table.forward_schedule.push(BitSliceOp::And {
-                dst,
-                a: populated,
-                b: bit,
-            });
-            table
-                .constraints
-                .push(SparseRow::product(vec![(dst, 1)], populated, bit));
-        }
-        let addr = OneHotChunkSpec {
-            base_wire: 0,
-            log_width: 1,
-        };
-        twist_memories.push(TwistMemSpec {
-            name: format!("balance_{i}"),
-            log_cells: 1,
-            block_words: 1,
-            accessor_table: 0,
-            addr_chunks: vec![addr],
-            delta_wires: (0..32)
-                .flat_map(|j| [(after[j], 1i64 << j), (old + j as u32, -(1i64 << j))])
-                .collect(),
-        });
-    }
     Ok(SrelBundle {
         name: format!("rv64im/state_rollup/{n}/{}", blake3::hash(CODE)),
         tables: vec![table],
         shout_roms: vec![rom],
-        twist_memories,
+        twist_memories: vec![],
         hotwire: Some(HotwireLinkSpec {
-            regions: vec![(0, cycles, (2..258).collect(), (258..514).collect())],
+            regions: vec![(0, cycles, start, end)],
             bindings,
             virtual_reads: vec![],
         }),
@@ -218,8 +176,19 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     let mut prev = root(balances, chain.sibling);
     let mut public = Vec::with_capacity(n * PUBLIC_BYTES);
     let mut private = zeroize::Zeroizing::new(Vec::with_capacity(n));
+    let rom = decode_image(CODE)?;
+    let mut machine = Machine::default();
     for (height, tx) in chain.transfers.into_iter().enumerate() {
-        let block = run_block(&image.pcs, prev, chain.sibling, balances, tx, height as u32)?;
+        let block = run_block(
+            &mut machine,
+            &rom,
+            &image.pcs,
+            prev,
+            chain.sibling,
+            balances,
+            tx,
+            height as u32,
+        )?;
         public.extend(block.public);
         private.push(block.private);
         balances = block.next;
@@ -230,9 +199,11 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     let caps = srel.shout_roms[0].value_cols[0].clone();
     let mut witness = Witness::new(&srel.name, &[]);
     witness.srel = srel;
-    let stream = Packed::new(n, &t, move |out: &mut Planes| {
-        out.words(12, |i, j| private[i][j]);
-        out.bits(CAP_BITS as usize, |i| caps[i % 4] as u64);
+    let stream = stream::Tiles::<7, _>::new(n, &t, move |i, out| {
+        for word in private[i] {
+            out.put(word.into(), 32);
+        }
+        out.put(caps[i % 4] as u64, CAP_BITS as usize);
     });
     witness.with_outputs(t, stream, Some(public), 1);
     witness.statement.truncate(n * PUBLIC_BYTES);
@@ -317,13 +288,28 @@ mod tests {
     fn guest_rejects_bad_merkle_path_and_transfers() -> Result<()> {
         let img = compile::image(1)?;
         let chain = Chain::example(1)?;
-        let run = |ab, tx| run_block(&img.pcs, root(ab, chain.sibling), chain.sibling, ab, tx, 0);
+        let rom = decode_image(CODE)?;
+        let mut machine = Machine::default();
+        let mut run = |ab, tx| {
+            run_block(
+                &mut machine,
+                &rom,
+                &img.pcs,
+                root(ab, chain.sibling),
+                chain.sibling,
+                ab,
+                tx,
+                0,
+            )
+        };
         assert!(run([3, 1], [4, 1]).is_err());
         assert!(run([1, u32::MAX], [1, 1]).is_err());
         assert!(run([1, 0], [1, 2]).is_err());
         assert!(run([1, 0], [0, 1]).is_err());
         assert!(run([2000, 0], [1001, 1]).is_err());
         assert!(run_block(
+            &mut machine,
+            &rom,
             &img.pcs,
             root(chain.balances, chain.sibling),
             [0; 32],

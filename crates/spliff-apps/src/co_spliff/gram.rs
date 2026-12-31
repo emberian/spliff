@@ -72,15 +72,20 @@ pub fn share_matrix(bits: &[u8]) -> Result<Three<GramShare>> {
     }))
 }
 
-fn product(a: &[u32], b: &[u32], c: &[u32], d: &[u32]) -> u32 {
-    let mut sum = 0u32;
-    for ((&a, &b), (&c, &d)) in a.iter().zip(b).zip(c.iter().zip(d)) {
-        let term = a
-            .wrapping_mul(c.wrapping_add(d))
-            .wrapping_add(b.wrapping_mul(c));
-        sum = sum.wrapping_add(term);
+const TILE: usize = 64;
+
+// For each tile, reuse U_i + W_i across all columns j. The two dot
+// products (U_i + W_i) U_j + U_i W_j include all three REP3 terms.
+// Keep the full 32 bits of every lane, even on binary owner inputs.
+#[inline(always)]
+fn product(sum: &[u32], own: &[u32], c: &[u32], d: &[u32]) -> u32 {
+    let mut acc = 0u32;
+    for ((&s, &a), (&c, &d)) in sum.iter().zip(own).zip(c.iter().zip(d)) {
+        acc = acc
+            .wrapping_add(s.wrapping_mul(c))
+            .wrapping_add(a.wrapping_mul(d));
     }
-    sum
+    acc
 }
 
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -113,9 +118,30 @@ impl GramShare {
             let masks = words(&left[offset..]).zip(words(&right[offset..]));
             let ai = &a[i * n..(i + 1) * n];
             let bi = &b[i * n..(i + 1) * n];
-            for (j, (dst, (m, r))) in (i..k).zip(row.iter_mut().zip(masks)) {
-                let v = product(ai, bi, &a[j * n..(j + 1) * n], &b[j * n..(j + 1) * n]);
-                *dst = v.wrapping_add(m).wrapping_sub(r);
+            for (dst, (m, r)) in row.iter_mut().zip(masks) {
+                *dst = m.wrapping_sub(r);
+            }
+            let mut sum = Zeroizing::new([0; TILE]);
+            for (tile, (x, y)) in ai.chunks(TILE).zip(bi.chunks(TILE)).enumerate() {
+                let sum = &mut sum[..x.len()];
+                for ((dst, &a), &b) in sum.iter_mut().zip(x).zip(y) {
+                    *dst = a.wrapping_add(b);
+                }
+                let mut accumulate = |width: usize| {
+                    let offset = i * n + tile * TILE;
+                    let (sum, x) = (&sum[..width], &x[..width]);
+                    for (j, dst) in row.iter_mut().enumerate() {
+                        let start = offset + j * n;
+                        let end = start + width;
+                        *dst = dst.wrapping_add(product(sum, x, &a[start..end], &b[start..end]));
+                    }
+                };
+                // Keep a fixed trip count for the vectorized inner reduction.
+                if x.len() == TILE {
+                    accumulate(TILE);
+                } else {
+                    accumulate(x.len());
+                }
             }
         };
         if n.saturating_mul(len) >= 65536 && k > 1 {
@@ -129,10 +155,14 @@ impl GramShare {
     fn fold(&self, n: usize, coins: &[Row]) -> Folded {
         self.columns.each_ref().map(|v| {
             let mut z = vec![[0u32; TAU]; n];
-            for (col, row) in v.chunks_exact(n).zip(coins) {
-                for (&x, out) in col.iter().zip(&mut z) {
-                    for (dst, &a) in out.iter_mut().zip(row) {
-                        *dst = dst.wrapping_add(x.wrapping_mul(a as u32));
+            for (tile, rows) in z.chunks_mut(TILE).enumerate() {
+                let start = tile * TILE;
+                for (col, row) in v.chunks_exact(n).zip(coins) {
+                    let weights = row.map(|a| a as u32);
+                    for (&x, out) in col[start..].iter().zip(rows.iter_mut()) {
+                        for (dst, &a) in out.iter_mut().zip(&weights) {
+                            *dst = dst.wrapping_add(x.wrapping_mul(a));
+                        }
                     }
                 }
             }
@@ -169,14 +199,30 @@ fn difference(
     // M = G_p alpha from the symmetric extension of the triangle.
     let mut m = Zeroizing::new(vec![[0u32; TAU]; k]);
     let mut g = share.iter();
-    for a in 0..k {
-        for b in a..k {
+    for (a, row) in coins.iter().enumerate() {
+        let (diag, tail) = m[a..].split_first_mut().unwrap();
+        let scale = row.map(|v| v as u32);
+        let d = *g.next().unwrap();
+        for t in 0..TAU {
+            diag[t] = diag[t].wrapping_add(d.wrapping_mul(scale[t]));
+        }
+        for (other, col) in tail.iter_mut().zip(&coins[a + 1..]) {
             let v = *g.next().unwrap();
             for t in 0..TAU {
-                m[a][t] = m[a][t].wrapping_add(v.wrapping_mul(coins[b][t] as u32));
-                if a != b {
-                    m[b][t] = m[b][t].wrapping_add(v.wrapping_mul(coins[a][t] as u32));
-                }
+                diag[t] = diag[t].wrapping_add(v.wrapping_mul(col[t] as u32));
+                other[t] = other[t].wrapping_add(v.wrapping_mul(scale[t]));
+            }
+        }
+    }
+    // Accumulate all folded pairs while the two 18-word rows are hot.
+    let mut gram = Zeroizing::new([[0u32; TAU]; TAU]);
+    for (x, y) in own.iter().zip(next) {
+        for s in 0..TAU {
+            let sum = x[s].wrapping_add(y[s]);
+            for t in s..TAU {
+                gram[s][t] = gram[s][t]
+                    .wrapping_add(sum.wrapping_mul(x[t]))
+                    .wrapping_add(x[s].wrapping_mul(y[t]));
             }
         }
     }
@@ -184,15 +230,9 @@ fn difference(
     let mut packet = Vec::with_capacity(4 * CHECKS);
     for s in 0..TAU {
         for t in s..TAU {
-            let mut v = 0u32;
+            let mut v = gram[s][t].wrapping_neg();
             for (row, image) in coins.iter().zip(m.iter()) {
                 v = v.wrapping_add((row[s] as u32).wrapping_mul(image[t]));
-            }
-            for (x, y) in own.iter().zip(next) {
-                let local = x[s]
-                    .wrapping_mul(x[t].wrapping_add(y[t]))
-                    .wrapping_add(y[s].wrapping_mul(x[t]));
-                v = v.wrapping_sub(local);
             }
             let (l, r) = masks.next().unwrap();
             packet.extend(v.wrapping_add(l).wrapping_sub(r).to_le_bytes());
@@ -255,7 +295,7 @@ fn fold_with(
     let commitments = map_parties([0, 1, 2], len >= 4096, |p| {
         commitment(p, n, k, &nonces[p], &gram_shares[p])
     });
-    traffic.proof.broadcast(commitments.map(|c| c.to_vec()));
+    traffic.proof.broadcast(commitments.each_ref());
     let mut tr = Transcript::new(blake3::hash(b"spliff/rep3/gram/v2").as_bytes(), &[0; 32]);
     tr.absorb_u64(n as u64);
     tr.absorb_u64(k as u64);

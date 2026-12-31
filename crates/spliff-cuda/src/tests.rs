@@ -911,3 +911,94 @@ fn resident_parity() {
     assert_eq!(engine.last_times().download_bytes, expected + 2 * 128 * 8);
 }
 
+
+fn reused_scratch() -> TableSpec {
+    let mut spec = relation(8192);
+    for i in 0..4097 {
+        // In-place operations and two destinations. Force slot reuse
+        // while retaining a physical copy of every independent result.
+        spec.forward_schedule.extend([
+            Not {
+                dst: 13,
+                a: 3 + i % 3,
+            },
+            Xor {
+                dst: 13,
+                a: 13,
+                b: 4,
+            },
+            SkipAdd {
+                dst_lo: 13,
+                dst_hi: 14,
+                inputs: [13, 4, 5, 3, 1, 4, 13],
+            },
+            Xor {
+                dst: i + 15,
+                a: 13,
+                b: 14,
+            },
+        ]);
+    }
+    spec
+}
+
+#[test]
+fn planner_breaks_false_scratch_dependencies() {
+    let spec = reused_scratch();
+    let p = Plan::build(&spec, 1, 128, Work::Resident).unwrap();
+    assert!(p.groups < 128, "dependency depth {}", p.groups);
+}
+
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn scratch_reuse_preserves_last_write() {
+    let spec = reused_scratch();
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let expected = spliff_cpu::CpuEngine::scalar().prove_table_fused(
+        0,
+        &spec,
+        &Rows(97),
+        &[52; 32],
+        PrivacyMode::ZkConstantTime,
+    );
+    for mode in [
+        PrivacyMode::ZkConstantTime,
+        PrivacyMode::ZkStructuralZeroSkip,
+    ] {
+        let got = gpu
+            .try_prove_table(0, &spec, &Rows(97), &[52; 32], mode)
+            .unwrap();
+        assert_eq!(got.folded_z, expected.folded_z);
+        assert_eq!(got.folded_b4_cm, expected.folded_b4_cm);
+        assert_eq!(
+            got.panel_commitments_digest,
+            expected.panel_commitments_digest
+        );
+    }
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn hiding_radix4_roundtrip() {
+    use spliff_apps::hashes::{batch, Hash};
+    use spliff_core::TerminalProfile;
+    use spliff_verify::VerifierKey;
+
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let profile = TerminalProfile::ZeroAbortZk;
+    let w = batch(Hash::Blake3, 1025, false).unwrap();
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let mut proof = spliff_prover::folded::prove_folded_standalone_with_engine(
+        Some(&gpu),
+        &vk,
+        &w.statement,
+        &w.streams(),
+        PrivacyMode::ZkStructuralZeroSkip,
+        profile,
+    )
+    .unwrap();
+    assert!(vk.verify_hiding(&w.statement, &proof, profile));
+    *proof.last_mut().unwrap() ^= 1;
+    assert!(!vk.verify_hiding(&w.statement, &proof, profile));
+}

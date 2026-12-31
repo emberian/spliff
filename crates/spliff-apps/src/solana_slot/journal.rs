@@ -14,14 +14,14 @@ const CV: u32 = 514;
 const MSG: u32 = 770;
 const LEN: u32 = 1282;
 const COUNTER: u32 = 1346;
-const ADDR: u32 = 2114;
 
 pub(super) struct Journal {
     hash: u16,
     links: Vec<WireLink>,
     initial: [u16; 1024],
     state: [u16; 1024],
-    rows: Vec<[u16; 4]>,
+    // 16 words each for removed, added and next, then 32 signed wraps.
+    rows: Vec<[u32; 50]>,
     stack: Vec<u32>,
 }
 
@@ -37,6 +37,12 @@ fn fixed(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
     }
 }
 
+fn zero_block(links: &mut Vec<WireLink>, Port(t, r, w): Port) {
+    for j in 0..8 {
+        links.push(WireLink::PinStride(Port(t, r, w + 64 * j), 64, 0, 32, 1));
+    }
+}
+
 impl Journal {
     pub(super) fn new(w: &Witness, initial: [u16; 1024]) -> Self {
         let mut j = Self {
@@ -47,22 +53,27 @@ impl Journal {
             rows: vec![],
             stack: Vec::new(),
         };
-        // Twist starts at zero. The first pass loads the starting lattice,
-        // authenticated via SHA-256 against the public bank_pre_lattice digest.
-        for i in 0..32u32 {
-            fixed(&mut j.links, Port(j.hash + 1, i, 514), &[0; 64]);
-        }
+        // The first transition is 0 - 0 + the authenticated starting lattice.
+        zero_block(&mut j.links, Port(j.hash + 1, 0, 2));
+        zero_block(&mut j.links, Port(j.hash + 1, 0, 514));
         j.apply(&[0; 1024], &initial);
         j
     }
 
     fn apply(&mut self, neg: &[u16; 1024], pos: &[u16; 1024]) {
-        self.rows.reserve(1024);
-        for i in 0..1024 {
-            let old = self.state[i];
-            let next = old.wrapping_sub(neg[i]).wrapping_add(pos[i]);
-            self.rows.push([old, neg[i], pos[i], next]);
-            self.state[i] = next;
+        self.rows.reserve(32);
+        for start in (0..1024).step_by(32) {
+            let mut row = [0; 50];
+            for lane in 0..32 {
+                let i = start + lane;
+                let sum = i32::from(self.state[i]) - i32::from(neg[i]) + i32::from(pos[i]);
+                self.state[i] = sum as u16;
+                for (field, x) in [neg[i], pos[i], self.state[i]].into_iter().enumerate() {
+                    row[16 * field + lane / 2] |= u32::from(x) << (16 * (lane % 2));
+                }
+                row[48 + lane / 16] |= ((sum >> 16) as u32 & 3) << (2 * (lane % 16));
+            }
+            self.rows.push(row);
         }
     }
 
@@ -76,13 +87,11 @@ impl Journal {
         key: &Digest,
         wire: u32,
     ) -> Result<()> {
-        let first = u32::try_from(self.rows.len() / 32)?;
+        let first = u32::try_from(self.rows.len())?;
         first.checked_add(31).ok_or("too many lattice rows")?;
-        let dest = |i| Port(self.hash + 1, first + i, wire);
+        let dest = Port(self.hash + 1, first, wire);
         if span.is_empty() {
-            for i in 0..32 {
-                fixed(&mut self.links, dest(i), &[0; 64]);
-            }
+            zero_block(&mut self.links, dest);
             return Ok(());
         }
         if span.len() < 32 || span.end > blocks.len() {
@@ -97,9 +106,7 @@ impl Journal {
         for index in span {
             let b = &blocks[index];
             let r = index as u32;
-            if r > root {
-                self.links.push(Copy(p(root, CV), p(r, CV), 832));
-            } else {
+            if r <= root {
                 self.links.push(Pin(
                     p(r, LEN),
                     64,
@@ -135,10 +142,9 @@ impl Journal {
                 }
             }
             self.links.push(Pin(p(r, COUNTER), 64, b.counter));
-            if r >= root {
-                self.links.push(Copy(p(r, 2), dest(r - root), 512));
-            }
         }
+        copy_rows(&mut self.links, p(root, CV), p(root + 1, CV), 832, 31, 1);
+        copy_rows(&mut self.links, p(root, 2), dest, 512, 32, 1);
         if stack.as_slice() != [root] {
             return Err("malformed XOF tree".into());
         }
@@ -182,48 +188,26 @@ impl Journal {
         w.packed(xof, blocks.len(), move |out| {
             out.words(28, |i, j| blocks[i].field(j))
         });
-        let mut spec = table("lt_hash_delta", ADDR - 2 + 10);
+        let mut spec = table("lt_hash_delta", 4 * 512 + 64);
         delta(&mut spec, [2, 514, 1026, 1538], 2050);
-        let addr = pointer(&mut spec, ADDR, 5);
-        let n = self.rows.len() / 32;
-        let id = w.table(spec, n, move |i, r| {
-            let chunk = &self.rows[i * 32..(i + 1) * 32];
-            for j in 0..4 {
-                for row in chunk {
-                    r.put(row[j].into(), 16);
-                }
-            }
-            for &row in chunk {
-                r.put(wrap(row), 2);
-            }
-            r.pointer((i % 32) as u64, 5);
-        });
-        for i in 0..u32::try_from(n)? {
-            let a = i % 32;
-            let word = (1 << (a & 3)) | (16 << ((a >> 2) & 3)) | (256 << (a >> 4));
-            self.links.push(Pin(Port(id, i, ADDR), 10, word));
-        }
-        // Each 512-bit XOF block drives 32 exact u16 prefix sums with
-        // one shared address. A read constrains old before every write.
-        for lane in 0..32 {
-            let old = 2 + 16 * lane;
-            let delta_wires = (0..16)
-                .flat_map(|j| [(old + 1536 + j, 1i64 << j), (old + j, -(1i64 << j))])
-                .collect();
-            self.links.push(WireLink::Memory(
-                w.srel.twist_memories.len() as u16,
-                old,
-                16,
-            ));
-            w.srel.twist_memories.push(TwistMemSpec {
-                name: format!("bank_lattice_{lane}"),
-                log_cells: 5,
-                block_words: 32,
-                accessor_table: id,
-                addr_chunks: addr.clone(),
-                delta_wires,
+        let n = self.rows.len();
+        let id = w.packed(spec, n, move |out| {
+            out.words(66, |i, j| match j {
+                0..16 if i < 32 => 0,
+                0..16 => self.rows[i - 32][32 + j],
+                _ => self.rows[i][j - 16],
             });
-        }
+        });
+        // Every address recurs exactly 32 physical rows later. Bind the
+        // entire previous block, including all 16 bits of each coordinate.
+        copy_rows(
+            &mut self.links,
+            Port(id, 0, 1538),
+            Port(id, 32, 2),
+            512,
+            n - 32,
+            1,
+        );
         // Bind the starting lattice in rows 0..32 of lt_hash_delta to its
         // public SHA-256 digest in bank_pre_lattice instead of pinning it in the key.
         let pre_bytes = self.initial.map(u16::to_le_bytes);
@@ -250,34 +234,34 @@ impl Journal {
             }
         });
         let sha_id = w.srel.tables.len() as u16;
-        for (i, b) in sha.iter().enumerate() {
-            let p = |base| Port(sha_id, i as u32, base);
-            if i == 0 {
-                for (j, &v) in IV.iter().enumerate() {
-                    self.links
-                        .push(Pin(p(258 + 32 * j as u32), 32, u64::from(v)));
-                }
-            } else {
-                self.links
-                    .push(Copy(Port(sha_id, i as u32 - 1, 2), p(258), 256));
-            }
-            for j in 0..16u32 {
-                let dst = p(514 + 32 * j);
-                if i < 32 {
-                    let src = Port(id, i as u32, 1026 + 32 * j);
-                    for l in 0..4u32 {
-                        self.links.push(Copy(
-                            Port(dst.0, dst.1, dst.2 + 8 * (3 - l)),
-                            Port(src.0, src.1, src.2 + 8 * l),
-                            8,
-                        ));
-                    }
-                } else {
-                    self.links
-                        .push(Pin(dst, 32, u64::from(b.words[j as usize])));
-                }
-            }
+        fixed(
+            &mut self.links,
+            Port(sha_id, 0, 258),
+            IV.map(u32::to_le_bytes).as_flattened(),
+        );
+        copy_rows(
+            &mut self.links,
+            Port(sha_id, 0, 2),
+            Port(sha_id, 1, 258),
+            256,
+            32,
+            1,
+        );
+        for j in 0..64 {
+            copy_rows(
+                &mut self.links,
+                Port(sha_id, 0, 514 + 8 * (j ^ 3)),
+                Port(id, 0, 1026 + 8 * j),
+                8,
+                32,
+                1,
+            );
         }
+        fixed(
+            &mut self.links,
+            Port(sha_id, 32, 514),
+            sha[32].words.map(u32::to_le_bytes).as_flattened(),
+        );
         self.links.push(Copy(
             Port(sha_id, sha.len() as u32 - 1, 2),
             Port(pub_id, 0, 258),

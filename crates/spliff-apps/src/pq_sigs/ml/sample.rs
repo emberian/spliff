@@ -5,12 +5,13 @@ use super::*;
 
 const TAU: usize = 39;
 const FIRST: usize = 256 - TAU;
-const COUNT: u32 = TAU as u32 + 1;
-const STATE: u32 = COUNT + 8 * TAU as u32;
+// The biased count runs from 25 to 64. Its high bit is the done flag.
+const BIAS: usize = 64 - TAU;
+const STATE: u32 = 7 + 8 * TAU as u32;
 const BEFORE: u32 = 2;
 const AFTER: u32 = BEFORE + STATE;
 const BYTE: u32 = AFTER + STATE;
-const DELTA: u32 = BYTE + 8;
+const TRACE: u32 = BYTE + RATE;
 
 #[derive(Clone, Copy, zeroize::Zeroize)]
 struct Prefix {
@@ -20,28 +21,33 @@ struct Prefix {
 
 impl Prefix {
     fn write(self, row: &mut Row) {
-        row.select(self.n, COUNT as usize);
+        row.put((BIAS + self.n) as u64, 7);
         row.bytes(&self.bytes);
     }
-    fn step(mut self, byte: u8) -> (Self, usize) {
-        let threshold = FIRST + self.n % TAU;
-        let delta = 256 + threshold - byte as usize;
-        if self.n < TAU && delta >= 256 {
+
+    fn step(&mut self, byte: u8) -> usize {
+        let delta = if self.n == TAU {
+            255
+        } else {
+            256 + FIRST + self.n
+        } - byte as usize;
+        if delta >= 256 {
             self.bytes[self.n] = byte;
             self.n += 1;
         }
-        (self, delta)
+        delta
     }
 }
+
 #[derive(zeroize::Zeroize)]
-struct Draw {
+struct Block {
     before: Prefix,
-    byte: u8,
+    bytes: [u8; 136],
 }
 
 #[derive(zeroize::Zeroize)]
 pub(super) struct Sample {
-    draws: Vec<Draw>,
+    blocks: Vec<Block>,
     choices: [u8; TAU],
     signs: u64,
 }
@@ -50,20 +56,24 @@ impl Sample {
     pub(super) fn new(states: &mut Vec<State>, seed: &[u8]) -> Self {
         let mut state = shake(states, seed);
         let signs = state[0];
-        let mut draws = Vec::with_capacity(128);
+        let mut blocks = Vec::with_capacity(1);
         let mut prefix = Prefix {
             n: 0,
             bytes: [0; TAU],
         };
         loop {
-            for lane in &state[usize::from(draws.is_empty())..17] {
-                for byte in lane.to_le_bytes() {
-                    draws.push(Draw {
-                        before: prefix,
-                        byte,
-                    });
-                    prefix = prefix.step(byte).0;
-                }
+            let mut bytes = from_fn(|i| state[i / 8].to_le_bytes()[i % 8]);
+            if blocks.is_empty() {
+                // The first lane supplies signs. Eight forced rejections
+                // keep the initial and subsequent rate blocks identical.
+                bytes[..8].fill(255);
+            }
+            blocks.push(Block {
+                before: prefix,
+                bytes,
+            });
+            for byte in bytes {
+                prefix.step(byte);
             }
             if prefix.n == TAU {
                 break;
@@ -72,7 +82,7 @@ impl Sample {
             keccak::f1600(&mut state);
         }
         Self {
-            draws,
+            blocks,
             choices: prefix.bytes,
             signs,
         }
@@ -92,42 +102,114 @@ impl Sample {
     }
 }
 
-fn draw_spec() -> TableSpec {
-    let mut t = table("sample_rejection", DELTA + 9 - 2);
-    // Threshold 217+k is at most 255. At k=39 compare against
-    // 217 again and leave the absorbing state unchanged.
-    let mut terms = vec![(DELTA, 9, 1), (BYTE, 8, 1)];
-    for k in 0..TAU as u32 {
-        terms.push((BEFORE + k, 1, -i64::from(k)));
-    }
-    equation(&mut t, &terms, -(256 + FIRST as i64));
-    for base in [BEFORE, AFTER] {
-        linear(&mut t, (0..COUNT).map(|j| (base + j, 1)).chain([(1, -1)]));
-    }
-    let mut prev = 0;
-    for k in 0..COUNT {
-        let take = if k == COUNT - 1 {
-            0
-        } else {
-            and_wire(&mut t, BEFORE + k, DELTA + 8)
-        };
-        linear(
-            &mut t,
-            [(AFTER + k, 1), (BEFORE + k, -1), (prev, -1), (take, 1)],
-        );
-        if k < COUNT - 1 {
-            for b in 0..8 {
-                let off = COUNT + 8 * k + b;
-                t.constraints.push(SparseRow::product(
-                    vec![(AFTER + off, 1), (BEFORE + off, -1)],
-                    take,
-                    BYTE + b,
-                ));
+// Route accepted bytes by the low six bits of their pre-increment
+// count. In any 2^k consecutive trials, the accepted ranks are consecutive
+// and distinct modulo 2^k. Merging adjacent runs therefore never puts two
+// live words in a slot. Rejected words (including their tags) are zero.
+const SLOTS: usize = 3 * 64;
+fn merges(mut visit: impl FnMut(usize, usize, usize)) {
+    for level in 0..6 {
+        let stride = 1 << level;
+        for start in (0..136).step_by(2 * stride) {
+            for a in start..start + stride {
+                visit(a, a + stride, 13 - level);
             }
         }
-        prev = take;
+    }
+}
+
+fn draw_spec() -> TableSpec {
+    let mut next = TRACE + 136 * (9 + 7 + 14);
+    merges(|_, _, bits| next += 3 * bits as u32);
+    let mut t = table("sample_rejection", next - 2);
+    let mut slots = [0; SLOTS];
+    let mut count = BEFORE;
+    next = TRACE;
+    for (i, slot) in slots[..136].iter_mut().enumerate() {
+        let byte = BYTE + 8 * i as u32;
+        let delta = next;
+        let accept = delta + 8;
+        let after = delta + 9;
+        *slot = after + 7;
+        next = *slot + 14;
+        // Once full, the threshold is -1 and the count remains 64.
+        equation(
+            &mut t,
+            &[
+                (delta, 9, 1),
+                (byte, 8, 1),
+                (count, 7, -1),
+                (count + 6, 1, 257),
+            ],
+            BIAS as i64 - FIRST as i64 - 256,
+        );
+        equation(&mut t, &[(after, 7, 1), (count, 7, -1), (accept, 1, -1)], 0);
+        for bit in 0..14 {
+            let src = if bit < 6 { count + bit } else { byte + bit - 6 };
+            t.constraints
+                .push(SparseRow::product(vec![(*slot + bit, 1)], accept, src));
+        }
+        count = after;
+    }
+    equation(&mut t, &[(AFTER, 7, 1), (count, 7, -1)], 0);
+    merges(|a, b, bits| {
+        let (x, y) = (slots[a], slots[b]);
+        let bits = bits as u32;
+        let (moved, hi, lo) = (next, next + bits, next + 2 * bits);
+        next += 3 * bits;
+        for j in 0..bits {
+            let u = x + 1 + j;
+            let v = if y == 0 { 0 } else { y + 1 + j };
+            t.constraints
+                .push(SparseRow::product(vec![(moved + j, 1)], x, u));
+            t.constraints
+                .push(SparseRow::product(vec![(hi + j, 1), (moved + j, -1)], y, v));
+            linear(&mut t, [(lo + j, 1), (hi + j, 1), (u, -1), (v, -1)]);
+        }
+        slots[a] = lo;
+        slots[b] = hi;
+    });
+    debug_assert_eq!(next, t.num_wires);
+    for k in 0..TAU {
+        let off = 7 + 8 * k as u32;
+        let mut terms = vec![(AFTER + off, 8, -1), (BEFORE + off, 8, 1)];
+        terms.extend(slots.chunks_exact(64).map(|group| (group[BIAS + k], 8, 1)));
+        equation(&mut t, &terms, 0);
     }
     t
+}
+
+fn write_draw(row: &mut Row, block: &Block) {
+    let mut prefix = block.before;
+    prefix.write(row);
+    for byte in block.bytes {
+        prefix.step(byte);
+    }
+    prefix.write(row);
+    row.bytes(&block.bytes);
+    let mut slots = [0u64; SLOTS];
+    prefix = block.before;
+    for (slot, byte) in slots.iter_mut().zip(block.bytes) {
+        let tag = BIAS + prefix.n;
+        let delta = prefix.step(byte);
+        *slot = if delta >= 256 {
+            (u64::from(byte) << 6) | tag as u64
+        } else {
+            0
+        };
+        row.put(delta as u64, 9);
+        row.put((BIAS + prefix.n) as u64, 7);
+        row.put(*slot, 14);
+    }
+    merges(|a, b, bits| {
+        let (x, y) = (slots[a], slots[b]);
+        let moved = (x >> 1) * (x & 1);
+        slots[b] = moved + (y >> 1) * (y & 1);
+        slots[a] = (x >> 1) + (y >> 1) - slots[b];
+        row.put(moved, bits);
+        row.put(slots[b], bits);
+        row.put(slots[a], bits);
+    });
 }
 
 const SIGNS: u32 = 2;
@@ -176,6 +258,13 @@ fn shuffle_spec() -> TableSpec {
         }
         base += 2 * (i as u32 + 1);
     }
+    let occupied = old.map(|[present, _]| present);
+    let mut counts = Vec::new();
+    for chunk in occupied.chunks(31) {
+        let count = crate::Builder::new(&mut t).popcount(chunk);
+        counts.push((count.start, count.len() as u32, 1));
+    }
+    equation(&mut t, &counts, -(TAU as i64));
     for (i, [present, negative]) in old.into_iter().enumerate() {
         equation(
             &mut t,
@@ -207,48 +296,53 @@ fn write_shuffle(row: &mut Row, sample: &Sample, c: &Poly) {
 
 pub(super) fn attach(
     w: &mut Witness,
-    records: &Arc<Vec<Record>>,
+    records: &[Record],
     params: &[Parameters],
     ntt: u16,
     links: &mut Vec<WireLink>,
 ) {
     let uniform = params.iter().all(|rec| rec.blocks == params[0].blocks);
     let mut offsets = vec![0usize];
-    for rec in params.iter() {
-        offsets.push(offsets.last().unwrap() + rec.trials() as usize);
+    for rec in params {
+        offsets.push(offsets.last().unwrap() + rec.blocks as usize);
     }
-    let r = records.clone();
-    let trial = w.table(draw_spec(), *offsets.last().unwrap(), move |i, row| {
-        let index = if uniform {
-            i / offsets[1]
-        } else {
-            offsets.partition_point(|&start| start <= i) - 1
-        };
-        let draw = &r[index].sample.draws[i - offsets[index]];
-        let (after, delta) = draw.before.step(draw.byte);
-        draw.before.write(row);
-        after.write(row);
-        row.put(draw.byte.into(), 8);
-        row.put(delta as u64, 9);
-    });
-    let r = records.clone();
-    let shuffle = w.table(shuffle_spec(), params.len(), move |i, row| {
-        write_shuffle(row, &r[i].sample, &r[i].polys[4])
-    });
+    let trial = packed_rows(
+        w,
+        draw_spec(),
+        *offsets.last().unwrap(),
+        None,
+        !records.is_empty(),
+        |i, row| {
+            let index = if uniform {
+                i / offsets[1]
+            } else {
+                offsets.partition_point(|&start| start <= i) - 1
+            };
+            write_draw(row, &records[index].sample.blocks[i - offsets[index]]);
+        },
+    );
+    let shuffle = packed_rows(
+        w,
+        shuffle_spec(),
+        params.len(),
+        None,
+        !records.is_empty(),
+        |i, row| write_shuffle(row, &records[i].sample, &records[i].polys[4]),
+    );
     let first_link = links.len();
-    let mut start = 0u32;
     for (i, rec) in params.iter().enumerate() {
         let index = i as u32;
-        let end = start + rec.trials();
-        // Initial one-hot count 0 and an empty buffer.
-        links.push(Pin(Port(trial, start, BEFORE), COUNT as u8, 1));
-        pin(links, Port(trial, start, BEFORE + COUNT), &[0; TAU]);
+        let start = offsets[i] as u32;
+        let end = start + rec.blocks;
+        links.push(Pin(Port(trial, start, BEFORE), 7, BIAS as u64));
+        pin(links, Port(trial, start, BEFORE + 7), &[0; TAU]);
+        links.push(Pin(Port(trial, start, BYTE), 64, u64::MAX));
         for j in start..end {
-            let offset = j - start + 8;
+            let skip = if j == start { 64 } else { 0 };
             links.push(Copy(
-                Port(KECCAK, rec.first + offset / 136, OUT + 8 * (offset % 136)),
-                Port(trial, j, BYTE),
-                8,
+                Port(KECCAK, rec.first + (j - start), OUT + skip),
+                Port(trial, j, BYTE + skip),
+                (RATE - skip) as u16,
             ));
             if j + 1 < end {
                 links.push(Copy(
@@ -258,9 +352,9 @@ pub(super) fn attach(
                 ));
             }
         }
-        links.push(Pin(Port(trial, end - 1, AFTER + TAU as u32), 1, 1));
+        links.push(Pin(Port(trial, end - 1, AFTER), 7, 64));
         links.push(Copy(
-            Port(trial, end - 1, AFTER + COUNT),
+            Port(trial, end - 1, AFTER + 7),
             Port(shuffle, index, INDICES),
             8 * TAU as u16,
         ));
@@ -278,7 +372,6 @@ pub(super) fn attach(
             repeat_links(&mut links[first_link..], params.len(), w);
             break;
         }
-        start = end;
     }
 }
 
@@ -291,20 +384,16 @@ mod tests {
     fn inclusive_threshold_rejections_and_done() {
         let t = draw_spec();
         for n in 0..=TAU {
-            let before = Prefix { n, bytes: [0; TAU] };
-            for byte in [0, 217, 218, 254, 255] {
-                let (after, delta) = before.step(byte);
-                let accepted = n < TAU && byte as usize <= FIRST + n;
-                assert_eq!(after.n, n + usize::from(accepted));
-                let mut row = rebuild(&t, |row| {
-                    before.write(row);
-                    after.write(row);
-                    row.put(byte.into(), 8);
-                    row.put(delta as u64, 9);
-                });
-                row[(DELTA + 8) as usize] ^= true;
-                assert!(!t.check_assignment(&row));
-            }
+            let mut block = Block {
+                before: Prefix { n, bytes: [0; TAU] },
+                bytes: [255; 136],
+            };
+            block.bytes[0] = (FIRST + n.min(TAU - 1)) as u8;
+            block.bytes[135] = 0;
+            let mut row = rebuild(&t, |row| write_draw(row, &block));
+            assert_eq!(row[(TRACE + 8) as usize], n < TAU);
+            row[(TRACE + 8) as usize] ^= true;
+            assert!(!t.check_assignment(&row));
         }
     }
 
@@ -312,7 +401,7 @@ mod tests {
     fn shuffle_repeated_positions_and_self_moves() {
         let t = shuffle_spec();
         let mut sample = Sample {
-            draws: vec![],
+            blocks: vec![],
             signs: 0x5555555555,
             choices: [0; TAU],
         };

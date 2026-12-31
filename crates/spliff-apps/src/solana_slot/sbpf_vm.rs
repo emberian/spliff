@@ -10,12 +10,11 @@ use spliff_core::{
     HotwireLinkSpec, ShoutRomSpec,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const STACK: u64 = 2 << 32;
 const HEAP: u64 = 3 << 32;
 const INPUT: u64 = 4 << 32;
-const PC: usize = 11;
 const MAX_STEPS: usize = 65536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +57,22 @@ struct Insn {
     off: i16,
     imm: u64,
     reg: bool,
+}
+
+impl Insn {
+    // PQR immediate divisors are either u32 or sign-extended i32.
+    fn short_divisor(self) -> bool {
+        !self.reg && self.raw & 7 == 6 && matches!(self.op, Op::Div(_) | Op::Rem(_))
+    }
+    fn rom_immediate(self) -> u64 {
+        if self.short_divisor() && matches!(self.op, Op::Div(true) | Op::Rem(true)) {
+            // Keep the raw low word. Its sign bit and the unsigned
+            // magnitude in the upper word form one contiguous ROM read.
+            self.imm as u32 as u64 | ((self.imm as i64).unsigned_abs() << 32)
+        } else {
+            self.imm
+        }
+    }
 }
 
 fn decode(bytes: &[u8], version: Version) -> Result<Vec<Option<Insn>>> {
@@ -202,7 +217,7 @@ impl Ram {
     fn record(&mut self, addr: u64, new: u64) -> usize {
         let old = self.words.insert(addr, new).unwrap_or_default();
         self.accesses.push(Access {
-            addr: addr / 8,
+            addr: ram_cell(addr),
             old,
             new,
         });
@@ -238,7 +253,11 @@ impl Ram {
                 (old & !(mask << (8 * lo))) | (((x >> (8 * i)) & mask) << (8 * lo))
             });
             *cell = new;
-            self.accesses.push(Access { addr: base / 8, old, new });
+            self.accesses.push(Access {
+                addr: ram_cell(base),
+                old,
+                new,
+            });
             i += len;
         }
         Ok(result)
@@ -255,6 +274,7 @@ struct Step {
     taken: bool,
     addr: u64,
     mem: usize,
+    dst_row: u32,
 }
 
 fn condition(test: u8, narrow: bool, x: u64, y: u64) -> bool {
@@ -294,9 +314,10 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
     if !(1..=MAX_STEPS).contains(&limit) {
         return Err("invalid sBPF step bound".into());
     }
-    let mut r = [0u64; 12];
+    let mut r = [0u64; 11];
+    let mut pc = 0;
     let capacity = rom.len().min(limit);
-    let mut regs = Vec::with_capacity(2 + 3 * capacity);
+    let mut regs = Vec::with_capacity(2 + 2 * capacity);
     r[1] = INPUT;
     r[10] = STACK
         + if version == Version::V2 {
@@ -313,7 +334,6 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
     }
     let mut steps = Vec::with_capacity(capacity);
     for _ in 0..limit {
-        let pc = r[PC] as usize;
         let d = rom.get(pc).copied().flatten().ok_or("invalid sBPF PC")?;
         let (x, src) = (r[d.dst], r[d.src]);
         let y = if d.reg { src } else { d.imm };
@@ -378,23 +398,22 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             }
             Exit => x,
         };
-        regs.push(Access {
-            addr: d.src as u64,
-            old: src,
-            new: src,
-        });
+        // Only register operands need a source read. The destination event
+        // also reads the old value, including when src and dst coincide.
+        if d.reg && d.src != d.dst {
+            regs.push(Access {
+                addr: d.src as u64,
+                old: src,
+                new: src,
+            });
+        }
+        let dst_row = regs.len() as u32;
         regs.push(Access {
             addr: d.dst as u64,
             old: x,
             new: z,
         });
-        regs.push(Access {
-            addr: PC as u64,
-            old: pc as u64,
-            new: next as u64,
-        });
         r[d.dst] = z;
-        r[PC] = next as u64;
         steps.push(Step {
             pc,
             next,
@@ -405,7 +424,9 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             taken,
             addr,
             mem,
+            dst_row,
         });
+        pc = next;
         if d.op == Exit {
             return Ok(Run {
                 steps,
@@ -424,6 +445,14 @@ struct Word {
     w: u32,
     v: u64,
 }
+impl Word {
+    fn limb(self, offset: u32, n: u8) -> Self {
+        Self {
+            w: self.w + offset,
+            v: (self.v >> offset) & (u64::MAX >> (64 - n)),
+        }
+    }
+}
 struct Circuit {
     t: TableSpec,
     fields: Vec<(u64, u8)>,
@@ -440,6 +469,13 @@ impl Circuit {
             products: vec![],
             replay: false,
         }
+    }
+    fn output(self, w: &mut Witness, data: Vec<u8>) -> Result<u16> {
+        let slabs = Slabs::pack(1, self.t.num_hints as usize, |_, row| {
+            write_fields(row, &self.fields);
+            Ok(())
+        })?;
+        Ok(w.with_outputs(self.t, slabs, Some(data), 1))
     }
     fn bits(&mut self, v: u64, n: u8) -> Word {
         self.fields.push((v, n));
@@ -466,10 +502,12 @@ impl Circuit {
         }
         for start in (0..n).step_by(32) {
             let limb = start..n.min(start + 32);
-            self.t.constraints.push(SparseRow::weighted(limb.flat_map(|j| {
-                let shift = (j - start) as u8;
-                [(a + j, 1, shift), (expected(j), -1, shift)]
-            })));
+            self.t
+                .constraints
+                .push(SparseRow::weighted(limb.flat_map(|j| {
+                    let shift = (j - start) as u8;
+                    [(a + j, 1, shift), (expected(j), -1, shift)]
+                })));
         }
     }
     fn equal(&mut self, a: u32, b: u32, n: u32) {
@@ -478,31 +516,16 @@ impl Circuit {
     fn fixed(&mut self, a: u32, v: u64, n: u32) {
         self.match_bits(a, n, |j| (v >> j & 1) as u32);
     }
-    fn constant(&mut self, v: u64) -> Word {
-        let a = self.word(v);
-        self.fixed(a.w, v, 64);
-        a
-    }
-    // The Boolean output and carry are uniquely determined by a + b.
-    fn xor_into(&mut self, a: u32, b: u32, dst: u32) {
-        let p = self.t.num_wires;
-        self.t.num_wires += 1;
-        self.t.forward_schedule.push(BitSliceOp::And { a, b, dst: p });
-        linear(&mut self.t, [(a, 1), (b, 1), (p, -2), (dst, -1)]);
-    }
-    fn xor_bit(&mut self, a: u32, b: u32) -> u32 {
-        let dst = self.t.num_wires;
-        self.t.num_wires += 2;
+    // Doubling both inputs makes SkipAdd expose XOR and carry. The
+    // integer equation pins both outputs without a multiplication gate.
+    fn half_add(&mut self, a: u32, b: u32, lo: u32, hi: u32) {
         self.t.forward_schedule.push(BitSliceOp::SkipAdd {
-            dst_lo: dst,
-            dst_hi: dst + 1,
+            dst_lo: lo,
+            dst_hi: hi,
             inputs: [a, a, b, b, 0, 0, 0],
         });
-        linear(&mut self.t, [(a, 1), (b, 1), (dst + 1, -2), (dst, -1)]);
-        dst
+        linear(&mut self.t, [(a, 1), (b, 1), (lo, -1), (hi, -2)]);
     }
-    // a + b = c (mod 2^64). For subtraction use b + (a-b) = a,
-    // in which case the terminal carry is exactly [a < b].
     fn add(&mut self, a: Word, b: Word, c: Word) -> u32 {
         let base = self.bits(crate::add64_carries(a.v, b.v), 2).w;
         if !self.replay {
@@ -510,9 +533,44 @@ impl Circuit {
         }
         base
     }
-    fn lt(&mut self, a: Word, b: Word, narrow: bool) -> u32 {
-        let diff = self.word(a.v.wrapping_sub(b.v));
-        self.add(b, diff, a) + u32::from(!narrow)
+    // b + diff = a modulo the comparison width. Its final carry is [a < b].
+    fn subtract(&mut self, a: Word, b: Word, narrow: bool) -> (Word, u32) {
+        let v = a.v.wrapping_sub(b.v);
+        if !narrow {
+            let diff = self.word(v);
+            return (diff, self.add(b, diff, a) + 1);
+        }
+        let diff = self.bits(v as u32 as u64, 32);
+        let carry = self.bits(u64::from((a.v as u32) < b.v as u32), 1).w;
+        if !self.replay {
+            let terms = (0..32).flat_map(|i| {
+                [
+                    (b.w + i, 1, i as u8),
+                    (diff.w + i, 1, i as u8),
+                    (a.w + i, -1, i as u8),
+                ]
+            });
+            self.t
+                .constraints
+                .push(SparseRow::weighted(terms.chain([(carry, -1, 32)])));
+        }
+        (diff, carry)
+    }
+    // For n = 32 or 64, popcount(x) + n - 1 crosses n exactly when x != 0.
+    fn nonzero(&mut self, x: Word, n: u32) -> u32 {
+        let count = x.v.count_ones() + n - 1;
+        let width = n.ilog2();
+        let base = self.bits(count.into(), (width + 1) as u8).w;
+        if !self.replay {
+            linear(
+                &mut self.t,
+                (x.w..x.w + n)
+                    .map(|w| (w, 1))
+                    .chain([(1, (n - 1) as i8)])
+                    .chain((0..=width).map(|i| (base + i, -(1 << i)))),
+            );
+        }
+        base + width
     }
     fn branch(&mut self, a: Word, b: Word, test: u8, narrow: bool, taken: u32) {
         if test == 0 {
@@ -521,17 +579,19 @@ impl Circuit {
         }
         let reverse = matches!(test, 2 | 6 | 11 | 13);
         let (x, y) = if reverse { (b, a) } else { (a, b) };
-        let lt = self.lt(x, y, narrow);
-        let gt = matches!(test, 1 | 5).then(|| self.lt(y, x, narrow));
+        let (diff, lt) = self.subtract(x, y, narrow);
+        let n = if narrow { 32 } else { 64 };
+        let bit = if matches!(test, 1 | 5) {
+            self.nonzero(diff, n)
+        } else {
+            lt
+        };
         if self.replay {
             return;
         }
-        let mut cmp = vec![(lt, 1)];
-        if let Some(gt) = gt {
-            cmp.push((gt, 1));
-        } else if matches!(test, 6 | 7 | 12 | 13) {
-            let sign = if narrow { 31 } else { 63 };
-            cmp.extend([(x.w + sign, 1), (y.w + sign, -1)]);
+        let mut cmp = vec![(bit, 1)];
+        if matches!(test, 6 | 7 | 12 | 13) {
+            cmp.extend([(x.w + n - 1, 1), (y.w + n - 1, -1)]);
         }
         if matches!(test, 1 | 3 | 7 | 11 | 13) {
             cmp.extend([(taken, 1), (1, -1)]);
@@ -540,148 +600,169 @@ impl Circuit {
         }
         linear(&mut self.t, cmp);
     }
-    // Conditionally negate by complementing all bits and adding the sign.
-    fn magnitude(&mut self, x: Word, sign: u32, negative: bool) -> Word {
-        let flipped = self.word(if negative { !x.v } else { x.v });
-        let bit = u64::from(negative);
-        let out = self.word(flipped.v.wrapping_add(bit));
-        let carry = self.bits(crate::add64_carries(flipped.v, bit), 2).w;
+    fn multiply(&mut self, a: Word, na: u8, b: Word, nb: u8) -> Word {
+        let p = self.bits(a.v * b.v, na + nb);
         if !self.replay {
-            for i in 0..64 {
-                self.xor_into(x.w + i, sign, flipped.w + i);
-            }
-            for j in 0..2 {
-                let cin = if j == 0 { sign } else { carry };
-                let limb = (0..32).flat_map(|i| {
-                    let k = 32 * j + i;
-                    [(flipped.w + k, 1, i as u8), (out.w + k, -1, i as u8)]
-                });
+            self.products.push((a.w, b.w, p.w, na, nb));
+        }
+        p
+    }
+    // out = x - 2 * sign * x mod 2^64. Each signed column is either
+    // x_i - borrow or -x_i - borrow, so one outgoing borrow suffices.
+    fn signed(&mut self, x: Word, sign: Word, out: Word) {
+        let mut borrow = Word { w: 0, v: 0 };
+        for off in [0, 32] {
+            let limb = x.limb(off, 32);
+            let mask = self.multiply(sign, 1, limb, 32);
+            let next = self.bits(u64::from(limb.v < 2 * mask.v + borrow.v), 1);
+            if !self.replay {
+                let terms = (0..32)
+                    .flat_map(|i| [(limb.w + i, 1, i as u8), (out.w + off + i, -1, i as u8)]);
                 self.t.constraints.push(SparseRow::weighted(
-                    [(cin, 1, 0), (carry + j, -1, 32)].into_iter().chain(limb),
+                    terms
+                        .chain((0..33).map(|i| (mask.w + i, -2, i as u8)))
+                        .chain([(borrow.w, -1, 0), (next.w, 1, 32)]),
                 ));
             }
+            borrow = next;
         }
+    }
+    fn magnitude(&mut self, x: Word) -> Word {
+        let out = self.word((x.v as i64).unsigned_abs());
+        self.signed(x, x.limb(63, 1), out);
         out
     }
-    // Split 64-bit operands into 22+22+20-bit limbs constrained by
-    // WireLink::Product bindings, then accumulate into 16-bit weighted columns.
-    fn product(&mut self, a: Word, b: Word, rem: Option<Word>, out: Word) -> Result<()> {
-        const LIMBS: [(u32, u8); 3] = [(0, 22), (22, 22), (44, 20)];
-        let cols = if rem.is_some() { 8 } else { 4 };
-        let mut col_terms: [Vec<(u32, i8, u8)>; 8] = std::array::from_fn(|_| Vec::new());
-        let mut col_sums = [0u64; 8];
-        for (oa, ba) in LIMBS {
-            let va = (a.v >> oa) & ((1u64 << ba) - 1);
-            for (ob, bb) in LIMBS {
-                let shift = (oa + ob) as usize;
-                if rem.is_none() && shift >= 64 {
-                    continue;
-                }
-                let vb = (b.v >> ob) & ((1u64 << bb) - 1);
-                let width = ba + bb;
-                let prod = self.bits(va * vb, width);
-                let shifted = u128::from(prod.v) << shift;
-                for (k, sum) in col_sums[..cols].iter_mut().enumerate().skip(shift / 16) {
-                    *sum += (shifted >> (16 * k)) as u16 as u64;
-                }
-                if self.replay {
-                    continue;
-                }
-                self.products.push((a.w + oa, b.w + ob, prod.w, ba, bb));
-                for bit in 0..usize::from(width) {
-                    let pos = shift + bit;
-                    let col = pos / 16;
-                    if col < cols {
-                        let s = (pos % 16) as u8;
-                        col_terms[col].push((prod.w + bit as u32, 1, s));
+    // Split the multiplicand at bit 37. The low limb fits with 22 bits
+    // of the multiplier, the high one with 32. These five rectangles
+    // cover the full product exactly and each fits in 59 bits. For MUL
+    // split at 35 and trim both factors to the surviving low bits.
+    fn product(
+        &mut self,
+        a: Word,
+        b: Word,
+        rem: Option<Word>,
+        out: Word,
+        short: bool,
+    ) -> Result<()> {
+        // (offset of a, width of a, offset of b, width of b)
+        let tiles: &[(u32, u8, u32, u8)] = match (rem, short) {
+            (None, _) => &[
+                (0, 35, 0, 24),
+                (0, 35, 24, 24),
+                (0, 16, 48, 16),
+                (35, 29, 0, 29),
+            ],
+            (Some(_), true) => &[(0, 27, 0, 32), (27, 27, 0, 32), (54, 10, 0, 32)],
+            (Some(_), false) => &[
+                (0, 37, 0, 22),
+                (0, 37, 22, 22),
+                (0, 37, 44, 20),
+                (37, 27, 0, 32),
+                (37, 27, 32, 32),
+            ],
+        };
+        let mut cols = [Vec::new(), Vec::new()];
+        let mut sums = [0u64; 2];
+        for &(oa, na, ob, nb) in tiles {
+            let p = self.multiply(a.limb(oa, na), na, b.limb(ob, nb), nb);
+            let shifted = u128::from(p.v) << (oa + ob);
+            if rem.is_some() && shifted >> 64 != 0 {
+                return Err("sBPF division product overflow".into());
+            }
+            sums[0] += shifted as u32 as u64;
+            sums[1] += shifted as u64 >> 32;
+            if !self.replay {
+                for k in 0..u32::from(na + nb) {
+                    let pos = oa + ob + k;
+                    if pos < 64 {
+                        cols[pos as usize / 32].push((p.w + k, 1, (pos % 32) as u8));
+                    } else if rem.is_some() {
+                        // Any high bit contributes more than the entire
+                        // target limb. All addends are nonnegative.
+                        cols[1].push((p.w + k, 1, 32));
                     }
                 }
             }
         }
-        let mut carry = None::<Word>;
-        for k in 0..cols {
-            let mut eq = std::mem::take(&mut col_terms[k]);
-            let mut acc = col_sums[k];
-            if let Some(c) = carry {
-                acc += c.v;
-                if !self.replay {
-                    eq.extend((0..4).map(|i| (c.w + i, 1, i as u8)));
-                }
+        // At most five product slices, one remainder and the incoming
+        // carry. Division admits no carry out of the upper column.
+        let mut carry = Word { w: 0, v: 0 };
+        for (j, mut eq) in cols.into_iter().enumerate() {
+            let off = j as u32 * 32;
+            let sum = sums[j] + carry.v + rem.map_or(0, |r| r.limb(off, 32).v);
+            if sum as u32 as u64 != out.limb(off, 32).v
+                || (rem.is_some() && j == 1 && sum >> 32 != 0)
+            {
+                return Err("sBPF product column mismatch".into());
             }
-            let out_k = if k < 4 {
-                if let Some(r) = rem {
-                    acc += (r.v >> (16 * k)) & 0xffff;
-                    if !self.replay {
-                        eq.extend((0..16).map(|i| (r.w + 16 * k as u32 + i, 1, i as u8)));
-                    }
-                }
-                if !self.replay {
-                    eq.extend((0..16).map(|i| (out.w + 16 * k as u32 + i, -1, i as u8)));
-                }
-                (out.v >> (16 * k)) & 0xffff
-            } else {
-                0
-            };
-            if (acc & 0xffff) != out_k {
-                return Err("sBPF product column residue mismatch".into());
-            }
-            let next_carry = acc >> 16;
-            if rem.is_none() || k + 1 < cols {
-                if next_carry >= 16 {
-                    return Err("sBPF product carry out of range".into());
-                }
-                let c = self.bits(next_carry, 4);
-                if !self.replay {
-                    eq.extend((0..4).map(|i| (c.w + i, -1, (16 + i) as u8)));
-                }
-                carry = Some(c);
-            } else if next_carry != 0 {
-                return Err("sBPF division product overflow".into());
-            }
+            let next = (j == 0 || rem.is_none()).then(|| self.bits(sum >> 32, 3));
             if !self.replay {
+                if j != 0 {
+                    eq.extend((0..3).map(|i| (carry.w + i, 1, i as u8)));
+                }
+                if let Some(r) = rem {
+                    eq.extend((0..32).map(|i| (r.w + off + i, 1, i as u8)));
+                }
+                eq.extend((0..32).map(|i| (out.w + off + i, -1, i as u8)));
+                if let Some(c) = next {
+                    eq.extend((0..3).map(|i| (c.w + i, -1, 32 + i as u8)));
+                }
                 self.t.constraints.push(SparseRow::weighted(eq));
+            }
+            if let Some(c) = next {
+                carry = c;
             }
         }
         Ok(())
     }
-    fn division(&mut self, x: Word, y: Word, z: Word, signed: bool, rem: bool) -> Result<()> {
-        let sx = x.v >> 63 != 0;
-        let sy = y.v >> 63 != 0;
-        let (a, b) = if signed {
-            (
-                self.magnitude(x, x.w + 63, sx),
-                self.magnitude(y, y.w + 63, sy),
-            )
+    fn division(&mut self, x: Word, z: Word, step: &Step, signed: bool) -> Result<()> {
+        let short = step.insn.short_divisor();
+        let rem = matches!(step.insn.op, Op::Rem(_));
+        let (b, sy) = if short && signed {
+            let sign = self.bits(step.y >> 63, 1);
+            (self.bits((step.y as i64).unsigned_abs(), 32), sign)
         } else {
-            (x, y)
+            let y = self.bits(step.y, if short { 32 } else { 64 });
+            (if signed { self.magnitude(y) } else { y }, y.limb(63, 1))
         };
-        let q = self.word(a.v / b.v);
-        let r = self.word(a.v % b.v);
-        self.product(b, q, Some(r), a)?;
-        let lt = self.lt(r, b, false);
+        let a = if signed { self.magnitude(x) } else { x };
+        let q = if signed || rem {
+            self.word(a.v / b.v)
+        } else {
+            z
+        };
+        let r = if signed || !rem {
+            self.word(a.v % b.v)
+        } else {
+            z
+        };
+        self.product(q, b, Some(r), a, short)?;
+        if short {
+            self.fixed(r.w + 32, 0, 32);
+        }
+        let (_, lt) = self.subtract(r, b, short);
         self.fixed(lt, 1, 1);
-        let v = if signed {
-            let sq = if self.replay {
-                0
-            } else {
-                let sq = self.xor_bit(x.w + 63, y.w + 63);
-                // A positive quotient of 2^63 is a trap, also for SREM.
-                self.t
-                    .constraints
-                    .push(SparseRow::product(vec![(q.w + 63, 1)], q.w + 63, sq));
-                sq
+        if signed {
+            let sx = x.limb(63, 1);
+            let sq = Word {
+                w: self.t.num_wires,
+                v: sx.v ^ sy.v,
             };
-            if rem {
-                self.magnitude(r, x.w + 63, sx)
-            } else {
-                self.magnitude(q, sq, sx ^ sy)
+            if !self.replay {
+                self.t.num_wires += 2;
+                self.half_add(sx.w, sy.w, sq.w, sq.w + 1);
             }
-        } else if rem {
-            r
-        } else {
-            q
-        };
-        self.equal(z.w, v.w, 64);
+            // A positive quotient of 2^63 traps, including for SREM.
+            let slack = self.bits(sq.v.checked_sub(q.v >> 63).ok_or("sBPF division trap")?, 1);
+            if !self.replay {
+                linear(&mut self.t, [(sq.w, 1), (q.w + 63, -1), (slack.w, -1)]);
+            }
+            if rem {
+                self.signed(r, sx, z);
+            } else {
+                self.signed(q, sq, z);
+            }
+        }
         Ok(())
     }
 }
@@ -692,6 +773,12 @@ fn write_fields(r: &mut Row, fields: &[(u64, u8)]) {
     }
 }
 
+fn plus(Port(t, r, w): Port, bits: usize) -> Port {
+    Port(t, r, w + bits as u32)
+}
+fn byte_port(p: Port, n: usize) -> Port {
+    plus(p, 8 * n)
+}
 fn connect(w: &mut Witness, link: WireLink) {
     w.srel.hotwire.as_mut().unwrap().bindings.push(link);
 }
@@ -702,42 +789,132 @@ fn tie(w: &mut Witness, a: Port, b: Port, n: u16) {
     connect(w, WireLink::Copy(a, b, n));
 }
 
+// Store complete 32-lane planes once. Repeated prover passes can copy
+// aligned panels directly, and an arbitrary slice joins at most two words.
+struct Slabs {
+    rows: usize,
+    planes: Zeroizing<Vec<u32>>,
+}
+impl Slabs {
+    fn pack(
+        rows: usize,
+        width: usize,
+        mut write: impl FnMut(usize, &mut Row) -> Result<()>,
+    ) -> Result<Self> {
+        let pitch = rows.div_ceil(32);
+        let words = width.div_ceil(64);
+        let mut planes = Zeroizing::new(vec![0u32; width * pitch]);
+        let mut tile = Zeroizing::new(vec![0u64; words * rows.min(32)]);
+        for group in 0..pitch {
+            let start = 32 * group;
+            let n = (rows - start).min(32);
+            tile.fill(0);
+            for (lane, data) in tile.chunks_exact_mut(words).take(n).enumerate() {
+                let mut row = Row { data, pos: 0 };
+                write(start + lane, &mut row)?;
+                assert_eq!(row.pos, width);
+            }
+            for (j, field) in planes.chunks_mut(64 * pitch).enumerate() {
+                if n == 1 {
+                    for (i, dst) in field.chunks_exact_mut(pitch).enumerate() {
+                        dst[group] = (tile[j] >> i & 1) as u32;
+                    }
+                    continue;
+                }
+                let mut bits = [0; 32];
+                for (v, row) in bits.iter_mut().zip(tile.chunks_exact(words)) {
+                    *v = row[j];
+                }
+                crate::planes::transpose_pair(&mut bits);
+                let (lo, hi) = field.split_at_mut(field.len().min(32 * pitch));
+                for (dst, &v) in lo.chunks_exact_mut(pitch).zip(&bits) {
+                    dst[group] = v as u32;
+                }
+                for (dst, &v) in hi.chunks_exact_mut(pitch).zip(&bits) {
+                    dst[group] = (v >> 32) as u32;
+                }
+            }
+        }
+        Ok(Self { rows, planes })
+    }
+}
+
+impl TableInputStream for Slabs {
+    fn total_rows(&self) -> u64 {
+        self.rows as u64
+    }
+    fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], hints: &mut [u32]) {
+        assert!(start <= self.total_rows() && n as u64 <= self.total_rows() - start);
+        public.fill(0);
+        let pitch = self.rows.div_ceil(32);
+        let stride = n.div_ceil(32);
+        let (out, tail) = hints.split_at_mut(self.planes.len() / pitch * stride);
+        tail.fill(0);
+        if n == 0 {
+            return;
+        }
+        if n == self.rows {
+            out.copy_from_slice(&self.planes);
+            return;
+        }
+        let (first, shift) = (start as usize / 32, start % 32);
+        let mask = u32::MAX >> ((32 - n % 32) % 32);
+        for (src, dst) in self
+            .planes
+            .chunks_exact(pitch)
+            .zip(out.chunks_exact_mut(stride))
+        {
+            let src = &src[first..];
+            if shift == 0 {
+                dst.copy_from_slice(&src[..stride]);
+            } else {
+                for (i, v) in dst.iter_mut().enumerate() {
+                    let next = src.get(i + 1).copied().unwrap_or(0);
+                    *v = (src[i] >> shift) | (next << (32 - shift));
+                }
+            }
+            dst[stride - 1] &= mask;
+        }
+    }
+}
+
 fn log(n: usize) -> u8 {
     n.next_power_of_two().ilog2().max(1) as u8
 }
 
+// The entire radix-four pointer fits in one pin. No binary address copy
+// is needed in a table whose footprint is fixed by the key.
+fn selector(value: u64, bits: u8) -> u64 {
+    assert!(value >> bits == 0);
+    let mut mask = 0;
+    for j in (0..bits).step_by(2) {
+        mask |= 1 << (2 * j + ((value >> j) & 3) as u8);
+    }
+    mask
+}
 const OLD: u32 = 2;
 const NEW: u32 = 66;
 const ADDRESS: u32 = 130;
-fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
-    let bits = if registers { 4 } else { 32 };
-    let name = if registers {
-        "sbpf_registers"
-    } else {
-        "sbpf_ram"
-    };
-    let mut t = table(name, ADDRESS - 2 + bits + if registers { 16 } else { 64 });
-    let base = ADDRESS + bits;
-    let ptr = if registers {
-        let c = OneHotChunkSpec {
-            base_wire: base,
-            log_width: 4,
-        };
-        t.onehot_chunks.push(c);
-        vec![c]
-    } else {
-        pointer(&mut t, base, 32)
-    };
-    decode_pointer(&mut t, &ptr, ADDRESS);
-    let id = w.packed(t, events.len(), move |out| {
-        out.generated(|i| [events[i].old, events[i].new]);
-        out.bits(bits as usize, |i| events[i].addr);
-        if registers {
-            out.bits(16, |i| 1 << events[i].addr);
-        } else {
-            out.pointer(32, |i| events[i].addr);
-        }
-    });
+const REG_BITS: u8 = 4;
+const RAM_BITS: u8 = 17;
+
+// Every mapped region fits in 2^15 aligned cells. Keep the region tag
+// and all intra-region word bits, omitting only the gap between them.
+fn ram_cell(addr: u64) -> u64 {
+    assert!((2..=4).contains(&(addr >> 32)) && (addr as u32) < 1 << 18);
+    ((addr >> 32) - 2) << 15 | (addr as u32 >> 3) as u64
+}
+fn memory(w: &mut Witness, name: &str, bits: u8, events: &[Access]) -> Result<u16> {
+    let mut t = table(name, 128 + 2 * u32::from(bits));
+    let ptr = pointer(&mut t, ADDRESS, bits);
+    let slabs = Slabs::pack(events.len(), t.num_hints as usize, |i, row| {
+        let event = events[i];
+        row.put(event.old, 64);
+        row.put(event.new, 64);
+        row.put(selector(event.addr, bits), 2 * bits as usize);
+        Ok(())
+    })?;
+    let id = w.push(t, slabs);
     for limb in 0..2 {
         let delta_wires = (0..32)
             .flat_map(|i| {
@@ -748,7 +925,7 @@ fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
         let index = w.srel.twist_memories.len() as u16;
         w.srel.twist_memories.push(TwistMemSpec {
             name: format!("{name}_{limb}"),
-            log_cells: bits as u8,
+            log_cells: bits,
             block_words: 2,
             accessor_table: id,
             addr_chunks: ptr.clone(),
@@ -756,64 +933,42 @@ fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
         });
         connect(w, WireLink::Memory(index, OLD + 32 * limb, 32));
     }
-    id
+    Ok(id)
 }
 
-// Decoded fields are consumed by the register file and instruction
-// kernels. Use a separate column for the upper half of LDDW.
-const FPC: u32 = 2;
-const OPCODE: u32 = 34;
-const DST: u32 = 42;
-const SRC: u32 = 46;
-const OFF: u32 = 50;
-const IMM: u32 = 66;
-fn fetch(w: &mut Witness, rom: &[Option<Insn>], steps: &[Step]) -> u16 {
+// The first ROM column binds opcode, both register indices and off16.
+// The other two hold the decoded immediate, including LDDW continuation
+// and the version-specific extension of 32-bit immediates.
+const OPCODE: u32 = 2;
+const OFF: u32 = 18;
+const IMM: u32 = 34;
+const FPC: u32 = 98;
+fn fetch(w: &mut Witness, rom: &[Option<Insn>], steps: &[Step], pc_bits: u8) -> Result<u16> {
     let bits = log(rom.len()).max(3);
-    let mut t = table("sbpf_fetch", 128 + 2 * u32::from(bits));
-    let addr = pointer(&mut t, 130, bits);
+    let base = FPC + u32::from(pc_bits);
+    let mut t = table("sbpf_fetch", base - 2 + 2 * u32::from(bits));
+    let addr = pointer(&mut t, base, bits);
     decode_pointer(&mut t, &addr, FPC);
-    linear(&mut t, (FPC + u32::from(bits)..FPC + 32).map(|i| (i, 1)));
-    let mut cols = vec![vec![0i64; 1 << bits]; 6];
+    if pc_bits > bits {
+        linear(&mut t, [(FPC + u32::from(bits), 1)]);
+    }
+    let mut cols = vec![vec![0i64; 1 << bits]; 3];
     for (i, d) in rom.iter().enumerate() {
         if let Some(d) = d {
-            for (c, v) in cols.iter_mut().zip([
-                d.raw & 255,
-                d.dst as u64,
-                d.src as u64,
-                d.off as u16 as u64,
-                d.raw >> 32,
-                if d.op == Op::Wide { d.imm >> 32 } else { 0 },
-            ]) {
-                c[i] = v as i64;
-            }
+            cols[0][i] = d.raw as u32 as i64;
+            cols[1][i] = d.imm as u32 as i64;
+            cols[2][i] = (d.rom_immediate() >> 32) as i64;
         }
     }
-    let rows = steps
-        .iter()
-        .map(|s| {
-            (
-                s.pc as u64,
-                s.insn.raw,
-                if s.insn.op == Op::Wide {
-                    s.insn.imm >> 32
-                } else {
-                    0
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    let id = w.packed(t, rows.len(), move |out| {
-        out.words(4, |i, j| {
-            let (pc, raw, hi) = rows[i];
-            match j {
-                0 => pc as u32,
-                1 => raw as u32,
-                2 => (raw >> 32) as u32,
-                _ => hi as u32,
-            }
-        });
-        out.pointer(bits, |i| rows[i].0);
-    });
+    let slabs = Slabs::pack(steps.len(), t.num_hints as usize, |i, row| {
+        let s = &steps[i];
+        row.put(s.insn.raw as u32 as u64, 32);
+        row.put(s.insn.rom_immediate(), 64);
+        row.put(s.pc as u64, pc_bits as usize);
+        row.put(selector(s.pc as u64, bits), 2 * bits as usize);
+        Ok(())
+    })?;
+    let id = w.push(t, slabs);
     let index = w.srel.shout_roms.len() as u16;
     w.srel.shout_roms.push(ShoutRomSpec {
         name: "sbpf_program".into(),
@@ -823,30 +978,18 @@ fn fetch(w: &mut Witness, rom: &[Option<Insn>], steps: &[Step]) -> u16 {
         addr_chunks: addr,
         virtual_out_id: index,
     });
-    for (j, (base, b)) in [
-        (OPCODE, 8),
-        (DST, 4),
-        (SRC, 4),
-        (OFF, 16),
-        (IMM, 32),
-        (IMM + 32, 32),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        connect(w, WireLink::Rom(index, j as u16, base, b));
+    for (j, base) in [OPCODE, IMM, IMM + 32].into_iter().enumerate() {
+        connect(w, WireLink::Rom(index, j as u16, base, 32));
     }
-    id
+    Ok(id)
 }
 
-const IP: u32 = 2;
-const NEXT: u32 = 34;
-const X: u32 = 66;
-const Y: u32 = 130;
-const Z: u32 = 194;
-const TAKEN: u32 = 258;
-const EFFECTIVE: u32 = 259;
-const FIRST: u32 = 323;
+// Read-modify-write rows keep X and Z adjacent, like OLD and NEW.
+const X: u32 = 2;
+const Z: u32 = X + 64;
+const Y: u32 = Z + 64;
+const DISP: u32 = X + 64;
+const EFFECTIVE: u32 = DISP + 16;
 
 fn kernel_name(op: Op) -> &'static str {
     use Op::*;
@@ -862,170 +1005,192 @@ fn kernel_name(op: Op) -> &'static str {
     }
 }
 
-fn kernel(
-    c: &mut Circuit,
-    step: &Step,
-    time: u8,
-    cycle: usize,
-    version: Version,
-    events: &[Access],
-) -> Result<()> {
+fn kernel(c: &mut Circuit, step: &Step, pc_bits: u8, time: u8, cycle: usize) -> Result<u32> {
     use Op::*;
     let d = step.insn;
-    c.bits(step.pc as u64, 32);
-    c.bits(step.next as u64, 32);
-    let x = c.word(step.x);
-    let y = c.word(step.y);
-    let z = c.word(step.z);
-    c.bits(step.taken as u64, 1);
-    if !c.replay {
-        if !d.reg && d.op != Wide {
-            let zero = version == Version::V2 && matches!(d.op, Div(false) | Rem(false));
-            for j in 32..64 {
-                c.equal(Y + j, if zero { 0 } else { Y + 31 }, 1);
-            }
-        }
-        let mut pc = vec![(1, if d.op == Wide { 2 } else { 1 }, 0)];
-        for j in 0..32 {
-            pc.extend([(IP + j, 1, j as u8), (NEXT + j, -1, j as u8)]);
-        }
-        if matches!(d.op, Branch(..)) {
-            for i in 0..16 {
-                if (d.off >> i) & 1 != 0 {
-                    pc.push((TAKEN, if i == 15 { -1 } else { 1 }, i));
-                }
-            }
-        } else {
-            c.fixed(TAKEN, 0, 1);
-        }
-        c.t.constraints.push(SparseRow::weighted(pc));
-    }
+    let mut taken = 1;
     match d.op {
-        Mov | Wide => c.equal(Z, Y, 64),
-        Add => {
-            c.add(x, y, z);
-        }
-        Sub => {
-            c.add(y, z, x);
-        }
-        ReverseSub => {
-            c.add(x, z, y);
-        }
-        Neg => {
-            let zero = c.constant(0);
-            c.add(x, z, zero);
-        }
+        // Pure copies go directly between ROM and register ports.
+        Mov | Wide | Exit | Branch(0, _) => {}
         Branch(test, narrow) => {
-            c.equal(X, Z, 64);
-            c.branch(x, y, test, narrow, TAKEN);
+            let n = if narrow { 32 } else { 64 };
+            let mask = u64::MAX >> (64 - n);
+            let x = c.bits(step.x & mask, n);
+            let y = c.bits(step.y & mask, n);
+            taken = c.bits(step.taken as u64, 1).w;
+            c.branch(x, y, test, narrow, taken);
         }
-        // The remaining ALU operations have no extra hint fields.
-        Exit | Endian(..) | Hor | Left | Right | Arsh | And | Or | Xor if c.replay => {}
-        Exit => c.equal(X, Z, 64),
-        Endian(be, n) => {
-            let n = u32::from(n);
-            for i in 0..n {
-                c.equal(Z + 8 * i, X + 8 * if be { n - i - 1 } else { i }, 8);
-            }
-            c.fixed(Z + 8 * n, 0, 64 - 8 * n);
-            c.fixed(Y, u64::from(n * 8), 64);
-        }
-        Hor => {
-            c.equal(X, Z, 32);
-            for j in 0..32 {
-                let (a, b) = (X + 32 + j, Y + j);
-                c.t.constraints.push(SparseRow::product(
-                    vec![(a, 1), (b, 1), (Z + 32 + j, -1)],
-                    a,
-                    b,
-                ));
-            }
-        }
-        Left => {
-            let s = (y.v & 63) as u32;
-            c.fixed(Y, u64::from(s), 6);
-            c.fixed(Z, 0, s);
-            c.equal(Z + s, X, 64 - s);
-        }
-        Right => {
-            let s = (y.v & 63) as u32;
-            c.fixed(Y, u64::from(s), 6);
-            c.equal(Z, X + s, 64 - s);
-            c.fixed(Z + 64 - s, 0, s);
-        }
-        Arsh => {
-            let s = (y.v & 63) as u32;
-            c.fixed(Y, u64::from(s), 6);
-            c.equal(Z, X + s, 64 - s);
-            for i in 0..s {
-                c.equal(Z + 64 - s + i, X + 63, 1);
-            }
-        }
-        And => {
-            for j in 0..64 {
-                c.t.constraints
-                    .push(SparseRow::product(vec![(Z + j, 1)], X + j, Y + j));
-            }
-        }
-        Or => {
-            for j in 0..64 {
-                c.t.constraints.push(SparseRow::product(
-                    vec![(X + j, 1), (Y + j, 1), (Z + j, -1)],
-                    X + j,
-                    Y + j,
+        Load(_) | Store(_) => {
+            let base = if matches!(d.op, Store(_)) {
+                step.x
+            } else {
+                step.y
+            };
+            c.word(base);
+            c.bits(d.off as u16 as u64, 16);
+            c.bits(step.addr, 35);
+            if !c.replay {
+                // Every mapped address is more than 2^15 from either
+                // endpoint of [0, 2^35). Subtracting off16 cannot wrap.
+                linear(&mut c.t, (X + 35..X + 64).map(|w| (w, 1)));
+                let terms =
+                    (0..35).flat_map(|i| [(X + i, 1, i as u8), (EFFECTIVE + i, -1, i as u8)]);
+                c.t.constraints.push(SparseRow::weighted(
+                    terms.chain((0..16).map(|i| (DISP + i, if i == 15 { -1 } else { 1 }, i as u8))),
                 ));
             }
         }
         Xor => {
-            for j in 0..64 {
-                c.xor_into(X + j, Y + j, Z + j);
+            c.word(step.x);
+            if !c.replay {
+                c.t.num_wires += 64; // Z is generated by the half adders.
             }
-        }
-        Mul => c.product(x, y, None, z)?,
-        Div(s) | Rem(s) => c.division(x, y, z, s, matches!(d.op, Rem(_)))?,
-        Load(n) | Store(n) => {
-            let store = matches!(d.op, Store(_));
-            let address = c.word(step.addr);
-            let start = (step.addr & 7) as u32;
-            let n = u32::from(n);
-            let end = start + n;
-            for i in 0..end.div_ceil(8) {
-                let event = events[step.mem + i as usize];
-                let a = c.word(event.old);
-                let b = c.word(event.new);
-                for j in 0..8 {
-                    let p = 8 * i + j;
-                    let within = (start..end).contains(&p);
-                    let src = if within && store {
-                        Y + 8 * (p - start)
-                    } else {
-                        a.w + 8 * j
-                    };
-                    c.equal(b.w + 8 * j, src, 8);
-                    if within && !store {
-                        c.equal(Z + 8 * (p - start), a.w + 8 * j, 8);
-                    }
+            c.word(step.y);
+            if !c.replay {
+                c.t.num_wires += 64;
+                for j in 0..64 {
+                    c.half_add(X + j, Y + j, Z + j, Y + 64 + j);
                 }
             }
-            if store {
-                c.equal(X, Z, 64);
+        }
+        Neg | Endian(..) | Left | Right | Arsh => {
+            c.word(step.x);
+            c.word(step.z);
+            if d.op == Neg {
+                let carry = c.bits(crate::add64_carries(step.x, step.z), 2);
+                if !c.replay {
+                    for j in 0..2 {
+                        let cin = if j == 0 { 0 } else { carry.w };
+                        let terms = (0..32).flat_map(|i| {
+                            let k = j * 32 + i;
+                            [(X + k, 1, i as u8), (Z + k, 1, i as u8)]
+                        });
+                        c.t.constraints.push(SparseRow::weighted(
+                            terms.chain([(cin, 1, 0), (carry.w + j, -1, 32)]),
+                        ));
+                    }
+                }
+            } else if !c.replay {
+                let s = (step.y & 63) as u32;
+                c.match_bits(Z, 64, |i| match d.op {
+                    Endian(be, n) => {
+                        let n = u32::from(n);
+                        if i >= 8 * n {
+                            0
+                        } else if be {
+                            X + 8 * (n - 1 - i / 8) + i % 8
+                        } else {
+                            X + i
+                        }
+                    }
+                    Left if i >= s => X + i - s,
+                    Right | Arsh if i + s < 64 => X + i + s,
+                    Arsh => X + 63,
+                    _ => 0,
+                });
+            }
+        }
+        Div(signed) | Rem(signed) => {
+            let x = c.word(step.x);
+            let z = c.word(step.z);
+            c.division(x, z, step, signed)?;
+        }
+        Add | Sub | ReverseSub | Hor | And | Or | Mul => {
+            let x = c.word(step.x);
+            let z = c.word(step.z);
+            let y = if d.op == Hor {
+                c.bits(step.y as u32 as u64, 32)
             } else {
-                c.fixed(Z + 8 * n, 0, 64 - 8 * n);
+                c.word(step.y)
+            };
+            match d.op {
+                Add => {
+                    c.add(x, y, z);
+                }
+                Sub => {
+                    c.add(y, z, x);
+                }
+                ReverseSub => {
+                    c.add(x, z, y);
+                }
+                Mul => c.product(x, y, None, z, false)?,
+                And | Or | Hor if !c.replay => {
+                    let lo = if d.op == Hor { 32 } else { 0 };
+                    c.equal(X, Z, lo);
+                    for j in lo..64 {
+                        let (a, b) = (X + j, Y + j - lo);
+                        let terms = if d.op == And {
+                            vec![(Z + j, 1)]
+                        } else {
+                            vec![(a, 1), (b, 1), (Z + j, -1)]
+                        };
+                        c.t.constraints.push(SparseRow::product(terms, a, b));
+                    }
+                }
+                And | Or | Hor => {}
+                _ => unreachable!(),
             }
-            // A single load/store matrix serves every displacement for
-            // this width and alignment. Its low bits come from the ROM.
-            let off = c.word(d.off as u64);
-            for j in 16..64 {
-                c.equal(off.w + j, off.w + 15, 1);
-            }
-            c.add(if store { x } else { y }, off, address);
         }
     }
-    for i in (0..time).step_by(2) {
-        let width = 1u8 << (time - i).min(2);
-        c.bits(1 << ((cycle >> i) & (width as usize - 1)), width);
+    // Hotwire equates each successor to the next fetch in cycle order.
+    // The extra representable slot accommodates an EXIT at the ROM end.
+    let ip = c.bits(step.pc as u64, pc_bits).w;
+    let next = c.bits(step.next as u64, pc_bits).w;
+    if !c.replay {
+        let mut pc = vec![(1, if d.op == Wide { 2 } else { 1 }, 0)];
+        for j in 0..u32::from(pc_bits) {
+            pc.extend([(ip + j, 1, j as u8), (next + j, -1, j as u8)]);
+        }
+        if matches!(d.op, Branch(..)) {
+            for i in 0..16 {
+                if (d.off >> i) & 1 != 0 {
+                    pc.push((taken, if i == 15 { -1 } else { 1 }, i));
+                }
+            }
+        }
+        c.t.constraints.push(SparseRow::weighted(pc));
     }
-    Ok(())
+    c.bits(selector(cycle as u64, time), 2 * time);
+    Ok(ip)
+}
+
+// A read leaves its entire cell unchanged. A write copies both untouched
+// intervals and replaces exactly the bytes covered by the store.
+fn access_links(w: &mut Witness, ram: u16, s: &Step, width: u8, value: Port) {
+    let store = matches!(s.insn.op, Op::Store(_));
+    let mut done = 0;
+    while done < width {
+        let addr = s.addr + u64::from(done);
+        let row = s.mem as u32 + u32::from(done != 0);
+        let p = |wire| Port(ram, row, wire);
+        pin(
+            w,
+            p(ADDRESS),
+            2 * RAM_BITS,
+            selector(ram_cell(addr), RAM_BITS),
+        );
+        let start = (addr & 7) as u8;
+        let len = (8 - start).min(width - done);
+        let finish = start + len;
+        let v = byte_port(value, done as usize);
+        if store {
+            if start != 0 {
+                tie(w, p(OLD), p(NEW), 8 * u16::from(start));
+            }
+            tie(w, v, byte_port(p(NEW), start as usize), 8 * u16::from(len));
+            if finish != 8 {
+                let k = 8 * u32::from(finish);
+                tie(w, p(OLD + k), p(NEW + k), 8 * u16::from(8 - finish));
+            }
+        } else {
+            tie(w, p(OLD), p(NEW), 64);
+            tie(w, byte_port(p(OLD), start as usize), v, 8 * u16::from(len));
+        }
+        done += len;
+    }
+    if !store && width != 8 {
+        pin(w, byte_port(value, width as usize), 8 * (8 - width), 0);
+    }
 }
 
 fn instructions(
@@ -1042,175 +1207,172 @@ fn instructions(
         regs,
         result,
     } = run;
-    let code = fetch(w, rom, &steps);
+    if !steps.last().is_some_and(|s| s.insn.op == Exit) {
+        return Err("missing exit".into());
+    }
+    w.srel
+        .hotwire
+        .as_mut()
+        .unwrap()
+        .bindings
+        .reserve(6 * steps.len() + 2 * regs.len() + 3 * ram.accesses.len());
+    let pc_bits = log(rom.len() + 1).max(3);
+    let code = fetch(w, rom, &steps, pc_bits)?;
+    pin(w, Port(code, 0, FPC), pc_bits, 0);
     let time = log(steps.len());
     let mut groups = BTreeMap::new();
     for (cycle, s) in steps.iter().enumerate() {
         let d = s.insn;
-        let offset = if matches!(d.op, Branch(..)) { d.off } else { 0 };
         let shape = match d.op {
-            Left | Right | Arsh => s.y & 63,
-            Load(_) | Store(_) => s.addr & 7,
+            Left | Right | Arsh => (s.y & 63) as i16,
+            Branch(..) => d.off,
+            Div(_) | Rem(_) => i16::from(d.short_divisor()),
             _ => 0,
         };
         groups
-            .entry((d.raw as u8, d.op, offset, shape))
+            .entry((d.op, shape))
             .or_insert_with(Vec::new)
             .push(cycle);
     }
     if groups.len() > 1024 {
         return Err("too many distinct sBPF instruction shapes".into());
     }
-    let reg_id = memory(w, true, Arc::new(regs));
+    let reg_id = memory(w, "sbpf_registers", REG_BITS, &regs)?;
+    let frame = if version == Version::V2 {
+        64 * 4096
+    } else {
+        4096
+    };
+    for (i, (reg, v)) in [(1, INPUT), (10, STACK + frame)].into_iter().enumerate() {
+        pin(w, Port(reg_id, i as u32, NEW), 64, v);
+        pin(
+            w,
+            Port(reg_id, i as u32, ADDRESS),
+            2 * REG_BITS,
+            selector(reg, REG_BITS),
+        );
+    }
     let ram_id = w.srel.tables.len() as u16;
-    for (i, v) in [
-        (1, INPUT),
-        (
-            10,
-            STACK
-                + if version == Version::V2 {
-                    64 * 4096
-                } else {
-                    4096
-                },
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        pin(w, Port(reg_id, i as u32, ADDRESS), 4, v.0);
-        pin(w, Port(reg_id, i as u32, NEW), 64, v.1);
+    if !ram.accesses.is_empty() {
+        memory(w, "sbpf_ram", RAM_BITS, &ram.accesses)?;
     }
-    let events = Arc::new(ram.accesses);
-    // Reserve the RAM table before assigning any instruction table indices.
-    if !events.is_empty() {
-        memory(w, false, Arc::clone(&events));
-    }
-    let mut exit = None;
-    // The opcode, branch displacement, shift and byte alignment above
-    // determine all static wiring. Synthesize once and pack each row into
-    // the same word layout, checking field widths as we go.
-    for ((_, op, _, _), cycles) in groups {
+    for ((op, _), cycles) in groups {
         let id = u16::try_from(w.srel.tables.len())?;
         let mut c = Circuit::new(kernel_name(op));
+        let public = (op == Exit).then(|| {
+            c.t.public_ties = 64;
+            c.t.num_wires += 64;
+            if transfer {
+                linear(&mut c.t, (2..66).map(|i| (i, 1)));
+            }
+            result.to_le_bytes().to_vec()
+        });
         let first = cycles[0];
-        kernel(&mut c, &steps[first], time, first, version, &events)?;
-        let base = c.t.num_wires - 2 * u32::from(time);
+        let ip = kernel(&mut c, &steps[first], pc_bits, time, first)?;
+        let next = ip + u32::from(pc_bits);
+        let base = next + u32::from(pc_bits);
         let ptr = pointer(&mut c.t, base, time);
         w.srel.hotwire.as_mut().unwrap().regions.push((
             id,
-            ptr.clone(),
-            (IP..IP + 32).collect(),
-            (NEXT..NEXT + 32).collect(),
+            ptr,
+            (ip..next).collect(),
+            (next..base).collect(),
         ));
-        let widths: Vec<_> = c.fields.iter().map(|&(_, n)| n).collect();
-        let bits = c.t.num_hints as usize;
-        let stride = bits.div_ceil(64);
-        let rows = cycles.len();
-        let mut inputs = zeroize::Zeroizing::new(vec![0u64; stride * rows]);
+        for &(a, b, out, a_bits, b_bits) in &c.products {
+            connect(
+                w,
+                WireLink::Product {
+                    table: id,
+                    a,
+                    b,
+                    out,
+                    a_bits,
+                    b_bits,
+                },
+            );
+        }
         c.replay = true;
-        for (row, cycle) in cycles.into_iter().enumerate() {
+        let inputs = Slabs::pack(cycles.len(), c.t.num_hints as usize, |row, writer| {
+            let cycle = cycles[row];
             let s = &steps[cycle];
             if row != 0 {
                 c.fields.clear();
-                kernel(&mut c, s, time, cycle, version, &events)?;
-                if c.fields.iter().map(|&(_, n)| n).ne(widths.iter().copied()) {
-                    return Err("inconsistent sBPF instruction fields".into());
-                }
+                kernel(&mut c, s, pc_bits, time, cycle)?;
             }
-            let mut writer = Row {
-                data: &mut inputs[row * stride..(row + 1) * stride],
-                pos: 0,
-            };
-            write_fields(&mut writer, &c.fields);
-            debug_assert_eq!(writer.pos, bits);
+            write_fields(writer, &c.fields);
+            let d = s.insn;
             let at = |wire| Port(id, row as u32, wire);
-            for (j, ch) in ptr.iter().enumerate() {
-                let size = 1u8 << ch.log_width;
+            let read = |wire| Port(code, cycle as u32, wire);
+            let dst = |wire| Port(reg_id, s.dst_row, wire);
+            // Pin the complete routing header, including the displacement
+            // whenever the PC equation specializes it.
+            let header = if matches!(op, Branch(..)) { 32 } else { 16 };
+            pin(w, read(OPCODE), header, d.raw & ((1 << header) - 1));
+            pin(w, at(base), 2 * time, selector(cycle as u64, time));
+            tie(w, read(FPC), at(ip), pc_bits.into());
+            pin(
+                w,
+                dst(ADDRESS),
+                2 * REG_BITS,
+                selector(d.dst as u64, REG_BITS),
+            );
+            let src = if !d.reg {
+                read(IMM)
+            } else if d.src == d.dst {
+                dst(OLD)
+            } else {
+                let p = |wire| Port(reg_id, s.dst_row - 1, wire);
                 pin(
                     w,
-                    at(ch.base_wire),
-                    size,
-                    1 << ((cycle >> (2 * j)) & (size as usize - 1)),
+                    p(ADDRESS),
+                    2 * REG_BITS,
+                    selector(d.src as u64, REG_BITS),
                 );
+                tie(w, p(OLD), p(NEW), 64);
+                p(OLD)
+            };
+            if matches!(op, Branch(..) | Exit | Store(_)) {
+                tie(w, dst(OLD), dst(NEW), 64);
             }
-            if row == 0 {
-                for &(a, b, out, a_bits, b_bits) in &c.products {
-                    connect(
-                        w,
-                        WireLink::Product {
-                            table: id,
-                            a,
-                            b,
-                            out,
-                            a_bits,
-                            b_bits,
-                        },
-                    );
+            match op {
+                Mov | Wide => tie(w, src, dst(NEW), 64),
+                Exit => tie(w, dst(OLD), at(2), 64),
+                Branch(0, _) => {}
+                Branch(_, narrow) => {
+                    let n = if narrow { 32 } else { 64 };
+                    tie(w, dst(OLD), at(X), n);
+                    tie(w, src, at(X + u32::from(n)), n);
                 }
-            }
-            let d = s.insn;
-            let read = |wire| Port(code, cycle as u32, wire);
-            let reg = |j, wire| Port(reg_id, 2 + 3 * cycle as u32 + j, wire);
-            pin(w, read(OPCODE), 8, d.raw & 255);
-            // The key selects legal register ports. Copies force the same
-            // selection in the fetched instruction and the Twist accessor.
-            pin(w, read(DST), 4, d.dst as u64);
-            pin(w, read(SRC), 4, d.src as u64);
-            tie(w, read(SRC), reg(0, ADDRESS), 4);
-            tie(w, reg(0, OLD), reg(0, NEW), 64);
-            tie(w, read(DST), reg(1, ADDRESS), 4);
-            tie(w, reg(1, OLD), at(X), 64);
-            tie(w, reg(1, NEW), at(Z), 64);
-            if d.reg {
-                tie(w, reg(0, OLD), at(Y), 64);
-            } else {
-                tie(w, read(IMM), at(Y), if d.op == Wide { 64 } else { 32 });
-            }
-            pin(w, reg(2, ADDRESS), 4, PC as u64);
-            tie(w, reg(2, OLD), read(FPC), 32);
-            tie(w, read(FPC), at(IP), 32);
-            tie(w, reg(2, NEW), at(NEXT), 32);
-            pin(w, reg(2, NEW + 32), 32, 0);
-            if matches!(d.op, Branch(..)) {
-                pin(w, read(OFF), 16, d.off as u16 as u64);
-            }
-            match d.op {
                 Load(n) | Store(n) => {
-                    // The public footprint was range-checked by Ram::access.
-                    // The address equation also binds the base register and
-                    // the signed offset for both halves of an unaligned word.
-                    pin(w, at(EFFECTIVE), 64, s.addr);
-                    let cells = ((s.addr & 7) + u64::from(n)).div_ceil(8);
-                    tie(w, read(OFF), at(FIRST + 128 * cells as u32), 16);
-                    for k in 0..cells {
-                        let ram = |wire| Port(ram_id, s.mem as u32 + k as u32, wire);
-                        pin(w, ram(ADDRESS), 32, s.addr / 8 + k);
-                        tie(w, ram(OLD), at(FIRST + 128 * k as u32), 128);
+                    let (address, value) = if matches!(op, Store(_)) {
+                        (dst(OLD), src)
+                    } else {
+                        (src, dst(NEW))
+                    };
+                    tie(w, address, at(X), 64);
+                    tie(w, read(OFF), at(DISP), 16);
+                    pin(w, at(EFFECTIVE), 35, s.addr);
+                    access_links(w, ram_id, s, n, value);
+                }
+                _ => {
+                    tie(w, dst(OLD), at(X), 128);
+                    match op {
+                        Neg => {}
+                        Endian(_, n) => pin(w, read(IMM), 32, 8 * u64::from(n)),
+                        Left | Right | Arsh => pin(w, src, 6, s.y & 63),
+                        Div(true) | Rem(true) if d.short_divisor() => {
+                            tie(w, read(IMM + 31), at(Y), 33)
+                        }
+                        Div(false) | Rem(false) if d.short_divisor() => tie(w, src, at(Y), 32),
+                        Hor => tie(w, src, at(Y), 32),
+                        _ => tie(w, src, at(Y), 64),
                     }
                 }
-                Exit => exit = Some(at(Z)),
-                _ => {}
             }
-        }
-        w.prepacked_table(c.t, rows, None, inputs);
+            Ok(())
+        })?;
+        w.with_outputs(c.t, inputs, public, 1);
     }
-    let mut out = Circuit::new("sbpf_return");
-    out.t.public_ties = 64;
-    out.t.num_wires += 64;
-    let reg = out.word(result);
-    out.equal(2, reg.w, 64);
-    if transfer {
-        linear(&mut out.t, (2..66).map(|i| (i, 1)));
-    }
-    let id = w.output_table(
-        out.t,
-        1,
-        Some(result.to_le_bytes().to_vec()),
-        1,
-        move |_, r| write_fields(r, &out.fields),
-    );
-    tie(w, exit.ok_or("missing exit")?, Port(id, 0, reg.w), 64);
     Ok(ram_id)
 }
 
@@ -1411,12 +1573,6 @@ impl Input {
     }
 }
 
-fn plus(Port(t, r, w): Port, bits: usize) -> Port {
-    Port(t, r, w + bits as u32)
-}
-fn byte_port(p: Port, n: usize) -> Port {
-    plus(p, 8 * n)
-}
 fn fixed_bytes(w: &mut Witness, p: Port, data: &[u8]) {
     for (i, b) in data.chunks(8).enumerate() {
         let mut v = [0; 8];
@@ -1430,9 +1586,10 @@ fn fixed_bytes(w: &mut Witness, p: Port, data: &[u8]) {
     }
 }
 
-// One row exposes the four canonical account images and amount. The
-// private copy is both the RAM boundary and the BLAKE3 message. Conserve
-// the high carry too, including when each sum is greater than u64::MAX.
+// RAM and BLAKE3 consume the same public account wires. For lamports,
+// b + amount = a and d + amount = e without overflow imply exact
+// conservation even when the combined balance exceeds u64::MAX.
+// A token transfer instead fixes every lamport bit on both accounts.
 fn account_row(
     w: &mut Witness,
     accounts: &[Account; 4],
@@ -1447,26 +1604,15 @@ fn account_row(
     let mut c = Circuit::new("sbpf_accounts");
     c.t.public_ties = width;
     c.t.num_wires += width;
-    let base = 2 + width;
-    for byte in &public {
-        c.bits(u64::from(*byte), 8);
-    }
-    c.equal(2, base, width);
-    let offset = |i: usize| base + (i * len * 8) as u32;
+    let offset = |i: usize| 2 + (i * len * 8) as u32;
     let words = |start: usize| {
         std::array::from_fn::<_, 4, _>(|i| Word {
             w: offset(i) + 8 * start as u32,
             v: word_at(&images[i], start),
         })
     };
-    let lamports = words(0);
-    let sum = c.word(lamports[0].v.wrapping_add(lamports[2].v));
-    let p = c.add(lamports[0], lamports[2], sum);
-    let q = c.add(lamports[1], lamports[3], sum);
-    c.equal(p + 1, q + 1, 1);
-    let zero = c.constant(0);
-    for x in lamports {
-        let nz = c.lt(zero, x, false);
+    for x in words(0) {
+        let nz = c.nonzero(x, 64);
         c.fixed(nz, u64::from(x.v != 0), 1);
     }
     let amt = Word {
@@ -1507,10 +1653,7 @@ fn account_row(
     if !c.t.check_forward_satisfies_matrix(&bits, &hints) {
         return Err("transfer violated the account relation".into());
     }
-    public.resize(public.len().next_multiple_of(4), 0);
-    let id = w.output_table(c.t, 1, Some(public), 1, move |_, r| {
-        write_fields(r, &c.fields)
-    });
+    let id = c.output(w, public)?;
     Ok((
         std::array::from_fn(|i| Port(id, 0, offset(i))),
         Port(id, 0, amt.w),
@@ -1530,7 +1673,12 @@ fn input_links(
     let n = if input.token { 165 } else { 0 };
     for &(row, off, post) in rows {
         let addr = |base| Port(ram, row as u32, base);
-        pin(w, addr(ADDRESS), 32, (INPUT + off as u64) / 8);
+        pin(
+            w,
+            addr(ADDRESS),
+            2 * RAM_BITS,
+            selector(ram_cell(INPUT + off as u64), RAM_BITS),
+        );
         if post {
             tie(w, addr(OLD), addr(NEW), 64);
         }
@@ -1593,24 +1741,29 @@ fn account_xof(
         roots[i] = Some(root as u32);
         for (j, b) in blocks.iter().enumerate().skip(first) {
             let p = |wire| Port(id, j as u32, wire);
-            let pos = j.min(root);
-            if pos == first {
-                for (l, v) in IV.iter().enumerate() {
-                    pin(w, p(514 + 32 * l as u32), 32, u64::from(*v));
-                }
-            } else {
-                tie(w, p(514), Port(id, pos as u32 - 1, 2), 256);
+            if j == root {
+                // All 32 output blocks share CV, message, length and flags.
+                connect(
+                    w,
+                    WireLink::CopyStride(p(514), Port(id, j as u32 + 1, 514), 832, 31, 1, 1),
+                );
             }
-            let len = b.len as usize;
-            tie(
-                w,
-                p(770),
-                byte_port(ports[i], 64 * (pos - first)),
-                (len * 8) as u16,
-            );
-            fixed_bytes(w, p(770 + b.len * 8), &[0; 64][len..]);
-            pin(w, p(1282), 32, b.len.into());
-            pin(w, p(1314), 32, b.flags.into());
+            if j <= root {
+                if j == first {
+                    fixed_bytes(w, p(514), IV.map(u32::to_le_bytes).as_flattened());
+                } else {
+                    tie(w, p(514), Port(id, j as u32 - 1, 2), 256);
+                }
+                let len = b.len as usize;
+                tie(
+                    w,
+                    p(770),
+                    byte_port(ports[i], 64 * (j - first)),
+                    (len * 8) as u16,
+                );
+                fixed_bytes(w, p(770 + b.len * 8), &[0; 64][len..]);
+                pin(w, p(1282), 64, u64::from(b.len) | u64::from(b.flags) << 32);
+            }
             pin(w, p(1346), 64, b.counter);
         }
     }
@@ -1655,7 +1808,7 @@ fn bank_transition(
     let mut t = public_table("sbpf_bank_lattice", 1024, 5 * 512 + 128);
     journal::delta(&mut t, [2, 1026, 1538, 3074], 3586);
     journal::delta(&mut t, [3074, 2050, 2562, 514], 3650);
-    let lattice = w.output_table(t, 32, Some(public), 1, move |i, r| {
+    let slabs = Slabs::pack(32, t.num_hints as usize, |i, r| {
         let a = &transitions[32 * i..32 * i + 32];
         let b = &transitions[1024 + 32 * i..1024 + 32 * i + 32];
         for (chunk, j) in [(a, 1), (a, 2), (b, 1), (b, 2), (a, 3)] {
@@ -1666,14 +1819,19 @@ fn bank_transition(
         for &row in a.iter().chain(b) {
             r.put(journal::wrap(row), 2);
         }
-    });
-    for i in 0..32 {
-        for (j, root) in roots.iter().enumerate() {
-            let p = Port(lattice, i, 1026 + 512 * j as u32);
-            if let Some(r) = root {
-                tie(w, p, Port(xof_id, r + i, 2), 512);
-            } else {
-                fixed_bytes(w, p, &[0; 64]);
+        Ok(())
+    })?;
+    let lattice = w.with_outputs(t, slabs, Some(public), 1);
+    for (j, root) in roots.into_iter().enumerate() {
+        let p = Port(lattice, 0, 1026 + 512 * j as u32);
+        if let Some(r) = root {
+            connect(
+                w,
+                WireLink::CopyStride(p, Port(xof_id, r, 2), 512, 32, 1, 1),
+            );
+        } else {
+            for k in 0..8 {
+                connect(w, WireLink::PinStride(plus(p, 64 * k), 64, 0, 32, 1));
             }
         }
     }
@@ -1693,18 +1851,14 @@ fn bank_transition(
             h.equal(2 + 32 * i as u32 + 8 * j, word.w + 8 * (3 - j), 8);
         }
     }
-    let head = w.output_table(h.t, 1, Some(header), 1, move |_, r| {
-        write_fields(r, &h.fields)
-    });
+    let head = h.output(w, header)?;
     let id = w.srel.tables.len() as u16;
     // SHA wires are little-endian u32s. Hash bytes are big endian
     // inside a word, so reverse the byte index, never the bits.
     for (i, b) in sha.iter().enumerate() {
         let p = |base| Port(id, i as u32, base);
         if i == 0 || i == 2 {
-            for (j, v) in IV.iter().enumerate() {
-                pin(w, p(258 + 32 * j as u32), 32, u64::from(*v));
-            }
+            fixed_bytes(w, p(258), IV.map(u32::to_le_bytes).as_flattened());
         } else {
             tie(w, p(258), Port(id, i as u32 - 1, 2), 256);
         }
@@ -1716,12 +1870,24 @@ fn bank_transition(
             } else if i < 2 && off < 72 {
                 tie(w, dst, byte_port(Port(head, 0, words), off), 32);
             } else if i >= 2 && off < 2080 {
-                let src = {
-                    let k = off - 32;
-                    byte_port(Port(lattice, (k / 64) as u32, 514), k % 64)
-                };
-                for l in 0..4 {
-                    tie(w, byte_port(dst, 3 - l), byte_port(src, l), 8);
+                // Each following lattice row advances by one SHA block.
+                // Only the first 64 bytes need new descriptors.
+                let k = off - 32;
+                if k < 64 {
+                    let src = byte_port(Port(lattice, 0, 514), k);
+                    for l in 0..4 {
+                        connect(
+                            w,
+                            WireLink::CopyStride(
+                                byte_port(dst, 3 - l),
+                                byte_port(src, l),
+                                8,
+                                32,
+                                1,
+                                1,
+                            ),
+                        );
+                    }
                 }
             } else {
                 pin(w, dst, 32, b.words[j].into());
@@ -1853,6 +2019,7 @@ fn transfer_in(
     }
     input_links(&mut w, &input, ram_id, &rows, ports, amt);
     let bank_hash = bank_transition(&mut w, bank, &all, ports)?;
+    w.srel.hotwire.as_mut().unwrap().coalesce_bindings();
     Ok(Transfer {
         witness: w,
         after,

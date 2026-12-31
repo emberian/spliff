@@ -257,7 +257,10 @@ fn local_exponent_is_the_norm_gap_of_the_opened_response() {
             z.extend(ring.map(centered));
         }
         let v = shift_of(&c, &s);
-        assert!(z.iter().zip(y.iter().zip(&v)).all(|(z, (y, v))| *z == y + v));
+        assert!(z
+            .iter()
+            .zip(y.iter().zip(&v))
+            .all(|(z, (y, v))| *z == y + v));
         assert_eq!(
             exponent(&c, &s, &y),
             norm_sq(&z) as i128 - norm_sq(&y) as i128
@@ -372,7 +375,10 @@ fn local_rejection_centres_the_response_at_the_largest_admitted_shift() {
         let rate = f.accepted as f64 / f.trials as f64;
         let tolerance = 5.0 * ((1.0 / m) * (1.0 - 1.0 / m) / f.trials as f64).sqrt();
         println!("secret {i}: rate {rate} of {}, 1/M {}", f.trials, 1.0 / m);
-        assert!((rate - 1.0 / m).abs() < tolerance, "secret {i}: rate {rate}");
+        assert!(
+            (rate - 1.0 / m).abs() < tolerance,
+            "secret {i}: rate {rate}"
+        );
     }
 }
 
@@ -436,11 +442,14 @@ fn shared(
         .flat_map(|&u| (0..bits).map(move |k| (u >> k) & 1 == 1))
         .collect();
     let m = xor_shares(&expanded, rng);
-    let inputs =
-        array::from_fn(|id| predicate_inputs(id, &w[id], wires.len(), &m[id], rings, bits));
+    let mut predicate = Predicate::new(rings, bits);
+    for id in 0..3 {
+        predicate.load(id, &w[id], wires.len(), &m[id]);
+    }
     let mut parties = states();
     let mut channel = ChannelStats::default();
-    let bit = data_accept(parties.each_mut(), inputs, c, rings, bits, &mut channel);
+    let bit = predicate.check(parties.each_mut(), c, &mut channel);
+    assert!(channel.bytes_per_party >= predicate.and_gates() * rings / 8);
     (bit, channel)
 }
 
@@ -473,9 +482,8 @@ fn boundary(c: &[i8; PM60_D], wires: &[bool], at: &[usize], label: &[u8]) -> usi
     let v = shifts(c, wires);
     let n = v.len();
     assert!(v.iter().all(|x| x.abs() <= BETA));
-    let open = |z: &[i64], rng: &mut SplitMix| {
-        shared(c, wires, &masks_for(z, &v), DATA_BITS, rng).0
-    };
+    let open =
+        |z: &[i64], rng: &mut SplitMix| shared(c, wires, &masks_for(z, &v), DATA_BITS, rng).0;
     assert!(open(&vec![LOW; n], &mut rng), "all at the low end");
     assert!(open(&vec![HIGH; n], &mut rng), "all at the high end");
     let base: Vec<i64> = (0..n)
@@ -564,9 +572,7 @@ fn data_predicate_opens_one_exactly_on_the_inner_box() {
     let v = shifts(&c, &wires);
     let masks = masks_for(&vec![0; v.len()], &v);
     let (bit, traffic) = shared(&c, &wires, &masks, DATA_BITS, &mut rng);
-    let (plan, _) = predicate(&c, DATA_BITS);
     assert!(bit);
-    assert!(traffic.bytes_per_party >= plan.and_gates() * 66 / 8);
     assert_eq!(traffic.broadcast_bytes_per_party, 0);
 }
 
@@ -807,7 +813,13 @@ fn rep3_gates_reject_at_their_expected_rates() {
             "{what}: {seen} of {n} is {rate}, expected {p}"
         );
     };
-    near(all.local, all.masks, cut, 5.0 * sd(cut, LIFTS), "operator cut");
+    near(
+        all.local,
+        all.masks,
+        cut,
+        5.0 * sd(cut, LIFTS),
+        "operator cut",
+    );
     for p in 0..3 {
         near(all.accepts[p], all.local, 1.0 / m, 0.0, "local bit");
     }
@@ -826,7 +838,12 @@ fn rep3_gates_reject_at_their_expected_rates() {
         assert!(gap.abs() < tolerance, "{what}: {x:?} against {y:?}");
     };
     same((a.local, a.masks), (b.local, b.masks), cut, "operator cut");
-    same((a.data, a.local), (b.data, b.local), m.powi(-3), "local bits");
+    same(
+        (a.data, a.local),
+        (b.data, b.local),
+        m.powi(-3),
+        "local bits",
+    );
     same((a.opened, a.data), (b.opened, b.data), inside, "data bit");
 }
 

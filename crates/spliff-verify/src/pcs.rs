@@ -407,6 +407,7 @@ impl PcsKey {
         r_nr: &[E4],
         w_ker: &[E4; PM60_D],
     ) -> E4 {
+        let _span = crate::profile::Span::new("prefix_key");
         if batch.buckets.is_empty() && batch.extras.is_empty() {
             return E4::ZERO;
         }

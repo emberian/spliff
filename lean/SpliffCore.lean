@@ -22,6 +22,7 @@ import Spliff.CoSpliff
 import Spliff.Srel
 import Spliff.SinterVerifier
 import Spliff.FastHidingPcs
+import Spliff.PcsSoundness
 import Spliff.WholeSystemSecurity
 
 open PositiveConeGram.AxiomAudit
@@ -324,6 +325,9 @@ open Lean Elab Command
   Spliff.ZK.LibraSlot.e4_masked_sumcheck
   Spliff.ZK.full_zk_mlwe_libra_rejection_reduction
   Spliff.ZK.spliff_v03_zk_everywhere
+  Spliff.ZK.Leaf.terminal_layout
+  Spliff.ZK.Leaf.blind_bytes_exact
+  Spliff.ZK.Leaf.folded_rows_fit_i32
   Spliff.ZK.Leaf.partial_codec
   Spliff.ZK.Leaf.fold_partials
   Spliff.ZK.Leaf.endpoint_linear
@@ -440,6 +444,7 @@ open Lean Elab Command
   Spliff.DesignLaws.skipZeroDotR60_eq
   Spliff.DesignLaws.zero_plane_skip_pcs_root32
   Spliff.DesignLaws.zero_plane_skip_byte_invariance
+  Spliff.DesignLaws.singleton_slot_lhl_shortfall_witness
   Spliff.ConfidenceTheorems.paley_zygmund_expect
   Spliff.ConfidenceTheorems.rademacher_fourth_moment_exact
   Spliff.ConfidenceTheorems.bin1_fourth_moment_exact
@@ -488,6 +493,7 @@ open Lean Elab Command
   Spliff.Recursion.dot60_wireLink_l1_headroom
   Spliff.Recursion.dot60_row_headroom
   Spliff.Recursion.dot60_bit_rows
+  Spliff.Recursion.dot60_rows_iff
   Spliff.Recursion.dot60_carry_iff
   Spliff.Recursion.ntt16_slot8_mul_sound
   Spliff.Recursion.norm_reset_honest_fold_invariant
@@ -703,6 +709,9 @@ open Lean Elab Command
   Spliff.FastHidingPcs.whiteout_1col_leaf_extract
   Spliff.FastHidingPcs.recursive_layer_step_extract
   Spliff.FastHidingPcs.fast_hiding_pcs_bottom_up_extraction
+  Spliff.PcsSoundness.exists_nonzero_kernel_linear
+  Spliff.PcsSoundness.exists_nonzero_kernel_dotR60
+  Spliff.PcsSoundness.unbounded_pcs_underdetermined_kernel_witness
   Spliff.WholeSystemSecurity.terminal_profile_parameters
   Spliff.WholeSystemSecurity.key_dimensions
   Spliff.WholeSystemSecurity.deployed_keys_no_wrap

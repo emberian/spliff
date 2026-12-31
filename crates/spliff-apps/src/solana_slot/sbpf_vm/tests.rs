@@ -85,9 +85,121 @@ fn reject(
     }
 }
 
+// Exercise the public link protocol on a small synthetic trace. The high
+// bits discarded by wrapping MUL must still agree with their product link.
+#[test]
+fn sbpf_vm_compact_links() -> Result<()> {
+    use spliff_prover::{links, ProveError};
+    let text = assemble(&[
+        (0xb7, 0, 0, 0, -17),
+        (0xd6, 0, 0, 0, 3),
+        (0x9f, 10, 0, -9, 0),
+        (0x9c, 2, 10, -9, 0),
+        (0xfe, 0, 2, 0, 0),
+        (0xaf, 0, 2, 0, 0),
+        (0x96, 0, 0, 0, -1),
+        (0x15, 0, 0, 1, 5),
+        (0xb7, 0, 0, 0, 0),
+        (0x95, 0, 0, 0, 0),
+    ]);
+    let w = execute(&text, Version::V2, 10)?;
+    assert_eq!(word_at(&w.statement, 0), 5);
+    let tables = &w.srel.tables;
+    assert!(tables
+        .iter()
+        .all(|t| t.constraints.iter().all(SparseRow::is_linear)));
+    let vk = VerifierKey::from_srel(SrelBundle::decode(&w.srel.encode()).unwrap());
+    let proof = links::prove(&w.srel, &w.statement, &w.streams()).unwrap();
+    assert!(spliff_verify::links::verify_explicit(
+        &vk,
+        &w.statement,
+        &proof
+    ));
+
+    let hw = w.srel.hotwire.as_ref().unwrap();
+    let (id, bit) = hw
+        .bindings
+        .iter()
+        .find_map(|link| match *link {
+            WireLink::Product {
+                table,
+                out,
+                a_bits: 16,
+                b_bits: 16,
+                ..
+            } => Some((table as usize, out + 31)),
+            _ => None,
+        })
+        .unwrap();
+    let mut row = crate::tests::check_row(&w, id, 0);
+    row[bit as usize] ^= true;
+    assert!(tables[id].check_assignment(&row));
+    let flip = Flip {
+        input: &*w.streams[id],
+        row: 0,
+        hints: vec![(bit - 2) as usize],
+        public: None,
+    };
+    let mut streams = w.streams();
+    streams[id] = &flip;
+    assert!(matches!(
+        links::prove(&w.srel, &w.statement, &streams),
+        Err(ProveError::Sumcheck | ProveError::InvalidRow)
+    ));
+
+    // In a full division even the product starting at bit 69 is checked.
+    let (id, bit) = hw
+        .bindings
+        .iter()
+        .rev()
+        .find_map(|link| match *link {
+            WireLink::Product {
+                table,
+                out,
+                a_bits: 27,
+                b_bits: 32,
+                ..
+            } => Some((table as usize, out)),
+            _ => None,
+        })
+        .unwrap();
+    let mut row = crate::tests::check_row(&w, id, 0);
+    row[bit as usize] ^= true;
+    assert!(!tables[id].check_assignment(&row));
+
+    // A partial request must rebase the first lane and clear all tail bits.
+    let slabs = Slabs::pack(97, 65, |i, row| {
+        row.put(!(i as u64), 64);
+        row.put((i & 1) as u64, 1);
+        Ok(())
+    })?;
+    for (first, n) in [(31, 66usize), (64, 32), (33, 1), (0, 97), (97, 0)] {
+        let pitch = n.div_ceil(32);
+        let mut hints = vec![!0; 65 * pitch + 1];
+        slabs.fill_batch(first, n, &mut [], &mut hints);
+        for i in 0..32 * pitch {
+            let v = u128::from(first + i as u64);
+            let expected = if i < n {
+                (v & 1) << 64 | u128::from(!(v as u64))
+            } else {
+                0
+            };
+            for j in 0..65 {
+                assert_eq!(
+                    hints[j * pitch + i / 32] >> (i % 32) & 1,
+                    (expected >> j & 1) as u32
+                );
+            }
+        }
+        assert_eq!(hints[65 * pitch], 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
     let mut w = arithmetic()?;
+    const TAKEN: u32 = X + 128;
     let cases = [
         ("sbpf_add64", Z),
         ("sbpf_muldiv", Z),
@@ -124,7 +236,16 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
         if wire == TAKEN {
             // The wrong successor is internally consistent with
             // taking the jump (3 -> 4). The comparison must fail.
-            hints.extend((0..3).map(|j| (NEXT - 2 + j) as usize));
+            let (_, _, _, next) = w
+                .srel
+                .hotwire
+                .as_ref()
+                .unwrap()
+                .regions
+                .iter()
+                .find(|region| usize::from(region.0) == id)
+                .unwrap();
+            hints.extend(next[..3].iter().map(|&w| (w - 2) as usize));
         }
         reject(
             &w,
@@ -140,8 +261,8 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
             false,
         );
     }
-    // Changing both values preserves the zero increment of a read.
-    // Twist still binds the old value to the preceding writes.
+    // Shift the source read without changing its zero increment. Twist
+    // must bind both lanes to the most recent write to the register.
     let id = index(&w, "sbpf_registers");
     reject(
         &w,
@@ -151,7 +272,7 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
             input: &*w.streams[id],
             hints: vec![0, 64],
             public: None,
-            row: 2,
+            row: 4,
         },
         None,
         true,
@@ -244,41 +365,50 @@ fn sbpf_vm_signed_division() -> Result<()> {
 #[test]
 fn repeated_instructions_match_fresh_synthesis() -> Result<()> {
     for (version, text) in [
-        (Version::V2, assemble(&[
-            (0xb7, 0, 0, 0, -513),
-            (0xd6, 0, 0, 0, -3),
-            (0xd6, 0, 0, 0, 2),
-            (0xf6, 0, 0, 0, -7),
-            (0xf6, 0, 0, 0, 3),
-            (0x95, 0, 0, 0, 0),
-        ])),
-        (Version::V3, assemble(&[
-            (0xb7, 0, 0, 0, -1),
-            (0x07, 0, 0, 0, 1),
-            (0x07, 0, 0, 0, -3),
-            (0x27, 0, 0, 0, 23),
-            (0x27, 0, 0, 0, -19),
-            (0x7b, 10, 0, -9, 0),
-            (0x7b, 10, 0, -17, 0),
-            (0x79, 0, 10, -9, 0),
-            (0x79, 0, 10, -17, 0),
-            (0x15, 0, 0, 0, 0),
-            (0x15, 0, 0, 0, 1311),
-            (0x95, 0, 0, 0, 0),
-        ])),
+        (
+            Version::V2,
+            assemble(&[
+                (0xb7, 0, 0, 0, -513),
+                (0xd6, 0, 0, 0, -3),
+                (0xd6, 0, 0, 0, 2),
+                (0xf6, 0, 0, 0, -7),
+                (0xf6, 0, 0, 0, 3),
+                (0x95, 0, 0, 0, 0),
+            ]),
+        ),
+        (
+            Version::V3,
+            assemble(&[
+                (0xb7, 0, 0, 0, -1),
+                (0x07, 0, 0, 0, 1),
+                (0x07, 0, 0, 0, -3),
+                (0x27, 0, 0, 0, 23),
+                (0x27, 0, 0, 0, -19),
+                (0x7b, 10, 0, -9, 0),
+                (0x7b, 10, 0, -17, 0),
+                (0x79, 0, 10, -9, 0),
+                (0x79, 0, 10, -17, 0),
+                (0x15, 0, 0, 0, 0),
+                (0x15, 0, 0, 0, 1311),
+                (0x95, 0, 0, 0, 0),
+            ]),
+        ),
     ] {
         let rom = decode(&text, version)?;
         let mut ram = Ram::default();
         let run = run(&rom, version, &mut ram, rom.len())?;
         let time = log(run.steps.len());
+        let pc_bits = log(rom.len() + 1).max(3);
         let mut prior = BTreeMap::new();
         for (i, step) in run.steps.iter().enumerate() {
             let op = step.insn.op;
             let mut fresh = Circuit::new(kernel_name(op));
-            kernel(&mut fresh, step, time, i, version, &ram.accesses)?;
-            let cached = prior.entry(op).or_insert_with(|| Circuit::new(kernel_name(op)));
+            kernel(&mut fresh, step, pc_bits, time, i)?;
+            let cached = prior
+                .entry(op)
+                .or_insert_with(|| Circuit::new(kernel_name(op)));
             cached.fields.clear();
-            kernel(cached, step, time, i, version, &ram.accesses)?;
+            kernel(cached, step, pc_bits, time, i)?;
             assert_eq!(cached.fields, fresh.fields);
             assert_eq!(cached.products, fresh.products);
             assert_eq!(cached.t, fresh.t);
@@ -495,15 +625,14 @@ fn sbpf_vm_bank() -> Result<()> {
         assert!(VerifierKey::from_srel(w.srel.clone()).verify(&w.statement, &proof));
         let id = index(&w, "sbpf_accounts");
         let byte = if token { 238 + 8 + 160 } else { 73 };
-        // Change the postimage and its public copy together. Equality
-        // to the public row alone must not be sufficient.
+        // The public postimage itself feeds the transfer equations.
         reject(
             &w,
             &proof,
             id,
             Flip {
                 input: &*w.streams[id],
-                hints: vec![byte * 8],
+                hints: vec![],
                 public: Some(byte * 8),
                 row: 0,
             },

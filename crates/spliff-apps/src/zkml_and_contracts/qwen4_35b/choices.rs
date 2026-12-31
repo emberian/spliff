@@ -3,6 +3,9 @@
 use super::*;
 use spliff_core::srel::WireLink::Pin;
 
+pub(super) const OLD_GREEDY: &str = "qwen4-35b-a3b/greedy";
+pub(super) const OLD_ROUTERS: &str = "qwen4-35b-a3b/router-choices";
+
 const VOCAB: usize = 248_320;
 const LANES: usize = 16;
 const GROUPS: usize = VOCAB / LANES;
@@ -29,8 +32,13 @@ fn ordered(raw: u32) -> Result<u32> {
     })
 }
 
-fn margin_table() -> TableSpec {
-    let mut t = table("stable_argmax_16", HIGH + 512 - 2);
+fn margin_table(archived: bool) -> TableSpec {
+    let end = if archived {
+        HIGH + 512
+    } else {
+        LOW + 8 * LANES as u32
+    };
+    let mut t = table("stable_argmax_16", end - 2);
     for j in 0..LANES as u32 {
         let key = KEYS + 32 * j;
         let mut cmp = Port::default();
@@ -39,7 +47,24 @@ fn margin_table() -> TableSpec {
         cmp.add(STRICT + j, -1);
         cmp.word(MARGINS + 32 * j, 32, -1);
         cmp.check(&mut t);
-        // Bound the encoding to finite values, including subnormals.
+        // The top nine bits must contain between one and eight ones.
+        // That leaves [2^23, MAX]. Exclude exactly 2^23 by requiring
+        // at least one set bit outside bit 23. Both counts fit one byte.
+        if !archived {
+            let base = LOW + 8 * j;
+            for (start, dst, width) in [(23, base, 3), (0, base + 3, 5)] {
+                let mut count = Port::default();
+                for b in start..32 {
+                    if start == 23 || b != 23 {
+                        count.add(key + b, 1);
+                    }
+                }
+                count.add(1, -1);
+                count.word(dst, width, -1);
+                count.check(&mut t);
+            }
+            continue;
+        }
         for (base, sign, bound) in [(LOW, -1, MIN), (HIGH, 1, MAX)] {
             let mut range = Port::default();
             range.word(key, 32, 1);
@@ -55,7 +80,46 @@ fn strict(group: usize, winner: usize) -> u64 {
     (1 << winner.saturating_sub(group * LANES).min(LANES)) - 1
 }
 
-fn write_group(r: &mut Row, row: &[u32], winner: usize, group: usize) {
+fn finite_byte(k: u32) -> u8 {
+    let top = (k >> 23).count_ones() - 1;
+    let rest = (k & !(1 << 23)).count_ones() - 1;
+    (top | rest << 3) as u8
+}
+
+fn margins(w: &mut Witness, rows: Vec<(Vec<u32>, usize)>, archived: bool) {
+    let n = rows.len() * GROUPS;
+    let spec = margin_table(archived);
+    if archived {
+        w.table(spec, n, |_, _| unreachable!("archived verification key"));
+        return;
+    }
+    w.packed(spec, n, move |out| {
+        let group = |i: usize| {
+            let (keys, winner) = &rows[i / GROUPS];
+            (
+                &keys[(i % GROUPS) * LANES..][..LANES],
+                keys[*winner],
+                strict(i % GROUPS, *winner),
+            )
+        };
+        out.words(LANES, |i, j| group(i).0[j]);
+        out.bits(32 + LANES, |i| {
+            let (_, best, mask) = group(i);
+            u64::from(best) | mask << 32
+        });
+        out.words(LANES, |i, j| {
+            let (keys, best, mask) = group(i);
+            best - keys[j] - ((mask >> j) & 1) as u32
+        });
+        out.words(LANES / 4, |i, j| {
+            let keys = &group(i).0[4 * j..];
+            u32::from_le_bytes(std::array::from_fn(|k| finite_byte(keys[k])))
+        });
+    });
+}
+
+#[cfg(test)]
+fn archived_group(r: &mut Row, row: &[u32], winner: usize, group: usize) {
     let keys = &row[group * LANES..][..LANES];
     let best = row[winner];
     let mask = strict(group, winner);
@@ -101,30 +165,48 @@ pub fn greedy(root: &Path, outputs: std::ops::Range<usize>) -> Result<Witness> {
     let g = layout::geometry(&layout::layout());
     let mut f = capture(root, &g)?;
     let ids = packet()?.generated;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(outputs.len());
     for i in outputs.clone() {
         let winner = ids[i] as usize;
         let raw = read(&mut f, g.trace.scores + (4 * i * VOCAB) as u64, VOCAB * 4)?;
         rows.push((scores(&raw, winner)?, winner));
     }
-    greedy_rows(outputs.start, rows, false)
+    greedy_rows(outputs.start, rows, false, false)
 }
 
-fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>, key_only: bool) -> Result<Witness> {
+fn greedy_rows(
+    start: usize,
+    rows: Vec<(Vec<u32>, usize)>,
+    key_only: bool,
+    archived: bool,
+) -> Result<Witness> {
     let mut public = statement_data(start);
     public.push(rows.len() as u8);
-    let mut w = Witness::new("qwen4-35b-a3b/greedy", &public);
+    let mut w = Witness::new(
+        if archived {
+            OLD_GREEDY
+        } else {
+            "qwen4-35b-a3b/greedy/v2"
+        },
+        &public,
+    );
     let mut trees = Trees::new(key_only);
-    let mut roots = Vec::new();
-    let mut spans = Vec::new();
+    trees.archived = archived;
+    let mut roots = Vec::with_capacity(32 * (rows.len() + 2));
+    let mut spans = Vec::with_capacity(rows.len());
+    let mut data = Zeroizing::new(if key_only {
+        Vec::new()
+    } else {
+        vec![0u8; VOCAB * 4]
+    });
     for (keys, _) in &rows {
         if key_only {
             roots.extend([0; 32]);
             spans.push(trees.hash_shape(VOCAB * 4));
         } else {
-            let data = Zeroizing::new(
-                keys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
-            );
+            for (dst, key) in data.as_chunks_mut::<4>().0.iter_mut().zip(keys) {
+                *dst = key.to_le_bytes();
+            }
             roots.extend(blake3::hash(&data).as_bytes());
             spans.push(trees.hash(&data));
         }
@@ -138,22 +220,44 @@ fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>, key_only: bool) -> Re
             (base + winner / LANES) as u32,
             KEYS + (winner % LANES) as u32 * 32,
         );
-        for group in 0..GROUPS {
-            let row = (base + group) as u32;
-            span.bind(&mut trees.links, group * 64, P(id, row, KEYS), 64);
-            trees.links.push(Copy(best, P(id, row, WIN), 32));
-            trees
-                .links
-                .push(Pin(P(id, row, STRICT), LANES as u8, strict(group, *winner)));
+        if archived {
+            for group in 0..GROUPS {
+                let row = (base + group) as u32;
+                span.bind(&mut trees.links, group * 64, P(id, row, KEYS), 64);
+                trees.links.push(Copy(best, P(id, row, WIN), 32));
+                trees
+                    .links
+                    .push(Pin(P(id, row, STRICT), LANES as u8, strict(group, *winner)));
+            }
+        } else {
+            let first = base as u32;
+            span.bind_rows(&mut trees.links, 0, P(id, first, KEYS), 64, GROUPS, 1, 1);
+            trees.links.push(Copy(best, P(id, first, WIN), 32));
+            copy_rows(
+                &mut trees.links,
+                P(id, first, WIN),
+                P(id, first + 1, WIN),
+                32,
+                GROUPS - 1,
+                1,
+            );
+            let pivot = winner / LANES;
+            for (start, n) in [(0, pivot), (pivot, 1), (pivot + 1, GROUPS - pivot - 1)] {
+                trees::pin_rows(
+                    &mut trees.links,
+                    P(id, first + start as u32, STRICT),
+                    LANES as u8,
+                    strict(start, *winner),
+                    n,
+                    1,
+                );
+            }
         }
         trees
             .links
             .push(Copy(span.root, P(id + 1, position as u32, 2), 256));
     }
-    w.table(margin_table(), rows.len() * GROUPS, move |i, r| {
-        let (keys, winner) = &rows[i / GROUPS];
-        write_group(r, keys, *winner, i % GROUPS);
-    });
+    margins(&mut w, rows, archived);
     trees.finish(&mut w, roots);
     Ok(w)
 }
@@ -163,7 +267,7 @@ fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>, key_only: bool) -> Re
 pub fn routers(root: &Path) -> Result<Witness> {
     let g = layout::geometry(&layout::layout());
     let mut f = capture(root, &g)?;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(LAYERS * 64);
     for d in &g.trace.routers {
         let raw = read(&mut f, d.probabilities, 64 * 1024)?;
         let ranks = read(&mut f, d.ranks, 64 * SLOTS)?;
@@ -171,13 +275,21 @@ pub fn routers(root: &Path) -> Result<Witness> {
             rows.push(router::Decision::parse(probs, ids)?);
         }
     }
-    router_rows(rows, false)
+    router_rows(rows, false, false)
 }
 
-fn router_rows(rows: Vec<router::Decision>, key_only: bool) -> Result<Witness> {
-    let mut w = Witness::new("qwen4-35b-a3b/router-choices", &statement_data(0));
+fn router_rows(rows: Vec<router::Decision>, key_only: bool, archived: bool) -> Result<Witness> {
+    let mut w = Witness::new(
+        if archived {
+            OLD_ROUTERS
+        } else {
+            "qwen4-35b-a3b/router-choices/v2"
+        },
+        &statement_data(0),
+    );
     let mut trees = Trees::new(key_only);
-    let mut roots = Vec::new();
+    trees.archived = archived;
+    let mut roots = Vec::with_capacity(32 * (rows.len() + 2));
     let ids: Vec<_> = rows.iter().flat_map(|r| r.ids).collect();
     let ranks = trees.hash(&ids);
     let leaves: Vec<u8> = ids
@@ -188,35 +300,74 @@ fn router_rows(rows: Vec<router::Decision>, key_only: bool) -> Result<Witness> {
     let selected = trees.hash(&leaves);
     // Compression table, rank table, one lookup table per layer, roots.
     let public = 2 + rows.len().div_ceil(64) as u16;
-    for (i, row) in rows.iter().enumerate() {
-        let bytes = row.scores.map(u32::to_le_bytes);
-        let probs = trees.hash(bytes.as_flattened());
-        roots.extend(blake3::hash(bytes.as_flattened()).as_bytes());
-        probs.bind(&mut trees.links, 0, P(1, i as u32, router::SCORES), 1024);
-        ranks.bind(
-            &mut trees.links,
-            i * SLOTS,
-            P(1, i as u32, router::IDS),
-            SLOTS,
-        );
-        trees
-            .links
-            .push(Copy(probs.root, P(public, i as u32, 2), 256));
-        let layer = 2 + (i / 64) as u16;
-        let token = (i % 64) as u32;
-        for slot in 0..SLOTS {
-            let base = 2 + (slot * router::SLOT_BITS) as u32;
-            trees.links.push(Copy(
-                P(1, i as u32, router::HOT + (slot * EXPERTS) as u32),
-                P(layer, token, base),
-                EXPERTS as u16,
-            ));
-            selected.bind(
+    if archived {
+        for (i, row) in rows.iter().enumerate() {
+            let bytes = row.scores.map(u32::to_le_bytes);
+            let probs = trees.hash(bytes.as_flattened());
+            roots.extend(blake3::hash(bytes.as_flattened()).as_bytes());
+            probs.bind(&mut trees.links, 0, P(1, i as u32, router::SCORES), 1024);
+            ranks.bind(
                 &mut trees.links,
-                32 * (i * SLOTS + slot),
-                P(layer, token, base + EXPERTS as u32),
-                32,
+                i * SLOTS,
+                P(1, i as u32, router::IDS),
+                SLOTS,
             );
+            trees
+                .links
+                .push(Copy(probs.root, P(public, i as u32, 2), 256));
+            let layer = 2 + (i / 64) as u16;
+            let token = (i % 64) as u32;
+            for slot in 0..SLOTS {
+                let base = 2 + (slot * router::SLOT_BITS) as u32;
+                trees.links.push(Copy(
+                    P(1, i as u32, router::HOT + (slot * EXPERTS) as u32),
+                    P(layer, token, base),
+                    EXPERTS as u16,
+                ));
+                selected.bind(
+                    &mut trees.links,
+                    32 * (i * SLOTS + slot),
+                    P(layer, token, base + EXPERTS as u32),
+                    32,
+                );
+            }
+        }
+    } else {
+        trees.probabilities(&rows, public, &mut roots);
+        for i in 0..8.min(rows.len()) {
+            ranks.bind_rows(
+                &mut trees.links,
+                i * SLOTS,
+                P(1, i as u32, router::IDS),
+                SLOTS,
+                (rows.len() - i).div_ceil(8),
+                1,
+                8,
+            );
+        }
+        for (layer, chunk) in rows.chunks(64).enumerate() {
+            let first = 64 * layer;
+            for slot in 0..SLOTS {
+                let base = 2 + (slot * router::SLOT_BITS) as u32;
+                let table = layer as u16 + 2;
+                copy_rows(
+                    &mut trees.links,
+                    P(1, first as u32, router::HOT + (slot * EXPERTS) as u32),
+                    P(table, 0, base),
+                    EXPERTS as u16,
+                    chunk.len(),
+                    1,
+                );
+                selected.bind_rows(
+                    &mut trees.links,
+                    32 * (first * SLOTS + slot),
+                    P(table, 0, base + EXPERTS as u32),
+                    32,
+                    chunk.len(),
+                    4,
+                    1,
+                );
+            }
         }
     }
     for (span, bytes) in [(ranks, &ids), (selected, &leaves)] {
@@ -228,14 +379,26 @@ fn router_rows(rows: Vec<router::Decision>, key_only: bool) -> Result<Witness> {
         roots.extend(blake3::hash(bytes).as_bytes());
     }
     trees.install(&mut w)?;
-    router::decisions(&mut w, rows);
+    if archived {
+        router::archived_decisions(&mut w, rows.len());
+    } else if key_only {
+        w.table(router::decision_spec(), rows.len(), |_, _| {
+            unreachable!("verification key")
+        });
+    } else {
+        router::decisions(&mut w, rows);
+    }
     for (layer, chunk) in ids.chunks(64 * SLOTS).enumerate() {
-        router::layer_table(
-            &mut w,
-            layer,
-            Arc::new(chunk.to_vec()),
-            RouterPrivacy::PrivateMlweOneHot,
-        );
+        let privacy = RouterPrivacy::PrivateMlweOneHot;
+        if key_only {
+            w.table(
+                router::layer_spec(layer, privacy),
+                chunk.len() / SLOTS,
+                |_, _| unreachable!("verification key"),
+            );
+        } else {
+            router::layer_table(&mut w, layer, Arc::new(chunk.to_vec()), privacy);
+        }
     }
     trees.finish(&mut w, roots);
     Ok(w)
@@ -248,6 +411,16 @@ pub fn greedy_verifier(
     request: &[u8],
     outputs: std::ops::Range<usize>,
     digests: &[[u8; 32]],
+) -> Result<(VerifierKey, Vec<u8>)> {
+    greedy_key(model, request, outputs, digests, false)
+}
+
+pub(super) fn greedy_key(
+    model: &[u8],
+    request: &[u8],
+    outputs: std::ops::Range<usize>,
+    digests: &[[u8; 32]],
+    archived: bool,
 ) -> Result<(VerifierKey, Vec<u8>)> {
     if model != router::KEY
         || request != REQUEST
@@ -262,7 +435,7 @@ pub fn greedy_verifier(
         .clone()
         .map(|i| (Vec::new(), ids[i] as usize))
         .collect();
-    let mut w = greedy_rows(outputs.start, rows, true)?;
+    let mut w = greedy_rows(outputs.start, rows, true, archived)?;
     w.statement[..digests.len() * 32].copy_from_slice(digests.as_flattened());
     Ok((VerifierKey::from_srel(w.srel), w.statement))
 }
@@ -274,6 +447,15 @@ pub fn routers_verifier(
     request: &[u8],
     digests: &[[u8; 32]],
 ) -> Result<(VerifierKey, Vec<u8>)> {
+    routers_key(model, request, digests, false)
+}
+
+pub(super) fn routers_key(
+    model: &[u8],
+    request: &[u8],
+    digests: &[[u8; 32]],
+    archived: bool,
+) -> Result<(VerifierKey, Vec<u8>)> {
     if model != router::KEY || request != REQUEST || digests.len() != LAYERS * 64 + 2 {
         return Err("unexpected router statement".into());
     }
@@ -281,10 +463,14 @@ pub fn routers_verifier(
         scores: [0; EXPERTS],
         ids: std::array::from_fn(|i| i as u8),
     };
-    let mut w = router_rows(vec![row; LAYERS * 64], true)?;
+    let mut w = router_rows(vec![row; LAYERS * 64], true, archived)?;
     w.statement[..digests.len() * 32].copy_from_slice(digests.as_flattened());
     Ok((VerifierKey::from_srel(w.srel), w.statement))
 }
+
+#[cfg(test)]
+#[path = "compact_tests.rs"]
+mod compact_tests;
 
 #[cfg(test)]
 mod tests {
@@ -306,13 +492,11 @@ mod tests {
         let keys = scores(&raw, winner)?;
         assert!(scores(&raw, VOCAB - 1).is_err());
         let mut w = Witness::new("margins", &[]);
-        w.table(margin_table(), GROUPS, move |i, r| {
-            write_group(r, &keys, winner, i)
-        });
+        margins(&mut w, vec![(keys, winner)], false);
         assert!(w.srel.tables[0].constraints.iter().all(|g| g.is_linear()));
         for i in [0, 1, GROUPS - 1] {
             let mut row = check_row(&w, 0, i as u64);
-            for b in [KEYS, WIN, STRICT + 15, MARGINS, LOW, HIGH] {
+            for b in [KEYS, WIN, STRICT + 15, MARGINS, LOW, LOW + 3] {
                 row[b as usize] ^= true;
                 assert!(!w.srel.tables[0].check_assignment(&row));
                 row[b as usize] ^= true;
@@ -360,7 +544,7 @@ mod tests {
                 }
             })
             .collect();
-        let w = router_rows(rows, false)?;
+        let w = router_rows(rows, false, false)?;
         let proof = spliff_prover::try_prove_relation_with_profile(
             &spliff_cpu::CpuEngine::new(),
             &w.srel,

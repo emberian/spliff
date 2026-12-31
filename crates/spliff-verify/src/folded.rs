@@ -1209,6 +1209,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
 ) -> Option<()> {
     let s = &vk.srel;
 
+    let mut timer = crate::profile::Span::new("schedule");
     let expected_tag = if b4.is_some() { 5 } else { 3 };
     if p.columns != expected_tag || p.cascade_commitments.len() < 3 * PCS_RANK {
         return None;
@@ -1239,7 +1240,22 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         return None;
     }
     let joint_z = b4.is_none();
-    let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
+    // The dry link session counts pads by running the whole schedule.
+    // Cache one public layout per relation. Layout::for_folded still checks
+    // every statement and row count, and the real masked session runs below.
+    let fresh;
+    let fl = if let Some(cached) = s.linked_layout.get()
+        .filter(|fl| joint_z && fl.k == l.k && fl.n == l.n)
+    {
+        cached
+    } else {
+        fresh = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
+        if joint_z && fresh.non_linear && s.linked_layout.get().is_none() {
+            // Compute outside the cell: the dry session may use Rayon.
+            let _ = s.linked_layout.set(fresh.clone());
+        }
+        &fresh
+    };
     let z_bits = (fl.z_digits * TAU).next_power_of_two().ilog2() as usize;
     let shape = layers::Shape::new(fl.w0_total, true)?;
     let (opening_roots, opening_words) = shape.opening_counts()?;
@@ -1252,6 +1268,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         }
     }
 
+    timer.next("link");
     // Draw the three-axis tensor before any nonlinear link sumchecks.
     let j_mat = TensorBin1::new(&mut tr, fl.log_j)?;
     let mut link_ledger = Ledger::default();
@@ -1269,6 +1286,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         None
     };
 
+    timer.next("gram_challenges");
     // Bind the joint image before deriving the folding challenges.
     let (uy_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
@@ -1388,6 +1406,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let gram_pads = gram_terms(&gram_ledger, &val_f, &val_g, gamma_0, gram_coin);
     let mut link_pads = Vec::new();
 
+    timer.next("ports");
     let alpha_lin = alpha_mix(&alpha, &beta_lin);
     let mut lin_wire_w = Vec::with_capacity(s.tables.len());
     let mut lin_rhs = Vec::with_capacity(s.tables.len());
@@ -1484,6 +1503,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let (r_0, w0_claim) =
         run_e4_sumcheck(&mut tr, &mut cursor, b"folded/w0-sc", w0_vars, target_0)?;
 
+    timer.next("linear");
     // Evaluate the linear form on the combined vector.
     let r0_c: [E4; 6] = r_0[..6].try_into().ok()?;
     let r0_r = &r_0[6..];
@@ -1588,6 +1608,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         g_pow = g_pow.mul(gamma_0);
     }
 
+    timer.next("bridge");
     if let (Some(shape), Some(weights)) = (&b4, &weights) {
         let bridge = weights.eval(
             vk,
@@ -1671,6 +1692,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         }
     }
 
+    timer.next("tensor_links");
     // Eq (V5): `J Z - Y Alpha = 0`
     {
         let mut ev = E4::ZERO;
@@ -1842,6 +1864,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
             g_pow = g_pow.mul(gamma_0);
         }
     }
+    timer.next("w0_key");
     let w0_ker = negacyclic_kernel(&eq0_c, &u_c_vec);
     let pcs_key = vk.pcs_key();
     l0_eval = l0_eval.add(pcs_key.eval_prefix_batched(&w0_batch, r0_r, &w0_ker));
@@ -1859,6 +1882,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
             &eq0_c,
             r0_r,
         ));
+    timer.next("layers");
     let leaf = layers::verify(
         pcs_key,
         &mut tr,
@@ -1876,6 +1900,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
     cursor.finish()?;
 
+    timer.next("terminal_setup");
     // Bind the folded transcript into the terminal opening.
     let folded_anchor = tr.squeeze_digest(b"folded/terminal-bind");
     let mut term_tr = terminal::begin(p);
@@ -1888,6 +1913,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         .map(spliff_core::codec::expand_root)
         .collect();
     let extra = terminal::LeafAExtra { vk, adj_v, s_leaf };
+    timer.next("terminal");
     terminal::verify_and_summarize(
         vk.terminal_key_for_width(linear[0].len()),
         p,

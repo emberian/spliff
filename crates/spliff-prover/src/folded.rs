@@ -2191,6 +2191,7 @@ pub(crate) fn prove_with_width(
         &get_c,
         resident.as_deref_mut(),
         privacy,
+        &[],
     )?;
     let tree_c = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
     extra_roots.extend_from_slice(&tree_c.root);
@@ -2262,6 +2263,7 @@ pub(crate) fn prove_with_width(
         (None, None) => {
             let (y, g) = rayon::join(
                 || {
+                    let _y = spliff_verify::profile::Span::new("y");
                     // Amortize unpacking and SGEMM over a wide panel. The
                     // resident and device-owned paths above keep priority.
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2274,7 +2276,10 @@ pub(crate) fn prove_with_width(
                         pw.compute_y(&j_mat)
                     }
                 },
-                || pw.compute_gram(),
+                || {
+                    let _g = spliff_verify::profile::Span::new("g");
+                    pw.compute_gram()
+                },
             );
             (
                 y.ok_or(ProveError::InvalidRow)?,
@@ -2383,6 +2388,7 @@ pub(crate) fn prove_with_width(
             &get_z,
             resident.as_deref_mut(),
             privacy,
+            &[],
         )?;
         let tree = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
         extra_roots.extend_from_slice(&tree.root);
@@ -2398,7 +2404,11 @@ pub(crate) fn prove_with_width(
         }
         None
     };
-    let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
+    // Other backends can release the trace and session lock immediately.
+    let (mut w0_device, pending_w0) = match resident {
+        Some(gpu) if gpu.supports_w0_tree() => (Some(gpu), None),
+        other => (None, other.and_then(|gpu| gpu.finish_w0())),
+    };
 
     mark("commit_z");
     // W0 binds the two earlier trees and the Z input before the Gram challenges.
@@ -2435,7 +2445,15 @@ pub(crate) fn prove_with_width(
     };
     let shape =
         spliff_verify::pcs::layers::Shape::new(fl.w0_total, true).ok_or(ProveError::Layout)?;
-    let w0 = layers::Committed::new(pcs_key, shape, &get_w0, profile, privacy)?;
+    let w0 = layers::Committed::new(
+        pcs_key,
+        shape,
+        &get_w0,
+        profile,
+        privacy,
+        w0_device.as_deref_mut(),
+    )?;
+    let pending_w0 = pending_w0.or_else(|| w0_device.and_then(|gpu| gpu.finish_w0()));
     extra_roots.extend_from_slice(&w0.roots);
     tr.absorb_rings(b"folded/u-0", &w0.roots);
     mark("commit_w0");
@@ -3532,7 +3550,9 @@ pub(crate) fn prove_with_width(
     if l_0.mul(val_0) != w0_claim {
         return Err(ProveError::Sumcheck);
     }
+    mark("linear_sumcheck");
     let opening = layers::prove(
+        engine,
         pcs_key,
         &mut tr,
         &mut extra_roots,
@@ -3585,7 +3605,9 @@ pub(crate) fn prove_with_width(
         term_key, &mut proof, term_tr, &rows, rhs, &x_flat, cm.exact, rng,
     )
     .ok_or(ProveError::Response)?;
-    Ok(proof.to_bytes())
+    let bytes = proof.to_bytes();
+    mark("terminal");
+    Ok(bytes)
 }
 
 #[cfg(test)]

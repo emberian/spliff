@@ -33,12 +33,6 @@ private def op (instr : BitSliceOp) : Gen Unit :=
 private def row (kind : RowKind) (terms : Terms) : Gen Unit :=
   modify fun t => { t with constraints := t.constraints.push ⟨terms,kind⟩ }
 
-private def product (a b : Wire) : Gen Wire := do
-  let d ← wire
-  op (.and d a b)
-  row (.product a b) #[(d,1)]
-  return d
-
 private def full (lo hi a b c : Wire) : Gen Unit :=
   op (.skipAdd lo hi (fullInputs a b c 0))
 
@@ -81,19 +75,20 @@ def packedSumRow (xs : List Word) (dst : Nat → Wire) (high : List (Nat × Wire
 
 /-- Each serial addition contributes exactly one carry of weight 2^32.
     Keep the population of these carries, including both overflow bits
-    of SkipAdd when summing six or seven words. -/
-private def sum (xs : Array Word) (out : Option Wire := none) : Gen Word := do
+    of SkipAdd when summing up to eight words. -/
+private def sum (xs : Array Word) (out : Option Wire := none) (shared : Nat := 0) :
+    Gen Word := do
   let n := xs.size-1
   let mut high := []
-  let mut carry := Array.replicate 7 0
+  let mut carry := (Array.range 7).map fun i => if i < shared then tmp (i+1) else 0
   let mut result := #[]
   for j in [:32] do
     let dst ← match out with
       | none => wire
       | some base => pure (base+j)
-    let mut a := xs[0]![j]!.plane
-    for i in [:n] do
-      let lo := if i+1 == n && out.isNone then dst else tmp 0
+    let mut a := if shared == 0 then xs[0]![j]!.plane else tmp (8+j)
+    for i in [shared:n] do
+      let lo := if i+1 != n then tmp 0 else if out.isSome then tmp 72 else dst
       let hi := tmp (i+1)
       full lo hi a xs[i+1]![j]!.plane carry[i]!
       a := lo
@@ -139,7 +134,7 @@ private def sha : Gen Unit := do
     let t ← sigma m[i-2]! 17 19 10 true 40
     m := m.push (← sum #[m[i-16]!,s,m[i-7]!,t])
   let mut v := (Array.range 8).map source
-  for k in Circuits.rc, w in m do
+  for k in Circuits.rc, w in m, round in [:64] do
     let s ← sigma v[4]! 6 11 25 false 8
     let t ← sigma v[0]! 2 13 22 false 40
     let mut maj := #[]
@@ -156,18 +151,32 @@ private def sha : Gen Unit := do
       let e := v[4]![i]!.plane
       let f := v[5]![i]!.plane
       let g := v[6]![i]!.plane
-      let ef ← product e f
-      let eg ← product e g
-      let d := tmp (72+i)
-      op (.xor (tmp 0) e g)
+      let eg ← wire
+      let d ← wire
+      full (tmp 0) eg e g 0
       op (.maj3 d f g (tmp 0))
-      ch := ch.push (Bit.mk d #[(g,1),(ef,1),(eg,-1)])
+      row .affineBit #[(e,1),(g,1),(eg,-2)]
+      row .affineBit #[(e,1),(f,1),(g,2),(eg,-2),(d,-2)]
+      ch := ch.push (physical d)
     let base := #[v[7]!,s,ch,constant k,w]
-    let a ← sum (base ++ #[t,maj])
-    let e ← sum (base.push v[3]!)
-    v := #[a,v[0]!,v[1]!,v[2]!,e,v[4]!,v[5]!,v[6]!]
-  for i in [:8] do
-    let _ ← sum #[source i,v[i]!] (some (2+32*i))
+    -- Overwrite Σ1 with the shared low word. Both weighted equations
+    -- retain the original terms and count the four common carries.
+    for j in [:32] do
+      let mut low := v[7]![j]!.plane
+      for i in [1:5] do
+        let high := tmp i
+        let dst := if i == 4 then s[j]!.plane else tmp 0
+        full dst high low base[i]![j]!.plane (if j == 0 then 0 else high)
+        low := dst
+    if round == 63 then
+      let _ ← sum (base ++ #[t,maj,source 0]) (some 2) 4
+      let _ ← sum (base ++ #[v[3]!,source 4]) (some 130) 4
+      for i in [1,2,3,5,6,7] do
+        let _ ← sum #[source i,v[i-1]!] (some (2+32*i))
+    else
+      let a ← sum (base ++ #[t,maj]) none 4
+      let e ← sum (base.push v[3]!) none 4
+      v := #[a,v[0]!,v[1]!,v[2]!,e,v[4]!,v[5]!,v[6]!]
 
 private def parity (a b : Bit) (plane : Wire) : Gen Bit := do
   let x := a.plane
@@ -180,9 +189,10 @@ private def parity (a b : Bit) (plane : Wire) : Gen Bit := do
     terms := (old.terms.map fun (w,k) => (w,-k)).push (1,1)
   else
     let dst ← wire
-    op (.and dst x y)
+    full plane dst x y 0
     terms := terms.push (dst,-2)
     row .affineBit terms
+    return ⟨plane,terms⟩
   op (.xor plane x y)
   return ⟨plane,terms⟩
 
@@ -204,18 +214,27 @@ private def blake : Gen Unit := do
   let mut v := (Array.range 8).map source ++ (Circuits.iv.extract 0 4).map constant ++
     #[0,0,64,11].map constant
   let mut m := (Array.range 16).map fun i => source (i+8)
-  for _ in [:7] do
+  for round in [:7] do
     for i in [:8] do
       let (a,b,c,d) := laneIndices i
       for (k,p,q) in [(0,16,12),(1,8,7)] do
         v := v.set! a (← sum #[v[a]!,v[b]!,m[2*i+k]!])
         v := v.set! d (← rotate v d a p)
         v := v.set! c (← sum #[v[c]!,v[d]!])
-        v := v.set! b (← rotate v b c q)
+        unless round == 6 && i >= 4 && k == 1 do
+          v := v.set! b (← rotate v b c q)
     m := (Array.range 16).map fun i => m[Circuits.Blake3.perm i]!
   for i in [:256] do
-    let bit ← parity v[i/32]![i%32]! v[8+i/32]![i%32]! (tmp 0)
-    row .linear (bit.terms.push (2+i,-1))
+    let lane := i/32
+    let j := i%32
+    let r := (j+7)%32
+    let (a,b,c) := if lane < 4 then
+        (v[lane]![j]!,v[8+lane]![j]!,Bit.mk 0 #[])
+      else
+        (v[lane]![r]!,v[8+(lane+1)%4]![r]!,v[8+lane]![j]!)
+    let carry ← wire
+    full (tmp 0) carry a.plane b.plane c.plane
+    row .linear (a.terms ++ b.terms ++ c.terms ++ #[(carry,-2),(2+i,-1)])
 
 private def build (name : String) (temps : Nat) (body : Gen Unit) : TableSpec :=
   let t := startTable (name ++ "-weighted") 768 256
@@ -226,7 +245,7 @@ private def build (name : String) (temps : Nat) (body : Gen Unit) : TableSpec :=
       row .linear #[(tmp i,1)]
   (program.run {t with numWires := tmp temps}).2
 
-def sha256 := build "sha256" 104 sha
+def sha256 := build "sha256" 73 sha
 def blake3 := build "blake3" 264 blake
 
 /-! ## Integer semantics of the compact rows
@@ -380,7 +399,7 @@ theorem checkRow_sum_iff (w : Array Bool) (xs : List Weighted.Word) (vs : List W
   omega
 
 /-- Exactly the overflow wires of sum, at shifts 32 through 32+n-1.
-For two, three/four and six/seven inputs, n is respectively 1, 2 and 3. -/
+For two, three/four and five through eight inputs, n is respectively 1, 2 and 3. -/
 def SumRow (n total : Nat) (out : W) : Prop :=
   ∃ carry : BitVec n, (total : Int) -
     Compact.weight 32 (fun i => boolToInt (out.toNat.testBit i)) -
@@ -478,14 +497,24 @@ private theorem parity_iff (a b c z : Bool) :
   decide +revert +kernel
 
 def ChoiceRows (e f g z : Bool) : Prop :=
-  ∃ ef eg : Bool, (ef.toNat : Int) = (e.toNat : Int)*f.toNat ∧
-    (eg.toNat : Int) = (e.toNat : Int)*g.toNat ∧
-    (g.toNat : Int) + ef.toNat - eg.toNat = z.toNat
+  ∃ eg : Bool, Compact.IsBit (affine e g false eg) ∧
+    Compact.IsBit ((e.toNat : Int) + f.toNat + 2*g.toNat - 2*eg.toNat - 2*z.toNat)
 
 theorem choiceRows_iff (e f g z : Bool) :
     ChoiceRows e f g z ↔ z = majority f g (e ^^ g) := by
-  unfold ChoiceRows
+  unfold ChoiceRows Compact.IsBit
   decide +revert +kernel
+
+/-- Adding the IV inside the final branch preserves the low word. -/
+theorem feedForward_iff (total : Nat) (iv out : W) (h : total < 7 * 2^32) :
+    SumRow 3 (total + iv.toNat) out ↔ out = BitVec.ofNat 32 total + iv := by
+  have := iv.isLt
+  rw [sumRow_iff _ _ _ (by omega), BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+/-- After rotating the first two inputs, feed-forward needs a single carry. -/
+theorem digestParity_iff (a b c z : Bool) :
+    (∃ m : Bool, affine a b c m = z.toNat) ↔ z = ((a ^^ b) ^^ c) :=
+  parity_iff ..
 
 private theorem word_ext (x y : W) :
     (∀ i, i < 32 → x.getLsbD i = y.getLsbD i) ↔ x = y :=

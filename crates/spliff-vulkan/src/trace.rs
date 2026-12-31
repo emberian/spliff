@@ -159,18 +159,27 @@ impl<'a> Program<'a> {
 pub(crate) fn compiled(t: &TableSpec) -> Option<usize> {
     // Same complete single-table descriptor pins as the weighted Metal
     // writers. Width alone cannot distinguish a changed schedule or cone.
-    let (name, digest, pinned, kernel) = match t.num_wires {
-        20562 => (
+    let (name, digests, kernel): (_, &[&str], _) = match t.num_wires {
+        20465 => (
             "sha256",
-            "4ee378dc2d40a9077ecf3333e7a200543421f54c0d08eb2ff717c71d04762d97",
-            "b59020d2879b7ae50b633ead831006f71db03dfc458a38ae7bb39b220e3abba0",
+            &[
+                "a8fe6369e37c6f4dbc50d8dbe867187cf3eadc4d2350dab0b6ad84468334271c",
+                "18e2a9c0eff1b438e84eb2b3752f1f4e09c2989d888c03500342dbe55ea5e376",
+            ],
             device::TRACE_SHA256,
         ),
-        16090 => (
+        15962 => (
             "blake3",
-            "5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960",
-            "1dac91cf5d61b2310fdfc3d5f0a0dcb2acb7a4a84431961b0dde15d903731115",
+            &[
+                "03cf69dae44ed847c7eb5465074d4376cf8f65c991073925bbd7ba3edafdc397",
+                "5f4d6060c4a0bc2493f71500ed59d55ed07f6dea73a41742c9b8e1ba61b9367d",
+            ],
             device::TRACE_BLAKE3,
+        ),
+        102724 => (
+            "keccak",
+            &["4f136484a1cd6c33e6d380b3da8b10796c513493e7d13fd923b3bbf84c2597fc"],
+            device::TRACE_KECCAK,
         ),
         _ => return None,
     };
@@ -184,7 +193,7 @@ pub(crate) fn compiled(t: &TableSpec) -> Option<usize> {
     // The pinned IV adds eight linear constraints. Both descriptors
     // use the same writer, which reads the supplied chaining words.
     let actual = blake3::hash(&bundle.try_encode()?);
-    [digest, pinned]
+    digests
         .iter()
         .any(|d| actual == blake3::Hash::from_hex(d).unwrap())
         .then_some(kernel)

@@ -41,71 +41,102 @@ fn decompress(p: &Nat, d: &Nat, b: &Digest) -> Result<Point> {
     Ok((x, y))
 }
 
-fn plus(p: &Nat, d: &Nat, (x, y): &Point, (u, v): &Point) -> Point {
-    let t = d * x * u * y * v % p;
-    let xi = (&t + 1u8).modinv(p).unwrap();
-    let yi = (p + 1u8 - &t).modinv(p).unwrap();
-    ((x * v + y * u) * xi % p, (x * u + y * v) * yi % p)
+// Extended coordinates for compiling the fixed ROM. T = XY/Z, so
+// normalizing X,Y,dT supplies all three affine lookup columns at once.
+#[derive(Clone)]
+struct Extended {
+    x: Nat,
+    y: Nat,
+    z: Nat,
+    t: Nat,
+}
+impl Extended {
+    fn affine(p: &Nat, (x, y): Point) -> Self {
+        Self {
+            t: &x * &y % p,
+            x,
+            y,
+            z: Nat::from(1u8),
+        }
+    }
+    fn add(&self, b: &Self, p: &Nat, d: &Nat) -> Self {
+        let xy = (&self.x * &b.y + &self.y * &b.x) % p;
+        let yy = (&self.x * &b.x + &self.y * &b.y) % p;
+        let zz = &self.z * &b.z % p;
+        let dt = d * &self.t * &b.t % p;
+        let plus = &zz + &dt;
+        let minus = &zz + p - &dt;
+        Self {
+            x: &xy * &minus % p,
+            y: &yy * &plus % p,
+            z: &plus * &minus % p,
+            t: &xy * &yy % p,
+        }
+    }
 }
 
-fn windows(p: &Nat, d: &Nat, mut base: Point) -> Vec<Vec<Point>> {
+fn windows(p: &Nat, d: &Nat, base: Point) -> Vec<Vec<Extended>> {
+    let mut base = Extended::affine(p, base);
     (0..64)
         .map(|_| {
-            let mut pts = vec![(Nat::from(0u8), Nat::from(1u8))];
-            for i in 1..16 {
-                pts.push(plus(p, d, &pts[i - 1], &base));
+            let mut pts = Vec::with_capacity(16);
+            pts.push(Extended::affine(p, (Nat::default(), Nat::from(1u8))));
+            pts.push(base.clone());
+            for i in 2..16 {
+                pts.push(pts[i - 1].add(&base, p, d));
             }
-            base = plus(p, d, &pts[15], &base);
+            base = pts[15].add(&base, p, d);
             pts
         })
         .collect()
 }
 
-fn joint_windows(p: &Nat, d: &Nat, bs: &[Vec<Point>], neg: &[Vec<Point>]) -> Vec<Point> {
-    let total = 64 * 256;
-    let mut nums = Vec::with_capacity(total);
-    let mut dens = Vec::with_capacity(2 * total);
-    for (b, a) in bs.iter().zip(neg) {
-        for (u, v) in a {
-            for (x, y) in b {
-                let t = (d * x % p) * (u * y % p) % p * v % p;
-                nums.push(((x * v + y * u) % p, (x * u + y * v) % p));
-                dens.push((&t + 1u8) % p);
-                dens.push((p + 1u8 - &t) % p);
+fn joint_windows(p: &Nat, d: &Nat, bs: &[Vec<Extended>], neg: &[Vec<Extended>]) -> Vec<[Nat; 3]> {
+    use rayon::prelude::*;
+    // Each window needs one inversion for all 256 addresses. Indexed
+    // collection keeps the low nibble on the generator in every window.
+    bs.par_iter()
+        .zip(neg)
+        .flat_map_iter(|(b, a)| {
+            let mut points = Vec::with_capacity(256);
+            let mut acc = Nat::from(1u8);
+            for u in a {
+                for v in b {
+                    let point = u.add(v, p, d);
+                    let next = &acc * &point.z % p;
+                    points.push((point, acc));
+                    acc = next;
+                }
             }
-        }
-    }
-    let mut prefix = Vec::with_capacity(dens.len());
-    let mut acc = Nat::from(1u8);
-    for den in &dens {
-        prefix.push(acc.clone());
-        acc = &acc * den % p;
-    }
-    let mut inv = acc.modinv(p).unwrap();
-    for idx in (0..dens.len()).rev() {
-        prefix[idx] = &inv * &prefix[idx] % p;
-        inv = &inv * &dens[idx] % p;
-    }
-    for ((nx, ny), pair) in nums.iter_mut().zip(prefix.chunks_exact(2)) {
-        *nx = &*nx * &pair[0] % p;
-        *ny = &*ny * &pair[1] % p;
-    }
-    nums
+            let mut inv = acc.modinv(p).unwrap();
+            let mut entries = Vec::with_capacity(256);
+            for (point, prefix) in points.into_iter().rev() {
+                let scale = &inv * prefix % p;
+                inv = inv * point.z % p;
+                entries.push([
+                    point.x * &scale % p,
+                    point.y * &scale % p,
+                    d * point.t * scale % p,
+                ]);
+            }
+            entries.into_iter().rev()
+        })
+        .collect()
 }
 
 fn straus_ptr() -> Vec<OneHotChunkSpec> {
     (0..7)
         .map(|c| OneHotChunkSpec {
-            base_wire: 528 + 4 * c,
+            base_wire: 784 + 4 * c,
             log_width: 2,
         })
         .collect()
 }
 
-fn rom_cols(joint: &[Point]) -> Vec<Vec<i64>> {
-    let mut cols = vec![vec![0i64; 1 << 14]; 16];
-    for (addr, (x, y)) in joint.iter().enumerate() {
-        for (base, value) in [(0, x), (8, y)] {
+fn rom_cols(joint: &[[Nat; 3]]) -> Vec<Vec<i64>> {
+    let mut cols = vec![vec![0i64; 1 << 14]; 24];
+    for (addr, [x, y, dxy]) in joint.iter().enumerate() {
+        for (base, value) in [(0, x), (8, y), (16, dxy)] {
             for (c, digit) in value.iter_u32_digits().enumerate() {
                 cols[base + c][addr] = i64::from(digit);
             }
@@ -115,39 +146,44 @@ fn rom_cols(joint: &[Point]) -> Vec<Vec<i64>> {
 }
 
 // Joint 256-entry double-base window table backed by a single 2^14-entry Shout ROM:
-// (x, y) coordinates (512 bits), two 4-bit digits (j, k), 6-bit window index,
+// (x, y, dxy), two 4-bit digits (j, k), 6-bit window index,
 // and 14-bit one-hot address pointer (7 chunks of 4 wires).
 fn lookup() -> TableSpec {
-    let mut t = table("", 512 + 14 + 28);
-    let ptr = pointer(&mut t, 528, 14);
-    decode_pointer(&mut t, &ptr, 514);
+    let mut t = table("", 768 + 14 + 28);
+    let ptr = pointer(&mut t, 784, 14);
+    decode_pointer(&mut t, &ptr, 770);
     t
 }
 
 #[derive(Clone, Copy)]
 struct Edwards<'a>(F<'a>, F<'a>);
 impl<'a> Edwards<'a> {
-    fn add(self, b: Self, d: F<'a>) -> Self {
-        let Self(x, y) = self;
-        let Self(u, v) = b;
-        let xx = x * u;
-        let yy = y * v;
-        let cross = (x + y) * (u + v) - xx - yy;
-        let t = d * xx * yy;
-        let one = x.f.k(1);
-        // The complete a=-1 law has nonzero denominators on this
-        // curve. Constrain the quotient by cross multiplication.
-        let div = |a: F<'a>, b: F<'a>| {
-            let z =
-                x.f.var(a.val() * b.val().modinv(&x.f.p).unwrap_or_default() % &x.f.p);
-            (b * z).eq(a);
-            z
-        };
-        Self(div(cross, one + t), div(xx + yy, one - t))
+    // The a=-1 addition law is complete on this curve. Generate both
+    // quotients with one inversion, and constrain each cross product.
+    fn quotients(x: F<'a>, y: F<'a>, dx: F<'a>, dy: F<'a>) -> Self {
+        let f = x.f;
+        let (u, v) = (dx.val(), dy.val());
+        let inv = (&u * &v % &f.p).modinv(&f.p).unwrap_or_default();
+        let a = f.var(x.val() * v * &inv % &f.p);
+        let b = f.var(y.val() * u * inv % &f.p);
+        (dx * a).eq(x);
+        (dy * b).eq(y);
+        Self(a, b)
     }
-    fn times8(mut self, d: F<'a>) -> Self {
+    fn add(self, b: Self, duv: F<'a>) -> Self {
+        let Self(x, y) = self;
+        let [ny, nx] = F::pair([x, y], [b.0, b.1], false);
+        let t = x * y * duv;
+        let one = x.f.k(1);
+        Self::quotients(nx, ny, one + t, one - t)
+    }
+    fn times8(mut self) -> Self {
         for _ in 0..3 {
-            self = self.add(self, d);
+            let Self(x, y) = self;
+            let (xx, yy) = (x.sq(), y.sq());
+            // On the curve 1 + d*x²*y² = y² - x².
+            let dx = yy - xx;
+            self = Self::quotients((x * y).twice(), xx + yy, dx, x.f.k(2) - dx);
         }
         self
     }
@@ -180,7 +216,9 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
         if Nat::from_bytes_le(&sig[32..]) >= scalar.p {
             return Err("noncanonical Ed25519 S".into());
         }
-        let public = [sig.as_slice(), root].concat();
+        let mut public = [0; 96];
+        public[..64].copy_from_slice(sig);
+        public[64..].copy_from_slice(root);
         let row = c.row("ed25519_leader", || sha::leader(&key, &scalar.p), &public);
         let hash: [u8; 64] = Sha512::new()
             .chain_update(&sig[..32])
@@ -201,19 +239,19 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
         let xx = r.0.sq();
         let yy = r.1.sq();
         (yy - xx).eq(f.k(1) + d * xx * yy);
-        let mut acc = Edwards(f.k(0), f.k(1));
+        let mut acc: Option<Edwards<'_>> = None;
         let hbytes = h.bytes();
         for i in 0..64 {
             let j = (sig[32 + i / 2] >> (4 * (i % 2))) & 15;
             let k = (hbytes[i / 2] >> (4 * (i % 2))) & 15;
             let addr = (i << 8) | ((k as usize) << 4) | (j as usize);
-            let (ref x_val, ref y_val) = joint[addr];
-            let mut words = [0u64; 9];
+            let [x_val, y_val, duv] = &joint[addr];
+            let mut words = [0u64; 13];
             let mut writer = Row {
                 data: &mut words,
                 pos: 0,
             };
-            for v in [x_val, y_val] {
+            for v in &joint[addr] {
                 let mut digits = v.iter_u64_digits();
                 for _ in 0..4 {
                     writer.put(digits.next().unwrap_or(0), 64);
@@ -223,11 +261,7 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
             writer.put(u64::from(k), 4);
             writer.put(i as u64, 6);
             writer.pointer(addr as u64, 14);
-            let mut data = [0u8; 70];
-            for (dst, w) in data.chunks_mut(8).zip(words) {
-                dst.copy_from_slice(&w.to_le_bytes()[..dst.len()]);
-            }
-            let port = c.row("ed25519_straus", lookup, &data);
+            let port = c.words("ed25519_straus", lookup, &words);
             if port.1 == 0 {
                 let rom_id = c.rom(spliff_core::ShoutRomSpec {
                     name: "ed25519_straus_rom".into(),
@@ -237,7 +271,7 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
                     addr_chunks: straus_ptr(),
                     virtual_out_id: 0,
                 });
-                for col in 0..16u16 {
+                for col in 0..24u16 {
                     c.edges.borrow_mut().push(WireLink::Rom(
                         rom_id,
                         col,
@@ -246,18 +280,22 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
                     ));
                 }
             }
-            c.copy(at(row, 256 + 4 * i), at(port, 512), 4);
-            c.copy(at(h.port, 4 * i), at(port, 516), 4);
+            c.copy(at(row, 256 + 4 * i), at(port, 768), 4);
+            c.copy(at(h.port, 4 * i), at(port, 772), 4);
             c.edges
                 .borrow_mut()
-                .push(WireLink::Pin(at(port, 520), 6, i as u64));
+                .push(WireLink::Pin(at(port, 776), 6, i as u64));
             let x = f.from_port(port, x_val.clone());
             let y = f.from_port(at(port, 256), y_val.clone());
-            acc = acc.add(Edwards(x, y), d);
+            let point = Edwards(x, y);
+            acc = Some(match acc {
+                None => point,
+                Some(prev) => prev.add(point, f.from_port(at(port, 512), duv.clone())),
+            });
         }
         // Match verify_strict: acc == R and 8*R is not a small-order point.
-        acc.eq(r);
-        let r8 = r.times8(d);
+        acc.unwrap().eq(r);
+        let r8 = r.times8();
         r8.0.inv();
     }
     Ok(c.table_id("ed25519_leader"))

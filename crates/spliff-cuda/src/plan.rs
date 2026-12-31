@@ -149,11 +149,47 @@ impl Plan {
         } else {
             width + scratch
         };
-        let mut last_read = vec![0usize; planes];
-        let mut last_write = vec![0usize; planes];
+        // A small number of scratch destinations may be overwritten
+        // hundreds of thousands of times. Rotate intermediate versions
+        // through private shared slots. Only the final write of each
+        // physical wire has to appear in the transposed witness.
+        let mut remaining = vec![0u32; planes];
+        for op in &*schedule {
+            use BitSliceOp::*;
+            let mut mark = |id: u32| -> Result<()> {
+                *remaining
+                    .get_mut(id as usize)
+                    .ok_or("invalid destination")? += 1;
+                Ok(())
+            };
+            match *op {
+                Hint { dst, .. }
+                | And { dst, .. }
+                | Xor { dst, .. }
+                | Not { dst, .. }
+                | Maj3 { dst, .. } => mark(dst)?,
+                SkipAdd { dst_lo, dst_hi, .. } => {
+                    mark(dst_lo)?;
+                    mark(dst_hi)?;
+                }
+                PopCount { .. } => unreachable!("lowered above"),
+            }
+        }
+        let versions = remaining
+            .iter()
+            .map(|n| n.saturating_sub(1) as usize)
+            .sum::<usize>()
+            .min(2048);
+        let mut available: std::collections::VecDeque<_> =
+            (planes as u32..(planes + versions) as u32).collect();
+        let mut current: Vec<_> = (0..planes as u32).collect();
+        let scratch = scratch + versions;
+        let total = planes + versions;
+        let mut last_read = vec![0usize; total];
+        let mut last_write = vec![0usize; total];
         let mut active = Vec::new();
         if sparse {
-            active.resize(planes, false);
+            active.resize(total, false);
             active[1] = true;
         }
         // Schedule by dependency depth. Include anti-dependencies and
@@ -210,6 +246,31 @@ impl Plan {
             {
                 return Err("schedule wire out of bounds".into());
             }
+            // Read the old version even when an operation also writes
+            // its input. Ordinary dependency tracking below orders slot
+            // reuse, including when the free list is empty.
+            if versions != 0 {
+                for id in &mut code[1 + outputs..1 + outputs + inputs] {
+                    *id = current[*id as usize];
+                }
+                for id in &mut code[1..=outputs] {
+                    let i = *id as usize;
+                    let old = current[i];
+                    if old as usize >= planes {
+                        available.push_back(old);
+                    }
+                    // Public hints are implicit and are never overwritten.
+                    if remaining[i] > 0 {
+                        remaining[i] -= 1;
+                        if remaining[i] != 0 {
+                            *id = available.pop_front().unwrap_or(*id);
+                        }
+                    }
+                    current[i] = *id;
+                }
+            }
+            let dst = &code[1..1 + outputs];
+            let src = &code[1 + outputs..1 + outputs + inputs];
             let mut level = 0;
             for &i in dst {
                 level = level.max(last_write[i as usize]).max(last_read[i as usize]);
@@ -254,7 +315,7 @@ impl Plan {
         // fit still has its own place there. Never reuse a slot in the
         // same level as its last read.
         let groups = levels.len() as u32;
-        let mut slots = vec![0u32; planes];
+        let mut slots = vec![0u32; total];
         slots[1] = 1;
         // Private CSA planes never spill into committed W. Reserve the
         // top shared slots across all tree levels and scratch reuses.

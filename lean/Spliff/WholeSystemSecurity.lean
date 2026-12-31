@@ -284,7 +284,7 @@ def appPrefix10Bytes : ByteArray := "SPLIFF-APP".toUTF8
 def splitPrefixBytes : ByteArray := "SPLIFF-PREFIX".toUTF8.push 1
 
 /-- After the dense public bits, `SPLIFF-APP\x01` carries a u32 UTF-8 byte count,
-the relation name, a u64 payload length, the opaque payload and one u64 row
+the relation name, a u64 payload length, the payload bytes and one u64 row
 count per table. Integers are little-endian. The linked split format uses
 `SPLIFF-PREFIX\x01` followed by two digests. -/
 def verifyStatementTrailer (s : Spliff.Srel.SrelBundle) (activeRows : Array Nat)

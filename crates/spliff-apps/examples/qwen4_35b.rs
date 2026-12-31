@@ -2,14 +2,14 @@
 //! The claimed endpoint digests come from the public statement. Callers
 //! checking an existing claim should supply their own expected digests.
 use spliff_apps::{
-    zkml_and_contracts::qwen4_35b::{greedy_verifier, routers_verifier, Projections, Scope},
+    zkml_and_contracts::qwen4_35b::{Projections, Receipt, Scope},
     Result,
 };
 use spliff_core::{SpliffProof, TerminalProfile};
 use std::{fs, io::Write, path::Path, time::Instant};
 
 fn components(model: &[u8], request: &[u8], dir: &Path) -> Result<()> {
-    use spliff_apps::zkml_and_contracts::qwen4_35b::{verify_components, Components, Receipt};
+    use spliff_apps::zkml_and_contracts::qwen4_35b::{verify_components, Components};
     let mut files = Vec::new();
     let names = ["routers", "greedy", "moe"].map(String::from);
     for name in names
@@ -78,17 +78,14 @@ fn main() -> Result<()> {
     if case == "down-zero" && p.profile != TerminalProfile::ZeroAbortZk {
         return Err("expected a ZeroAbortZk receipt".into());
     }
-    let digests = |n: usize| -> Result<&[[u8; 32]]> {
-        Ok(stmt
-            .get(..32 * n)
-            .ok_or("missing public digests")?
-            .as_chunks::<32>()
-            .0)
+    let receipt = Receipt {
+        statement: &stmt,
+        proof: &proof,
     };
     let (vk, expected) = match case.as_str() {
-        "routers" => routers_verifier(&model, &req, digests(2562)?)?,
-        "greedy" => greedy_verifier(&model, &req, 0..16, digests(16)?)?,
-        "greedy-first" => greedy_verifier(&model, &req, 0..1, digests(1)?)?,
+        "routers" => receipt.router_key(&model, &req)?,
+        "greedy" => receipt.greedy_key(&model, &req, 0..16)?,
+        "greedy-first" => receipt.greedy_key(&model, &req, 0..1)?,
         _ => {
             let (part, position) = match case.strip_prefix("moe-") {
                 Some(index) => ("moe", index.parse::<usize>()?),

@@ -1,4 +1,5 @@
 use super::*;
+mod bandwidth;
 mod standalone;
 use spliff_core::{srel::SparseRow, B4Ring, BitSliceOp::*, B4_P1, B4_P2};
 
@@ -413,10 +414,10 @@ fn emitted_schedules() {
             if self.0 {
                 // keccakProgram: round 0 on the zero state has iota=1.
                 // Its cycle pointer has radix-4, radix-4 and radix-2 digits.
-                assert_eq!(hints.len(), 3234);
+                assert_eq!(hints.len(), 1634);
                 public.fill(0);
                 hints.fill(0);
-                for i in [1600, 1624, 3224, 3228, 3232] {
+                for i in [1600, 1624, 1628, 1632] {
                     hints[i] = 1;
                 }
                 return;
@@ -692,7 +693,7 @@ fn weighted_and_rv_parity() {
 fn compiled_pinned_hashes() {
     use spliff_apps::hashes::{batch, Hash};
     let mut selected = Vec::new();
-    for hash in [Hash::Sha256, Hash::Blake3] {
+    for hash in [Hash::Sha256, Hash::Blake3, Hash::Keccak] {
         let mut b = batch(hash, 1, false).unwrap().srel;
         let t = &mut b.tables[0];
         selected.push(trace::compiled(t));
@@ -701,8 +702,35 @@ fn compiled_pinned_hashes() {
     }
     assert_eq!(
         selected,
-        [Some(device::TRACE_SHA256), Some(device::TRACE_BLAKE3)]
+        [Some(device::TRACE_SHA256), Some(device::TRACE_BLAKE3), Some(device::TRACE_KECCAK)]
     );
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn compact_keccak_partial_panel() {
+    use spliff_apps::hashes::{batch, Hash};
+    let w = batch(Hash::Keccak, 165, false).unwrap();
+    let t = &w.srel.tables[0];
+    assert_eq!(trace::compiled(t), Some(device::TRACE_KECCAK));
+    let input = w.streams()[0];
+    let gpu = VulkanRdnaEngine::try_new().unwrap();
+    let cpu = spliff_cpu::CpuEngine::scalar();
+    let trace = |e: &dyn FusedTableEngine, mode| {
+        let mut out = Vec::new();
+        e.trace_table(t, input, mode, &mut |_, _, words| {
+            out.extend_from_slice(words);
+            Ok(())
+        }).unwrap();
+        out
+    };
+    let expected = trace(&cpu, PrivacyMode::ZkConstantTime);
+    for mode in [PrivacyMode::default(), PrivacyMode::ZkConstantTime] {
+        let actual = trace(&gpu, mode);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.iter().zip(&expected).position(|(a,b)| a != b), None);
+    }
 }
 
 #[test]

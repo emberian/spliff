@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+folded-profile = ["spliff-verify/folded-profile"]
+
+[[example]]
+name = "folded_profile"
+required-features = ["folded-profile"]
+
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
 spliff-verify = { workspace = true, features = ["std"] }

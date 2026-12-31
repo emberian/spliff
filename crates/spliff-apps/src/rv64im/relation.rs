@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 mod kernel;
 mod memory;
+mod shift;
 #[cfg(test)]
 mod tests;
 
@@ -53,17 +54,17 @@ pub(super) struct Data {
     pub final_pc: u64,
 }
 impl Data {
-    fn at(&self, i: usize) -> Decoded {
+    pub(super) fn at(&self, i: usize) -> Decoded {
         self.rom[self.trace.pc[i] as usize]
     }
-    fn writeback(&self, i: usize) -> u64 {
+    pub(super) fn writeback(&self, i: usize) -> u64 {
         if self.at(i).rd == 0 {
             0
         } else {
             self.trace.operands[i][3]
         }
     }
-    fn next(&self, i: usize) -> u64 {
+    pub(super) fn next(&self, i: usize) -> u64 {
         self.trace
             .pc
             .get(i + 1)
@@ -77,6 +78,8 @@ pub(super) struct Layout {
     pub pc_bits: u8,
     pub time: u8,
     pub edge: Option<(usize, usize)>,
+    pub image_bytes: u32,
+    pub chase: bool,
 }
 
 // One contiguous instruction record. Each input contains the read-only
@@ -86,6 +89,48 @@ const RS1: u32 = IMM + 32;
 const RS2: u32 = RS1 + 70;
 const RESULT: u32 = RS2 + 70;
 const PC: u32 = RESULT + 64;
+
+// The kernel checks the opcode against the ROM, so the register bus
+// needs only architectural reads and writes, in program order.
+pub(super) fn accesses(op: u32) -> [bool; 3] {
+    [
+        !matches!(op, 0x37 | 0x17 | 0x6f),
+        matches!(op, 0x33 | 0x3b | 0x63 | 0x23),
+        !matches!(op, 0x63 | 0x23),
+    ]
+}
+
+// A maximal arithmetic progression in both row numbers forms one
+// strided binding. Preserve the singleton at the end of an odd run.
+fn copies(
+    links: &mut Vec<WireLink>,
+    src: (u16, u32),
+    dst: (u16, u32),
+    width: u16,
+    rows: impl Iterator<Item = (u32, u32)>,
+) {
+    let mut rows = rows.peekable();
+    while let Some((a, b)) = rows.next() {
+        let from = Port(src.0, a, src.1);
+        let to = Port(dst.0, b, dst.1);
+        let Some((mut x, mut y)) = rows.next() else {
+            links.push(WireLink::Copy(from, to, width));
+            break;
+        };
+        let (da, db) = (x - a, y - b);
+        let mut count = 2u16;
+        while count < u16::MAX {
+            let Some(&(u, v)) = rows.peek() else { break };
+            if (u - x, v - y) != (da, db) {
+                break;
+            }
+            (x, y) = (u, v);
+            rows.next();
+            count += 1;
+        }
+        links.push(WireLink::CopyStride(from, to, width, count, da, db));
+    }
+}
 
 fn links(w: &mut Witness) -> &mut Vec<WireLink> {
     &mut w.srel.hotwire.as_mut().unwrap().bindings
@@ -156,9 +201,18 @@ impl Layout {
         }
         linear(t, [(base + RS1, 1), (base + RS2, 1)]);
         linear(t, [(write, 1), (1, -1)]);
+        // A one-bit product has an extra, always-zero high bit. Keep it
+        // adjacent to the write record so the upper 58 bits share one link.
+        let pad = t.num_wires;
+        t.num_wires += 1;
+        t.forward_schedule.push(BitSliceOp::Xor {
+            dst: pad,
+            a: 0,
+            b: 0,
+        });
         let enabled = nonzero(t, extend(bits(write + 1), 5, false));
         let new = write + 6;
-        for j in 0..64 {
+        for j in 0..6 {
             t.constraints.push(SparseRow::product(
                 vec![(new + j, 1)],
                 base + RESULT + j,
@@ -166,7 +220,17 @@ impl Layout {
             ));
         }
 
-        let mut bindings = vec![WireLink::Pin(Port(0, 0, base + PC), self.pc_bits, 0)];
+        let mut bindings = vec![
+            WireLink::Pin(Port(0, 0, base + PC), self.pc_bits, 0),
+            WireLink::Product {
+                table: 0,
+                a: enabled,
+                b: base + RESULT + 6,
+                out: new + 6,
+                a_bits: 1,
+                b_bits: 58,
+            },
+        ];
         let mut cols = vec![vec![0; 1 << p]; 5];
         for (i, &d) in rom.iter().enumerate() {
             for (col, v) in
@@ -219,20 +283,22 @@ impl Layout {
         base
     }
 
-    pub fn write_retire(self, out: &mut Planes, rows: &Data) {
-        let tr = &rows.trace;
-        out.bits(12, |i| opcode(rows.at(i)).into());
-        out.bits(32, |i| rows.at(i).imm as u32 as u64);
-        for j in 0..2 {
-            out.bits(6, |i| ([rows.at(i).a, rows.at(i).b][j] as u64) << 1);
-            out.bits(64, |i| tr.operands[i][j]);
-        }
-        out.bits(64, |i| tr.operands[i][3]);
-        out.bits(self.pc_bits.into(), |i| tr.pc[i].into());
-        out.bits(self.pc_bits.into(), |i| rows.next(i));
-        out.bits(self.time.into(), |i| i as u64);
-        out.bits(6, |i| 1 + 2 * rows.at(i).rd as u64);
-        out.bits(64, |i| rows.writeback(i));
+    pub fn write_packet(self, out: &mut Row, rows: &Data, i: usize) {
+        let d = rows.at(i);
+        let [x, y, _, z] = rows.trace.operands[i];
+        out.put(
+            u64::from(opcode(d)) | ((d.imm as u32 as u64) << 12) | ((d.a as u64) << 45),
+            50,
+        );
+        out.put(x, 64);
+        out.put((d.b as u64) << 1, 6);
+        out.put(y, 64);
+        out.put(z, 64);
+        let p = self.pc_bits as usize;
+        out.put(
+            rows.trace.pc[i] as u64 | (rows.next(i) << p) | ((i as u64) << (2 * p)),
+            2 * p + self.time as usize,
+        );
     }
 
     pub fn install(
@@ -242,10 +308,9 @@ impl Layout {
         base: u32,
         code: &[u8],
         public: Vec<u8>,
-        chase: bool,
     ) -> Result<()> {
         let n = data.trace.pc.len();
-        let reg = memory::registers(w, &data, base, self.size());
+        let (reg, final_regs) = memory::registers(w, &data, base, self.size());
         // Twist prefixes are in physical order. A unit increment at one
         // constant address gives exactly the physical index on every read.
         let counter = w.srel.twist_memories.len() as u16;
@@ -261,13 +326,11 @@ impl Layout {
             delta_wires: vec![(1, 1)],
         });
         links(w).push(WireLink::Memory(counter, base + self.clock(), self.time));
-        let ram = memory::ram(w, &data, code, chase, self.time)?;
-        let bytes = kernel::byte_ops(w, &data, self.time);
+        let ram = memory::ram(w, &data, code, self)?;
         // The route carries only indices. The address equation enforces
         // the subword lane, and every opcode must match the fetched tag.
         let mut groups = BTreeMap::<(u32, u8), Vec<(u32, u32)>>::new();
         let mut mem = 0;
-        let mut pair = 0;
         for i in 0..n {
             let d = data.at(i);
             let tag = opcode(d);
@@ -276,9 +339,6 @@ impl Layout {
                 offset = (data.trace.operands[i][0].wrapping_add(d.imm) & 7) as u8;
                 mem += 1;
                 mem - 1
-            } else if kernel::is_byte(tag) {
-                pair += 1;
-                pair - 1
             } else {
                 if kernel::is_constant_shift(tag) {
                     // The amount is part of the instruction word. Each
@@ -292,9 +352,9 @@ impl Layout {
                 .or_default()
                 .push((i as u32, aux as u32));
         }
-        assert_eq!((mem, pair), (data.trace.mem.len(), data.trace.pairs.len()));
+        assert_eq!(mem, data.trace.mem.len());
         for ((tag, offset), rows) in groups {
-            kernel::install(w, self, &data, base, tag, offset, rows, ram, bytes);
+            kernel::install(w, self, &data, base, tag, offset, rows, ram);
         }
 
         let id = w.srel.tables.len() as u16;
@@ -320,14 +380,14 @@ impl Layout {
         equal(&mut exit, &bits(322), &[0; 64]);
         for i in 0..32 {
             links(w).push(WireLink::Copy(
-                Port(reg, 3 * n as u32 + i, memory::OLD),
+                Port(reg, final_regs + i, memory::OLD),
                 Port(id, 0, 322 + 64 * i),
                 64,
             ));
         }
         for i in 0..4 {
             let dst = 2 + 296 * 8 + 64 * i;
-            if let Some(r) = ram.filter(|_| !chase) {
+            if let Some(r) = ram.filter(|_| !self.chase) {
                 links(w).push(WireLink::Copy(
                     Port(r.id, r.first + mem as u32 + i, r.old),
                     Port(id, 0, dst),

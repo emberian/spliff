@@ -1,8 +1,10 @@
 //! Integer primal and dual certificates on the 64-order book and the
 //! 16-node, 32-arc network of apps/certified-optimization. The instance
-//! and fills are public. Slacks, potentials and carry bits are private.
+//! and fills are public. Slacks, potentials and reduced costs are private.
 use super::*;
 use contracts::public_table;
+use rayon::prelude::*;
+use spliff_core::srel::WireLink;
 
 fn endpoints(e: usize) -> (usize, usize) {
     match e {
@@ -163,47 +165,12 @@ impl Instance {
     }
 }
 
-// A linear equation on words. Carries are signed bytes, sufficient even
-// for the 64-way balance. The final digit has no outgoing carry.
-type Word = (u32, u32, i32);
-fn equation(t: &mut TableSpec, words: &[Word]) {
-    let bytes = words
-        .iter()
-        .map(|&(_, size, _)| size)
-        .max()
-        .unwrap()
-        .div_ceil(8);
-    let carry = t.num_wires;
-    for i in 0..8 * (bytes - 1) {
-        t.forward_schedule.push(BitSliceOp::Hint {
-            dst: carry + i,
-            hint_idx: t.num_hints + i,
-        });
-    }
-    t.num_hints += 8 * (bytes - 1);
-    t.num_wires += 8 * (bytes - 1);
-    for i in 0..bytes {
-        let mut terms = vec![];
-        for &(base, width, sign) in words {
-            for j in 0..8.min(width.saturating_sub(8 * i)) {
-                weighted(&mut terms, base + i * 8 + j, sign << j);
-            }
-        }
-        for j in 0..8 {
-            let k = if j == 7 { -128 } else { 1 << j };
-            if i != 0 {
-                weighted(&mut terms, carry + (i - 1) * 8 + j, k);
-            }
-            if i + 1 < bytes {
-                weighted(&mut terms, carry + i * 8 + j, -256 * k);
-            }
-        }
-        linear(t, terms);
-    }
-}
-
-fn schema(flow: bool) -> (TableSpec, Vec<Vec<Word>>) {
+// D = low - negative * 2^bits. Prices differ by at most 65535 in the
+// auction. The flow also subtracts a cost from two 20-bit potentials.
+fn schema(flow: bool, table: u16, links: &mut Vec<WireLink>) -> TableSpec {
     let count = if flow { 32 } else { 64 };
+    let bits = if flow { 21 } else { 16 };
+    let potentials = if flow { 16 * 20 } else { 0 };
     let public = 48 * count + if flow { 32 } else { 16 };
     let mut t = public_table(
         if flow {
@@ -212,153 +179,157 @@ fn schema(flow: bool) -> (TableSpec, Vec<Vec<Word>>) {
             "clearing_auction"
         },
         public,
-        if flow { 16 * 20 } else { 0 } + count * 60,
+        potentials + count * (16 + bits + 3),
     );
     let first = 2 + public;
-    let target = (2 + 48 * count, if flow { 32 } else { 16 }, 1);
-    let mut balances = vec![vec![]; if flow { 16 } else { 1 }];
+    let target = 2 + 48 * count;
+    let mut balances: Vec<_> = (0..if flow { 16 } else { 1 })
+        .map(|_| Port::default())
+        .collect();
     if flow {
-        balances[0].push(target);
-        balances[15].push((target.0, 32, -1));
+        balances[0].word(target, 32, 1);
+        balances[15].word(target, 32, -1);
     }
-    let mut equations = vec![];
+
+    // All complementary products use the same zero output. The matrix
+    // pins every bit independently of the schedule (their sum is zero).
+    let zero = t.num_wires;
+    t.num_wires += bits + 1;
+    for dst in zero..t.num_wires {
+        t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
+    }
+    let end = t.num_wires;
+    linear(&mut t, (zero..end).map(|i| (i, 1)));
     for e in 0..count {
         let cap = 2 + 48 * e;
         let cost = cap + 16;
         let x = cap + 32;
-        let slack = first + if flow { 16 * 20 } else { 0 } + 60 * e;
-        let plus = slack + 16;
-        let minus = plus + 21;
-        let positive = minus + 21;
-        let negative = positive + 1;
-        equations.push(vec![(x, 16, 1), (slack, 16, 1), (cap, 16, -1)]);
-        let mut price = vec![(plus, 21, -1), (minus, 21, 1)];
+        let slack = first + potentials + e * (16 + bits + 3);
+        let low = slack + 16;
+        let negative = low + bits;
+        let positive = negative + 1;
+        let neutral = negative + 2;
+        let mut capacity = Port::default();
+        capacity.word(x, 16, 1);
+        capacity.word(slack, 16, 1);
+        capacity.word(cap, 16, -1);
+        capacity.check(&mut t);
+
+        let mut price = Port::default();
+        price.word(low, bits, -1);
+        price.add(negative, 1 << bits);
         if flow {
             let (a, b) = endpoints(e as usize);
-            price.extend([
-                (cost, 16, -1),
-                (first + a as u32 * 20, 20, -1),
-                (first + b as u32 * 20, 20, 1),
-            ]);
-            balances[a].push((x, 16, -1));
-            balances[b].push((x, 16, 1));
+            price.word(cost, 16, -1);
+            price.word(first + a as u32 * 20, 20, -1);
+            price.word(first + b as u32 * 20, 20, 1);
+            balances[a].word(x, 16, -1);
+            balances[b].word(x, 16, 1);
         } else {
             let side = if e < 32 { 1 } else { -1 };
-            price.extend([(cost, 16, side), (target.0, 16, -side)]);
-            balances[0].push((x, 16, side));
+            price.word(cost, 16, side);
+            price.word(target, 16, -side);
+            balances[0].word(x, 16, side);
         }
-        equations.push(price);
-        // Positive benefit forces saturation, negative forces zero.
-        t.constraints
-            .push(SparseRow::product(vec![], positive, negative));
-        for (mag, flag, zero) in [(plus, positive, slack), (minus, negative, x)] {
-            for j in 0..21 {
-                t.constraints
-                    .push(SparseRow::product(vec![(mag + j, 1)], flag, mag + j));
-            }
-            for j in 0..16 {
-                t.constraints
-                    .push(SparseRow::product(vec![], flag, zero + j));
-            }
+        price.check(&mut t);
+
+        // D < 0 forces x=0. D > 0 excludes neutral and forces x=cap.
+        // D = 0 admits every feasible fill, including both endpoints.
+        linear(
+            &mut t,
+            [(negative, 1), (positive, 1), (neutral, 1), (1, -1)],
+        );
+        for (flag, word, width) in [
+            (negative, x, 16),
+            (positive, slack, 16),
+            (neutral, low, bits),
+        ] {
+            links.push(WireLink::Product {
+                table,
+                a: flag,
+                a_bits: 1,
+                b: word,
+                b_bits: width as u8,
+                out: zero,
+            });
         }
     }
-    equations.extend(balances);
-    for eq in &equations {
-        equation(&mut t, eq);
+    for balance in balances {
+        balance.check(&mut t);
     }
-    (t, equations)
+    t
 }
+
 pub(super) fn batch(w: &mut Witness, n: usize, flow: bool) -> Result<()> {
-    let (spec, eqs) = schema(flow);
-    use rayon::prelude::*;
+    let table = u16::try_from(w.srel.tables.len())?;
+    let hw = w.srel.hotwire.get_or_insert_with(|| HotwireLinkSpec {
+        regions: vec![],
+        virtual_reads: vec![],
+        bindings: vec![],
+    });
+    let spec = schema(flow, table, &mut hw.bindings);
     let count = if flow { 32 } else { 64 };
+    let bits = if flow { 21 } else { 16 };
     let stride = 6 * count + 4;
     let width = spec.num_hints as usize;
     let words = width.div_ceil(64);
     let mut public = vec![0u8; n * stride];
     let mut rows = Zeroizing::new(vec![0u64; n * words]);
-    let fill = |values: &mut Vec<i32>,
-                (i, (public, data)): (usize, (&mut [u8], &mut [u64]))|
-     -> Result<()> {
-        let s = Instance::solve(i, flow)?;
-        for e in 0..count {
-            for (j, v) in [s.cap[e], s.cost[e], s.fill[e]].into_iter().enumerate() {
-                let pos = 6 * e + 2 * j;
-                public[pos..pos + 2].copy_from_slice(&u16::try_from(v)?.to_le_bytes());
-                values[2 + 48 * e + 16 * j] = v;
-            }
-        }
-        let target = if flow {
-            u32::try_from(s.target)?
-        } else {
-            u32::from(u16::try_from(s.target)?)
-        };
-        public[6 * count..].copy_from_slice(&target.to_le_bytes());
-        values[2 + 48 * count] = s.target;
-        let mut hints = Row { data, pos: 0 };
-        let mut base = spec.public_ties as usize + 2;
-        if flow {
-            for p in s.pi {
-                values[base] = p;
-                base += 20;
-                hints.put(p as u64, 20);
-            }
-        }
-        for e in 0..count {
-            let d = if flow {
-                let (a, b) = endpoints(e);
-                s.pi[b] - s.pi[a] - s.cost[e]
-            } else if e < 32 {
-                s.cost[e] - s.target
-            } else {
-                s.target - s.cost[e]
-            };
-            for (v, bits) in [
-                (s.cap[e] - s.fill[e], 16),
-                (d.max(0), 21),
-                ((-d).max(0), 21),
-                (i32::from(d > 0), 1),
-                (i32::from(d < 0), 1),
-            ] {
-                values[base] = v;
-                base += bits;
-                hints.put(v as u64, bits);
-            }
-        }
-        for eq in &eqs {
-            let mut c = 0;
-            let bytes = eq
-                .iter()
-                .map(|&(_, width, _)| width)
-                .max()
-                .unwrap()
-                .div_ceil(8);
-            for j in 0..bytes {
-                for &(wire, _, sign) in eq {
-                    c += sign * ((values[wire as usize] >> (8 * j)) & 255);
-                }
-                if c % 256 != 0 {
-                    return Err("invalid primal or dual certificate".into());
-                }
-                c /= 256;
-                if j + 1 < bytes {
-                    hints.put(u64::from(i8::try_from(c)? as u8), 8);
-                }
-            }
-            if c != 0 {
-                return Err("unbalanced certificate".into());
-            }
-        }
-        assert_eq!(hints.pos, width);
-        Ok(())
-    };
-    // All base words referenced by the equations are overwritten on every row.
     public
         .par_chunks_exact_mut(stride)
         .zip_eq(rows.par_chunks_exact_mut(words))
         .enumerate()
         .with_min_len(16)
-        .try_for_each_init(|| vec![0; spec.num_wires as usize], fill)?;
+        .try_for_each(|(i, (public, data))| -> Result<()> {
+            let s = Instance::solve(i, flow)?;
+            let mut hints = Row { data, pos: 0 };
+            if flow {
+                for p in s.pi {
+                    if !(0..1 << 20).contains(&p) {
+                        return Err("potential exceeds 20 bits".into());
+                    }
+                    hints.put(p as u64, 20);
+                }
+            }
+            for e in 0..count {
+                for (j, v) in [s.cap[e], s.cost[e], s.fill[e]].into_iter().enumerate() {
+                    let pos = 6 * e + 2 * j;
+                    public[pos..pos + 2].copy_from_slice(&u16::try_from(v)?.to_le_bytes());
+                }
+                let d = if flow {
+                    let (a, b) = endpoints(e);
+                    s.pi[b] - s.pi[a] - s.cost[e]
+                } else if e < 32 {
+                    s.cost[e] - s.target
+                } else {
+                    s.target - s.cost[e]
+                };
+                let slack = u16::try_from(s.cap[e] - s.fill[e])?;
+                if (d > 0 && slack != 0) || (d < 0 && s.fill[e] != 0) {
+                    return Err("invalid complementary slackness".into());
+                }
+                hints.put(slack.into(), 16);
+                hints.put(d as u64 & ((1 << bits) - 1), bits);
+                hints.put(
+                    if d < 0 {
+                        1
+                    } else if d > 0 {
+                        2
+                    } else {
+                        4
+                    },
+                    3,
+                );
+            }
+            let target = if flow {
+                u32::try_from(s.target)?
+            } else {
+                u16::try_from(s.target)?.into()
+            };
+            public[6 * count..].copy_from_slice(&target.to_le_bytes());
+            assert_eq!(hints.pos, width);
+            Ok(())
+        })?;
     w.prepacked_table(spec, n, public, rows);
     Ok(())
 }

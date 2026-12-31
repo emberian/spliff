@@ -13,6 +13,8 @@ pub mod links;
 pub mod pcs;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod prepared;
+#[doc(hidden)]
+pub mod profile;
 pub mod range;
 pub mod relation;
 pub mod small_links;
@@ -295,6 +297,7 @@ impl VerifierKey {
             4 | 6 if !PAIR => {}
             _ => return None,
         }
+        let _decode = profile::Span::new("decode_digest");
         let mut p = SpliffProof::from_bytes(bytes)?;
         if PAIR {
             let [table] = p.tables.as_slice() else {
@@ -312,6 +315,7 @@ impl VerifierKey {
         {
             return None;
         }
+        drop(_decode);
         if p.columns == 5 {
             return b4_folded::verify(self, statement, &p, summary);
         }

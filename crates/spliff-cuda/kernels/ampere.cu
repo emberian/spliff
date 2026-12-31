@@ -1025,30 +1025,39 @@ extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out,
 extern "C" __global__ void splf_project(const L *w,const signed char *s1,
     const signed char *s2,const L *masks,int *out,
     U wr,U k,U np,L table,U pitch,U l1,U l2,U l3,U sparse) {
-    U a=blockIdx.x,r=blockIdx.y,tid=threadIdx.x;
-    int sum=0;
+    // Reuse the witness word, quotient and tensor coordinates across
+    // four projection rows. The 768-row axis is divisible by four.
+    constexpr U R=4;
+    U a=blockIdx.x,base=R*blockIdx.y,tid=threadIdx.x;
+    int sums[R]={};
     for (U i=tid;i<np*wr;i+=blockDim.x) {
         U p=i/wr, c=i%wr;
-        L x=table+(L(p)<<pitch)+c;
-        U mid=U(x>>l3)&((1u<<l2)-1), hi=U(x>>(l3+l2));
-        int s=int(s1[(r<<l1)+hi])*int(s2[(r<<l2)+mid]);
-        if (!s) continue;
         L v=w[(p*k+a)*wr+c];
         if (sparse && !v) continue;
+        L x=table+(L(p)<<pitch)+c;
+        U mid=U(x>>l3)&((1u<<l2)-1), hi=U(x>>(l3+l2));
         U b=U(x)&((1u<<l3)-1);
-        U index=2*((r<<l3)+b);
-        int d=__popcll(v&masks[index])-__popcll(v&masks[index+1]);
-        sum+=d*s;
+#pragma unroll
+        for (U j=0;j<R;j++) {
+            U r=base+j;
+            int s=int(s1[(r<<l1)+hi])*int(s2[(r<<l2)+mid]);
+            U index=2*((r<<l3)+b);
+            int d=__popcll(v&masks[index])-__popcll(v&masks[index+1]);
+            sums[j]+=d*s;
+        }
     }
-    __shared__ int sums[8];
-    sum=__reduce_add_sync(FULL,sum);
-    if (!(tid&31)) sums[tid/32]=sum;
+    __shared__ int partial[R][8];
+#pragma unroll
+    for (U j=0;j<R;j++) {
+        int sum=__reduce_add_sync(FULL,sums[j]);
+        if (!(tid&31)) partial[j][tid/32]=sum;
+    }
     __syncthreads();
-    if (!tid) {
+    if (tid<R) {
         int total=0;
-        for (U i=0;i<8;++i) total+=sums[i];
-        // Table zero initializes every output on the same stream.
-        U i=a*gridDim.y+r;
+#pragma unroll
+        for (U i=0;i<8;++i) total+=partial[tid][i];
+        U i=a*(R*gridDim.y)+base+tid;
         out[i]=table ? out[i]+total : total;
     }
 }
@@ -1092,5 +1101,6 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short2 *out,
 }
 
 #include "quotient.cuh"
+#include "radix4.cuh"
 
 #include "compact.cuh"

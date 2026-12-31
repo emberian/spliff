@@ -100,10 +100,14 @@ kernels! {
     hot_gather => 32,
     unpack_hints => 32,
     compiled_table => 32,
+    keccak_table => 32,
     bin1_packed => 32,
     fold_packed => 32,
     standalone_project => 32,
     standalone_fold => 32,
+    pm60_forward => 32,
+    pm60_dot => 128,
+    pm60_reduce => 128,
 }
 
 pub(super) struct Device {
@@ -153,7 +157,13 @@ impl Device {
                 }
                 let max = msg!(state,"maxTotalThreadsPerThreadgroup"=>usize);
                 if threads > max {
-                    return Err(format!("{name} requires {threads} threads per group, device supports {max}"));
+                    return Err(format!(
+                        "{name} requires {threads} threads per group, device supports {max}"
+                    ));
+                }
+                if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
+                    let bytes = msg!(state,"staticThreadgroupMemoryLength"=>usize);
+                    eprintln!("pipeline {name} threads={threads} max={max} tg_bytes={bytes}");
                 }
                 pipelines.push(pipeline);
             }
@@ -318,12 +328,7 @@ pub(super) struct Commands<'a> {
 impl<'a> Commands<'a> {
     /// Buffers must match the kernel signature and grid, and any device
     /// writes must be disjoint from active CPU references until completion.
-    pub unsafe fn dispatch(
-        &mut self,
-        kernel: Kernel,
-        buffers: &[&'a Buffer],
-        groups: [usize; 3],
-    ) {
+    pub unsafe fn dispatch(&mut self, kernel: Kernel, buffers: &[&'a Buffer], groups: [usize; 3]) {
         let state = &self.device.pipelines[kernel as usize];
         let threads = KERNELS[kernel as usize].1;
         msg!(self.enc,"setComputePipelineState:"=>(),state.id()=>Id);

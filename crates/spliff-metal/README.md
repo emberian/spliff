@@ -8,14 +8,18 @@ Use `cpu+metal` for CPU workers alongside the Metal queue. On other platforms
 
 ## Trace selection
 
-* `prove_table_fused` checks the complete canonical single-table descriptor
-  before using a compiled writer. The 20,562-wire weighted SHA-256 table
-  selects profile 2 and the 16,090-wire BLAKE3 table selects profile 3.
-  The writers emit W once. Both feed the same cone evaluator as the
-  general path to derive V. They preserve supplied public outputs,
-  zeroed scratch, intermediate carries and the order of the nonlinear
-  projection. A change in the schedule or constraints sends the table
-  through the general evaluator.
+* `prove_table_fused` checks the entire canonical single-table descriptor
+  before using a compiled writer. The weighted SHA-256 tables with 20,465
+  or 20,562 wires select profile 2. BLAKE3 with 15,962 or 16,090 wires
+  selects profile 3. Full Keccak permutations with 102,724 or 103,047
+  wires select profile 4. These profiles emit W and the Boolean forms
+  of V together. The same permutation of V in every column preserves
+  Gram products. The packed witness preserves public outputs, scratch
+  and carries in their original order. Keccak uses a SIMD group per
+  permutation, pairing bit positions 32 apart for lane rotations.
+  A changed schedule or constraint selects the general evaluator.
+  Standalone partial panels also use the general cone evaluator for
+  the extra complement coordinates.
 * The general evaluator compiles dependency levels into windows of at most
   8,192 wire slots. One SIMD group evaluates 32 executions. Gate operands
   stay in threadgroup memory within a window. Instruction fetches, input
@@ -26,6 +30,9 @@ Use `cpu+metal` for CPU workers alongside the Metal queue. On other platforms
   (SkipAdd) writes bits 1 and 2 of the seven-input count. Opcode 6
   (PopCount) lowers to full adders with four output planes for 1–15 inputs
   and five for 16–31. The temporary carries stay inside the window.
+  For widths divisible by 256 a SIMD transpose packs 32 rows at a time.
+  Full physical words copy directly into V. Only boundary words and
+  virtual coordinates require bitwise evaluation.
 * `compact_stage1` takes native words and produces the direct K=128 Stage 1
   profile. It shares the [CUDA trace source](../spliff-cuda/kernels/compact.cuh).
   Each SIMD lane packs consecutive rows into a column with a 32-bit carry.
@@ -101,14 +108,30 @@ a public row bias computed once during setup. This also handles bits
 set in both masks. Folding uses eight signed weight planes per group
 of 32 columns. No FP32 expansion is needed for these Metal operations.
 
-Standalone B4 uses one global Gram and 768 three-factor Bin1 rows per
-column. The host draws `tensor-bin1/v3` and `shared-alpha` in the
-`folded/b4/hiding/v2` transcript. The device returns one signed i16
+Standalone B4 and resident PM60 use one global Gram and 768 three-factor
+Bin1 rows per column. Four columns share the tensor signs and masks
+in each SIMD group. The device returns one signed i16
 per wire for each of 18 challenges. At K ≤ 128 the largest magnitude
 is 16,256. Wider B4 folds check for i16 overflow on device and the host
 checks the 16,380 acceptance bound before committing the single Z digit.
 
+For one unlinked table without selectors or memory protocols, PM60 keeps
+W resident through 128 columns, 64 panels and 512 rings per row. The
+device transforms packed binary columns or signed 2,048-ring PCS blocks
+and evaluates six rank products. Each key load feeds up to four blocks.
+The CPU finishes the inverse transforms and the upper tree levels.
+Both schedules use this path for full-width bottom blocks of the
+radix-four W₀ tree. Each proof reuses the transform buffers across batches.
+Page-aligned PCS inputs and eligible Gram, B4, Bin1 and fold outputs
+use shared no-copy storage. Other slices use owned shared buffers.
+
 ## Measurements
+
+The [w105 M2 Max run](measurements/w105.md) includes the warm Stage 1
+and standalone measurements, per-stage timings and pipeline limits.
+Use `SPLIFF_FOLDED_TIMINGS=1` for host marks. `SPLIFF_METAL_TIMINGS=1`
+splits command buffers for diagnostic GPU timestamps and reports
+standalone copies. Leave it unset for wall-time comparisons.
 
 The [M2 Max samples](measurements/m2-max.csv) predate batching. They use one warm-up (trial 0)
 and one measured run (trial 1) on an interactive laptop. The proof comparison
@@ -117,7 +140,7 @@ updated kernels and host dispatch. Its historical SHA-256 file has SHA-256
 `6532dc8b4cca28f1e89bfd108231abfe41222434d9a5f720460dada13302aba9`.
 The harness checked the CPU digest, integer fold, both commitment images,
 proof verification and statement and proof mutations. The current weighted
-SHA-256 table has 20,562 wires and produces a different transcript.
+SHA-256 table has 20,465 wires and produces a different transcript.
 
 | Profile | Panels | Stage 1 ms | Prover ms |
 | --- | ---: | ---: | ---: |

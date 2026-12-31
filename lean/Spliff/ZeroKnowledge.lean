@@ -210,7 +210,9 @@ def FoldedPacking (p : Ordinary) : Prop :=
   let maskStart := LEAF_MAX_RINGS_FAST - pcsRank - 30
   PCS_RANK_FAST = pcsRank ∧ R_BLK_FAST = 2048 ∧ MAX_BLOCKS_FAST = 8192 ∧
   LEAF_MAX_RINGS_FAST = 256 ∧ maskStart - blindStart = 126 ∧
-  n ≤ blindRings 2 ∧ n ≤ (maskStart - blindStart) * 3
+  n ≤ blindRings 2 ∧ n ≤ (maskStart - blindStart) * 3 ∧
+  (n + 125) / 126 = (if n = 377 then 3 else 1) ∧
+  64 + 24 + 126 + 30 + pcsRank = LEAF_MAX_RINGS_FAST ∧ 5 * (6 + 17 + 1) = 30 * 4
 
 open V4 in
 /-- LHL for a single folded root. The projection law is a hypothesis

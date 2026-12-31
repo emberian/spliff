@@ -5,7 +5,7 @@ pub(super) const TABLE: u16 = 4;
 
 pub(super) struct Dense {
     material: Vec<u8>,
-    pins: Vec<(usize, Vec<u8>)>,
+    pins: Vec<std::ops::Range<usize>>,
     matrices: Vec<(usize, Mat)>,
 }
 
@@ -19,15 +19,17 @@ impl Dense {
         }
         let parts = layout::layout();
         let g = layout::geometry(&parts);
-        let header = layout::header(&parts);
-        let mut material = header.clone();
-        let mut pins = vec![(0, header)];
-        let mut fields = std::collections::HashMap::new();
-        for part in parts.iter().filter(|p| !p.name.contains(".mlp.experts.")) {
-            let mut prefix = part.name.as_bytes().to_vec();
-            prefix.extend([0, 0]); // name terminator and dense record number
-            pins.push((material.len(), prefix.clone()));
-            material.extend(prefix);
+        let mut material = layout::header(&parts);
+        let dense = parts.iter().filter(|p| !p.name.contains(".mlp.experts."));
+        material.reserve(dense.clone().map(|p| p.name.len() + 66).sum());
+        let mut pins = Vec::with_capacity(parts.len() + 1);
+        pins.push(0..material.len());
+        let mut fields = std::collections::HashMap::with_capacity(parts.len());
+        for part in dense {
+            let start = material.len();
+            material.extend_from_slice(part.name.as_bytes());
+            material.extend([0, 0]); // name terminator and dense record number
+            pins.push(start..material.len());
             fields.insert(part.name.as_str(), material.len());
             let record = match &src {
                 Some((_, _, catalog)) => *catalog.get(&part.name).ok_or("dense record")?,
@@ -39,7 +41,7 @@ impl Dense {
             return Err("dense catalog disagrees with pinned key".into());
         }
 
-        let mut matrices = Vec::new();
+        let mut matrices = Vec::with_capacity(5);
         for suffix in [
             "gate",
             "shared_expert.gate_proj",
@@ -99,8 +101,8 @@ impl Dense {
         salted: bool,
     ) -> (Vec<Mat>, Vec<usize>) {
         let span = trees.derived(&self.material, b"Q4/dense/v1");
-        for (i, bytes) in self.pins {
-            span.pin(&mut trees.links, i, &bytes);
+        for range in self.pins {
+            span.pin(&mut trees.links, range.start, &self.material[range]);
         }
         let P(t, r, w) = span.root;
         for (i, b) in router::KEY[9..41].chunks_exact(8).enumerate() {
@@ -111,12 +113,14 @@ impl Dense {
             ));
         }
         let mut ends = vec![0];
-        let mut mats = Vec::new();
+        let mut mats = Vec::with_capacity(self.matrices.len());
         for (offset, mat) in self.matrices {
             let matrix = mat.weight_tree(trees, 1);
             span.bind(&mut trees.links, offset, matrix.root, 32);
             // All inputs of width 2048 share the first routed gate/up row.
-            mat.bind(trees, matrix, roots, public, &mut ends, TABLE, false, salted);
+            mat.bind(
+                trees, matrix, roots, public, &mut ends, TABLE, false, salted,
+            );
             mats.push(mat);
         }
         (mats, ends)

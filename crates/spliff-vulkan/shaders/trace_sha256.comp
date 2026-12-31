@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define SCRATCH_WORDS 3u
+#define SCRATCH_WORDS 2u
+#define SCRATCH_TAIL 9u
 #include "trace_weighted.glsl"
 
 const uint K[64]=uint[64](0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
@@ -38,18 +39,23 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
     a=m0; b=m1; c=m2; d=m3;
     uvec4 s=h0,t=h1;
     for(uint i=0;i<64;i++) {
-        uint x=s.x,e=t.x,ef=e&t.y,eg=e&t.z;
+        uint x=s.x,e=t.x,eg=e&t.z,ch=eg^(e&t.y)^t.z;
         uint u=ror(e,6),v=ror(e,11),q=ror(e,25);
         uint l=ror(x,2),m=ror(x,13),n=ror(x,22);
         uint majority=maj(x,s.y,s.z);
         word(w,maj(u,v,q)); word(w,maj(l,m,n)); word(w,majority);
-        word(w,spread(ef&65535u)|(spread(eg&65535u)<<1));
-        word(w,spread(ef>>16)|(spread(eg>>16)<<1));
+        word(w,spread(eg&65535u)|(spread(ch&65535u)<<1));
+        word(w,spread(eg>>16)|(spread(ch>>16)<<1));
         uvec2 base=uvec2(t.w,0);
-        plus(base,u^v^q); plus(base,ef^eg^t.z); plus(base,K[i]); plus(base,a.x);
+        plus(base,u^v^q); plus(base,ch); plus(base,K[i]); plus(base,a.x);
         uvec2 na=base, ne=base;
         plus(na,l^m^n); plus(na,majority); plus(ne,s.w);
-        word(w,na.x); bits(w,na.y,3); word(w,ne.x); bits(w,ne.y,3);
+        if(i==63) {
+            plus(na,h0.x); plus(ne,h1.x);
+            bits(w,na.y,3); bits(w,ne.y,3);
+        } else {
+            word(w,na.x); bits(w,na.y,3); word(w,ne.x); bits(w,ne.y,3);
+        }
         uint z=a.y,y=d.z;
         // Only W[16..63] will be consumed by a later round.
         uint next=i<48 ? a.x+c.y+(ror(z,7)^ror(z,18)^(z>>3))+(ror(y,17)^ror(y,19)^(y>>10)) : 0;
@@ -57,5 +63,5 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
         s=uvec4(na.x,s.xyz); t=uvec4(ne.x,t.xyz);
     }
     uvec4 u=uvec4(lessThan(s+h0,s)), v=uvec4(lessThan(t+h1,t));
-    bits(w,u.x|(u.y<<1)|(u.z<<2)|(u.w<<3)|(v.x<<4)|(v.y<<5)|(v.z<<6)|(v.w<<7),8);
+    bits(w,u.y|(u.z<<1)|(u.w<<2)|(v.y<<3)|(v.z<<4)|(v.w<<5),6);
 }

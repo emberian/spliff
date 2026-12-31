@@ -10,6 +10,28 @@ impl<'a> Builder<'a> {
         Self { table }
     }
 
+    /// Count a triple into preallocated destinations. When only the high
+    /// bit is live, Booleanity of the remainder fixes the majority exactly.
+    pub(crate) fn count3(&mut self, [a, b, c]: [u32; 3], low: Option<u32>, high: u32) {
+        let t = &mut self.table;
+        let mut terms = Vec::with_capacity(5);
+        terms.extend([a, b, c].into_iter().filter(|&x| x != 0).map(|x| (x, 1)));
+        terms.push((high, -2));
+        if let Some(low) = low {
+            t.forward_schedule.push(BitSliceOp::SkipAdd {
+                dst_lo: low,
+                dst_hi: high,
+                inputs: [a, a, b, b, c, c, 0],
+            });
+            terms.push((low, -1));
+            t.constraints.push(SparseRow::linear(terms));
+        } else {
+            t.forward_schedule
+                .push(BitSliceOp::Maj3 { dst: high, a, b, c });
+            t.constraints.push(SparseRow::affine_bit(terms));
+        }
+    }
+
     /// Return the four (1..=15 inputs) or five (16..=31 inputs) physical
     /// count bits, least significant first. Repeated operands count repeatedly.
     pub fn popcount(&mut self, inputs: &[u32]) -> std::ops::Range<u32> {
@@ -20,7 +42,13 @@ impl<'a> Builder<'a> {
         t.num_wires = dst.checked_add(width as u32).expect("wire limit");
         let outputs = dst..t.num_wires;
         let mut terms = Vec::with_capacity(inputs.len() + outputs.len());
-        terms.extend(inputs.iter().map(|&w| (w, 1i8)));
+        // Keep the opcode's exact arity. Adjacent equal inputs need only
+        // one matrix term, and the maximum multiplicity is 31.
+        for run in inputs.chunk_by(|a, b| a == b) {
+            if run[0] != 0 {
+                terms.push((run[0], run.len() as i8));
+            }
+        }
         terms.extend(outputs.clone().enumerate().map(|(j, w)| (w, -(1i8 << j))));
         t.constraints.push(SparseRow::linear(terms));
         t.forward_schedule.push(BitSliceOp::PopCount {

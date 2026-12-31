@@ -237,6 +237,14 @@ impl CudaAmpereEngine {
     }
 }
 impl FusedTableEngine for CudaAmpereEngine {
+    fn radix4_tail(
+        &self,
+        input: &spliff_prover::stage1::Radix4Tail<'_>,
+        bind: &mut spliff_prover::stage1::Radix4Bind<'_>,
+    ) -> std::result::Result<spliff_core::E4, spliff_prover::ProveError> {
+        session::resident::radix4::run(self, input, bind)
+    }
+
     fn accelerated_b4(&self) -> bool {
         true
     }

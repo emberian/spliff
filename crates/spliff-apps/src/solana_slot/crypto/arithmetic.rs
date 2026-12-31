@@ -1,9 +1,9 @@
-//! Integer equations for a*b = q*p + r, a+b = q*p + r and
-//! digest = q*p + r. Multiplication uses exact unsigned product links.
+//! Integer equations for a*b = q*p + r and digest = q*p + r.
 //! Intermediate residues may be redundant. Canonical encodings are
 //! enforced at every boundary that observes bits or compares values.
 use super::*;
 use num_integer::Integer;
+use std::cell::OnceCell;
 
 mod products;
 use products::Products;
@@ -13,195 +13,399 @@ enum Op {
     Add,
     Mul,
     Reduce,
+    Pair(i8),
 }
 
-fn write_le(out: &mut [u8], x: &Nat) {
-    assert!(x.bits() <= (out.len() * 8) as u64);
-    let mut digits = x.iter_u32_digits();
-    for chunk in out.chunks_mut(4) {
-        let word = digits.next().unwrap_or(0).to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
+fn put_nat(row: &mut Row<'_>, x: &Nat, width: usize) {
+    assert!(x.bits() <= width as u64);
+    let mut digits = x.iter_u64_digits();
+    for i in (0..width).step_by(64) {
+        row.put(digits.next().unwrap_or(0), (width - i).min(64));
     }
 }
 
-// Reuse the digit, carry and product storage for successive physical rows.
 struct Scratch {
-    bytes: Vec<u8>,
     words: Vec<u64>,
     columns: Vec<i64>,
     values: Vec<[u64; 2]>,
 }
+
+// Prefix in bits: operands, residues, quotients, optional unreduced sums.
+// Product hints follow the prefix, then the signed column carries.
 struct Equation {
     name: String,
-    hints: usize,
     scratch: RefCell<Scratch>,
     op: Op,
     p: Vec<i64>,
-    // Number of radix-65536 digits in the unreduced input and quotient.
-    input: usize,
+    width: usize,
+    result: usize,
     quotient: usize,
+    qbits: usize,
+    carries: usize,
     columns: usize,
-    carry: usize,
-    products: Products,
+    carry_bits: usize,
+    hints: usize,
+    products: Vec<Products>,
+    bias: Nat,
 }
+
 impl Equation {
     fn new(name: String, op: Op, modulus: &Nat, bytes: usize) -> Self {
-        let p: Vec<_> = le(modulus, bytes)
+        let width = 8 * bytes;
+        let pair = matches!(op, Op::Pair(_));
+        let outputs = if pair { 2 } else { 1 };
+        let result = match op {
+            Op::Reduce => 512,
+            Op::Pair(_) => 4 * width,
+            _ => 2 * width,
+        };
+        let quotient = result + outputs * width;
+        let qbits = match op {
+            Op::Add => 1,
+            Op::Reduce => 528 - width,
+            _ => width,
+        };
+        let sums = quotient + outputs * qbits;
+        let mut carries = sums;
+        let operands: &[[usize; 2]] = match op {
+            Op::Mul => &[[0, width]],
+            Op::Pair(_) => {
+                carries += 2 * width;
+                &[[0, 2 * width], [width, 3 * width], [sums, sums + width]]
+            }
+            _ => &[],
+        };
+        let products: Vec<_> = operands
+            .iter()
+            .map(|&ports| {
+                let plan = Products::new(width, ports, carries);
+                carries = plan.end;
+                plan
+            })
+            .collect();
+        let mut p: Vec<_> = le(modulus, bytes)
             .chunks_exact(2)
             .map(|p| i64::from(u16::from_le_bytes([p[0], p[1]])))
             .collect();
-        let n = p.len();
-        let (input, quotient, columns, carry) = match op {
-            Op::Mul => (2 * n, n, 2 * n, 24),
-            Op::Reduce => (32, 33 - n, 33, 24),
-            Op::Add => (2 * n, 1, n + 1, 8),
-        };
-        let products = if op == Op::Mul {
-            Products::new(bytes)
+        let (columns, carry_bits) = if op == Op::Add {
+            (width / 32, 2)
         } else {
-            Products::default()
+            // Balance the modulus digits. In particular 2^255-19
+            // becomes just -19 and 2^15 at the two ends.
+            for i in 0..p.len() - 1 {
+                if p[i] >= 32768 {
+                    p[i] -= 65536;
+                    p[i + 1] += 1;
+                }
+            }
+            // Each positive/negative part bounds its half of q*p.
+            // Include every shifted leaf, input, bias and residue.
+            // A bound B on the sum of digit weights also bounds the
+            // next carry: (B * (2^16 - 1) + B) / 2^16 = B.
+            let bound = [1, -1]
+                .map(|sign| p.iter().map(|v| (v * sign).max(0)).sum::<i64>())
+                .into_iter()
+                .max()
+                .unwrap()
+                + products.iter().map(Products::column_bound).sum::<i64>()
+                + 3;
+            let bits = (bound.ilog2() + 2) as usize;
+            (if op == Op::Reduce { 33 } else { width / 8 }, bits)
         };
-        let hints = 16 * (input + quotient + n) + products.bits + (columns - 1) * carry;
+        let scratch_len = products
+            .iter()
+            .map(Products::scratch_len)
+            .max()
+            .unwrap_or(0);
+        let hints = carries
+            + outputs * (columns - 1) * carry_bits
+            + if pair { 2 * (width / 32 - 1) } else { 0 };
         Self {
             name,
-            scratch: RefCell::new(Scratch {
-                bytes: vec![0; hints.div_ceil(8)],
-                words: vec![0; hints.div_ceil(64)],
-                columns: vec![0; columns],
-                values: Vec::new(),
-            }),
             op,
             p,
-            input,
+            width,
+            result,
             quotient,
+            qbits,
+            carries,
             columns,
-            carry,
-            products,
+            carry_bits,
             hints,
+            products,
+            bias: if op == Op::Pair(-1) {
+                modulus * modulus
+            } else {
+                Nat::default()
+            },
+            scratch: RefCell::new(Scratch {
+                words: vec![0; hints.div_ceil(64)],
+                columns: vec![0; columns * outputs],
+                values: Vec::with_capacity(scratch_len),
+            }),
         }
     }
-    fn emit(&self, c: &Circuit, input: impl FnOnce(&mut [u8]), q: &Nat, r: &Nat) -> Port {
+
+    fn emit(&self, c: &Circuit, prefix: impl FnOnce(&mut Row<'_>)) -> Port {
         let mut scratch = self.scratch.borrow_mut();
-        let Scratch { bytes, words, columns, values } = &mut *scratch;
-        let len = 2 * (self.input + self.quotient + self.p.len());
-        let src = &mut bytes[..len];
-        let (x, qr) = src.split_at_mut(2 * self.input);
-        let (quotient, residue) = qr.split_at_mut(2 * self.quotient);
-        input(x);
-        write_le(quotient, q);
-        write_le(residue, r);
+        let Scratch {
+            words,
+            columns,
+            values,
+        } = &mut *scratch;
         words.fill(0);
         columns.fill(0);
-        let mut hints = Row { data: words, pos: 0 };
-        if let Err(message) = self.write(src, columns, &mut hints, values) {
+        let mut hints = Row {
+            data: words,
+            pos: 0,
+        };
+        prefix(&mut hints);
+        for (i, plan) in self.products.iter().enumerate() {
+            let mut parts = [0; 48];
+            plan.write(&mut parts[..self.columns], &mut hints, values);
+            for (chunk, weight) in columns.chunks_exact_mut(self.columns).zip(self.weights(i)) {
+                for (column, part) in chunk.iter_mut().zip(parts) {
+                    *column += i64::from(weight) * part;
+                }
+            }
+        }
+        assert_eq!(hints.pos, self.carries);
+        if let Err(message) = self.write_carries(columns, &mut hints) {
             c.fail(message);
         }
-        for (chunk, word) in bytes.chunks_mut(8).zip(words.iter()) {
-            chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+        let row = c.words(&self.name, || self.matrix(), words);
+        if row.1 == 0 {
+            for plan in &self.products {
+                plan.links(row.0, &mut c.edges.borrow_mut());
+            }
         }
-        c.row(&self.name, || self.matrix(), bytes)
+        row
     }
-    fn write(
+
+    // ac ± bd and (a+b)(c+d) - ac - bd.
+    fn weights(&self, product: usize) -> [i8; 2] {
+        match self.op {
+            Op::Pair(sign) => [[1, -1], [sign, -1], [0, 1]][product],
+            _ => [1, 0],
+        }
+    }
+
+    fn write_carries(
         &self,
-        src: &[u8],
         columns: &mut [i64],
         hints: &mut Row<'_>,
-        values: &mut Vec<[u64; 2]>,
     ) -> std::result::Result<(), &'static str> {
-        let n = self.p.len();
-        let limbs = src.as_chunks::<2>().0;
-        let digit = |i: usize| i64::from(u16::from_le_bytes(limbs[i]));
-        hints.bytes(src);
-        if self.op == Op::Mul {
-            self.products.write(&src[..4 * n], columns, hints, values);
-            hints.pos = src.len() * 8 + self.products.bits;
-        }
-        let mut c = 0i64;
-        for (k, &column) in columns.iter().enumerate() {
-            c += column;
-            if k < n {
-                c -= digit(self.input + self.quotient + k);
-            }
-            if self.op == Op::Reduce && k < self.input {
-                c += digit(k);
-            }
-            if self.op == Op::Add && k < n {
-                c += digit(k) + digit(k + n);
-            }
-            for i in (k + 1).saturating_sub(self.quotient)..=k.min(n - 1) {
-                c -= self.p[i] * digit(self.input + k - i);
-            }
-            if c & 65535 != 0 {
-                return Err("arithmetic column residue not divisible by 2^16");
-            }
-            c >>= 16;
-            if k + 1 < self.columns {
-                if c.abs() >= 1 << (self.carry - 1) {
-                    return Err("arithmetic carry out of range");
-                }
-                hints.put(c as u64 & ((1 << self.carry) - 1), self.carry);
-            }
-        }
-        if c != 0 {
-            return Err("arithmetic final carry nonzero");
-        }
-        if hints.pos != self.hints {
-            return Err("arithmetic hint bit count mismatch");
-        }
-        Ok(())
-    }
-    fn matrix(&self) -> TableSpec {
-        let n = self.p.len();
-        let q = 2 + self.input * 16;
-        let r = q + self.quotient * 16;
-        let carries = r + n * 16 + self.products.bits;
-        let mut t = table("", self.hints as u32);
-        let mut columns = vec![vec![]; self.columns];
-        self.products.constrain(&mut t, &mut columns);
-        // At most 24 modulus products and 108 * 8 signed 16-bit pieces
-        // per column keep |carry| below 24*2^16 + 1024. The last column
-        // has no outgoing wire, so telescoping gives equality in Z.
-        for (k, mut terms) in columns.into_iter().enumerate() {
-            let mut digit = |base: usize, coeff| {
-                terms.extend((0..16).map(|j| ((base + j) as u32, coeff, j as u8)));
-            };
-            if k < n {
-                digit(r + 16 * k, -1);
-            }
-            if self.op == Op::Reduce && k < self.input {
-                digit(2 + 16 * k, 1);
-            }
-            if self.op == Op::Add && k < n {
-                digit(2 + 16 * k, 1);
-                digit(2 + 16 * (n + k), 1);
-            }
-            for i in 0..=k.min(n - 1) {
-                let j = k - i;
-                if j < self.quotient {
-                    // Constant modulus digits use three six-bit slices.
-                    for a in 0..16 {
-                        for b in [0, 6, 12] {
-                            let v = ((self.p[i] >> b) & 63) as i8;
-                            if v != 0 {
-                                terms.push(((q + 16 * j + a) as u32, -v, (a + b) as u8));
-                            }
+        let width = self.width;
+        if self.op == Op::Add {
+            let q = hints.data[self.quotient / 64] as i64;
+            self.add_carries(hints, 0, self.result, Some(q))?;
+        } else {
+            for (side, chunk) in columns.chunks_exact_mut(self.columns).enumerate() {
+                let digit = |bit: usize| (hints.data[bit / 64] >> (bit % 64) & 65535) as i64;
+                let q = self.quotient + side * self.qbits;
+                let r = self.result + side * width;
+                for (i, &p) in self.p.iter().enumerate() {
+                    chunk[i] -= digit(r + 16 * i);
+                    if p != 0 {
+                        for j in 0..self.qbits / 16 {
+                            chunk[i + j] -= p * digit(q + 16 * j);
                         }
                     }
                 }
-            }
-            for (idx, shift, sign) in [(k, 16, -1i8), (k.wrapping_sub(1), 0, 1)] {
-                if idx >= self.columns - 1 {
-                    continue;
+                if self.op == Op::Reduce {
+                    for (i, column) in chunk[..32].iter_mut().enumerate() {
+                        *column += digit(16 * i);
+                    }
                 }
-                for j in 0..self.carry {
-                    let s = j + shift;
-                    let weight = if j + 1 == self.carry { -sign } else { sign };
-                    terms.push(((carries + idx * self.carry + j) as u32, weight, s as u8));
+                if side == 0 {
+                    for (i, x) in self.bias.iter_u32_digits().enumerate() {
+                        chunk[2 * i] += i64::from(x & 65535);
+                        chunk[2 * i + 1] += i64::from(x >> 16);
+                    }
+                }
+                let mut carry = 0;
+                for (i, &column) in chunk.iter().enumerate() {
+                    carry += column;
+                    if carry & 65535 != 0 {
+                        return Err("arithmetic column residue not divisible by 2^16");
+                    }
+                    carry >>= 16;
+                    if i + 1 < self.columns {
+                        if carry.abs() >= 1 << (self.carry_bits - 1) {
+                            return Err("arithmetic carry out of range");
+                        }
+                        hints.put(carry as u64 & ((1 << self.carry_bits) - 1), self.carry_bits);
+                    }
+                }
+                if carry != 0 {
+                    return Err("arithmetic final carry nonzero");
                 }
             }
+            if matches!(self.op, Op::Pair(_)) {
+                for side in 0..2 {
+                    self.add_carries(
+                        hints,
+                        side * 2 * width,
+                        self.quotient + (2 + side) * width,
+                        None,
+                    )?;
+                }
+            }
+        }
+        assert_eq!(hints.pos, self.hints);
+        Ok(())
+    }
+
+    fn add_carries(
+        &self,
+        hints: &mut Row<'_>,
+        a: usize,
+        r: usize,
+        q: Option<i64>,
+    ) -> std::result::Result<(), &'static str> {
+        let mut carry = 0;
+        for k in 0..self.width / 32 {
+            let word =
+                |base: usize| (hints.data[base / 64 + k / 2] >> (32 * (k % 2))) as u32 as i64;
+            let p = self.p[2 * k] + (self.p[2 * k + 1] << 16);
+            carry += word(a) + word(a + self.width) - word(r) - q.unwrap_or(0) * p;
+            if carry as u32 != 0 {
+                return Err("arithmetic addition residue not divisible by 2^32");
+            }
+            carry >>= 32;
+            if k + 1 < self.width / 32 {
+                if q.is_some() {
+                    hints.put(carry as u64 & 3, 2);
+                } else {
+                    hints.put(carry as u64, 1);
+                }
+            }
+        }
+        if carry != 0 {
+            return Err("arithmetic final carry nonzero");
+        }
+        Ok(())
+    }
+
+    fn matrix(&self) -> TableSpec {
+        let mut t = table("", self.hints as u32);
+        let width = self.width;
+        if self.op == Op::Add {
+            self.add_matrix(&mut t, 0, self.result, self.carries, true);
+            return t;
+        }
+        let outputs = if matches!(self.op, Op::Pair(_)) { 2 } else { 1 };
+        let mut columns = vec![vec![]; self.columns * outputs];
+        for (i, plan) in self.products.iter().enumerate() {
+            let mut parts = vec![vec![]; self.columns];
+            plan.constrain(&mut t, &mut parts);
+            for (chunk, weight) in columns.chunks_exact_mut(self.columns).zip(self.weights(i)) {
+                if weight != 0 {
+                    for (column, part) in chunk.iter_mut().zip(&parts) {
+                        column.extend(part.iter().map(|&(w, c, s)| (w, c * weight, s)));
+                    }
+                }
+            }
+        }
+        // No carry leaves the last column. Telescoping therefore gives
+        // exact equality over Z, including the bias on the real part.
+        for (index, mut terms) in columns.into_iter().enumerate() {
+            let (side, k) = (index / self.columns, index % self.columns);
+            let q = self.quotient + side * self.qbits;
+            let r = self.result + side * width;
+            if k < self.p.len() {
+                terms.extend((0..16).map(|j| ((2 + r + 16 * k + j) as u32, -1, j as u8)));
+            }
+            if self.op == Op::Reduce && k < 32 {
+                terms.extend((0..16).map(|j| ((2 + 16 * k + j) as u32, 1, j as u8)));
+            }
+            if side == 0 {
+                terms.extend(
+                    (0..16)
+                        .filter(|j| self.bias.bit((16 * k + j) as u64))
+                        .map(|j| (1, 1, j as u8)),
+                );
+            }
+            for i in (k + 1).saturating_sub(self.qbits / 16)..=k.min(self.p.len() - 1) {
+                let p = self.p[i];
+                for b in [0, 6, 12] {
+                    let v = (p.signum() * ((p.abs() >> b) & 63)) as i8;
+                    if v != 0 {
+                        terms.extend(
+                            (0..16).map(|a| ((2 + q + 16 * (k - i) + a) as u32, -v, (a + b) as u8)),
+                        );
+                    }
+                }
+            }
+            let start = self.carries + side * (self.columns - 1) * self.carry_bits;
+            carries(&mut terms, k, self.columns, start, self.carry_bits, 16);
             t.constraints.push(SparseRow::weighted(terms));
         }
+        if outputs == 2 {
+            let start = self.carries + outputs * (self.columns - 1) * self.carry_bits;
+            for i in 0..2 {
+                self.add_matrix(
+                    &mut t,
+                    i * 2 * width,
+                    self.quotient + (2 + i) * width,
+                    start + i * (width / 32 - 1),
+                    false,
+                );
+            }
+        }
         t
+    }
+
+    fn add_matrix(&self, t: &mut TableSpec, a: usize, r: usize, start: usize, modular: bool) {
+        for k in 0..self.width / 32 {
+            let mut terms = Vec::with_capacity(132);
+            for (base, c) in [(a, 1), (a + self.width, 1), (r, -1)] {
+                terms.extend((0..32).map(|j| ((2 + base + 32 * k + j) as u32, c, j as u8)));
+            }
+            if modular {
+                let p = self.p[2 * k] + (self.p[2 * k + 1] << 16);
+                for j in 0..32 {
+                    if p.abs() >> j & 1 != 0 {
+                        terms.push(((2 + self.quotient) as u32, -p.signum() as i8, j));
+                    }
+                }
+            }
+            carries(
+                &mut terms,
+                k,
+                self.width / 32,
+                start,
+                if modular { 2 } else { 1 },
+                32,
+            );
+            t.constraints.push(SparseRow::weighted(terms));
+        }
+    }
+}
+
+fn carries(
+    terms: &mut Vec<(u32, i8, u8)>,
+    k: usize,
+    columns: usize,
+    start: usize,
+    bits: usize,
+    radix: usize,
+) {
+    for (index, shift, sign) in [(k, radix, -1i8), (k.wrapping_sub(1), 0, 1)] {
+        if index < columns - 1 {
+            for j in 0..bits {
+                let coeff = if bits > 1 && j + 1 == bits {
+                    -sign
+                } else {
+                    sign
+                };
+                terms.push((
+                    (2 + start + index * bits + j) as u32,
+                    coeff,
+                    (j + shift) as u8,
+                ));
+            }
+        }
     }
 }
 
@@ -209,12 +413,14 @@ pub(super) struct Field<'a> {
     pub c: &'a Circuit,
     pub p: Nat,
     pub n: usize,
+    prefix: &'static str,
     canonical: String,
     values: RefCell<Vec<Nat>>,
     constants: RefCell<HashMap<Nat, (Port, usize)>>,
     add: Equation,
     mul: Equation,
     reduce: Equation,
+    pair: OnceCell<Equation>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct F<'a> {
@@ -226,6 +432,8 @@ impl<'a> Field<'a> {
     pub fn new(c: &'a Circuit, prefix: &'static str, p: Nat, n: usize) -> Self {
         Self {
             c,
+            prefix,
+            pair: OnceCell::new(),
             canonical: format!("{prefix}_canonical"),
             n,
             add: Equation::new(format!("{prefix}_add"), Op::Add, &p, n),
@@ -247,7 +455,16 @@ impl<'a> Field<'a> {
         }
     }
     pub fn var(&self, x: Nat) -> F<'_> {
-        let port = self.c.row(
+        let mut data = [0; 6];
+        put_nat(
+            &mut Row {
+                data: &mut data,
+                pos: 0,
+            },
+            &x,
+            8 * self.n,
+        );
+        let port = self.c.words(
             &self.canonical,
             || {
                 // x < p iff x + (2^width - p) does not carry out.
@@ -255,12 +472,12 @@ impl<'a> Field<'a> {
                 let mut t = table("", (8 * self.n) as u32);
                 let mut carry = 0;
                 for j in 0..8 * self.n {
-                    carry = full(&mut t, 2 + j as u32, bound.bit(j as u64) as u32, carry).1;
+                    carry = majority(&mut t, 2 + j as u32, bound.bit(j as u64) as u32, carry);
                 }
                 linear(&mut t, [(carry, 1)]);
                 t
             },
-            &le(&x, self.n),
+            &data[..self.n / 8],
         );
         self.from_port(port, x)
     }
@@ -283,21 +500,23 @@ impl<'a> Field<'a> {
     pub fn reduce(&self, bytes: &[u8; 64]) -> (Port, F<'_>) {
         let x = Nat::from_bytes_le(bytes);
         let (q, r) = x.div_rem(&self.p);
-        let row = self
-            .reduce
-            .emit(self.c, |out| out.copy_from_slice(bytes), &q, &r);
+        let row = self.reduce.emit(self.c, |out| {
+            out.bytes(bytes);
+            put_nat(out, &r, self.reduce.width);
+            put_nat(out, &q, self.reduce.qbits);
+        });
         let out = self.var(r);
-        self.c.copy(
-            at(row, 512 + 16 * self.reduce.quotient),
-            out.port,
-            8 * self.n,
-        );
+        self.c
+            .copy(at(row, self.reduce.result), out.port, 8 * self.n);
         (row, out)
     }
 }
 impl<'a> F<'a> {
     pub fn val(self) -> Nat {
         self.f.values.borrow()[self.index].clone()
+    }
+    pub fn write(self, row: &mut Row<'_>) {
+        put_nat(row, &self.f.values.borrow()[self.index], 8 * self.f.n);
     }
     pub fn bytes(self) -> Vec<u8> {
         le(&self.f.values.borrow()[self.index], self.f.n)
@@ -330,14 +549,45 @@ impl<'a> F<'a> {
         self.canonical();
         let twice = self.twice();
         twice.canonical();
-        // Add uses a full digit for q. Its upper 15 bits must vanish.
-        let q = Port(twice.port.0, twice.port.1, 2 + 16 * self.f.n as u32);
-        self.f
-            .c
-            .edges
-            .borrow_mut()
-            .push(WireLink::Pin(at(q, 1), 15, 0));
-        q
+        at(twice.port, 8 * self.f.n)
+    }
+
+    // Compute ac ± bd and ad + bc. Both input sums and all three
+    // products stay in Z. For subtraction p² makes the quotient unsigned.
+    pub fn pair([a, b]: [Self; 2], [c, d]: [Self; 2], subtract: bool) -> [Self; 2] {
+        let f = a.f;
+        let sign = if subtract { -1 } else { 1 };
+        let eq = f
+            .pair
+            .get_or_init(|| Equation::new(format!("{}_pair", f.prefix), Op::Pair(sign), &f.p, f.n));
+        assert!(eq.op == Op::Pair(sign));
+        let inputs = [a, b, c, d];
+        let (row, real, cross) = {
+            let values = f.values.borrow();
+            let [x, y, u, v] = inputs.map(|x| &values[x.index]);
+            let (s, t) = (x + y, u + v);
+            let (ac, bd) = (x * u, y * v);
+            let (q1, cross) = (&s * &t - &ac - &bd).div_rem(&f.p);
+            let (q0, real) = if subtract {
+                ac + &eq.bias - bd
+            } else {
+                ac + bd
+            }
+            .div_rem(&f.p);
+            let row = eq.emit(f.c, |out| {
+                for value in [x, y, u, v, &real, &cross, &q0, &q1, &s, &t] {
+                    put_nat(out, value, eq.width);
+                }
+            });
+            (row, real, cross)
+        };
+        for (i, x) in inputs.into_iter().enumerate() {
+            f.c.copy(x.port, at(row, i * eq.width), eq.width);
+        }
+        [
+            f.from_port(at(row, eq.result), real),
+            f.from_port(at(row, eq.result + eq.width), cross),
+        ]
     }
     fn op(self, b: Self, op: Op, sub: bool) -> Self {
         let f = self.f;
@@ -356,25 +606,23 @@ impl<'a> F<'a> {
             } else if op == Op::Mul {
                 (x * y).div_rem(&f.p)
             } else {
-                (x + y).div_rem(&f.p)
+                let mut sum = x + y;
+                let q = sum >= f.p;
+                if q {
+                    sum -= &f.p;
+                }
+                (Nat::from(u8::from(q)), sum)
             };
             let (a, r) = if sub { (&result, x) } else { (x, &result) };
-            let row = eq.emit(
-                f.c,
-                |buf| {
-                    write_le(&mut buf[..f.n], a);
-                    write_le(&mut buf[f.n..], y);
-                },
-                &q,
-                r,
-            );
+            let row = eq.emit(f.c, |out| {
+                for value in [a, y, r] {
+                    put_nat(out, value, eq.width);
+                }
+                put_nat(out, &q, eq.qbits);
+            });
             (row, result)
         };
-        // A Product binding covers every physical row of this table.
-        if op == Op::Mul && row.1 == 0 {
-            eq.products.links(row.0, &mut f.c.edges.borrow_mut());
-        }
-        let out = at(row, 16 * (f.n + eq.quotient));
+        let out = at(row, eq.result);
         f.c.copy(self.port, if sub { out } else { row }, 8 * f.n);
         f.c.copy(b.port, at(row, 8 * f.n), 8 * f.n);
         f.from_port(if sub { row } else { out }, result)

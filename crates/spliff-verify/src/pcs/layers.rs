@@ -544,16 +544,19 @@ pub fn verify(
         if point.len() != vars(shape.data) || commitment.len() != shape.roots() {
             return None;
         }
+        let mut timer = crate::profile::Span::new("range");
         let linear = Linear::new(shape, &point, scale, claim);
         let vanish = range::Vanish::draw(tr, vars(shape.size), shape.narrow);
         let (r, end) = range::verify(tr, io, linear.target, shape.rounds(), shape.leaf())?;
         if shape.leaf() {
+            timer.next("leaf");
             let mut z = vec![[E4::ZERO; PM60_D]; shape.size.div_ceil(COLUMN)];
             for v in z.iter_mut().flatten() {
                 *v = io.next_e4()?;
             }
             return Some(finish_leaf(tr, commitment, &r, end, &z, &linear, &vanish)?.0);
         }
+        timer.next("layer_checks");
         let w = io.next_e4()?;
         let at = vanish.at(&r, linear.eval(&r), w);
         let endpoint = Endpoint::new(tr, r, end, w, at);
@@ -573,6 +576,7 @@ pub fn verify(
         );
         shape = lay.next;
         (point, claim) = run_e4_sumcheck(tr, io, b"pcs/sc", vars(shape.data), checks.target)?;
+        timer.next("eval");
         scale = checks.eval(key, &lay, &c, &endpoint, &point);
         commitment = next;
     }

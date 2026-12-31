@@ -1,8 +1,223 @@
-//! Exact W4A8 and W8A8 dots using unsigned product links. The matrix bytes
-//! remain in their original low-nibble-first order for authentication.
+//! Each row authenticates four output channels over a shared 128-byte
+//! activation slice. Matrix bytes stay in original low-nibble-first order.
 use super::*;
 use spliff_core::srel::WireLink;
 
+pub(super) const COLS: usize = 128;
+pub(super) const CHANNELS: usize = 4;
+
+pub(super) fn input(bits: u32) -> u32 {
+    2 + bits * WIDTH as u32
+}
+
+fn endpoints(bits: u32) -> u32 {
+    input(bits) + 8 * COLS as u32
+}
+
+// Pack the first two biased weights with radix 2^(bits+8). Both
+// multiply the same x, so each product is strictly below the radix
+// and the two digits of the 24/32-bit result are exact. Keeping the
+// other two lanes adjacent saves a second byte of padding per column.
+pub(super) fn tile_spec(id: u16, links: &mut Vec<WireLink>, bits: u32, signed: bool) -> TableSpec {
+    assert!(matches!(bits, 4 | 8));
+    let end = endpoints(bits);
+    let x_base = if signed { end + 256 } else { input(bits) };
+    let aux = end + 256 + u32::from(signed) * 8 * COLS as u32;
+    let radix = bits + 8;
+    let stride = 4 * bits + 8 + 4 * radix;
+    let shift = 1 << (bits - 1);
+    let mut t = table(&format!("w{bits}a8_4x128"), aux + stride * COLS as u32 - 2);
+    let mut sums: [Port; CHANNELS] = std::array::from_fn(|_| Port::default());
+    links.reserve(3 * COLS);
+    for i in 0..COLS as u32 {
+        let x = x_base + 8 * i;
+        if signed {
+            let raw = input(bits) + 8 * i;
+            let mut bias = Port::default();
+            bias.word(raw, 7, 1);
+            bias.add(raw + 7, -128);
+            bias.add(1, 128);
+            bias.word(x, 8, -1);
+            bias.check(&mut t);
+        }
+        let a = aux + stride * i;
+        let out = a + 4 * bits + 8;
+        // The first equation also forces all eight spacer bits to zero.
+        for (pair, offset, step) in [(0, 0, radix), (1, bits + radix, bits)] {
+            let mut bias = Port::default();
+            for j in 0..2 {
+                let lane = 2 * pair + j;
+                let w = 2 + (lane * COLS as u32 + i) * bits;
+                let factor = 1i64 << (j * step);
+                bias.word(w, bits - 1, factor);
+                bias.add(w + bits - 1, -factor * shift);
+                bias.add(1, factor * shift);
+                let sum = &mut sums[lane as usize];
+                // (a - shift)(x - 128) = ax - 128a - shift*x + 128*shift.
+                sum.word(out + lane * radix, radix, 1);
+                sum.word(a + offset + j * step, bits, -128);
+                sum.word(x, 8, -shift);
+                sum.add(1, 128 * shift);
+            }
+            bias.word(a + offset, step + bits, -1);
+            bias.check(&mut t);
+        }
+        for (lane, width) in [(0, bits + radix), (2, bits), (3, bits)] {
+            let offset = if lane == 0 { 0 } else { lane * bits + 8 };
+            links.push(WireLink::Product {
+                table: id,
+                a: a + offset,
+                b: x,
+                out: out + lane * radix,
+                a_bits: width as u8,
+                b_bits: 8,
+            });
+        }
+    }
+    for (j, sum) in sums.into_iter().enumerate() {
+        super::super::finish_dot(&mut t, sum, end + 64 * j as u32);
+    }
+    t
+}
+
+pub(super) fn write_tile(m: &Mat, row: usize, r: &mut Row, signed: bool) {
+    let parts = m.x.len() / COLS;
+    let part = row % parts;
+    let channels = m.y.len() / 4;
+    let pack = m.x.len() * channels / m.weights.len();
+    let col = |j| ((row / parts * CHANNELS + j) % channels) * parts + part;
+    let weights: [&[u8]; CHANNELS] =
+        std::array::from_fn(|j| &m.weights[col(j) * (COLS / pack)..][..COLS / pack]);
+    for w in weights {
+        r.bytes(w);
+    }
+    let x = &m.x[part * COLS..][..COLS];
+    if signed {
+        for &word in x.as_chunks::<8>().0 {
+            r.put(u64::from_le_bytes(word) ^ 0x8080_8080_8080_8080, 64);
+        }
+    } else {
+        r.bytes(x);
+    }
+    for j in 0..CHANNELS {
+        let k = col(j);
+        let before = if part == 0 { 0 } else { m.prefixes[k - 1] };
+        r.put(
+            u64::from(before as u32) | u64::from(m.prefixes[k] as u32) << 32,
+            64,
+        );
+    }
+    if signed {
+        r.bytes(x);
+    }
+    // The four products also fit a single host multiply. Clear the
+    // spacer byte in the operand as required by the two bias equations.
+    let [a, b, c, d] = weights;
+    if pack == 1 {
+        for (i, &byte) in x.iter().enumerate() {
+            let lo = u64::from(a[i] ^ 128) | u64::from(b[i] ^ 128) << 16;
+            let hi = u64::from(c[i] ^ 128) | u64::from(d[i] ^ 128) << 8;
+            r.put(lo | hi << 24, 40);
+            let lanes = lo | (hi & 255) << 32 | (hi >> 8) << 48;
+            r.put(lanes * u64::from(byte), 64);
+        }
+    } else {
+        for (i, &[x0, x1]) in x.as_chunks::<2>().0.iter().enumerate() {
+            let low = (u64::from(a[i]) | u64::from(b[i]) << 12) ^ 0x88088;
+            let high = (u64::from(c[i]) | u64::from(d[i]) << 12) ^ 0x88088;
+            for (shift, byte) in [(0, x0), (4, x1)] {
+                let lo = (low >> shift) & 0xf00f;
+                let hi = (high >> shift) & 0xf00f;
+                r.put(lo | (hi & 15) << 16 | (hi >> 12) << 20, 24);
+                r.put((lo | hi << 24) * u64::from(byte), 48);
+            }
+        }
+    }
+}
+
+// Wire each activation slice once, then copy it along the channel
+// groups. The scalar gate repeats its single authenticated channel.
+// All four lanes still have pinned starts and checked endpoints.
+pub(super) fn bind_tiles(
+    m: &Mat,
+    trees: &mut Trees,
+    matrix: trees::Span,
+    x: trees::Span,
+    y: trees::Span,
+    salt: usize,
+    ends: &mut Vec<usize>,
+    table: u16,
+) {
+    let bits = if table == dense::TABLE { 8 } else { 4 };
+    let parts = m.x.len() / COLS;
+    let channels = m.y.len() / 4;
+    assert!(channels == 1 || channels.is_multiple_of(CHANNELS));
+    let groups = channels.div_ceil(CHANNELS);
+    let base = *ends.last().unwrap();
+    let rows = groups * parts;
+    let port = |row: usize, wire| P(table, (base + row) as u32, wire);
+    for part in 0..parts {
+        let dst = port(part, input(bits));
+        x.bind(&mut trees.links, salt + part * COLS, dst, COLS);
+        if m.x.len() == 2048 && (base != 0 || table == dense::TABLE) {
+            trees
+                .links
+                .push(Copy(P(1, part as u32, input(4)), dst, 8 * COLS as u16));
+        }
+    }
+    copy_rows(
+        &mut trees.links,
+        port(0, input(bits)),
+        port(parts, input(bits)),
+        8 * COLS as u16,
+        rows - parts,
+        1,
+    );
+    let bytes = COLS * bits as usize / 8;
+    for lane in 0..CHANNELS {
+        let channel = lane % channels;
+        let end = endpoints(bits) + 64 * lane as u32;
+        trees::pin_rows(&mut trees.links, port(0, end), 32, 0, groups, parts as u32);
+        for part in 0..parts {
+            for block in (0..bytes).step_by(64) {
+                matrix.bind_rows(
+                    &mut trees.links,
+                    (channel * parts + part) * bytes + block,
+                    port(part, 2 + ((lane * bytes + block) * 8) as u32),
+                    64,
+                    groups,
+                    (CHANNELS * parts * bytes / 64) as u32,
+                    parts as u32,
+                );
+            }
+            if part != 0 {
+                copy_rows(
+                    &mut trees.links,
+                    port(part - 1, end + 32),
+                    port(part, end),
+                    32,
+                    groups,
+                    parts as u32,
+                );
+            }
+        }
+        // Four groups of four little-endian i32s per compression block.
+        for g in 0..groups.min(4) {
+            y.bind_rows(
+                &mut trees.links,
+                salt + 4 * (CHANNELS * g + channel),
+                port((g + 1) * parts - 1, end + 32),
+                4,
+                (groups - g).div_ceil(4),
+                1,
+                (4 * parts) as u32,
+            );
+        }
+    }
+    ends.push(base + rows);
+}
+
+// Preserve the original product layout for archived verifier keys.
 pub(super) fn end(bits: u32) -> u32 {
     2 + (bits + 8) * WIDTH as u32
 }
@@ -46,6 +261,7 @@ pub(super) fn spec(table_id: u16, links: &mut Vec<WireLink>, bits: u32) -> Table
     t
 }
 
+#[cfg(test)]
 pub(super) fn write(r: &mut Row, packed: &[u8], x: &[u8], before: i32, after: i32) {
     debug_assert_eq!(x.len(), WIDTH);
     debug_assert!(packed.len() == WIDTH || packed.len() == WIDTH / 2);

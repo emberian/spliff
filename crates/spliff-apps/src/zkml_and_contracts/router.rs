@@ -46,7 +46,7 @@ fn write_hot(r: &mut Row, v: u8) -> [u64; 4] {
     words
 }
 
-fn write_member(r: &mut Row, ids: &[u8], mut after: impl FnMut(&mut Row, u8)) {
+pub(super) fn write_member(r: &mut Row, ids: &[u8], mut after: impl FnMut(&mut Row, u8)) {
     let mut member = [0u64; 4];
     for &id in ids {
         for (dst, word) in member.iter_mut().zip(write_hot(r, id)) {
@@ -72,7 +72,7 @@ fn select_byte(t: &mut TableSpec, e: u32, out: u32, column: impl Fn(u8) -> u8) {
     );
 }
 
-fn layer_spec(layer: usize, privacy: RouterPrivacy) -> TableSpec {
+pub(super) fn layer_spec(layer: usize, privacy: RouterPrivacy) -> TableSpec {
     let public = if privacy == RouterPrivacy::PublicSchedule {
         64
     } else {
@@ -109,6 +109,42 @@ fn layer_spec(layer: usize, privacy: RouterPrivacy) -> TableSpec {
     t
 }
 
+// One machine word per plane for up to 64 tokens. Traverse the public
+// leaf table in a fixed order, expanding each secret ID byte into masks
+// for all 256 candidates in parallel across tokens.
+pub(super) fn private_planes(layer: usize, ids: &[u8]) -> Zeroizing<Vec<u64>> {
+    let rows = ids.len() / SLOTS;
+    assert!((1..=64).contains(&rows));
+    let mut planes = Zeroizing::new(vec![0u64; SLOTS * SLOT_BITS + EXPERTS]);
+    let (slots, member) = planes.split_at_mut(SLOTS * SLOT_BITS);
+    for (j, slot) in slots.chunks_exact_mut(SLOT_BITS).enumerate() {
+        let (hot, value) = slot.split_at_mut(EXPERTS);
+        hot[0] = u64::MAX >> (64 - rows);
+        for bit in 0..8 {
+            let mut mask = 0;
+            for (lane, row) in ids.chunks_exact(SLOTS).enumerate() {
+                mask |= u64::from(row[j] >> bit & 1) << lane;
+            }
+            let (low, high) = hot.split_at_mut(1 << bit);
+            for (a, b) in low.iter_mut().zip(high) {
+                *b = *a & mask;
+                *a &= !mask;
+            }
+        }
+        for (id, &mask) in hot.iter().enumerate() {
+            member[id] |= mask;
+            for (j, &b) in leaf(layer, id as u8).iter().enumerate() {
+                let mut bits = b;
+                while bits != 0 {
+                    value[j * 8 + bits.trailing_zeros() as usize] |= mask;
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+    planes
+}
+
 pub(super) fn layer_table(
     w: &mut Witness,
     layer: usize,
@@ -116,23 +152,19 @@ pub(super) fn layer_table(
     privacy: RouterPrivacy,
 ) {
     let spec = layer_spec(layer, privacy);
-    let public = (privacy == RouterPrivacy::PublicSchedule).then(|| ids.as_ref().clone());
-    w.output_table(spec, ids.len() / SLOTS, public, 1, move |i, r| {
-        write_member(r, &ids[i * SLOTS..(i + 1) * SLOTS], |r, id| {
-            if privacy == RouterPrivacy::PublicSchedule {
-                r.bytes(leaf(layer, id));
-                return;
-            }
-            let mut selected = [0; LEAF_BYTES];
-            for v in 0..=255u8 {
-                let mask = 0u8.wrapping_sub(u8::from(v == id));
-                for (dst, &byte) in selected.iter_mut().zip(leaf(layer, v)) {
-                    *dst |= byte & mask;
-                }
-            }
-            r.bytes(&selected);
+    let rows = ids.len() / SLOTS;
+    if privacy == RouterPrivacy::PrivateMlweOneHot {
+        let planes = private_planes(layer, &ids);
+        w.packed(spec, rows, move |out| {
+            out.copy_groups(planes.len(), &planes)
         });
-    });
+    } else {
+        w.output_table(spec, rows, Some(ids.as_ref().clone()), 1, move |i, r| {
+            write_member(r, &ids[i * SLOTS..(i + 1) * SLOTS], |r, id| {
+                r.bytes(leaf(layer, id))
+            });
+        });
+    }
 }
 
 // Stable order on nonnegative binary32 values. One unit in the high
@@ -144,9 +176,10 @@ pub(super) const IDS: u32 = SCORES + 32 * EXPERTS as u32;
 pub(super) const HOT: u32 = IDS + 64;
 const MEMBER: u32 = HOT + 8 * 256;
 const UPPER: u32 = MEMBER + 256;
-const RANK: u32 = UPPER + 256 * 30;
-const GAP: u32 = RANK + 8 * KEY_BITS;
+const RANK: u32 = UPPER + 30;
+const GAP: u32 = RANK + 8 * 30;
 const MARGIN: u32 = GAP + 7 * KEY_BITS;
+const LABELS: u32 = MARGIN + 256 * 30;
 
 #[derive(Clone)]
 pub(crate) struct Decision {
@@ -179,11 +212,16 @@ impl Decision {
         if scores.iter().any(|&x| x > ONE) {
             return Err("invalid router probability".into());
         }
-        let row = Self { scores, ids: ids.try_into()? };
+        let row = Self {
+            scores,
+            ids: ids.try_into()?,
+        };
         let ranks = row.ranked_keys();
         // The index suffix makes every key unique. Exactly seven keys
         // must outrank the pivot, in the claimed strict order.
-        let above = (0..=255u8).filter(|&i| row.key(i) > ranks[SLOTS - 1]).count();
+        let above = (0..=255u8)
+            .filter(|&i| row.key(i) > ranks[SLOTS - 1])
+            .count();
         if above != SLOTS - 1 || ranks.windows(2).any(|p| p[0] <= p[1]) {
             return Err("router ranks disagree with stable top eight".into());
         }
@@ -191,29 +229,186 @@ impl Decision {
     }
 
     fn write(&self, r: &mut Row) {
-        for score in self.scores {
-            r.put(score.into(), 32);
+        for pair in self.scores.as_chunks::<2>().0 {
+            r.put(u64::from(pair[0]) | u64::from(pair[1]) << 32, 64);
         }
         r.bytes(&self.ids);
         write_member(r, &self.ids, |_, _| {});
-        for score in self.scores {
-            r.put((ONE - score).into(), 30);
-        }
         let ranks = self.ranked_keys();
+        r.put(u64::from(ONE) - (ranks[0] >> 8), 30);
         for k in ranks {
-            r.put(k, KEY_BITS as usize);
+            r.put(k >> 8, 30);
         }
         for pair in ranks.windows(2) {
             r.put(pair[0] - pair[1] - 1, KEY_BITS as usize);
         }
-        for v in 0..EXPERTS {
-            let gap = self.key(v as u8).wrapping_sub(ranks[SLOTS - 1]);
-            r.put(gap & ((1 << KEY_BITS) - 1), KEY_BITS as usize);
+        let pivot = ranks[SLOTS - 1];
+        for (i, scores) in self.scores.as_chunks::<2>().0.iter().enumerate() {
+            let delta = |j: usize| {
+                let strict = u32::from(2 * i + j > self.ids[SLOTS - 1] as usize);
+                u64::from(scores[j].wrapping_sub((pivot >> 8) as u32 + strict) & ((1 << 30) - 1))
+            };
+            r.put(delta(0) | delta(1) << 30, 60);
+        }
+        for id in self.ids {
+            r.put(u64::from(label(id) >> 8), 24);
         }
     }
 }
 
+// Four odd powers in GF(256), with reduction polynomial
+// X^8 + X^4 + X^3 + X + 1. The first byte is the ID itself.
+const fn label(v: u8) -> u32 {
+    const fn mul(mut a: u8, mut b: u8) -> u8 {
+        let mut out = 0;
+        let mut i = 0;
+        while i < 8 {
+            out ^= a & 0u8.wrapping_sub(b & 1);
+            a = (a << 1) ^ (0x1b & 0u8.wrapping_sub(a >> 7));
+            b >>= 1;
+            i += 1;
+        }
+        out
+    }
+    let square = mul(v, v);
+    let cube = mul(v, square);
+    let fifth = mul(cube, square);
+    u32::from_le_bytes([v, cube, fifth, mul(fifth, square)])
+}
+
+fn and(t: &mut TableSpec, a: u32, b: u32) -> u32 {
+    let dst = t.num_wires;
+    t.num_wires += 1;
+    t.forward_schedule.push(BitSliceOp::And { dst, a, b });
+    t.constraints.push(SparseRow::product(vec![(dst, 1)], a, b));
+    dst
+}
+
+// Mask each score bit once. Match its total and its 32 label sums against
+// the ranked bits. For a fixed bit the mismatch vector has support <= 8,
+// since the IDs are distinct and MEMBER is exactly their indicator.
+// Reducing the integer equalities mod 2 gives zero moments 0,1,3,5,7.
+// Squaring gives 2,4,6 too. The Vandermonde matrix on any <= 8 distinct
+// IDs has full column rank. Thus every mismatch is even, hence zero
+// (each is -1, 0 or 1). No probabilistic fingerprint is involved.
+fn select_scores(t: &mut TableSpec) {
+    let labels: [_; EXPERTS] = std::array::from_fn(|i| label(i as u8));
+    for b in 0..30 {
+        let masked = t.num_wires;
+        for v in 0..256 {
+            and(t, MEMBER + v, SCORES + 32 * v + b);
+        }
+        let rank = |j| RANK + 30 * j + b;
+        linear(
+            t,
+            (0..256)
+                .map(|v| (masked + v, 1))
+                .chain((0..8).map(|j| (rank(j), -1))),
+        );
+        for bit in 0..32 {
+            let selected = t.num_wires;
+            for j in 0..8 {
+                let flag = if bit < 8 {
+                    IDS + j * 8 + bit
+                } else {
+                    LABELS + j * 24 + bit - 8
+                };
+                and(t, rank(j), flag);
+            }
+            linear(
+                t,
+                (0..256)
+                    .filter(|&v| labels[v as usize] >> bit & 1 != 0)
+                    .map(|v| (masked + v, 1))
+                    .chain((0..8).map(|j| (selected + j, -1))),
+            );
+        }
+    }
+}
+
+pub(super) fn decision_spec() -> TableSpec {
+    let mut t = table("stable_top8_of_256", LABELS + 8 * 24 - 2);
+    for j in 0..8 {
+        let e = HOT + j * 256;
+        one_hot(&mut t, e);
+        select_byte(&mut t, e, IDS + j * 8, |i| i);
+        for byte in 0..3 {
+            select_byte(&mut t, e, LABELS + j * 24 + byte * 8, |i| {
+                (label(i) >> (8 + byte * 8)) as u8
+            });
+        }
+        if j < 7 {
+            let mut gap = Port::default();
+            for (slot, sign) in [(j, 1), (j + 1, -1)] {
+                gap.word(RANK + slot * 30, 30, 256 * sign);
+                gap.word(IDS + slot * 8, 8, -sign);
+            }
+            gap.word(GAP + j * KEY_BITS, KEY_BITS, -1);
+            gap.add(1, -1);
+            gap.check(&mut t);
+        }
+    }
+    // The largest score bounds the entire row. Every raw word must
+    // still fit in 30 bits so the comparisons use the authenticated value.
+    let mut range = Port::default();
+    range.word(RANK, 30, 1);
+    range.word(UPPER, 30, 1);
+    range.add(1, -i64::from(ONE));
+    range.check(&mut t);
+    linear(
+        &mut t,
+        (0..256).flat_map(|v| [(SCORES + 32 * v + 30, 1), (SCORES + 32 * v + 31, 1)]),
+    );
+    for v in 0..256 {
+        linear(
+            &mut t,
+            (0..8)
+                .map(|j| (HOT + j * 256 + v, 1))
+                .chain([(MEMBER + v, -1)]),
+        );
+        // Subtract one iff the candidate loses an equal-score tie.
+        // Adding 2^30 for nonmembers forces precisely those differences
+        // to be negative. The pivot's one-hot prefix supplies the borrow.
+        let mut m = Port::default();
+        m.word(SCORES + 32 * v, 30, 1);
+        m.word(RANK + 7 * 30, 30, -1);
+        for i in 0..v {
+            m.add(HOT + 7 * 256 + i, -1);
+        }
+        m.add(1, 1 << 30);
+        m.add(MEMBER + v, -(1 << 30));
+        m.word(MARGIN + 30 * v, 30, -1);
+        m.check(&mut t);
+    }
+    select_scores(&mut t);
+    t
+}
+
 pub(super) fn decisions(w: &mut Witness, rows: Vec<Decision>) -> u16 {
+    use rayon::prelude::*;
+    let spec = decision_spec();
+    // At most 2,560 immutable rows. Materialize the masked selections
+    // once and reuse their planes across all prover passes.
+    let width = spec.num_hints as usize;
+    let words = width.div_ceil(64);
+    let mut hints = Zeroizing::new(vec![0u64; words * rows.len()]);
+    hints
+        .par_chunks_exact_mut(words)
+        .zip_eq(rows.par_iter())
+        .with_min_len(16)
+        .for_each(|(data, decision)| {
+            let mut r = Row { data, pos: 0 };
+            decision.write(&mut r);
+            assert_eq!(r.pos, width);
+        });
+    w.prepacked_table(spec, rows.len(), None, hints)
+}
+
+// The archived verification key uses a separate full selector per slot.
+pub(super) fn archived_decisions(w: &mut Witness, rows: usize) -> u16 {
+    const RANK: u32 = UPPER + 256 * 30;
+    const GAP: u32 = RANK + 8 * KEY_BITS;
+    const MARGIN: u32 = GAP + 7 * KEY_BITS;
     let mut t = table("stable_top8_of_256", MARGIN + KEY_BITS * 256 - 2);
     for slot in 0..8 {
         let e = HOT + slot * 256;
@@ -279,7 +474,7 @@ pub(super) fn decisions(w: &mut Witness, rows: Vec<Decision>) -> u16 {
         m.word(MARGIN + v * KEY_BITS, KEY_BITS, -1);
         m.check(&mut t);
     }
-    w.table(t, rows.len(), move |i, r| rows[i].write(r))
+    w.table(t, rows, |_, _| unreachable!("archived verification key"))
 }
 
 // One 65536-bit block holds 32 tokens. Each e_slot is the coefficient
@@ -450,51 +645,149 @@ pub(super) fn salt_transcripts(w: &mut Witness, seed: &[u8; 32]) {
 }
 
 const LUT_BITS: [usize; 3] = [8, 11, 13];
-pub(super) fn activation(which: usize, addr: u8) -> i32 {
+
+const fn activation(which: usize, addr: u8) -> i32 {
     match which {
         0 => tables::SILU_TABLE[addr as usize],
-        1 => ((1 << 20) / (1 + i32::from(addr))).isqrt(),
+        1 => ((1i32 << 20) / (1 + addr as i32)).isqrt(),
         2 => tables::EXP_TABLE[addr as usize],
         _ => unreachable!(),
     }
 }
 
-pub(super) fn activation_spec() -> TableSpec {
-    let mut t = table(
-        "activation_byte",
-        (3 * (EXPERTS + 8) + LUT_BITS.iter().sum::<usize>()) as u32,
-    );
-    let mut e = 2;
-    for (which, bits) in LUT_BITS.into_iter().enumerate() {
-        one_hot(&mut t, e);
-        let addr = e + EXPERTS as u32;
-        select_byte(&mut t, e, addr, |v| v);
-        let mut terms = vec![];
-        for v in 0..=255u8 {
-            let value = activation(which, v);
-            for shift in [0u8, 7] {
-                let k = (value / (1 << shift)) % 128;
-                if k != 0 {
-                    terms.push((e + u32::from(v), k as i8, shift));
-                }
+#[derive(Clone, Copy)]
+struct Entry {
+    run: u8,
+    ramp: bool,
+    offset: u8,
+    remaining: u8,
+}
+
+struct Lut {
+    entries: [Entry; 256],
+    runs: usize,
+    widths: [usize; 2],
+    slope: i32,
+}
+
+impl Lut {
+    // Partition the exact integer table into plateaus and ramps. Even
+    // a singleton is a valid plateau, so no approximation is needed.
+    const fn new(which: usize, slope: i32) -> Self {
+        let mut lut = Self {
+            entries: [Entry {
+                run: 0,
+                ramp: false,
+                offset: 0,
+                remaining: 0,
+            }; 256],
+            runs: 0,
+            widths: [0; 2],
+            slope,
+        };
+        let mut start = 0;
+        while start < 256 {
+            let value = activation(which, start as u8);
+            let ramp = start < 255 && activation(which, start as u8 + 1) == value + slope;
+            let delta = if ramp { slope } else { 0 };
+            let mut end = start;
+            while end < 255
+                && activation(which, end as u8 + 1) == value + delta * (end + 1 - start) as i32
+            {
+                end += 1;
             }
+            let width = (end - start) as u8;
+            let bits = (8 - width.leading_zeros()) as usize;
+            if bits > lut.widths[ramp as usize] {
+                lut.widths[ramp as usize] = bits;
+            }
+            let mut i = start;
+            while i <= end {
+                lut.entries[i] = Entry {
+                    run: lut.runs as u8,
+                    ramp,
+                    offset: (i - start) as u8,
+                    remaining: (end - i) as u8,
+                };
+                i += 1;
+            }
+            lut.runs += 1;
+            start = end + 1;
         }
-        for b in 0..bits {
-            let k = if which == 0 && b == bits - 1 { 1 } else { -1 };
-            terms.push((addr + 8 + b as u32, k, b as u8));
+        lut
+    }
+
+    fn hints(&self, bits: usize) -> usize {
+        self.runs + 8 + bits + 2 * (self.widths[0] + self.widths[1])
+    }
+}
+
+static LUTS: [Lut; 3] = [Lut::new(0, 1), Lut::new(1, -1), Lut::new(2, 1)];
+
+pub(super) fn activation_spec() -> TableSpec {
+    let hints: usize = LUTS
+        .iter()
+        .zip(LUT_BITS)
+        .map(|(lut, bits)| lut.hints(bits))
+        .sum();
+    let mut t = table("activation_byte", hints as u32);
+    let mut e = 2;
+    for (which, lut) in LUTS.iter().enumerate() {
+        let bits = LUT_BITS[which] as u32;
+        let addr = e + lut.runs as u32;
+        linear(&mut t, (e..addr).map(|w| (w, 1)).chain([(1, -1)]));
+        let mut x = Port::default();
+        let mut y = Port::default();
+        let mut spans = [Port::default(), Port::default()];
+        for (i, entry) in lut
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.offset == 0)
+        {
+            let wire = e + u32::from(entry.run);
+            x.add(wire, i as i32);
+            y.add(wire, activation(which, i as u8));
+            spans[entry.ramp as usize].add(wire, entry.remaining);
         }
-        t.constraints.push(SparseRow::weighted(terms));
-        e = addr + 8 + bits as u32;
+        x.word(addr, 8, -1);
+        y.word(addr + 8, bits - 1, -1);
+        let sign = if which == 0 { 1 } else { -1 };
+        y.add(addr + 8 + bits - 1, sign << (bits - 1));
+        e = addr + 8 + bits;
+        // Each offset plus its nonnegative remainder equals the selected
+        // run's span. The inactive pair is forced to (0,0).
+        for (ramp, mut span) in spans.into_iter().enumerate() {
+            let width = lut.widths[ramp] as u32;
+            x.word(e, width, 1);
+            if ramp == 1 {
+                y.word(e, width, lut.slope);
+            }
+            span.word(e, width, -1);
+            span.word(e + width, width, -1);
+            span.check(&mut t);
+            e += 2 * width;
+        }
+        x.check(&mut t);
+        y.check(&mut t);
     }
     t
 }
 
 pub(super) fn put_activations(r: &mut Row, addresses: [u8; 3]) {
     for (which, addr) in addresses.into_iter().enumerate() {
+        let lut = &LUTS[which];
         let bits = LUT_BITS[which];
-        write_hot(r, addr);
-        r.put(addr.into(), 8);
-        r.put((activation(which, addr) as u64) & ((1 << bits) - 1), bits);
+        let entry = lut.entries[addr as usize];
+        r.select(entry.run as usize, lut.runs);
+        let value = activation(which, addr) as u64 & ((1 << bits) - 1);
+        let width = lut.widths[entry.ramp as usize];
+        let delta = u64::from(entry.offset) | u64::from(entry.remaining) << width;
+        let shift = 2 * lut.widths[0] * entry.ramp as usize;
+        r.put(
+            u64::from(addr) | value << 8 | delta << (8 + bits + shift),
+            lut.hints(bits) - lut.runs,
+        );
     }
 }
 
@@ -697,7 +990,7 @@ mod tests {
             })
             .collect();
         spliff_prover::cascade::replay_binding(&vk, &w.statement, &states).unwrap();
-        for (idx, wire) in [(0, 2), (0, 2 + EXPERTS), (1, 2 + EXPERTS + 8)] {
+        for (idx, wire) in [(0, 2), (0, 2 + EXPERTS), (1, 2 + LUTS[0].runs + 8)] {
             states[idx].folded_z[wire] += 1;
             assert!(matches!(
                 spliff_prover::cascade::replay_binding(&vk, &w.statement, &states),
@@ -743,15 +1036,18 @@ mod tests {
         let t = &w.srel.tables[0];
         linear_only(t);
         assert!(w.srel.shout_roms.is_empty());
-        assert_eq!(t.onehot_chunks.len(), 3);
+        assert!(t.num_wires < 455);
         for i in 0..256 {
             let (_, mut h) = row(&w, 0, i);
-            for c in &t.onehot_chunks {
-                for pos in [c.base_wire - 2 + 256, c.base_wire - 2 + 264] {
+            let mut base = 0;
+            for (lut, bits) in LUTS.iter().zip(LUT_BITS) {
+                let addr = base + lut.runs;
+                for pos in [base, addr, addr + 8, addr + 8 + bits] {
                     h[pos as usize] ^= true;
                     assert!(!t.check_forward_satisfies_matrix(&[], &h));
                     h[pos as usize] ^= true;
                 }
+                base += lut.hints(bits);
             }
         }
     }

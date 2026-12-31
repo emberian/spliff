@@ -339,6 +339,7 @@ pub struct RelationKey {
     bundle: SrelBundle,
     pub(crate) columns: crate::LazyKey<Vec<Option<crate::folded::columns::Columns>>>,
     prepared: crate::LazyKey<Option<PreparedRelation>>,
+    pub(crate) linked_layout: crate::LazyKey<crate::folded::FoldedLayout>,
 }
 
 impl From<SrelBundle> for RelationKey {
@@ -347,6 +348,7 @@ impl From<SrelBundle> for RelationKey {
             bundle,
             columns: crate::LazyKey::new(),
             prepared: crate::LazyKey::new(),
+            linked_layout: crate::LazyKey::new(),
         }
     }
 }
@@ -362,6 +364,7 @@ impl core::ops::DerefMut for RelationKey {
     fn deref_mut(&mut self) -> &mut SrelBundle {
         self.prepared.take();
         self.columns.take();
+        self.linked_layout.take();
         &mut self.bundle
     }
 }

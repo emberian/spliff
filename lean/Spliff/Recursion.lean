@@ -30,9 +30,9 @@ Section 11 models the public split verifier with abstract hash and proof checks.
    `WireLink::Product` limb squaring), range rows and running sum of `norm`.
 7. `dot60_sound`, `karatsuba3_20_mul_sound_complete`,
    `dot60_wireLink_karatsuba_sound_complete`, `dot60_wireLink_schoolbook_sound_complete`,
-   `dot60_bit_rows`, `dot60_carry_iff`: the six Karatsuba links and the radix-23 rows
-   determine the quotient and canonical remainder. The legacy CRT identity and
-   schoolbook decomposition are separate arithmetic checks.
+   `mul60_limbs_sound_complete`, `dot60_bit_rows`, `dot60_carry_iff`: the six asymmetric links and radix-23 rows
+   determine the quotient and canonical remainder. The CRT, Karatsuba and
+   schoolbook decompositions are separate arithmetic checks.
 8. `ntt16_slot8_mul_sound`: the 16-point product of `Kernel::spectrum` and
    `Kernel::interpolate` equals the product in `F_P60[X]/(X^8 - zeta)`.
 9. The norm-reset fold. `norm_reset_honest_fold_invariant`: an honest prover keeps a short
@@ -1424,6 +1424,18 @@ theorem wireLink_square_i32_sound_complete :
         p_ll + 2 ^ 17 * p_lh + 2 ^ 32 * p_hh - 2 ^ 32 * x - 2 ^ 62 = x * x) :=
   wireLink_square_two_limb_signed_sound_complete 16 16 (by decide) (by decide) (by decide)
 
+/-- In `signed_input32` the new high bit and the sign sum to one. The other
+31 bits are shared. The unsigned word therefore has the required bias. -/
+theorem norm_sign_bias (lo sign top : Int) (h : top + sign = 1) :
+    lo + 2^31 * top = (lo - 2^31 * sign) + 2^31 := by omega
+
+/-- The correction in `Kernel::square` expressed using the biased word
+is the same one as in `wireLink_square_two_limb_signed_sound_complete`. -/
+theorem biased_square_correction (w : Nat) (hw : w = 32 ∨ w = 43)
+    (x u : Int) (hu : u = x + 2^(w-1)) :
+    -(2^w * u) + 2^(2*w-2) = -(2^w * x) - 2^(2*w-2) := by
+  rcases hw with rfl | rfl <;> omega
+
 /-- The two range rows of `norm` for one coordinate `x = lo + 2^k * hi`, with `lo` the low
 `k < 32` wires and `bound` a 6-wire word. The rows `bound + hi = s1` (7-wire slack) and
 `32 * bound - 32 * hi - popcount(lo) = s2` (12-wire slack) hold for some slacks if and only if
@@ -1613,10 +1625,12 @@ theorem wireLink_norm_iff (blocks k : Nat) (x : Nat → Int) (hk : k ≤ 26)
 
 /-! ## 7. The exact 60-bit dot product (`Kernel::dot60`)
 
-`Kernel::dot60(a, b, y)` proves `∑ a_i b_i = P60 * q + y` over the integers. For 1, 4 or 8
-pairs of unsigned 60-bit words the quotient occupies 61, 63 or 64 bits respectively.
-Each pair uses three 20 × 20 diagonal and three 21 × 21 cross products. One radix-2^23
-carry chain checks the sum with `399*q - 2^60*q - y`. The CRT and schoolbook results
+`Kernel::dot60(a, b, y)` proves `∑ a_i b_i = P60 * q + y` over the integers. For 1, 2, 4 or 8
+pairs of unsigned 60-bit words the quotient occupies 61, 62, 63 or 64 bits respectively.
+The two-term case combines the positive data product and the product of the negated
+challenge with the tie at each of the 16 roots. Each pair uses four 30 × 29 and two
+30 × 2 products. One radix-2^23
+carry chain checks the sum with `399*q - 2^60*q - y`. The CRT, Karatsuba and schoolbook results
 below give alternative identities for comparison. -/
 
 /-- Pairwise coprime moduli for the CRT identity. -/
@@ -1689,7 +1703,7 @@ theorem dot60_sound {n : Nat} (hn : n ≤ 8) (a b : Fin n → Int)
 
 /-- **Exact `60 × 60 → 120` unsigned multiplication via `3 × 20`-bit limbs and `6` Karatsuba
 `WireLink::Product`s (`3` of `20 × 20 → 40` and `3` of `21 × 21 → 42`, all `≤ 42 ≤ 59`, zero
-`AND` gates).** Matches `Kernel::mul60_karatsuba` in `crates/spliff-apps/src/recursion.rs`. -/
+`AND` gates).** -/
 theorem karatsuba3_20_mul_sound_complete (a b : Int)
     (ha : 0 ≤ a ∧ a < 2 ^ 60) (hb : 0 ≤ b ∧ b < 2 ^ 60) :
     let a0 := digit20 a 0; let a1 := digit20 a 1; let a2 := digit20 a 2
@@ -1808,7 +1822,7 @@ theorem karatsuba3_20_mul_sound_complete (a b : Int)
     (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
     (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
 
-/-- The six addition hints and six product outputs of one `mul60_karatsuba`. -/
+/-- The six addition hints and six product outputs of the Karatsuba decomposition. -/
 structure KaratsubaWires where
   s01 : Int
   s02 : Int
@@ -1844,7 +1858,7 @@ def KaratsubaWires.Valid (w : KaratsubaWires) (a b : Int) : Prop :=
 
 /-- **`Kernel::dot60` via `3 × 20`-bit Karatsuba `WireLink::Product` limbs and `Kernel::zero`
 (zero `AND` gates, zero CRT moduli).**
-For any `n` with `1 ≤ n ≤ 8` (in particular `n ∈ {1, 4, 8}`) and 60-bit unsigned words
+For any `n` with `1 ≤ n ≤ 8` (in particular `n ∈ {1, 2, 4, 8}`) and 60-bit unsigned words
 `a i, b i ∈ [0, 2^60)`:
 1. **Soundness over `ℤ`**: Given 6 Karatsuba `WireLink::Product`s per pair and the exact integer
    identity that `Kernel::zero` enforces (`∑ karatsuba_i + 399 * q - 2^60 * q - y = 0`), the
@@ -1972,7 +1986,7 @@ theorem dot60_wireLink_karatsuba_sound_complete {n : Nat} (hn1 : 1 ≤ n) (hn8 :
     omega
 
 /-- A bit expansion of a linear form. The expansion can include repeated
-wires, as in the shifted diagonal terms of `mul60_karatsuba`. -/
+wires, as in the two occurrences of the quotient. -/
 structure BitRow (value : Int) where
   width : Nat
   rows : Nat
@@ -2046,21 +2060,81 @@ private theorem expanded_sum {m n : Nat} (f : Fin n → Int) (h : ∀ i, Expande
     rw [Nat.mul_succ, finSum]
     exact (ih _ (fun i => h ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)).add (h _)
 
-private theorem expanded_karatsuba {a b : Int} {w : KaratsubaWires} (h : w.Valid a b) :
-    Expanded (9*40 + 3*42) w.value := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hd, he, hf, hm, hk, hl, _⟩ := h
-  have d := ((expanded_word 1 hd (by decide)).add
-    (expanded_word (-(2^20)) hd (by decide))).add (expanded_word (-(2^40)) hd (by decide))
-  have e := ((expanded_word (-(2^20)) he (by decide)).add
-    (expanded_word (2^40) he (by decide))).add (expanded_word (-(2^60)) he (by decide))
-  have f := ((expanded_word (-(2^40)) hf (by decide)).add
-    (expanded_word (-(2^60)) hf (by decide))).add (expanded_word (2^80) hf (by decide))
-  have cross := ((expanded_word (2^20) hm (by decide)).add
-    (expanded_word (2^40) hk (by decide))).add (expanded_word (2^60) hl (by decide))
-  have out := ((d.add e).add f).add cross
-  refine Eq.mp (congrArg (Expanded (9*40 + 3*42)) ?_) out
-  unfold KaratsubaWires.value
-  omega
+/-- Physical outputs of the two rows of three products in `Kernel::mul60_limbs`. -/
+structure LimbWires where
+  p00 : Int
+  p01 : Int
+  p02 : Int
+  p10 : Int
+  p11 : Int
+  p12 : Int
+
+def LimbWires.value (w : LimbWires) : Int :=
+  1*w.p00 + 2^29*w.p01 + 2^58*w.p02 + 2^30*w.p10 + 2^59*w.p11 + 2^88*w.p12
+
+def LimbLink (width : Nat) (a b p : Int) : Prop :=
+  (0 ≤ p ∧ p < 2^width) ∧ (a*b - p) % (P60 : Int) = 0
+
+def LimbWires.Valid (w : LimbWires) (a b : Int) : Prop :=
+  let a0 := a % 2^30
+  let a1 := a / 2^30
+  let b0 := b % 2^29
+  let b1 := b / 2^29 % 2^29
+  let b2 := b / 2^58
+  LimbLink 59 a0 b0 w.p00 ∧ LimbLink 59 a0 b1 w.p01 ∧ LimbLink 32 a0 b2 w.p02 ∧
+  LimbLink 59 a1 b0 w.p10 ∧ LimbLink 59 a1 b1 w.p11 ∧ LimbLink 32 a1 b2 w.p12
+
+private theorem limbLink_iff {n : Nat} (hn : 30+n ≤ 59) {a b p : Int}
+    (ha : 0 ≤ a ∧ a < 2^30) (hb : 0 ≤ b ∧ b < 2^n) :
+    LimbLink (30+n) a b p ↔ a*b = p := by
+  constructor
+  · rintro ⟨hp, eq⟩
+    exact (wireLinkProduct_exact _ _ hn a b p ha hb hp).2.mp eq
+  · rintro rfl
+    have h := (wireLinkProduct_exact _ _ hn a b 0 ha hb
+      ⟨Int.le_refl _, Int.pow_pos (by decide)⟩).1
+    exact ⟨⟨h.1, h.2.1⟩, by rw [Int.sub_self]; rfl⟩
+
+/-- The six products include both contributions of the two high bits.
+Every link is exact and the split covers every pair of 60-bit words. -/
+theorem mul60_limbs_sound_complete (a b : Int)
+    (ha : 0 ≤ a ∧ a < 2^60) (hb : 0 ≤ b ∧ b < 2^60) :
+    (∀ w : LimbWires, w.Valid a b → w.value = a*b) ∧ (∃ w : LimbWires, w.Valid a b) := by
+  let a0 := a % 2^30
+  let a1 := a / 2^30
+  let b0 := b % 2^29
+  let b1 := b / 2^29 % 2^29
+  let b2 := b / 2^58
+  have ha0 : 0 ≤ a0 ∧ a0 < 2^30 := by omega
+  have ha1 : 0 ≤ a1 ∧ a1 < 2^30 := by omega
+  have hb0 : 0 ≤ b0 ∧ b0 < 2^29 := by omega
+  have hb1 : 0 ≤ b1 ∧ b1 < 2^29 := by omega
+  have hb2 : 0 ≤ b2 ∧ b2 < 2^2 := by omega
+  have ea : a0 + 2^30*a1 = a := by omega
+  have eb : b0 + 2^29*b1 + 2^58*b2 = b := by omega
+  have links (w : LimbWires) : w.Valid a b ↔
+      a0*b0 = w.p00 ∧ a0*b1 = w.p01 ∧ a0*b2 = w.p02 ∧
+      a1*b0 = w.p10 ∧ a1*b1 = w.p11 ∧ a1*b2 = w.p12 := by
+    exact and_congr (limbLink_iff (by decide) ha0 hb0)
+      (and_congr (limbLink_iff (by decide) ha0 hb1)
+      (and_congr (limbLink_iff (by decide) ha0 hb2)
+      (and_congr (limbLink_iff (by decide) ha1 hb0)
+      (and_congr (limbLink_iff (by decide) ha1 hb1) (limbLink_iff (by decide) ha1 hb2)))))
+  constructor
+  · intro w valid
+    obtain ⟨h0, h1, h2, h3, h4, h5⟩ := (links w).mp valid
+    unfold LimbWires.value
+    rw [← h0, ← h1, ← h2, ← h3, ← h4, ← h5, ← ea, ← eb]
+    grind
+  · exact ⟨⟨a0*b0, a0*b1, a0*b2, a1*b0, a1*b1, a1*b2⟩,
+      (links _).mpr ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+
+private theorem expanded_limbs {a b : Int} {w : LimbWires} (h : w.Valid a b) :
+    Expanded (4*59 + 2*32) w.value := by
+  obtain ⟨p, q, r, s, t, u⟩ := h
+  have a := (expanded_word 1 p.1 (by decide)).add (expanded_word (2^29) q.1 (by decide))
+  have b := (a.add (expanded_word (2^58) r.1 (by decide))).add (expanded_word (2^30) s.1 (by decide))
+  exact (b.add (expanded_word (2^59) t.1 (by decide))).add (expanded_word (2^88) u.1 (by decide))
 
 /-- Every emitted digit row has room for both signed carries and for
 folding 1024 columns. This bound counts all bit terms, even those whose
@@ -2105,56 +2179,75 @@ theorem dot60_row_headroom {value : Int} (r : BitRow value) (hw : r.width ≤ 40
   have total := Nat.add_le_add (Nat.add_le_add (digits i) prev) (Nat.mul_le_mul_left (2^23) (limit i))
   exact ⟨Nat.le_trans total (by decide), Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ total) (by decide)⟩
 
-/-- The nine diagonal and three cross terms per pair, the two occurrences
+/-- The six shifted products per pair, the two occurrences
 of q and the single output word fit the six radix-23 buckets. -/
-theorem dot60_bit_rows {n : Nat} (arity : n = 1 ∨ n = 4 ∨ n = 8)
-    (a b : Fin n → Int) (w : Fin n → KaratsubaWires) (valid : ∀ i, (w i).Valid (a i) (b i))
+theorem dot60_bit_rows {n : Nat} (arity : n = 1 ∨ n = 2 ∨ n = 4 ∨ n = 8)
+    (a b : Fin n → Int) (w : Fin n → LimbWires) (valid : ∀ i, (w i).Valid (a i) (b i))
     (q y : Int) (hq : 0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) (hy : 0 ≤ y ∧ y < 2^60) :
     ∃ r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y),
-      r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom := by
-  have pairs := expanded_sum _ (fun i => expanded_karatsuba (valid i))
-  have lo := expanded_word 399 hq (by rcases arity with rfl | rfl | rfl <;> decide)
-  have hi := expanded_word (-(2^60)) hq (by rcases arity with rfl | rfl | rfl <;> decide)
+      r.width = (4*59 + 2*32)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom := by
+  have pairs := expanded_sum _ (fun i => expanded_limbs (valid i))
+  have lo := expanded_word 399 hq (by rcases arity with rfl | rfl | rfl | rfl <;> decide)
+  have hi := expanded_word (-(2^60)) hq (by rcases arity with rfl | rfl | rfl | rfl <;> decide)
   have last := expanded_word (-1) hy (by decide)
   obtain ⟨k, bits, bound, binary, eq⟩ := ((pairs.add lo).add hi).add last
   let r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y) :=
     ⟨_, 6, k, bits, bound, binary, by rw [eq]; omega⟩
-  have width : r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 := by dsimp [r]; omega
+  have width : r.width = (4*59 + 2*32)*n + 2*(61 + Nat.log2 n) + 60 := by dsimp [r]; omega
   refine ⟨r, width, rfl, dot60_row_headroom r ?_⟩
   rw [width]
-  rcases arity with rfl | rfl | rfl <;> decide
+  rcases arity with rfl | rfl | rfl | rfl <;> decide
 
-/-- Exact quotient and canonical remainder for all three Rust arities.
-Any faithful bit expansion of the weighted form gives the same result.
-The hypothesis on y matters since a 60-bit word alone need not be canonical. -/
-theorem dot60_carry_iff {n : Nat} (arity : n = 1 ∨ n = 4 ∨ n = 8)
+/-- Six product links per pair and the final carry chain of `Kernel::dot60`. -/
+def Dot60Rows {n : Nat} (a b : Fin n → Int) (q y : Int) : Prop :=
+  ∃ w : Fin n → LimbWires, (∀ i, (w i).Valid (a i) (b i)) ∧
+    (0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) ∧
+    ∃ r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y),
+      r.width = (4*59 + 2*32)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom ∧ r.Checked
+
+/-- The dot stage alone takes any 60-bit output word. It checks the exact
+integer equation, even for an intermediate residue above the modulus. -/
+theorem dot60_rows_iff {n : Nat} (arity : n = 1 ∨ n = 2 ∨ n = 4 ∨ n = 8)
+    (a b : Fin n → Int) (ha : ∀ i, 0 ≤ a i ∧ a i < 2^60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2^60)
+    (q y : Int) (hy : 0 ≤ y ∧ y < 2^60) :
+    Dot60Rows a b q y ↔ (0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) ∧
+      (finSum fun i => a i * b i) = (P60 : Int) * q + y := by
+  have limbs (i : Fin n) := mul60_limbs_sound_complete _ _ (ha i) (hb i)
+  have total (w : Fin n → LimbWires) (hw : ∀ i, (w i).Valid (a i) (b i)) :
+      (finSum fun i => (w i).value) = finSum fun i => a i * b i :=
+    congrArg finSum (funext fun i => (limbs i).1 _ (hw i))
+  have modulus : (P60 : Int) = 1152921504606846577 := by decide
+  constructor
+  · rintro ⟨w, hw, hq, r, _, _, _, checked⟩
+    have eq := r.checked_iff.mp checked
+    rw [total w hw] at eq
+    refine ⟨hq, ?_⟩
+    rw [modulus]
+    omega
+  · rintro ⟨hq, eq⟩
+    let w i := (limbs i).2.choose
+    have valid (i : Fin n) : (w i).Valid (a i) (b i) := (limbs i).2.choose_spec
+    obtain ⟨r, size, rows, room⟩ := dot60_bit_rows arity a b w valid q y hq hy
+    refine ⟨w, valid, hq, r, size, rows, room, r.checked_iff.mpr ?_⟩
+    rw [total w valid, eq, modulus]
+    omega
+
+/-- When the caller requires a canonical output, the quotient and remainder
+are both unique. Honest inputs always fit the allocated quotient width. -/
+theorem dot60_carry_iff {n : Nat} (arity : n = 1 ∨ n = 2 ∨ n = 4 ∨ n = 8)
     (a b : Fin n → Int) (ha : ∀ i, 0 ≤ a i ∧ a i < 2^60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2^60)
     (q y : Int) (hy : 0 ≤ y ∧ y < (P60 : Int)) :
-    (∃ w : Fin n → KaratsubaWires, (∀ i, (w i).Valid (a i) (b i)) ∧
-      (0 ≤ q ∧ q < 2^(61 + Nat.log2 n)) ∧
-      ∃ r : BitRow ((finSum fun i => (w i).value) + 399*q - 2^60*q - y),
-        r.width = (9*40 + 3*42)*n + 2*(61 + Nat.log2 n) + 60 ∧ r.rows = 6 ∧ r.Headroom ∧ r.Checked) ↔
+    Dot60Rows a b q y ↔
     (finSum fun i => a i * b i) / (P60 : Int) = q ∧
     (finSum fun i => a i * b i) % (P60 : Int) = y := by
-  obtain ⟨sound, complete⟩ := dot60_wireLink_karatsuba_sound_complete
-    (by omega) (by omega) a b ha hb
+  rw [dot60_rows_iff arity a b ha hb q y ⟨hy.1, Int.lt_trans hy.2 (by decide)⟩]
   constructor
-  · rintro ⟨w, hw, _, r, _, _, _, checked⟩
-    have eq := sound (fun i => (w i).s01) (fun i => (w i).s02) (fun i => (w i).s12)
-      (fun i => (w i).t01) (fun i => (w i).t02) (fun i => (w i).t12)
-      (fun i => (w i).d0) (fun i => (w i).d1) (fun i => (w i).d2)
-      (fun i => (w i).m01) (fun i => (w i).m02) (fun i => (w i).m12) q y
-      (fun i => (hw i).2.2.2.2.2.2) (r.checked_iff.mp checked)
+  · rintro ⟨_, eq⟩
     exact (Int.ediv_emod_unique (by decide : (0 : Int) < P60)).mpr
       ⟨(Int.add_comm ..).trans eq.symm, hy⟩
   · rintro ⟨rfl, rfl⟩
-    obtain ⟨hq, _, s01, s02, s12, t01, t02, t12, d0, d1, d2, m01, m02, m12, valid, eq⟩ := complete
-    let w (i : Fin n) : KaratsubaWires := ⟨s01 i, s02 i, s12 i, t01 i, t02 i, t12 i,
-      d0 i, d1 i, d2 i, m01 i, m02 i, m12 i⟩
-    have hy60 : (P60 : Int) < 2^60 := by decide
-    obtain ⟨r, size, rows, room⟩ := dot60_bit_rows arity a b w valid _ _ hq
-      ⟨hy.1, Int.lt_trans hy.2 hy60⟩
-    exact ⟨w, valid, hq, r, size, rows, room, r.checked_iff.mpr eq⟩
+    exact ⟨(dot60_wireLink_karatsuba_sound_complete (by omega) (by omega) a b ha hb).2.1,
+      by rw [Int.add_comm, Int.emod_add_mul_ediv]⟩
 
 private theorem schoolbook3_poly_eq (B a0 a1 a2 b0 b1 b2 : Int) :
     a0 * b0
@@ -4808,6 +4901,8 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.wireLink_square_two_limb_unsigned_sound_complete
   Spliff.Recursion.wireLink_square_two_limb_signed_sound_complete
   Spliff.Recursion.wireLink_square_i32_sound_complete
+  Spliff.Recursion.norm_sign_bias
+  Spliff.Recursion.biased_square_correction
   Spliff.Recursion.norm_range_check
   Spliff.Recursion.norm_chain_sound_complete
   Spliff.Recursion.wireLink_norm_iff
@@ -4820,7 +4915,9 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.dot60_wireLink_schoolbook_sound_complete
   Spliff.Recursion.dot60_wireLink_l1_headroom
   Spliff.Recursion.dot60_row_headroom
+  Spliff.Recursion.mul60_limbs_sound_complete
   Spliff.Recursion.dot60_bit_rows
+  Spliff.Recursion.dot60_rows_iff
   Spliff.Recursion.dot60_carry_iff
   Spliff.Recursion.ntt16_slot8_mul_sound
   Spliff.Recursion.balDigit_contraction

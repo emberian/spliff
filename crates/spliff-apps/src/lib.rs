@@ -397,34 +397,9 @@ fn decode_pointer(t: &mut TableSpec, chunks: &[OneHotChunkSpec], mut base: u32) 
     }
 }
 
-fn signed_delta(base: u32, bits: u32) -> Vec<(u32, i64)> {
-    (0..bits)
-        .map(|i| {
-            (
-                base + i,
-                if i + 1 == bits {
-                    (1i64 << i).wrapping_neg()
-                } else {
-                    1i64 << i
-                },
-            )
-        })
-        .collect()
-}
-
 fn linear(t: &mut TableSpec, terms: impl IntoIterator<Item = (u32, i8)>) {
     t.constraints
         .push(SparseRow::linear(terms.into_iter().collect()));
-}
-
-// Integer equations use i8 coefficients. Splitting a weight across terms
-// preserves the byte radix, including the high bit and the outgoing carry.
-fn weighted(terms: &mut Vec<(u32, i8)>, wire: u32, mut k: i32) {
-    while k != 0 {
-        let v = k.clamp(-128, 127);
-        terms.push((wire, v as i8));
-        k -= v;
-    }
 }
 
 // Carries out of bit 31 and bit 63 in a wrapping 64-bit addition.
@@ -448,34 +423,6 @@ fn add64(t: &mut TableSpec, x: u32, y: u32, z: u32, carry: u32) {
             ]);
         }
         t.constraints.push(SparseRow::weighted(eq));
-    }
-}
-
-// x + y = z (+ 2^bits on overflow). One bit per byte boundary.
-fn byte_add(t: &mut TableSpec, [x, y, z]: [u32; 3], carry: u32, bytes: u32, wrapping: bool) {
-    for i in 0..bytes {
-        let mut eq = vec![];
-        if i != 0 {
-            eq.push((carry + i - 1, 1));
-        }
-        for b in 0..8 {
-            for (base, k) in [(x, 1), (y, 1), (z, -1)] {
-                weighted(&mut eq, base + 8 * i + b, k << b);
-            }
-        }
-        weighted(&mut eq, carry + i, -256);
-        linear(t, eq);
-    }
-    if !wrapping {
-        linear(t, [(carry + bytes - 1, 1)]);
-    }
-}
-
-fn byte_carries(r: &mut Row, x: &[u8], y: &[u8]) {
-    let mut carry = 0u16;
-    for (&a, &b) in x.iter().zip(y) {
-        carry = (a as u16 + b as u16 + carry) >> 8;
-        r.put(carry.into(), 1);
     }
 }
 

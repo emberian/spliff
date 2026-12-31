@@ -1,0 +1,11 @@
+build,case,rows,scheme,engine,columns,phase,b4_commit_ms,b4_commit_calls,quotient_dot_ms,quotient_dot_calls,quotient_key_ms,quotient_key_calls,quotient_z_ms,quotient_z_calls,splf_gram_u64_ms,splf_gram_u64_calls,splf_project_ms,splf_project_calls,splf_rows_ms,splf_rows_calls,splf_spectrum_ms,splf_spectrum_calls,splf_stack_ms,splf_stack_calls,splf_tree_dot_ms,splf_tree_dot_calls,splf_z_ms,splf_z_calls,trace_ms,upload_bytes,download_bytes,stream_syncs,event_syncs,splf_commit_ms,splf_commit_calls,splf_contract_w0_ms,splf_contract_w0_calls
+before,onehot,65536,b4,cuda,5,resident,3.309568,2,0.450560,1,0.095552,1,0.091136,1,0.660480,2,9.980160,1,0.057344,2,3.676992,4,0.093984,2,5.189824,4,0.243488,1,0.380352,128015156,41472520,14,0,,,,
+before,onehot,65536,pm60,cuda,3,resident,,,,,,,,,0.225280,8,7.896480,1,0.115712,8,8.013632,8,,,9.876608,8,0.301824,3,0.459008,196520464,94474756,19,6,11.783456,3,,
+before,onehot,65536,pm60,cuda,3,contraction,,,,,,,,,,,,,,,,,,,,,,,0.000000,2048,31457280,3,0,,,10.930336,3
+before,blake3,65536,b4,cuda,5,resident,23.116801,8,6.579200,1,0.450016,1,1.892352,1,4.407296,13,67.598915,1,0.450560,13,6.477376,6,0.530816,8,8.835072,6,2.910208,3,252.114977,198104964,75000328,32,11,,,,
+before,sha256,4096,pm60,cuda,3,resident,,,,,,,,,0.188416,2,4.460768,1,0.037888,2,4.312704,5,,,5.024928,5,0.307424,2,45.253183,119541480,52261636,14,0,20.445792,2,,
+before,sha256,4096,pm60,cuda,3,contraction,,,,,,,,,,,,,,,,,,,,,,,0.000000,2048,15728640,2,0,,,6.534656,2
+before,blake3,8192,pm60,cuda,3,resident,,,,,,,,,0.183296,2,7.802944,1,0.058368,2,5.539296,5,,,7.355392,5,0.469664,3,37.762560,119856520,65645572,15,0,31.623967,2,,
+before,blake3,8192,pm60,cuda,3,contraction,,,,,,,,,,,,,,,,,,,,,,,0.000000,2048,15728640,2,0,,,6.070624,2
+before,keccak,1024,pm60,cuda,3,resident,,,,,,,,,0.837632,2,5.740256,1,0.047104,2,4.670688,5,,,5.704704,5,0.375520,2,593.591675,144704156,58251748,17,0,24.753184,4,,
+before,keccak,1024,pm60,cuda,3,contraction,,,,,,,,,,,,,,,,,,,,,,,0.000000,2048,15728640,2,0,,,6.352416,2

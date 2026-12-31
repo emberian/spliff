@@ -1,14 +1,14 @@
-//! Standalone B4 uses one logical row per column, up to 1024 columns,
+//! Standalone B4 and PM60 use one logical row per column, up to 1024 columns,
 //! and a single global Gram. Keep W in shared storage across challenges.
 use crate::{
-    gpu::{encode_dense, fill_inputs, input_words, TracePlan},
-    plan,
+    gpu::{cone_groups, encode_dense, fill_inputs, input_words, TracePlan},
+    plan, pm60,
     runtime::{wipe, Buffer, Job, Kernel, Pool},
 };
 use spliff_core::{b4, Ring60, SrelBundle};
 use spliff_cpu::cone::{Cone, XOR};
 use spliff_prover::{
-    stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, BIN1_R},
+    stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Source, BIN1_R},
     ProveError, TableInputStream,
 };
 
@@ -49,7 +49,8 @@ impl<T: Copy> Drop for Output<T> {
 unsafe fn output<T: Copy + Default>(
     d: &Job<'_>,
     len: usize,
-    write: impl FnOnce(&Buffer, &Pool),
+    stage: &str,
+    write: impl FnOnce(&Buffer, &Pool) -> f64,
 ) -> Output<T> {
     let bytes = std::mem::size_of::<T>();
     assert!(bytes != 0 && bytes.is_multiple_of(4));
@@ -65,20 +66,30 @@ unsafe fn output<T: Copy + Default>(
     };
     let ptr = out.data.as_mut_ptr().cast::<u32>();
     // Drain the command's autorelease pool before releasing the no-copy buffer.
-    if let Some(buf) = d.shared(ptr, n * bytes / 4) {
-        write(&buf, &Pool::new());
+    let profile = std::env::var_os("SPLIFF_METAL_TIMINGS").is_some();
+    let (gpu_ms, copied, copy_ms) = if let Some(buf) = d.shared(ptr, n * bytes / 4) {
+        (write(&buf, &Pool::new()), 0, 0.)
     } else {
         let words = len * bytes / 4;
         let buf = d.buffer(words);
-        write(&buf, &Pool::new());
+        let gpu_ms = write(&buf, &Pool::new());
+        let copy = profile.then(std::time::Instant::now);
         ptr.cast::<u8>()
             .copy_from_nonoverlapping(buf.read(words).as_ptr().cast(), words * 4);
+        (
+            gpu_ms,
+            words * 4,
+            copy.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.),
+        )
+    };
+    if profile {
+        eprintln!("metal {stage} gpu_ms={gpu_ms:.6} copy_bytes={copied} copy_ms={copy_ms:.6}");
     }
     out.data.truncate(len);
     out
 }
 
-fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
+fn geometry(fl: &FoldedLayout, b4: bool) -> Proof<(usize, usize, usize)> {
     let ([wr], [pack], [panels]) = (
         fl.w_rings.as_slice(),
         fl.c_pack.as_slice(),
@@ -87,9 +98,15 @@ fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
         return Err(ProveError::Unsupported);
     };
     let (wr, pack, panels) = (*wr, *pack, *panels);
+    if !b4 && (!(1..=512).contains(&wr) || !(1..=64).contains(&panels) || fl.k > 128) {
+        return Err(ProveError::Unsupported);
+    }
     if !(1..=512).contains(&wr)
         || !(1..=64).contains(&panels)
-        || pack != panels.next_power_of_two().min(32)
+        || pack
+            != panels
+                .next_power_of_two()
+                .min(if b4 { 32 } else { 512 / wr.next_power_of_two() })
         || !fl.k.is_power_of_two()
         || fl.k > 1024
         || fl.z_digits != 1
@@ -100,7 +117,7 @@ fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
 }
 
 pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
-    let (wr, _, np) = geometry(fl)?;
+    let (wr, _, np) = geometry(fl, true)?;
     if words.len() != np * fl.k * wr {
         return Err(ProveError::Layout);
     }
@@ -114,7 +131,7 @@ pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec
 }
 
 fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
-    let (wr, pack, np) = geometry(fl)?;
+    let (wr, pack, np) = geometry(fl, true)?;
     // A short stack has no contribution beyond its last physical panel.
     let blocks = wr.div_ceil(4) * if d.skip_zeros { np.min(pack) } else { pack };
     let cols = np.div_ceil(pack) * fl.k;
@@ -153,7 +170,7 @@ fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
     // SAFETY: all column, key and partial bounds follow from geometry.
     // No hot selectors or masks are referenced for the dense B4 stack.
     Ok(unsafe {
-        output(d, cols * b4::IMAGE, |cm, pool| {
+        output(d, cols * b4::IMAGE, "b4_commit", |cm, pool| {
             let mut cmd = d.commands(pool);
             encode_dense(
                 &mut cmd,
@@ -161,7 +178,7 @@ fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
                 splits,
                 [&shape, w, &active, &tw, &key, &partial, &empty, cm],
             );
-            cmd.commit().wait();
+            cmd.commit().wait()
         })
         .take()
     })
@@ -173,6 +190,9 @@ struct State<'a> {
     w: Buffer,
     gram: Output<u64>,
     width: usize,
+    pcs: Option<pm60::Plan>,
+    projection_only: bool,
+    b4: bool,
 }
 
 fn check_public(words: &[u32], ties: usize, statement: &[u8]) -> Proof<()> {
@@ -204,6 +224,7 @@ pub(super) fn trace<'a>(
     fl: &'a FoldedLayout,
     streams: &[&dyn TableInputStream],
     statement: &[u8],
+    b4: bool,
 ) -> Proof<Box<dyn ResidentFold + 'a>> {
     let ([t], [stream]) = (s.tables.as_slice(), streams) else {
         return Err(ProveError::Unsupported);
@@ -215,7 +236,7 @@ pub(super) fn trace<'a>(
     {
         return Err(ProveError::Unsupported);
     }
-    let (wr, _, np) = geometry(fl)?;
+    let (wr, _, np) = geometry(fl, b4)?;
     let k = fl.k;
     let n = usize::try_from(stream.total_rows()).map_err(|_| ProveError::Size)?;
     let width = t.num_wires as usize;
@@ -253,7 +274,12 @@ pub(super) fn trace<'a>(
     let public = fill_inputs(&mut packed, t, *stream, 0, n);
     // check_schedule forbids overwriting public wires.
     check_public(public, ties, statement)?;
-    let desc = d.upload(&cone.encode());
+    let fused = trace.writes_cone(width, vc);
+    let desc = if fused {
+        d.buffer(0)
+    } else {
+        d.upload(&cone.encode())
+    };
     let w = d.buffer(cols * stride);
     let v = d.buffer(cols * vs);
     let planes = trace.scratch(&d, t, n);
@@ -284,20 +310,33 @@ pub(super) fn trace<'a>(
     // SAFETY: the trace emits exactly cols padded rows, the transposed
     // cone has k columns of np*vs words. Counts fit u32 by the vc bound.
     let gram = unsafe {
-        output(&d, k * (k + 1) / 2, |gram, pool| {
+        output(&d, k * (k + 1) / 2, "gram", |gram, pool| {
             let mut cmd = d.commands(pool);
-            trace.encode(&mut cmd, [&shape, &packed, &planes, &w], [n, cols, stride]);
-            cmd.dispatch(
-                Kernel::pack_cone,
-                &[&pack, &w, &desc, &v, &bad],
-                [vs, cols, 1],
+            trace.encode(
+                &mut cmd,
+                [&shape, &packed, &planes, &w],
+                [n, cols, stride],
+                Some((&v, &bad)),
             );
+            if !fused {
+                cmd.dispatch(
+                    Kernel::pack_cone,
+                    &[&pack, &w, &desc, &v, &bad],
+                    [cone_groups(width, 1, vs), cols, 1],
+                );
+            }
+            let trace = std::env::var_os("SPLIFF_METAL_TIMINGS")
+                .map(|_| std::mem::replace(&mut cmd, d.commands(pool)).commit());
             cmd.dispatch(
                 Kernel::gram_popcount_simd,
                 &[&global, &v, gram],
                 [k.div_ceil(4), k.div_ceil(4), 1],
             );
-            cmd.commit().wait();
+            let gram = cmd.commit();
+            if let Some(trace) = trace {
+                eprintln!("metal standalone_trace gpu_ms={:.6}", trace.wait());
+            }
+            gram.wait()
         })
     };
     // SAFETY: the command has completed.
@@ -310,15 +349,44 @@ pub(super) fn trace<'a>(
         w,
         gram,
         width,
+        pcs: None,
+        projection_only: false,
+        b4,
     }))
 }
 
 impl ResidentFold for State<'_> {
+    fn supports_w0_tree(&self) -> bool {
+        true
+    }
+
+    fn retain_w0(&mut self, source: W0Source) {
+        // PM60 commits Z inside W0. Its separate Z batch is offered
+        // only for caching a later projection, which we leave on CPU.
+        self.projection_only = !self.b4 && matches!(source, W0Source::Z);
+    }
+
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
+        if !self.b4 {
+            return Err(ProveError::Unsupported);
+        }
         images(&self.d, self.fl, &self.w)
     }
-    fn images(&mut self, _: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
-        Err(ProveError::Unsupported)
+    fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
+        if self.b4 {
+            return Err(ProveError::Unsupported);
+        }
+        pm60::columns(&self.d, self.fl, &self.w, key)
+    }
+    fn tree_batch(
+        &mut self,
+        key: Option<&[[u64; 128]]>,
+        digits: &[[i16; 64]],
+    ) -> Proof<Vec<[[u64; 128]; spliff_prover::stage1::S1_RANK]>> {
+        if std::mem::take(&mut self.projection_only) {
+            return Err(ProveError::Unsupported);
+        }
+        pm60::tree(&self.d, &mut self.pcs, key, digits)
     }
     fn link_words(&mut self, _: usize, _: &[u32]) -> Proof<Vec<u64>> {
         Err(ProveError::Unsupported)
@@ -383,14 +451,14 @@ impl ResidentFold for State<'_> {
         ]);
         // SAFETY: validated dimensions bound the three tensor indices.
         let mut y = unsafe {
-            output(d, fl.k * BIN1_R, |out, pool| {
+            output(d, fl.k * BIN1_R, "bin1", |out, pool| {
                 let mut cmd = d.commands(pool);
                 cmd.dispatch(
                     Kernel::standalone_project,
                     &[&dims, &self.w, &a, &b, &masks, out],
-                    [fl.k, BIN1_R, 1],
+                    [fl.k.div_ceil(4), BIN1_R, 1],
                 );
-                cmd.commit().wait();
+                cmd.commit().wait()
             })
         };
         Ok((y.take(), self.gram.take()))
@@ -426,14 +494,14 @@ impl ResidentFold for State<'_> {
         // SAFETY: each SIMD group writes at most 32 disjoint 18-short
         // rows. The kernel checks i32 sums before narrowing to i16.
         let mut z = unsafe {
-            output(d, self.width * fl.p_cnt[0], |out, pool| {
+            output(d, self.width * fl.p_cnt[0], "fold_int8", |out, pool| {
                 let mut cmd = d.commands(pool);
                 cmd.dispatch(
                     Kernel::standalone_fold,
                     &[&dims, &self.w, &masks, out, &bad],
                     [self.width.div_ceil(32), fl.p_cnt[0], 1],
                 );
-                cmd.commit().wait();
+                cmd.commit().wait()
             })
         };
         // SAFETY: all writes completed before returning the shared Vec.

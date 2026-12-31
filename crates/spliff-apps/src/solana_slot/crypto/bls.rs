@@ -34,17 +34,19 @@ impl<'a> G1<'a> {
     }
 }
 fn select() -> TableSpec {
-    // selected, old point, sum, new point. (new-old)=bit*(sum-old)
-    let mut t = table("", 1 + 3 * 768);
+    let mut t = table("", 1 + 2 * 768);
+    let out = t.num_wires;
+    let tmp = out + 768;
+    t.num_wires = tmp + 1;
     for i in 0..768 {
-        let old = 3 + i;
-        let scaled = and(&mut t, 2, old);
-        t.constraints.push(SparseRow::product(
-            vec![(old + 1536, 1), (old, -1), (scaled, 1)],
-            2,
-            old + 768,
-        ));
+        choose(&mut t, tmp, out + i, 2, 771 + i, 3 + i);
     }
+    t.forward_schedule.push(BitSliceOp::Xor {
+        dst: tmp,
+        a: 0,
+        b: 0,
+    });
+    linear(&mut t, [(tmp, 1)]);
     t
 }
 fn aggregate<'a>(
@@ -64,21 +66,17 @@ fn aggregate<'a>(
         let key = G1::fixed(f, pk);
         let sum = acc.add(key);
         let next = if selected[i] { sum } else { acc };
-        let mut data = [0; 289];
-        let mut writer = [0; 37];
+        let mut writer = [0; 25];
         let mut r = Row {
             data: &mut writer,
             pos: 0,
         };
         r.put(selected[i] as u64, 1);
-        for p in [acc, sum, next] {
-            r.bytes(&p.0.bytes());
-            r.bytes(&p.1.bytes());
+        for p in [acc, sum] {
+            p.0.write(&mut r);
+            p.1.write(&mut r);
         }
-        for (dst, w) in data.chunks_mut(8).zip(writer) {
-            dst.copy_from_slice(&w.to_le_bytes()[..dst.len()]);
-        }
-        let row = c.row("votor_bls_agg", select, &data);
+        let row = c.words("votor_bls_agg", select, &writer);
         c.copy(Port(quorum, 0, 2 + i as u32), row, 1);
         for (j, x) in [acc.0, acc.1, sum.0, sum.1].into_iter().enumerate() {
             c.copy(x.port, at(row, 1 + 384 * j), 384);
@@ -163,9 +161,8 @@ impl Neg for E<'_> {
 impl Mul for E<'_> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
-        let ac = self.0 * b.0;
-        let bd = self.1 * b.1;
-        Self(ac - bd, (self.0 + self.1) * (b.0 + b.1) - ac - bd)
+        let [real, imag] = F::pair([self.0, self.1], [b.0, b.1], true);
+        Self(real, imag)
     }
 }
 
@@ -436,11 +433,7 @@ impl<'a> T<'a> {
         *r = next;
         let (a0, a1) = self.split();
         let m0 = fp6_mul_01(a0, d0, d1);
-        let m1 = [
-            a1[2].scale(p.1).xi(),
-            a1[0].scale(p.1),
-            a1[1].scale(p.1),
-        ];
+        let m1 = [a1[2].scale(p.1).xi(), a1[0].scale(p.1), a1[1].scale(p.1)];
         let m2 = fp6_mul_01(fp6_add(a0, a1), d0, E(d1.0 + p.1, d1.1));
         let c0 = fp6_add(m0, fp6_mul_v(m1));
         let c1 = fp6_sub(fp6_sub(m2, m0), m1);

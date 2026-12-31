@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = ["std"]
+folded-profile = ["std"]
 wasm = []
 wasm-folded = ["wasm"]
 std = ["spliff-core/std", "dep:rayon"]

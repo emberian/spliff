@@ -182,21 +182,13 @@ impl Gates {
     fn simon(&mut self) -> Vec<u32> {
         let mut a: [u32; 64] = from_fn(|i| i as u32 + 2 + self.t.public_ties);
         let mut b = from_fn(|i| i as u32 + 66 + self.t.public_ties);
-        let (mut k, mut next) = (0x0706050403020100u64, 0x0f0e0d0c0b0a0908u64);
-        for i in 0..68 {
+        for k in SIMON_KEYS {
             let t = from_fn(|j| {
                 let and = self.and(a[(j + 63) % 64], a[(j + 56) % 64]);
                 let x = self.full(b[j], and, a[(j + 62) % 64]).0;
                 self.xor(x, (k >> j) as u32 & 1)
             });
             (a, b) = (t, a);
-            (k, next) = (
-                next,
-                k ^ next.rotate_right(3)
-                    ^ next.rotate_right(4)
-                    ^ (!3)
-                    ^ (((0x17369f885192c0ef5u128 >> i) & 1) as u64),
-            );
         }
         [a, b].concat()
     }
@@ -345,6 +337,70 @@ impl Gates {
 fn constant(v: u32) -> Word {
     from_fn(|j| v >> j & 1)
 }
+// The low and high bits of b + rot2 + (rot1 & rot8 XOR key)
+// determine the next state and one carry. Recover the product from
+// these two bits and check its parity directly. The last two rounds
+// write the two output halves, in reverse order.
+pub(super) fn simon_compact(public: bool) -> TableSpec {
+    let mut t = public_table("simon128", 128, 128);
+    if !public {
+        t.public_ties = 0;
+    }
+    let mut g = Gates { t, fast: false };
+    let tmp = g.wire();
+    let mut a: [u32; 64] = from_fn(|j| 130 + j as u32);
+    let mut b = from_fn(|j| 194 + j as u32);
+    for (round, key) in SIMON_KEYS.into_iter().enumerate() {
+        let next = from_fn(|j| {
+            let x = a[(j + 63) % 64];
+            let y = a[(j + 56) % 64];
+            let z = a[(j + 62) % 64];
+            let dst = if round < 66 {
+                g.wire()
+            } else {
+                2 + 64 * (67 - round as u32) + j as u32
+            };
+            let carry = g.wire();
+            let flip = (key >> j) & 1 != 0;
+            g.t.forward_schedule.push(And {
+                dst: tmp,
+                a: x,
+                b: y,
+            });
+            if flip {
+                g.t.forward_schedule.push(Not { dst: tmp, a: tmp });
+            }
+            g.t.forward_schedule.push(SkipAdd {
+                dst_lo: if public && round >= 66 { tmp } else { dst },
+                dst_hi: carry,
+                inputs: [b[j], b[j], z, z, tmp, tmp, 0],
+            });
+            let k = if flip { -2 } else { 2 };
+            let mut parity = vec![
+                (x, 1),
+                (y, 1),
+                (b[j], k),
+                (z, k),
+                (dst, -k),
+                (carry, -2 * k),
+            ];
+            if flip {
+                parity.push((1, -2));
+            }
+            g.t.constraints.push(SparseRow::affine_bit(parity));
+            dst
+        });
+        (a, b) = (next, a);
+    }
+    g.t.forward_schedule.push(Xor {
+        dst: tmp,
+        a: 0,
+        b: 0,
+    });
+    linear(&mut g.t, [(tmp, 1)]);
+    g.t
+}
+
 pub(super) fn build(h: Hash, fast: bool, public: bool) -> TableSpec {
     let (input, output) = match h {
         Hash::Simon128 => (128, 128),
@@ -359,11 +415,7 @@ pub(super) fn build(h: Hash, fast: bool, public: bool) -> TableSpec {
     } else {
         format!("{}-{mode}", h.name())
     };
-    let t = public_table(
-        &name,
-        ties,
-        input + if keep_output { output } else { 0 },
-    );
+    let t = public_table(&name, ties, input + if keep_output { output } else { 0 });
     let mut g = Gates { t, fast };
     if h == Hash::Keccak {
         linear(
@@ -457,7 +509,7 @@ pub(super) fn chain_rounds(fast: bool, public: bool) -> (TableSpec, spliff_core:
 }
 
 // Extend the single-permutation ABI without changing its round circuit.
-// The original final equation ties a 5-bit clock to the round. For a
+// The clock equation ties a 5-bit clock to the round. For a
 // batch the clock must instead equal 24 * permutation + round. Validate
 // the exact pin before replacing it, including for emitted schedules.
 pub(super) fn batch_clock(
@@ -481,9 +533,13 @@ pub(super) fn batch_clock(
             pin.push((c.base_wire + i, -(i as i8) * scale));
         }
     }
-    if t.constraints.pop() != Some(SparseRow::linear(pin)) {
-        return Err("Keccak round pin".into());
-    }
+    // A Lean round may end with linear scratch pins after the clock.
+    let pin = SparseRow::linear(pin);
+    let row = t
+        .constraints
+        .iter()
+        .rposition(|r| *r == pin)
+        .ok_or("Keccak round pin")?;
     let high = t.num_wires;
     let index = high + 2 * (clock_bits - 5) as u32;
     for dst in high..index + index_bits as u32 {
@@ -502,7 +558,7 @@ pub(super) fn batch_clock(
         terms.extend((1..1 << c.log_width).map(|j| (c.base_wire + j, -(j as i8), shift)));
         shift += c.log_width;
     }
-    t.constraints.push(SparseRow::weighted(terms));
+    t.constraints[row] = SparseRow::weighted(terms);
     Ok((clock_bits, index_bits))
 }
 

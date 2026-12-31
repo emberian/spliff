@@ -1,0 +1,130 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "trace.glsl"
+layout(local_size_x=32) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+
+// One wave owns a state. Each lane holds bit j and j+32 in independent
+// 16-bit fields. A rotation is a shuffle and possibly a half exchange.
+const uint ONE=0x10001u;
+const uvec2 RC[24]=uvec2[](
+    uvec2(1,0),uvec2(0x8082,0),uvec2(0x808a,0x80000000),uvec2(0x80008000,0x80000000),
+    uvec2(0x808b,0),uvec2(0x80000001,0),uvec2(0x80008081,0x80000000),uvec2(0x8009,0x80000000),
+    uvec2(0x8a,0),uvec2(0x88,0),uvec2(0x80008009,0),uvec2(0x8000000a,0),
+    uvec2(0x8000808b,0),uvec2(0x8b,0x80000000),uvec2(0x8089,0x80000000),uvec2(0x8003,0x80000000),
+    uvec2(0x8002,0x80000000),uvec2(0x80,0x80000000),uvec2(0x800a,0),uvec2(0x8000000a,0x80000000),
+    uvec2(0x80008081,0x80000000),uvec2(0x8080,0x80000000),uvec2(0x80000001,0),uvec2(0x80008008,0x80000000)
+);
+uint pairBits(uint lo,uint hi) {
+    uint j=gl_SubgroupInvocationID;
+    return ((lo>>j)&1u)|(((hi>>j)&1u)<<16);
+}
+uint rot(uint v,uint n) {
+    uint j=gl_SubgroupInvocationID-n;
+    uint x=subgroupShuffle(v,j&31u);
+    return (j&32u)!=0 ? (x>>16)|(x<<16) : x;
+}
+
+// After the two constants, public output, input and two scratch zeros,
+// each 64-bit field starts four bits into a word. Thread the high
+// four bits between writes. Each address has exactly one writer.
+struct Writer { uint pos, carry; };
+void emitWords(inout Writer w,uint v,uint count) {
+    uint j=gl_SubgroupInvocationID;
+    uint prev=subgroupShuffle(v,(j-1u)&31u);
+    if(j<count) a[w.pos+j]=(v<<4)|(j==0?w.carry:prev>>28);
+    w.pos+=count;
+    w.carry=subgroupShuffle(v,count-1u)>>28;
+}
+void emitBit(inout Writer w,uint v) {
+    uint j=gl_SubgroupInvocationID;
+    uvec2 words=uvec2(v&1u,v>>16)<<j;
+    [[unroll]] for(uint i=1;i<32;i*=2) words|=subgroupShuffleXor(words,i);
+    emitWords(w,j==0?words.x:words.y,2);
+}
+// Pack fields in (bit position, wire) order. A 32-bit destination
+// straddles at most 1+ceil(31/n) source positions in the same half.
+void emitFields(inout Writer w,uint v,uint n) {
+    uint j=gl_SubgroupInvocationID;
+    uint bit=(j%n)*32u, first=bit/n, skip=bit%n;
+    uint shift=j>=n?16:0, mask=(1u<<n)-1u;
+    uint outWord=((subgroupShuffle(v,first)>>shift)&mask)>>skip;
+    for(uint i=1;i<=(31+n-1)/n;i++) {
+        uint next=subgroupShuffle(v,(first+i)&31u);
+        uint off=i*n-skip;
+        if(off<32u) outWord|=((next>>shift)&mask)<<off;
+    }
+    emitWords(w,outWord,2*n);
+}
+void main() {
+    uint col=gl_WorkGroupID.x, panel=gl_WorkGroupID.y, lane=gl_SubgroupInvocationID;
+    uint stride=columnWords(), start=p.packedW+(panel*p.columns+col)*stride;
+    if(panel*p.columns+col>=p.count) {
+        for(uint i=lane;i<stride;i+=32) a[start+i]=0;
+        return;
+    }
+    uint base=p.planes+panel*p.hintWords+col;
+    for(uint i=lane;i<100;i+=32) {
+        uint prev=i==0?2u:a[base+(i-1)*p.columns]>>30;
+        a[start+i]=prev|(a[base+i*p.columns]<<2);
+    }
+    Writer w=Writer(start+100,a[base+99*p.columns]>>30);
+    uint s[25], b[25], c[5], prod[25];
+    [[unroll]] for(uint i=0;i<25;i++) {
+        uint pos=base+(50+2*i)*p.columns;
+        s[i]=pairBits(a[pos],a[pos+p.columns]);
+    }
+    [[unroll]] for(uint x=0;x<5;x++) {
+        uint pop=s[x]+s[x+5]+s[x+10]+s[x+15]+s[x+20];
+        emitFields(w,pop>>1,2);
+        c[x]=pop&ONE;
+    }
+    [[unroll]] for(uint x=0;x<5;x++) {
+        uint l=c[(x+4)%5], r=rot(c[(x+1)%5],1), m=0;
+        [[unroll]] for(uint y=0;y<5;y++) {
+            m|=maj(s[x+5*y],l,r)<<y;
+            s[x+5*y]^=l^r;
+        }
+        emitFields(w,m,5);
+    }
+    for(uint round=0;round<24;round++) {
+        // Rho and pi. Explicit indices keep both arrays in registers.
+#define R(i,d,k) b[d]=rot(s[i],k);
+        R(0,0,0) R(1,10,1) R(2,20,62) R(3,5,28) R(4,15,27)
+        R(5,16,36) R(6,1,44) R(7,11,6) R(8,21,55) R(9,6,20)
+        R(10,7,3) R(11,17,10) R(12,2,43) R(13,12,25) R(14,22,39)
+        R(15,23,41) R(16,8,45) R(17,18,15) R(18,3,21) R(19,13,8)
+        R(20,14,18) R(21,24,2) R(22,9,61) R(23,19,56) R(24,4,14)
+        [[unroll]] for(uint i=0;i<25;i++)
+            prod[i]=~b[i/5*5+(i+1)%5]&b[i/5*5+(i+2)%5];
+        b[0]^=pairBits(RC[round].x,RC[round].y);
+        if(round==23) {
+            [[unroll]] for(uint i=0;i<25;i++) emitBit(w,b[i]&prod[i]);
+            break;
+        }
+        [[unroll]] for(uint x=0;x<5;x++) {
+            uint v=0;
+            [[unroll]] for(uint i=x;i<25;i+=5) v^=b[i]^prod[i];
+            c[x]=v;
+            emitBit(w,v);
+        }
+        [[unroll]] for(uint x=0;x<5;x++) {
+            uint l=c[(x+4)%5], r=rot(c[(x+1)%5],1), d=l^r;
+            uint fields=l&r, pop=(ONE^d)+ONE;
+            [[unroll]] for(uint y=0;y<5;y++) {
+                uint i=x+5*y;
+                s[i]=b[i]^prod[i]^d;
+                fields|=maj(b[i],prod[i],d)<<(1+2*y);
+                if(y<4) fields|=s[i]<<(2+2*y);
+                pop+=s[i];
+            }
+            // The fifth output is virtual. Its population carries occupy bits 10..11.
+            emitFields(w,fields|((pop&(6u*ONE))<<9),12);
+        }
+    }
+    if(lane==0) a[w.pos]=w.carry;
+    for(uint i=w.pos+1+lane;i<start+stride;i+=32) a[i]=0;
+}

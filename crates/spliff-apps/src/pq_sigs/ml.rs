@@ -26,17 +26,18 @@ const PITCH: usize = PUBLIC + 2420;
 type Poly = [i64; 256];
 type State = [u64; 25];
 
-// Encode an integer scalar as signed base-128 digits. All callers
-// have |scalar| < 2^38, including the shifted quotient weights.
+// Encode an integer scalar as signed byte digits. All callers
+// have |scalar| < 2^39, including the shifted quotient weights.
 fn weight(terms: &mut Vec<(u32, i8, u8)>, wire: u32, mut k: i64) {
     let mut shift = 0;
     while k != 0 {
-        let digit = (k % 128) as i8;
-        if digit != 0 {
-            terms.push((wire, digit, shift));
-        }
-        k /= 128;
-        shift += 7;
+        let zeros = k.trailing_zeros();
+        shift += zeros as u8;
+        k >>= zeros;
+        let digit = k as i8;
+        terms.push((wire, digit, shift));
+        k = (k - i64::from(digit)) >> 8;
+        shift += 8;
     }
 }
 fn equation(t: &mut TableSpec, fields: &[(u32, u32, i64)], constant: i64) {
@@ -55,6 +56,56 @@ fn and_wire(t: &mut TableSpec, a: u32, b: u32) -> u32 {
     t.forward_schedule.push(BitSliceOp::And { dst, a, b });
     t.constraints.push(SparseRow::product(vec![(dst, 1)], a, b));
     dst
+}
+
+// Materialize each row once. Small tables transpose directly from the
+// packed words. For larger tables keep 64-lane planes for arbitrary
+// prover replays, including unaligned intervals and short final panels.
+fn packed_rows(
+    w: &mut Witness,
+    t: TableSpec,
+    rows: usize,
+    public: Option<Vec<u8>>,
+    prover: bool,
+    emit: impl Fn(usize, &mut Row) + Sync,
+) -> u16 {
+    if !prover {
+        let source = Packed::new(rows, &t, |_| unreachable!("relation has no witness"));
+        return w.with_outputs(t, source, public, 1);
+    }
+    let width = t.num_hints as usize;
+    let words = width.div_ceil(64);
+    let mut data = Zeroizing::new(vec![0u64; words * rows]);
+    data.par_chunks_exact_mut(words)
+        .enumerate()
+        .for_each(|(i, data)| {
+            let mut row = Row { data, pos: 0 };
+            emit(i, &mut row);
+            assert_eq!(row.pos, width);
+        });
+    if rows < 64 {
+        return w.prepacked_table(t, rows, public, data);
+    }
+    let mut planes = Zeroizing::new(vec![0u64; width * rows.div_ceil(64)]);
+    planes
+        .par_chunks_exact_mut(width)
+        .zip(data.par_chunks(64 * words))
+        .for_each(|(dst, src)| {
+            for (j, out) in dst.chunks_mut(32).enumerate() {
+                for (half, group) in src.chunks(32 * words).enumerate() {
+                    let mut tile = [0; 32];
+                    for (x, row) in tile.iter_mut().zip(group.chunks_exact(words)) {
+                        *x = (row[j / 2] >> (32 * (j % 2))) as u32;
+                    }
+                    spliff_core::srel::transpose32(&mut tile);
+                    for (v, x) in out.iter_mut().zip(tile) {
+                        *v |= u64::from(x) << (32 * half);
+                    }
+                }
+            }
+        });
+    let source = Packed::new(rows, &t, move |out| out.copy_groups(width, &planes));
+    w.with_outputs(t, source, public, 1)
 }
 
 fn pin(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
@@ -122,12 +173,6 @@ struct Parameters {
     mu: [u8; 64],
     first: u32,
     blocks: u32,
-}
-
-impl Parameters {
-    fn trials(&self) -> u32 {
-        136 * self.blocks - 8
-    }
 }
 
 fn prepare(public: &[u8]) -> Vec<Parameters> {
@@ -255,11 +300,7 @@ const SEED: u32 = 2 + 8 * PUBLIC as u32;
 const DIGEST: u32 = SEED + 256;
 const HINTS: u32 = DIGEST + 256;
 const SLACK: u32 = HINTS + 1024;
-fn challenge(
-    w: &mut Witness,
-    records: &Arc<Vec<Record>>,
-    public: Vec<u8>,
-) -> (u16, Vec<OneHotChunkSpec>) {
+fn challenge(w: &mut Witness, records: &[Record], public: Vec<u8>) -> (u16, Vec<OneHotChunkSpec>) {
     let n = public.len() / PUBLIC;
     let bits = n.next_power_of_two().ilog2() as u8;
     let mut t = public_table("challenge", SEED - 2, SLACK + 7 - SEED + 2 * bits as u32);
@@ -280,14 +321,16 @@ fn challenge(
     }
     terms.extend((first..SLACK).map(|i| (i, 1, 1)));
     equation(&mut t, &terms, -80);
-    let r = records.clone();
-    let id = w.output_table(t, n, Some(public), 1, move |i, row| {
-        let rec = &r[i];
+    let id = packed_rows(w, t, n, Some(public), !records.is_empty(), |i, row| {
+        let rec = &records[i];
         row.bytes(&rec.seed);
         row.bytes(&rec.digest);
         let mut weight = 0;
         for chunk in rec.hints.chunks_exact(64) {
-            let word = chunk.iter().rev().fold(0u64, |w, &h| (w << 1) | u64::from(h));
+            let word = chunk
+                .iter()
+                .rev()
+                .fold(0u64, |w, &h| (w << 1) | u64::from(h));
             weight += u64::from(word.count_ones());
             row.put(word, 64);
         }
@@ -346,53 +389,70 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
             .and_then(|x| x.checked_add(7))
             .ok_or("too many permutations")?;
     }
-    count.checked_mul(136).ok_or("too many sample trials")?;
-    let records = Arc::new(records);
     let mut w = Witness::new("ml-dsa-44", &[]);
     let uniform = params.iter().all(|p| p.blocks == params[0].blocks);
     let stride = (params[0].blocks + 7) as usize;
     let starts: Vec<_> = params.iter().map(|p| p.first as usize).collect();
-    let r = records.clone();
-    w.packed(hashes::keccak(false), count as usize, move |out| {
-        out.generated(|i| {
+    packed_rows(
+        &mut w,
+        hashes::keccak(false),
+        count as usize,
+        None,
+        !records.is_empty(),
+        |i, row| {
             let index = if uniform {
                 i / stride
             } else {
                 starts.partition_point(|&start| start <= i) - 1
             };
-            r[index].states[i - starts[index]]
-        })
-    });
-    let r = records.clone();
-    let coeff = w.table(coeff::spec(), 1024 * n, move |i, row| {
-        let rec = &r[i / 1024];
-        let (p, j) = ((i / 256) % 4, i % 256);
-        let z = rec.polys[p][j];
-        coeff::write(
-            row,
-            if z > Q / 2 { z - Q } else { z },
-            rec.polys[5 + p][j],
-            rec.hints[i % 1024],
-        );
-    });
+            for word in records[index].states[i - starts[index]] {
+                row.put(word, 64);
+            }
+        },
+    );
+    let coeff = packed_rows(
+        &mut w,
+        coeff::spec(),
+        coeff::ROWS * n,
+        None,
+        !records.is_empty(),
+        |i, row| {
+            let rec = &records[i / coeff::ROWS];
+            let start = (i % coeff::ROWS) * coeff::LANES as usize;
+            let (p, j) = (start / 256, start % 256);
+            let len = coeff::LANES as usize;
+            coeff::write(
+                row,
+                &rec.polys[p][j..j + len],
+                &rec.polys[5 + p][j..j + len],
+                &rec.hints[start..start + len],
+            );
+        },
+    );
     let (challenge, clock) = challenge(&mut w, &records, public.to_vec());
-    let r = records.clone();
-    let absorption = w.table(absorb(), 7 * n, move |i, row| {
-        let rec = &r[i / 7];
-        let j = i % 7;
-        let last;
-        let bytes = if j == 6 {
-            last = padded(&rec.preimage[816..]);
-            last.as_slice()
-        } else {
-            &rec.preimage[j * 136..][..136]
-        };
-        let input = &rec.states[rec.states.len() - 7 + j];
-        for (&lane, b) in input.iter().zip(bytes.chunks_exact(8)) {
-            row.put(lane ^ u64::from_le_bytes(b.try_into().unwrap()), 64);
-        }
-        row.bytes(bytes);
-    });
+    let absorption = packed_rows(
+        &mut w,
+        absorb(),
+        7 * n,
+        None,
+        !records.is_empty(),
+        |i, row| {
+            let rec = &records[i / 7];
+            let j = i % 7;
+            let last;
+            let bytes = if j == 6 {
+                last = padded(&rec.preimage[816..]);
+                last.as_slice()
+            } else {
+                &rec.preimage[j * 136..][..136]
+            };
+            let input = &rec.states[rec.states.len() - 7 + j];
+            for (&lane, b) in input.iter().zip(bytes.chunks_exact(8)) {
+                row.put(lane ^ u64::from_le_bytes(b.try_into().unwrap()), 64);
+            }
+            row.bytes(bytes);
+        },
+    );
     let mut links = vec![];
     let ntt = ntt::attach(&mut w, &records, &params, &mut links);
     sample::attach(&mut w, &records, &params, ntt, &mut links);
@@ -406,14 +466,22 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
         let first = rec.first;
         let hash = first + rec.blocks;
         if uniform {
-            pin(&mut links, Port(challenge, i, 2 + 8 * prefix as u32), &bytes[prefix..]);
+            pin(
+                &mut links,
+                Port(challenge, i, 2 + 8 * prefix as u32),
+                &bytes[prefix..],
+            );
             pin(&mut links, Port(absorption, i * 7, BLOCK), &rec.mu);
             if i > 0 {
                 continue;
             }
         }
         let first_link = links.len();
-        pin(&mut links, Port(challenge, i, 2), &bytes[..if uniform { prefix } else { PUBLIC }]);
+        pin(
+            &mut links,
+            Port(challenge, i, 2),
+            &bytes[..if uniform { prefix } else { PUBLIC }],
+        );
         links.push(Copy(
             Port(challenge, i, SEED),
             Port(KECCAK, first, INPUT),
@@ -470,34 +538,35 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
             continue;
         }
         let coeff_links = links.len();
-        for j in 0..1024 {
-            let row = i * 1024 + j;
+        for row in 0..coeff::ROWS as u32 {
+            let j = row * coeff::LANES;
             for (src, poly) in [(coeff::Z, 0), (coeff::W, 5)] {
                 links.push(Copy(
                     Port(coeff, row, src),
-                    Port(ntt, 9 * i + poly + j / 256, 2 + 23 * (j % 256)),
-                    23,
+                    Port(ntt, poly + j / 256, 2 + 23 * (j % 256)),
+                    (23 * coeff::LANES) as u16,
                 ));
             }
             links.push(Copy(
                 Port(coeff, row, coeff::HINT),
-                Port(challenge, i, HINTS + j),
-                1,
+                Port(challenge, 0, HINTS + j),
+                coeff::LANES as u16,
             ));
-            // Six-bit symbols can straddle a 1088-bit rate boundary.
+            // Split the packed run exactly at SHAKE rate boundaries.
             let bit = 512 + j * 6;
-            let (block, off) = (start + bit / RATE, bit % RATE);
-            let first = (RATE - off).min(6);
+            let (block, off) = (bit / RATE, bit % RATE);
+            let width = 6 * coeff::LANES;
+            let first = (RATE - off).min(width);
             links.push(Copy(
                 Port(coeff, row, coeff::W1),
                 Port(absorption, block, BLOCK + off),
                 first as u16,
             ));
-            if first < 6 {
+            if first < width {
                 links.push(Copy(
                     Port(coeff, row, coeff::W1 + first),
                     Port(absorption, block + 1, BLOCK),
-                    (6 - first) as u16,
+                    (width - first) as u16,
                 ));
             }
         }

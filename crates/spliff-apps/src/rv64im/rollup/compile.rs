@@ -70,36 +70,103 @@ impl Program {
         z
     }
 
-    // Drop dead high halves (notably ADD followed by word shifts or SW).
-    // Each live addition has a single integer equation and one carry bit.
-    fn lower(self, t: &mut TableSpec, roots: &[u32]) -> Vec<u32> {
-        let mut live = vec![false; self.next as usize];
-        for &w in roots {
-            live[w as usize] = true;
+    // Success requires every bit of a0 to be zero. Propagate that
+    // requirement through ORs. A zero XOR is simply an equality.
+    fn success(&self, status: Word) -> Vec<(u32, u32)> {
+        let mut zero = vec![false; self.next as usize];
+        for w in status {
+            zero[w as usize] = true;
         }
-        for (dst, gate) in self.gates.iter().rev() {
+        let mut equal = Vec::new();
+        for &(dst, ref gate) in self.gates.iter().rev() {
+            if !zero[dst as usize] {
+                continue;
+            }
+            match *gate {
+                Gate::Logic(6, x, y) => {
+                    zero[dst as usize] = false;
+                    zero[x as usize] = true;
+                    zero[y as usize] = true;
+                }
+                Gate::Logic(4, x, y) => {
+                    zero[dst as usize] = false;
+                    equal.push((x, y));
+                }
+                _ => {}
+            }
+        }
+        equal.extend(
+            zero.into_iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(w, z)| z.then_some((w as u32, 0))),
+        );
+        equal
+    }
+
+    // Count only live consumers. A complete single-use low sum can
+    // feed a three-input addition when neither carry escapes. The
+    // intermediate sum then lives only in the forward schedule.
+    fn lower(self, t: &mut TableSpec, roots: &[u32]) -> Vec<u32> {
+        let mut uses = vec![0u32; self.next as usize];
+        for &w in roots {
+            uses[w as usize] += 1;
+        }
+        let mut sums = HashMap::new();
+        let mut live = vec![false; self.gates.len()];
+        for (k, (dst, gate)) in self.gates.iter().enumerate().rev() {
             let p = *dst as usize;
             match gate {
-                Gate::Logic(_, a, b) if live[p] => {
-                    live[*a as usize] = true;
-                    live[*b as usize] = true;
+                Gate::Logic(_, a, b) if uses[p] != 0 => {
+                    uses[*a as usize] += 1;
+                    uses[*b as usize] += 1;
                 }
-                Gate::Add(ab, cin) if live[p..p + 33].contains(&true) => {
-                    live[p] = true;
-                    live[*cin as usize] = true;
+                Gate::Add(ab, cin) if uses[p..p + 33].iter().any(|&u| u != 0) => {
+                    if *cin == 0 && uses[p + 32] == 0 {
+                        sums.insert(*dst, k);
+                    }
+                    uses[*cin as usize] += 1;
                     for &w in ab.iter().flatten() {
-                        live[w as usize] = true;
+                        uses[w as usize] += 1;
                     }
                 }
-                _ => (),
+                _ => continue,
+            }
+            live[k] = true;
+        }
+        let mut fused = HashMap::new();
+        for (k, (dst, gate)) in self.gates.iter().enumerate() {
+            let Gate::Add(ab, _) = gate else { continue };
+            if !sums.contains_key(dst) {
+                continue;
+            }
+            for (j, input) in ab.iter().enumerate() {
+                let first = input[0];
+                let Some(&inner) = sums.get(&first) else {
+                    continue;
+                };
+                if fused.contains_key(&inner)
+                    || !input
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &w)| w == first + i as u32 && uses[w as usize] == 1)
+                {
+                    continue;
+                }
+                let Gate::Add(pair, _) = &self.gates[inner].1 else {
+                    unreachable!()
+                };
+                fused.insert(k, [pair[0], pair[1], ab[1 - j]]);
+                live[inner] = false;
+                break;
             }
         }
         let mut map: Vec<_> = (0..self.next).collect();
-        for (dst, gate) in self.gates {
-            let p = dst as usize;
-            if !live[p] {
+        for (k, (dst, gate)) in self.gates.into_iter().enumerate() {
+            if !live[k] {
                 continue;
             }
+            let p = dst as usize;
             let w = t.num_wires;
             map[p] = w;
             match gate {
@@ -138,22 +205,41 @@ impl Program {
                     }
                 }
                 Gate::Add(ab, cin) => {
-                    t.num_wires += 33;
-                    let mut c = map[cin as usize];
-                    let mut terms = vec![(c, 1, 0), (w + 32, -1, 32)];
+                    let three = fused.get(&k);
+                    let inputs = three.map_or(&ab[..], |words| &words[..]);
+                    t.num_wires += 32 + (inputs.len() - 1) as u32;
+                    let mut terms = vec![(map[cin as usize], 1, 0), (w + 32, -1, 32)];
+                    let mut carries = [map[cin as usize], 0];
                     for i in 0..32 {
-                        let [a, b] = [map[ab[0][i] as usize], map[ab[1][i] as usize]];
                         let z = w + i as u32;
                         map[p + i] = z;
-                        t.forward_schedule.push(BitSliceOp::SkipAdd {
-                            dst_lo: z,
-                            dst_hi: w + 32,
-                            inputs: [a, a, b, b, c, c, 0],
-                        });
-                        c = w + 32;
-                        terms.extend([(a, 1, i as u8), (b, 1, i as u8), (z, -1, i as u8)]);
+                        let mut a = map[inputs[0][i] as usize];
+                        terms.extend([(a, 1, i as u8), (z, -1, i as u8)]);
+                        for (j, word) in inputs[1..].iter().enumerate() {
+                            let b = map[word[i] as usize];
+                            let c = carries[j];
+                            carries[j] = w + 32 + j as u32;
+                            t.forward_schedule.push(BitSliceOp::SkipAdd {
+                                dst_lo: z,
+                                dst_hi: carries[j],
+                                inputs: [a, a, b, b, c, c, 0],
+                            });
+                            terms.push((b, 1, i as u8));
+                            a = z;
+                        }
                     }
-                    map[p + 32] = c;
+                    map[p + 32] = w + 32;
+                    if three.is_some() {
+                        // Encode the two overflows as a unique binary
+                        // count, even when exactly one adder overflowed.
+                        let [a, b] = carries;
+                        t.forward_schedule.push(BitSliceOp::SkipAdd {
+                            dst_lo: a,
+                            dst_hi: b,
+                            inputs: [a, a, b, b, 0, 0, 0],
+                        });
+                        terms.push((b, -1, 33));
+                    }
                     t.constraints.push(SparseRow::weighted(terms));
                 }
             }
@@ -247,7 +333,8 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
             return Err("invalid guest control flow".into());
         }
         let inst = u32::from_le_bytes(
-            CODE.get(i..).and_then(|tail| tail.get(..4))
+            CODE.get(i..)
+                .and_then(|tail| tail.get(..4))
                 .ok_or("fetch outside image")?
                 .try_into()?,
         );
@@ -319,11 +406,13 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
                     }
                     base[2..4].fill(0);
                     let addr = literal(base).ok_or("dynamic ROM base")?;
-                    let offset = usize::try_from(addr.checked_sub(START).ok_or("ROM outside image")?)?;
+                    let offset =
+                        usize::try_from(addr.checked_sub(START).ok_or("ROM outside image")?)?;
                     if offset % 16 != 0 {
                         return Err("misaligned ROM".into());
                     }
-                    let data = CODE.get(offset..)
+                    let data = CODE
+                        .get(offset..)
                         .and_then(|tail| tail.get(..16))
                         .ok_or("ROM outside image")?;
                     let col: Vec<_> = data
@@ -379,7 +468,8 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
         }
         pc = next;
     }
-    let mut roots = regs[10].to_vec();
+    let status = g.success(regs[10]);
+    let mut roots = Vec::with_capacity(27 * 32 + 2 * status.len());
     for j in 0..27 {
         let addr = OUTPUT + j * 4;
         roots.extend(
@@ -391,20 +481,16 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
             )[..32],
         );
     }
+    roots.extend(status.into_iter().flat_map(|(x, y)| [x, y]));
     let roots = g.lower(&mut t, &roots);
-    // Success at ECALL plus all 100 public output bytes, in guest order.
-    for &bit in &roots[..64] {
-        linear(&mut t, [(bit, 1)]);
+    for pair in roots[27 * 32..].chunks_exact(2) {
+        linear(&mut t, [(pair[0], 1), (pair[1], -1)]);
     }
-    for (i, &bit) in roots[64..64 + 800].iter().enumerate() {
-        if bit != 2 + i as u32 {
-            linear(&mut t, [(bit, 1), (2 + i as u32, -1)]);
-        }
-    }
+    gates::equal(&mut t, &roots[..800], &(2..802).collect::<Vec<_>>());
     let balances = from_fn(|i| {
         [
             from_fn(|j| private + 256 + (32 * i + j) as u32),
-            from_fn(|j| roots[64 + 800 + 32 * i + j]),
+            from_fn(|j| roots[800 + 32 * i + j]),
         ]
     });
     Ok(Image {

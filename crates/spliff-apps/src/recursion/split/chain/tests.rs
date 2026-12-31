@@ -99,7 +99,7 @@ fn state_transition_is_blake3_of_state_and_input() -> Result<()> {
         (*blake3::hash(b"state").as_bytes(), [0; 32]),
         ([0; 32], *blake3::hash(b"input").as_bytes()),
     ];
-    let mut s = Step::new(true, &hash_table()?, [0; 32]);
+    let mut s = Step::new(true, [0; 32]);
     for &(state, input) in &cases {
         let [before, after] = s.transition(state, input);
         assert_eq!(digest(&s.g, &before), state);
@@ -111,7 +111,7 @@ fn state_transition_is_blake3_of_state_and_input() -> Result<()> {
     // The same values on the wires of the compression table: the block
     // on its message hints and the hash on the wires the table computes.
     let stage = s.g.stages.swap_remove(s.h.full);
-    assert_eq!(stage.calls.len(), cases.len());
+    assert_eq!(stage.calls.len(), cases.len() * stage.k.inputs.len());
     let ports = stage.k.inputs.clone();
     let mut w = Witness::new("transition", &[]);
     stage.emit(&mut w, &Assignments::Private(vec![s.g.values.clone()]));

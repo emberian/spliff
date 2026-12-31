@@ -73,11 +73,11 @@ fn rep3_produces_valid_tag_5_receipt_and_rejects_other_tags_and_25_tampers() -> 
     assert!(a.accepts.iter().all(|n| (a.data..=a.local).contains(n)));
     assert_eq!(t.gates, ChannelStats::default());
     // Key exchange, two resharing exchanges for the witness daBits, and
-    // two more per attempt for the data mask bits.
-    assert_eq!(t.setup.rounds, 3 + 2 * a.masks);
+    // one per attempt for the additive data mask.
+    assert_eq!(t.setup.rounds, 3 + a.masks);
     assert_eq!(
         t.setup.bytes_per_party,
-        32 + 16 * n + a.masks * 16 * data * 64 * direct::DATA_BITS
+        32 + 16 * n + a.masks * 8 * data * 64 * direct::DATA_BITS
     );
     assert_eq!(t.conversion.rounds, 1);
     assert_eq!(t.conversion.bytes_per_party, n.div_ceil(8));
@@ -94,7 +94,10 @@ fn rep3_produces_valid_tag_5_receipt_and_rejects_other_tags_and_25_tampers() -> 
         + a.masks * (rank + TIES) * 512
         + a.local
         + a.opened * (data + bank) * 512;
-    assert_eq!(t.proof.bytes_per_party, broadcast + a.predicate.bytes_per_party);
+    assert_eq!(
+        t.proof.bytes_per_party,
+        broadcast + a.predicate.bytes_per_party
+    );
     assert_eq!(t.proof.broadcast_bytes_per_party, broadcast);
     assert!(a.predicate.rounds >= 2 * a.data);
     // Header, roots, rounds, ties, digest, lift and hint flags, then at
@@ -135,7 +138,7 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
         SkipAdd {
             dst_lo: 11,
             dst_hi: 12,
-            inputs: [2, 2, 3, 3, 4, 4, 0],
+            inputs: [2, 2, 3, 3, 4, 4, 8],
         },
         Maj3 {
             dst: 13,
@@ -170,6 +173,8 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
     crate::linear(&mut t, [(12, 1), (13, -1)]);
     crate::linear(&mut t, [(14, 1), (12, 1), (1, -1)]);
     crate::linear(&mut t, [(15, 1), (16, 1), (1, -1)]);
+    let count = crate::Builder::new(&mut t).popcount(&[2, 3, 4, 5, 6, 7, 8]);
+    let width = t.num_wires as usize;
     let mut w = Witness::new("adder", &[]);
     w.table(t, 129, |i, r| r.put((i % 128) as u64, 7));
     let mut traffic = Traffic::default();
@@ -182,19 +187,24 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
     assert_eq!(traffic.gates.rounds, 2);
     assert_eq!(
         traffic.gates.bytes_per_party,
-        (129usize * 6).div_ceil(8) + 129usize.div_ceil(8)
+        (129usize * 9).div_ceil(8) + (129usize * 2).div_ceil(8)
     );
-    let arithmetic = trace::convert(binary, 129 * 17, &mut traffic);
+    let arithmetic = trace::convert(binary, 129 * width, &mut traffic);
     for p in 0..3 {
         assert_eq!(arithmetic[p].x[1], arithmetic[(p + 1) % 3].x[0]);
     }
     for i in 0..129 {
         let row = crate::tests::check_row(&w, 0, i);
+        let sum = count
+            .clone()
+            .rev()
+            .fold(0, |v, j| 2 * v + u32::from(row[j as usize]));
+        assert_eq!(sum, (i % 128).count_ones());
         for (j, v) in row.into_iter().enumerate() {
             assert_eq!(
                 arithmetic
                     .iter()
-                    .map(|p| p.x[0][17 * i as usize + j] as u64)
+                    .map(|p| p.x[0][width * i as usize + j] as u64)
                     .fold(0, add60),
                 u64::from(v)
             );
@@ -203,8 +213,13 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
     let vk = VerifierKey::from_srel(w.srel.clone());
     let receipt = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
     assert_eq!(traffic.gates, receipt.traffic.gates);
+    assert_eq!(receipt.traffic.setup.rounds, 3 + receipt.attempts.masks);
     assert!(vk.verify_co_spliff(&w.statement, &receipt.proof));
     assert!(!vk.verify(&w.statement, &receipt.proof));
+    let mut tampered = receipt.proof;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(!vk.verify_co_spliff(&w.statement, &tampered));
     Ok(())
 }
 
@@ -238,15 +253,22 @@ fn rep3_matches_complete_hash_schedules() -> Result<()> {
             assert_eq!((byte >> (j % 8)) & 1, u8::from(v), "{} wire {j}", t.name);
         }
         let vk = VerifierKey::from_srel(w.srel.clone());
-        assert!(prove_rep3(&vk, &w.statement, share_hints(&w)?).is_err());
+        let result = prove_rep3(&vk, &w.statement, share_hints(&w)?);
+        if t.num_wires as usize > spliff_verify::hop::SINGLE {
+            assert!(result.is_err());
+        } else {
+            let mut proof = result?.proof;
+            assert!(vk.verify_co_spliff(&w.statement, &proof));
+            proof[0] ^= 1;
+            assert!(!vk.verify_co_spliff(&w.statement, &proof));
+        }
     }
     Ok(())
 }
 
 #[test]
 fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
-    let n = 17;
-    for k in [128, 1024] {
+    for (n, k) in [(129usize, 128), (17, 1024)] {
         let mut bits = vec![0; n * k];
         blake3::Hasher::new()
             .update(b"rep3-test")
@@ -259,10 +281,13 @@ fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
         // One commitment broadcast and one difference broadcast, whatever k is.
         assert_eq!(f.traffic.online().rounds, 2);
         assert_eq!(f.traffic.online().bytes_per_party, 32 + 4 * gram::CHECKS);
-        let packed: Vec<_> = bits
-            .chunks_exact(n)
-            .map(|v| v.iter().fold(0u32, |a, &x| (a << 1) | u32::from(x)))
-            .collect();
+        let pitch = n.div_ceil(64);
+        let mut packed = vec![0u64; k * pitch];
+        for (dst, col) in packed.chunks_exact_mut(pitch).zip(bits.chunks_exact(n)) {
+            for (word, rows) in dst.iter_mut().zip(col.chunks(64)) {
+                *word = rows.iter().fold(0u64, |a, &x| (a << 1) | u64::from(x));
+            }
+        }
         // Test oracle only: no party ever adds the three Gram shares.
         let [a, b, c] = &f.gram_shares;
         let mut values = a
@@ -270,9 +295,10 @@ fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
             .zip(b)
             .zip(c)
             .map(|((a, b), c)| a.wrapping_add(*b).wrapping_add(*c));
-        for i in 0..k {
-            for j in i..k {
-                assert_eq!(values.next(), Some((packed[i] & packed[j]).count_ones()));
+        for (i, x) in packed.chunks_exact(pitch).enumerate() {
+            for y in packed[i * pitch..].chunks_exact(pitch) {
+                let dot = x.iter().zip(y).map(|(a, b)| (a & b).count_ones()).sum();
+                assert_eq!(values.next(), Some(dot));
             }
         }
         assert!(values.next().is_none());
@@ -294,4 +320,3 @@ fn rep3_gram_fold_1024_zero_beaver_exact_equality() -> Result<()> {
     }
     Ok(())
 }
-

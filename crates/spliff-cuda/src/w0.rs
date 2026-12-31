@@ -33,7 +33,9 @@ impl W0Contraction for Pending<'_> {
         let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
         let _ctx = gpu.d.bind().map_err(failure)?;
         gpu.touch(self.privacy);
+        let prior = std::mem::take(&mut gpu.times);
         let result = self.cache.contract(&mut gpu, weights, self.privacy);
+        gpu.finish_phase("contraction", prior);
         // Keep the lock through cleanup and surface a failed wipe to the caller.
         let own = self.cache.release(&mut gpu);
         let scratch = gpu.scrub();
@@ -154,7 +156,9 @@ impl Cache {
             for first in (0..d.len).step_by(BATCH) {
                 let n = BATCH.min(d.len - first) as u32;
                 let ptr = d.ptr + (first * RING) as u64;
+                gpu.start_interval("splf_contract_w0")?;
                 launch!(gpu,@kernel,[n.div_ceil(8),1,1],256,ptr,gpu.program,gpu.ring,n,sparse);
+                gpu.end_interval()?;
                 let words = gpu.read(gpu.ring, n as usize * 8)?;
                 out.extend(words.chunks_exact(8).map(|v| {
                     E4(std::array::from_fn(|i| {

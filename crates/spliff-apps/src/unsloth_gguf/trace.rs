@@ -1,8 +1,9 @@
 use super::{
-    blocks::{Activation, Block},
+    blocks::{Activation, Block, BlockShape, Fields},
     catalog::Catalog,
     *,
 };
+use crate::Row;
 use rayon::prelude::*;
 use std::{io::Read, sync::Arc};
 
@@ -112,6 +113,248 @@ impl Inputs {
     }
 }
 
+pub(super) struct Matrix {
+    pub raw: Vec<u8>,
+    pub x: Arc<[Activation]>,
+    pub source: usize,
+    pub inputs: usize,
+}
+
+/// Pack eight small unsigned values in one write. GGML group boundaries
+/// are multiples of eight even for the 5- and 6-bit fields.
+#[inline]
+fn pack<const B: usize>(r: &mut Row, src: &[u8]) {
+    for chunk in src.as_chunks::<8>().0 {
+        let mut word = 0;
+        for (i, &x) in chunk.iter().enumerate() {
+            word |= u64::from(x) << (B * i);
+        }
+        r.put(word, B * 8);
+    }
+}
+
+/// Emit four full-width products per write. The accumulator uses the same
+/// decoded integers as the hints but stays signed throughout.
+#[inline]
+fn products<const B: usize>(r: &mut Row, qs: &[u8], xs: &[i8], offset: i32) -> i32 {
+    let mut sum = 0;
+    for (q, x) in qs.as_chunks::<4>().0.iter().zip(xs.as_chunks::<4>().0) {
+        let mut word = 0;
+        for i in 0..4 {
+            let p = u64::from(q[i]) * u64::from(x[i] as u8 ^ 128);
+            word |= p << (i * (B + 8));
+            sum += (i32::from(q[i]) - offset) * i32::from(x[i]);
+        }
+        r.put(word, (B + 8) * 4);
+    }
+    sum
+}
+
+#[inline]
+fn encode<const B: usize>(
+    kind: Kind,
+    matrix: &Matrix,
+    index: usize,
+    coeff: &mut [u64],
+    outputs: &mut [u8],
+    data: &mut [u64],
+) -> usize {
+    let (n, size) = kind.layout();
+    let shape = BlockShape::for_kind(kind);
+    let parts = matrix.inputs / n;
+    let part = index % parts;
+    let channels = 1024 / n;
+    let first = index / parts * channels;
+    let mut fields = Row {
+        data: coeff,
+        pos: 0,
+    };
+    // Whole-word sections allow independent, forward-only writers.
+    let prefix = n / 8 + fields.data.len();
+    let aux = prefix + 1024 * (B + 8) / 64;
+    let (main, extra) = data.split_at_mut(aux.min(data.len()));
+    let mut hints = Row {
+        data: extra,
+        pos: 0,
+    };
+    let mut mul = Row { data: main, pos: 0 };
+    let activation = matrix.x.get(part);
+    if let Some(a) = activation {
+        for &bytes in a.x().as_chunks::<8>().0 {
+            mul.put(u64::from_le_bytes(bytes.map(|v| v as u8 ^ 128)), 64);
+        }
+        mul.pos = prefix * 64;
+        if shape.has_min() {
+            for sum in a.sums {
+                hints.put((sum + 4096) as u64, 13);
+            }
+        }
+    }
+    let len = n / shape.groups.max(1);
+    for j in 0..channels {
+        let at = ((first + j) * parts + part) * size;
+        let block = Fields::decode(kind, &matrix.raw[at..at + size]);
+        pack::<B>(&mut fields, &block.q[..n]);
+        if shape.scale_bits == 8 {
+            pack::<8>(&mut fields, &block.scales);
+        } else if shape.groups > 0 {
+            pack::<6>(&mut fields, &block.scales[..8]);
+        }
+        if shape.has_min() {
+            pack::<6>(&mut fields, &block.min);
+        }
+        let Some(a) = activation else { continue };
+        let mut acc = 0;
+        let mut min = 0;
+        for g in 0..shape.groups.max(1) {
+            let range = g * len..(g + 1) * len;
+            let dot = products::<B>(
+                &mut mul,
+                &block.q[range.clone()],
+                &a.x()[range],
+                shape.q_offset,
+            );
+            if shape.groups == 0 {
+                acc = dot;
+                break;
+            }
+            let s = i32::from(block.scales[g]);
+            let u = dot + shape.center;
+            hints.put(u as u64, shape.u_bits);
+            hints.put((s * u) as u64, shape.scale_bits + shape.u_bits);
+            acc += (s - shape.scale_offset) * dot;
+            if shape.has_min() {
+                let m = i32::from(block.min[g]);
+                hints.put((m * (a.sums[g] + 4096)) as u64, 19);
+                min += m * a.sums[g];
+            }
+        }
+        let start = j * if shape.has_min() { 8 } else { 4 };
+        outputs[start..start + 4].copy_from_slice(&acc.to_le_bytes());
+        if shape.has_min() {
+            outputs[start + 4..start + 8].copy_from_slice(&min.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(fields.pos, fields.data.len() * 64);
+    if activation.is_some() {
+        debug_assert_eq!(mul.pos, aux * 64);
+        mul.data[n / 8..prefix].copy_from_slice(fields.data);
+        return mul.pos + hints.pos;
+    }
+    0
+}
+
+/// Convert 32 rows at a time, including an incomplete final tile. A pair of
+/// tiles forms the low and high lanes consumed by Planes::copy_groups.
+fn transpose_tile(rows: &[u64], words: usize, planes: &mut [u64], shift: usize) {
+    for (i, dst) in planes.chunks_mut(64).enumerate() {
+        let mut lo = [0; 32];
+        let mut hi = [0; 32];
+        for (lane, row) in rows.chunks_exact(words).enumerate() {
+            lo[lane] = row[i] as u32;
+            hi[lane] = (row[i] >> 32) as u32;
+        }
+        for (out, bits) in dst.chunks_mut(32).zip([&mut lo, &mut hi]) {
+            spliff_core::srel::transpose32(bits);
+            for (plane, &mask) in out.iter_mut().zip(bits.iter()) {
+                *plane |= u64::from(mask) << shift;
+            }
+        }
+    }
+}
+
+pub(super) fn project(
+    kind: Kind,
+    matrices: &[Matrix],
+    spec: &spliff_core::TableSpec,
+    rows: usize,
+    bits: u8,
+    live: bool,
+) -> (Vec<u8>, zeroize::Zeroizing<Vec<u64>>, Vec<Vec<i64>>) {
+    let (n, size) = kind.layout();
+    let shape = BlockShape::for_kind(kind);
+    let coeff_bits = (1024 / n) * shape.coeff_bits(n);
+    assert_eq!(coeff_bits % 64, 0);
+    let cols = coeff_bits / 64;
+    let width = spec.num_hints as usize;
+    let words = width.div_ceil(64);
+    let bytes = spec.public_ties as usize / 8;
+    let per_matrix = rows / matrices.len();
+    // All three projection shapes contain the same number of weights.
+    assert!(matrices
+        .iter()
+        .all(|m| m.raw.len() == size * (1024 / n) * per_matrix));
+    let mut coeff = vec![0; rows * cols];
+    let mut values = vec![0; if live { rows * bytes } else { 0 }];
+    let mut planes =
+        zeroize::Zeroizing::new(vec![0; if live { rows.div_ceil(64) * width } else { 0 }]);
+    let emit = |i: usize, fields: &mut [u64], out: &mut [u8], hints: &mut [u64]| {
+        let m = &matrices[i / per_matrix];
+        let j = i % per_matrix;
+        match kind {
+            Kind::Q4 => encode::<4>(kind, m, j, fields, out, hints),
+            Kind::Q5 => encode::<5>(kind, m, j, fields, out, hints),
+            Kind::Q6 => encode::<6>(kind, m, j, fields, out, hints),
+            Kind::Iq4Xs => encode::<8>(Kind::Iq4Xs, m, j, fields, out, hints),
+            Kind::Q8 => encode::<8>(Kind::Q8, m, j, fields, out, hints),
+            _ => unreachable!(),
+        }
+    };
+    if live {
+        coeff
+            .par_chunks_mut(64 * cols)
+            .zip_eq(values.par_chunks_mut(64 * bytes))
+            .zip_eq(planes.par_chunks_exact_mut(width))
+            .enumerate()
+            .for_each(|(group, ((fields, out), dst))| {
+                // IQ4_XS is widest at 28,288 hint bits plus the address.
+                const MAX_WORDS: usize = (28_288usize + 2 * 15).div_ceil(64);
+                let mut tile = [0u64; 32 * MAX_WORDS];
+                for (half, field) in fields.chunks_mut(32 * cols).enumerate() {
+                    let count = field.len() / cols;
+                    let batch = &mut tile[..count * words];
+                    if half != 0 {
+                        batch.fill(0);
+                    }
+                    for (lane, (f, h)) in field
+                        .chunks_exact_mut(cols)
+                        .zip(batch.chunks_exact_mut(words))
+                        .enumerate()
+                    {
+                        let j = half * 32 + lane;
+                        let i = group * 64 + j;
+                        let pos = emit(i, f, &mut out[j * bytes..][..bytes], h);
+                        let mut r = Row { data: h, pos };
+                        r.pointer(i as u64, bits);
+                        debug_assert_eq!(r.pos, width);
+                    }
+                    transpose_tile(batch, words, dst, half * 32);
+                }
+            });
+    } else {
+        coeff
+            .par_chunks_exact_mut(cols)
+            .enumerate()
+            .for_each(|(i, f)| {
+                emit(i, f, &mut [], &mut []);
+            });
+    }
+    // Read adjacent words together when converting rows to Shout columns.
+    let mut value_cols = vec![vec![0i64; 1 << bits]; 2 * cols];
+    value_cols
+        .par_chunks_mut(16)
+        .enumerate()
+        .for_each(|(j, group)| {
+            for (i, row) in coeff.chunks_exact(cols).enumerate() {
+                for (pair, &word) in group.chunks_exact_mut(2).zip(&row[8 * j..]) {
+                    pair[0][i] = i64::from(word as u32);
+                    pair[1][i] = (word >> 32) as i64;
+                }
+            }
+        });
+    (values, planes, value_cols)
+}
+
 fn difference(a: f32, b: f32) -> Result<f32> {
     let e = (a - b).abs();
     if !e.is_finite() || e > 0.0001 * (1. + b.abs()) {
@@ -152,7 +395,7 @@ fn check_activation(blocks: &[Activation], input: &[f32], shared: bool) -> Resul
         if !inv.is_finite()
             || scale != block.d
             || block
-                .x
+                .x()
                 .iter()
                 .zip(values)
                 .any(|(&q, &x)| q != (x * inv).round_ties_even() as i8)
@@ -243,7 +486,11 @@ fn check(c: &Capture<'_>, model: &Model, catalog: &Catalog) -> Result<f32> {
             let width = x.len() * kind.layout().1;
             let n = if proj == 2 { 2048 } else { 512 };
             let name = PROJECTIONS[proj];
-            let expected = if shared { &shared_values[proj] } else { &routed[proj] };
+            let expected = if shared {
+                &shared_values[proj]
+            } else {
+                &routed[proj]
+            };
             let first = if shared { 0 } else { slot * n };
             if raw.len() != width * n {
                 return Err("activation width".into());

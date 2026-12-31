@@ -20,6 +20,9 @@ impl Bit {
     }
 }
 type Word = [Bit; 32];
+const SHA_SINK: usize = 72;
+const SHA_TEMPS: u32 = SHA_SINK as u32 + 1;
+const SHA_OUTPUT_ORDER: [u32; 8] = [0, 4, 1, 2, 3, 5, 6, 7];
 fn word(start: u32) -> Word {
     from_fn(|i| Bit::wire(start + i as u32))
 }
@@ -76,18 +79,30 @@ impl Builder {
     // Encode their population in ceil(log2(k)) bits. The one weighted
     // equation uniquely determines both the result and the overflow.
     fn sum(&mut self, inputs: &[&Word], output: Option<u32>) -> Word {
+        self.sum_from(inputs, output, 0)
+    }
+
+    // A shared prefix leaves its low word at tmp(8..) and its serial
+    // carries at tmp(1..=shared). Both branches count those carries.
+    fn sum_from(&mut self, inputs: &[&Word], output: Option<u32>, shared: usize) -> Word {
         let n = inputs.len() - 1;
-        assert!((1..=6).contains(&n));
-        let mut terms = Vec::new();
-        let mut carry = [0; 7];
+        assert!(shared < n && n <= 7);
+        let mut terms = Vec::with_capacity(32 * (inputs.len() + 1) + 3);
+        let mut carry = from_fn(|i| if i < shared { self.tmp(i + 1) } else { 0 });
         let result = from_fn(|j| {
             let dst = output.map_or_else(|| self.wire(), |base| base + j as u32);
-            let mut a = inputs[0][j].plane;
-            for (i, w) in inputs.iter().skip(1).enumerate() {
-                let lo = if i + 1 == n && output.is_none() {
-                    dst
-                } else {
+            let mut a = if shared == 0 {
+                inputs[0][j].plane
+            } else {
+                self.tmp(8 + j)
+            };
+            for (i, w) in inputs[1..].iter().enumerate().skip(shared) {
+                let lo = if i + 1 != n {
                     self.tmp(0)
+                } else if dst < 2 + self.t.public_ties {
+                    self.tmp(SHA_SINK)
+                } else {
+                    dst
                 };
                 let hi = self.tmp(i + 1);
                 self.full(lo, hi, a, w[j].plane, carry[i]);
@@ -150,7 +165,7 @@ impl Builder {
         })
     }
 
-    fn sha(&mut self, src: &[Word], out: u32) {
+    fn sha(&mut self, src: &[Word], out: u32, words: usize) {
         let mut m = src[8..24].to_vec();
         for i in 16..64 {
             let x = self.sigma(&m[i - 15], [7, 18, 3], true, 8);
@@ -158,7 +173,7 @@ impl Builder {
             m.push(self.sum(&[&m[i - 16], &x, &m[i - 7], &y], None));
         }
         let mut state: [Word; 8] = src[..8].to_vec().try_into().ok().unwrap();
-        for (k, w) in circuit::K.into_iter().zip(m) {
+        for (round, (k, w)) in circuit::K.into_iter().zip(m).enumerate() {
             let [a, b, c, d, e, f, g, h] = state;
             let s = self.sigma(&e, [6, 11, 25], false, 8);
             let t = self.sigma(&a, [2, 13, 22], false, 40);
@@ -176,29 +191,69 @@ impl Builder {
             });
             let ch = from_fn(|i| {
                 let (e, f, g) = (e[i].plane, f[i].plane, g[i].plane);
-                let ef = self.and(e, f);
-                let eg = self.and(e, g);
-                let plane = self.tmp(72 + i);
+                // x = e XOR g, then Ch = Maj(f,g,x). The two parity
+                // checks pin both carries even after x is overwritten.
+                let eg = self.wire();
+                let dst = self.wire();
                 let x = self.tmp(0);
-                self.emit(Xor { dst: x, a: e, b: g });
+                self.full(x, eg, e, g, 0);
                 self.emit(Maj3 {
-                    dst: plane,
+                    dst,
                     a: f,
                     b: g,
                     c: x,
                 });
-                Bit {
-                    plane,
-                    terms: vec![(g, 1), (ef, 1), (eg, -1)],
-                }
+                self.t
+                    .constraints
+                    .push(SparseRow::affine_bit(vec![(e, 1), (g, 1), (eg, -2)]));
+                self.t.constraints.push(SparseRow::affine_bit(vec![
+                    (e, 1),
+                    (f, 1),
+                    (g, 2),
+                    (eg, -2),
+                    (dst, -2),
+                ]));
+                Bit::wire(dst)
             });
             let k = constant(k);
-            let na = self.sum(&[&h, &s, &ch, &k, &w, &t, &maj], None);
-            let ne = self.sum(&[&h, &s, &ch, &k, &w, &d], None);
+            let base = [&h, &s, &ch, &k, &w];
+            // Both equations still expand all five inputs. The schedule
+            // alone shares their sum, overwriting Σ1 after its last read.
+            for j in 0..32 {
+                let mut low = h[j].plane;
+                for i in 1..5 {
+                    let high = self.tmp(i);
+                    let dst = if i == 4 { s[j].plane } else { self.tmp(0) };
+                    self.full(
+                        dst,
+                        high,
+                        low,
+                        base[i][j].plane,
+                        if j == 0 { 0 } else { high },
+                    );
+                    low = dst;
+                }
+            }
+            if round == 63 {
+                // The two new words are used only by feed-forward.
+                self.sum_from(&[&h, &s, &ch, &k, &w, &t, &maj, &src[0]], Some(out), 4);
+                if words == 8 {
+                    self.sum_from(&[&h, &s, &ch, &k, &w, &d, &src[4]], Some(out + 128), 4);
+                }
+                for (i, v) in SHA_OUTPUT_ORDER[2..]
+                    .iter()
+                    .copied()
+                    .zip([a, b, c, e, f, g])
+                {
+                    if (i as usize) < words {
+                        self.sum(&[&src[i as usize], &v], Some(out + 32 * i));
+                    }
+                }
+                return;
+            }
+            let na = self.sum_from(&[&h, &s, &ch, &k, &w, &t, &maj], None, 4);
+            let ne = self.sum_from(&[&h, &s, &ch, &k, &w, &d], None, 4);
             state = [na, a, b, c, ne, e, f, g];
-        }
-        for i in 0..8 {
-            self.sum(&[&src[i], &state[i]], Some(out + 32 * i as u32));
         }
     }
 
@@ -219,11 +274,12 @@ impl Builder {
             terms.push((1, 1));
         } else {
             let dst = self.wire();
-            self.emit(And { dst, a: x, b: y });
+            self.full(plane, dst, x, y, 0);
             terms.push((dst, -2));
             self.t
                 .constraints
                 .push(SparseRow::affine_bit(terms.clone()));
+            return Bit { plane, terms };
         }
         self.emit(Xor {
             dst: plane,
@@ -249,7 +305,7 @@ impl Builder {
         }
         v[i].rotate_left(rot);
     }
-    fn blake(&mut self, src: &[Word], out: u32, block_len: Option<u32>, xof: bool) {
+    fn blake_rounds(&mut self, src: &[Word], block_len: Option<u32>) -> Vec<Word> {
         let mut v = src[..8].to_vec();
         v.extend(IV[..4].iter().copied().map(constant));
         if let Some(len) = block_len {
@@ -258,7 +314,7 @@ impl Builder {
             v.extend([26, 27, 24, 25].map(|i| src.get(i).cloned().unwrap_or_else(|| constant(0))));
         }
         let mut m = from_fn::<_, 16, _>(|i| i + 8);
-        for _ in 0..7 {
+        for round in 0..7 {
             for i in 0..8 {
                 let a = i % 4;
                 let b = 4 + (a + i / 4) % 4;
@@ -268,29 +324,92 @@ impl Builder {
                     v[a] = self.sum(&[&v[a], &v[b], &src[m[2 * i + k]]], None);
                     self.xor_rotate(&mut v, d, a, p);
                     v[c] = self.sum(&[&v[c], &v[d]], None);
-                    self.xor_rotate(&mut v, b, c, q);
+                    // The final diagonal b update is consumed only by
+                    // feed-forward. Its two inputs stay live until then.
+                    if !(round == 6 && i >= 4 && k == 1) {
+                        self.xor_rotate(&mut v, b, c, q);
+                    }
                 }
             }
             m = PERM.map(|i| m[i]);
         }
+        v
+    }
+
+    // The destination is itself a bit, so the linear row determines
+    // the carry and parity together. No separate affine test is needed.
+    fn digest_bit(&mut self, out: u32, a: &Bit, b: &Bit, c: Option<&Bit>) {
+        let dst = if out < 2 + self.t.public_ties {
+            self.tmp(0)
+        } else {
+            out
+        };
+        self.bind_digest(dst, [out], a, b, c);
+    }
+
+    // An output may also be the sum of mutually exclusive bit wires.
+    fn bind_digest<const N: usize>(
+        &mut self,
+        dst: u32,
+        out: [u32; N],
+        a: &Bit,
+        b: &Bit,
+        c: Option<&Bit>,
+    ) {
+        let m = self.wire();
+        self.full(dst, m, a.plane, b.plane, c.map_or(0, |v| v.plane));
+        let mut terms = a.terms.clone();
+        terms.extend_from_slice(&b.terms);
+        if let Some(c) = c {
+            terms.extend_from_slice(&c.terms);
+        }
+        terms.push((m, -2));
+        terms.extend(
+            out.into_iter()
+                .filter(|&wire| wire != 0)
+                .map(|wire| (wire, -1)),
+        );
+        linear(&mut self.t, terms);
+    }
+
+    fn blake(&mut self, src: &[Word], out: u32, block_len: Option<u32>, xof: bool) {
+        let v = self.blake_rounds(src, block_len);
         if xof {
             for j in 0..256 {
-                let dst = out + 256 + j as u32;
-                let mut bit = self.xor(&v[8 + j / 32][j % 32], &src[j / 32][j % 32], dst);
-                bit.terms.push((dst, -1));
-                linear(&mut self.t, bit.terms);
+                self.digest_bit(
+                    out + 256 + j as u32,
+                    &v[8 + j / 32][j % 32],
+                    &src[j / 32][j % 32],
+                    None,
+                );
             }
         }
+        self.blake_digest(&v, |g, i, a, b, c| g.digest_bit(out + i as u32, a, b, c));
+    }
+
+    fn blake_digest(
+        &mut self,
+        v: &[Word],
+        mut emit: impl FnMut(&mut Self, usize, &Bit, &Bit, Option<&Bit>),
+    ) {
         for j in 0..256 {
-            // Finish b ^ d before overwriting b with a ^ c.
-            let (i, dst) = if block_len.is_none() && out >= 2 + self.t.public_ties {
-                (j ^ 128, out + (j ^ 128) as u32)
+            // The tree reuses the low output bank for b. Finish b first.
+            let i = if self.temps == 136 { j ^ 128 } else { j };
+            let (lane, k) = (i / 32, i % 32);
+            if lane < 4 {
+                emit(self, i, &v[lane][k], &v[8 + lane][k], None);
             } else {
-                (j, self.tmp(0))
-            };
-            let mut bit = self.xor(&v[i / 32][i % 32], &v[8 + i / 32][i % 32], dst);
-            bit.terms.push((out + i as u32, -1));
-            linear(&mut self.t, bit.terms);
+                // Last diagonal pairs b[i] with c[i+1]. Fuse
+                // rotr7(b XOR c) XOR d into one three-bit parity.
+                let r = (k + 7) % 32;
+                emit(
+                    self,
+                    i,
+                    &v[lane][r],
+                    &v[8 + (lane + 1) % 4][r],
+                    Some(&v[8 + lane][k]),
+                );
+            }
         }
     }
 }
@@ -345,58 +464,53 @@ fn complement(bit: &[(u32, i8)]) -> Form {
 }
 
 impl Builder {
-    // A virtual bit is its own reduction modulo two. Recompute its plane
-    // from just the odd coefficients, keeping the signed form for the proof.
-    fn plane(&mut self, form: &[(u32, i8)], dst: u32) -> u32 {
-        let mut terms = form.iter().filter(|(_, k)| k & 1 != 0).map(|&(w, _)| w);
-        let mut a = terms.next().unwrap_or(0);
-        for b in terms {
-            self.emit(Xor { dst, a, b });
-            a = dst;
-        }
-        a
-    }
-
-    // The next column parity is needed before any carries from that
-    // column can be written. Compute it on scratch, then replay χ when
-    // writing the fused adder. Only the column parity survives this pass.
-    fn chi(&mut self, b: &[Form], i: usize, rc: u64) -> (u32, u32) {
-        let [x, y, z] = neighbors(i);
-        let mut a = self.plane(&b[x], self.tmp(0));
+    fn iota(&mut self, a: u32, i: usize, rc: u64) -> u32 {
         if i < 64 && rc >> i & 1 != 0 {
-            self.emit(Not {
-                dst: self.tmp(0),
-                a,
-            });
-            a = self.tmp(0);
+            let dst = self.tmp(0);
+            self.emit(Not { dst, a });
+            dst
+        } else {
+            a
         }
-        let p = self.tmp(1);
-        let y = self.plane(&b[y], p);
-        let z = self.plane(&b[z], self.tmp(2));
-        self.emit(Not { dst: p, a: y });
-        self.emit(And { dst: p, a: p, b: z });
-        (a, p)
     }
 
-    fn chi_column(&mut self, b: &[Form], x: usize, j: usize, rc: u64) -> u32 {
-        let mut sum = 0;
+    // Keep the product in the slot that will hold its adder carry.
+    // The column parity pass and θ then consume the same product.
+    fn chi(&mut self, planes: &[u32], i: usize, dst: u32) {
+        let [_, y, z] = neighbors(i);
+        self.emit(Not { dst, a: planes[y] });
+        self.emit(And {
+            dst,
+            a: dst,
+            b: planes[z],
+        });
+    }
+
+    fn chi_column(&mut self, planes: &[u32], x: usize, j: usize, rc: u64, bank: u32) -> u32 {
+        let sum = self.tmp(1);
+        let col = self.wire();
         for y in 0..5 {
-            let (a, p) = self.chi(b, 64 * (x + 5 * y) + j, rc);
+            let i = 64 * (x + 5 * y) + j;
+            // Within one column the five carries alternate with four
+            // physical output bits immediately after the delta carry.
+            let p = bank + 320 + (12 * (x * 64 + j) + 1 + 2 * y) as u32;
+            self.chi(planes, i, p);
+            let mut a = self.iota(planes[i], i, rc);
             if y != 0 {
                 self.emit(Xor {
-                    dst: self.tmp(4),
+                    dst: sum,
                     a: sum,
                     b: a,
                 });
-                sum = self.tmp(4);
-            } else {
-                sum = a;
+                a = sum;
             }
-            let dst = if y == 4 { self.wire() } else { self.tmp(4) };
-            self.emit(Xor { dst, a: sum, b: p });
-            sum = dst;
+            self.emit(Xor {
+                dst: if y == 4 { col } else { sum },
+                a,
+                b: p,
+            });
         }
-        sum
+        col
     }
 
     // w = x XOR ((!y) AND z) XOR d. Complementing x absorbs ι.
@@ -446,52 +560,98 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
         1600,
         1600,
         if public_output { 1600 } else { 0 },
-        5,
+        2,
     );
     let input = |x: usize, y: usize, j: usize| 1602 + (64 * (x + 5 * y) + j) as u32;
-    let adjacent =
-        |c: &[[u32; 64]; 5], x: usize, j: usize| (c[(x + 4) % 5][j], c[(x + 1) % 5][(j + 63) % 64]);
-    let c = from_fn(|x| from_fn(|j| parity5(&mut g.t, g.scratch, from_fn(|y| input(x, y, j)))));
+    // Each round owns one carry per χ bit. Before a bank is needed,
+    // its slots can stage virtual parities, which never enter the matrix.
+    // After the initial θ, each boundary stores 320 column parities
+    // followed by 320 records of twelve bits each.
+    let first = g.t.num_wires + 2 * 320 + 1600;
+    let bank = |round: usize| first + 13 * 320 * round as u32;
+    let cols: Vec<_> = (0..320)
+        .map(|k| {
+            let [a, b, c, d, e] = from_fn(|y| input(k / 64, y, k % 64));
+            let lo = g.wire();
+            let hi = g.wire();
+            g.emit(SkipAdd {
+                dst_lo: lo,
+                dst_hi: hi,
+                inputs: [a, b, c, d, e, 0, 0],
+            });
+            let parity = bank(0) + k as u32;
+            let mut x = a;
+            for y in [b, c, d, e] {
+                g.emit(Xor {
+                    dst: parity,
+                    a: x,
+                    b: y,
+                });
+                x = parity;
+            }
+            let terms = vec![(a, 1), (b, 1), (c, 1), (d, 1), (e, 1), (lo, -2), (hi, -4)];
+            g.t.constraints.push(SparseRow::affine_bit(terms.clone()));
+            Bit {
+                plane: parity,
+                terms,
+            }
+        })
+        .collect();
     let mut b = vec![Form::new(); 1600];
+    let mut planes = [0; 1600];
     for x in 0..5 {
         for j in 0..64 {
-            let (l, r) = adjacent(&c, x, j);
+            let l = &cols[64 * ((x + 4) % 5) + j];
+            let r = &cols[64 * ((x + 1) % 5) + (j + 63) % 64];
             for y in 0..5 {
                 let a = input(x, y, j);
                 let m = g.wire();
-                g.emit(Maj3 {
-                    dst: m,
-                    a,
-                    b: l,
-                    c: r,
-                });
-                // The first χ checks each virtual θ bit once.
-                b[rho_pi(x, y, j)] = vec![(a, 1), (l, 1), (r, 1), (m, -2)];
+                let pos = rho_pi(x, y, j);
+                planes[pos] = bank(1) + pos as u32;
+                g.full(planes[pos], m, a, l.plane, r.plane);
+                let mut f = vec![(a, 1), (m, -2)];
+                f.extend_from_slice(&l.terms);
+                f.extend_from_slice(&r.terms);
+                b[pos] = f;
             }
         }
     }
 
     let (&last, rounds) = circuit::RC.split_last().unwrap();
-    for &rc in rounds {
-        let c = from_fn(|x| from_fn(|j| g.chi_column(&b, x, j, rc)));
+    for (round, &rc) in rounds.iter().enumerate() {
+        debug_assert_eq!(g.t.num_wires, bank(round));
+        let c: [[u32; 64]; 5] =
+            from_fn(|x| from_fn(|j| g.chi_column(&planes, x, j, rc, bank(round))));
+        let mut next_planes = [0; 1600];
         let mut next = vec![Form::new(); 1600];
         for x in 0..5 {
             for j in 0..64 {
-                let (l, r) = adjacent(&c, x, j);
+                let l = c[(x + 4) % 5][j];
+                let r = c[(x + 1) % 5][(j + 63) % 64];
                 let dc = g.wire();
-                let d = g.tmp(3);
+                let d = g.tmp(1);
                 g.full(d, dc, l, r, 0);
                 let delta = [(l, 1), (r, 1), (dc, -2)];
                 g.t.constraints.push(SparseRow::affine_bit(delta.to_vec()));
                 let mut w = [0; 5];
                 for y in 0..5 {
                     let i = 64 * (x + 5 * y) + j;
-                    let (a, p) = g.chi(&b, i, rc);
+                    let a = g.iota(planes[i], i, rc);
                     let m = g.wire();
-                    let dst = if y == 4 { g.tmp(4) } else { g.wire() };
-                    g.full(dst, m, a, p, d);
-                    w[y] = dst;
                     let pos = rho_pi(x, y, j);
+                    let dst = if y != 4 {
+                        g.wire()
+                    } else if round + 2 < 24 {
+                        bank(round + 2) + (320 * x + j) as u32
+                    } else {
+                        // π sends y=4 to x=4. These slots are disjoint
+                        // from the x=0 staging slots. In the last
+                        // χ, x=2,3 read x=4 before its own carry replaces it.
+                        bank(23) + pos as u32
+                    };
+                    g.full(dst, m, a, m, d);
+                    w[y] = dst;
+                    next_planes[pos] = dst;
                     let out = if y != 4 {
                         next[pos] = vec![(dst, 1)];
                         let mut f = vec![(dst, 1)];
@@ -521,16 +681,16 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
             }
         }
         b = next;
+        planes = next_planes;
     }
+    debug_assert_eq!(g.t.num_wires, bank(23));
     for i in 0..1600 {
-        let (a, p) = g.chi(&b, i, last);
+        let a = g.iota(planes[i], i, last);
         let dst = 2 + i as u32;
         let m = g.wire();
-        if public_output {
-            g.emit(And { dst: m, a, b: p });
-        } else {
-            g.full(dst, m, a, p, 0);
-        }
+        let p = g.tmp(1);
+        g.chi(&planes, i, p);
+        g.full(if public_output { p } else { dst }, m, a, p, 0);
         g.bind_chi(&b, i, last, vec![(dst, 1)], m);
     }
     g.finish()
@@ -544,15 +704,67 @@ pub(super) fn tree(counter: bool) -> TableSpec {
     schedule(Hash::Blake3, if counter { 896 } else { 832 })
 }
 
-/// Append one BLAKE3 keyed hash of exactly 64 bytes. Each input word is a
-/// little-endian wire base (zero denotes a constant zero word). The key is
-/// part of the relation. A public destination is checked in place, a
-/// private destination is also computed by the forward schedule.
+/// Private 128-bit node compressions sharing one cleared scratch bank.
+pub(crate) struct TreeNodes {
+    builder: Builder,
+    sha: bool,
+}
+
+impl TreeNodes {
+    pub(crate) fn new(mut t: TableSpec, sha: bool) -> Self {
+        let scratch = t.num_wires;
+        let temps = if sha { SHA_TEMPS } else { 264 };
+        t.num_wires += temps;
+        Self {
+            builder: Builder { t, scratch, temps },
+            sha,
+        }
+    }
+
+    pub(crate) fn table(&mut self) -> &mut TableSpec {
+        &mut self.builder.t
+    }
+
+    pub(crate) fn reserve_node(&mut self) -> u32 {
+        let base = self.builder.t.num_wires;
+        self.builder.t.num_wires += 128;
+        base
+    }
+
+    /// Inputs are wire IDs for the CV and one block in compression word
+    /// order. BLAKE3 nodes are complete 64-byte, single-block root hashes.
+    pub(crate) fn compress(&mut self, input: &[u32; 768], out: u32) {
+        let g = &mut self.builder;
+        assert!(out >= 2 + g.t.public_ties && out + 128 <= g.t.num_wires);
+        let src: Vec<Word> = input
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|w| w.map(Bit::wire))
+            .collect();
+        if self.sha {
+            g.sha(&src, out, 4);
+        } else {
+            let v = g.blake_rounds(&src, Some(64));
+            for j in 0..128 {
+                let dst = out + j as u32;
+                g.digest_bit(dst, &v[j / 32][j % 32], &v[8 + j / 32][j % 32], None);
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> TableSpec {
+        self.builder.finish()
+    }
+}
+
+/// Append keyed 64-byte hashes sharing one scratch bank. Each input
+/// word is a little-endian wire base (zero means a constant zero word).
+/// Public bits pair with wire zero. Private bits sum two masked wires
+/// whose exclusivity is enforced by the caller's selection links.
 pub(crate) fn blake3_keyed_block(
     mut t: TableSpec,
-    key: &[u8; 32],
-    words: [u32; 16],
-    out: u32,
+    blocks: impl IntoIterator<Item = ([u8; 32], [u32; 16], [[u32; 2]; 256])>,
 ) -> TableSpec {
     let scratch = t.num_wires;
     t.num_wires += 264;
@@ -561,16 +773,21 @@ pub(crate) fn blake3_keyed_block(
         scratch,
         temps: 264,
     };
-    let mut src: Vec<_> = key
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&bytes| constant(u32::from_le_bytes(bytes)))
-        .collect();
-    src.extend(words.map(|base| if base == 0 { constant(0) } else { word(base) }));
-    // Block length, CHUNK_START | CHUNK_END | ROOT | KEYED_HASH, counter.
-    src.extend([64, 1 | 2 | 8 | 16, 0, 0].map(constant));
-    g.blake(&src, out, None, false);
+    for (key, words, out) in blocks {
+        let mut src: Vec<_> = key
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| constant(u32::from_le_bytes(bytes)))
+            .collect();
+        src.extend(words.map(|base| if base == 0 { constant(0) } else { word(base) }));
+        // Block length, CHUNK_START | CHUNK_END | ROOT | KEYED_HASH, counter.
+        src.extend([64, 1 | 2 | 8 | 16, 0, 0].map(constant));
+        let v = g.blake_rounds(&src, None);
+        g.blake_digest(&v, |g, i, a, b, c| {
+            g.bind_digest(g.tmp(0), out[i], a, b, c);
+        });
+    }
     g.finish()
 }
 
@@ -610,7 +827,7 @@ impl Builder {
 fn schedule(hash: Hash, input: u32) -> TableSpec {
     let dynamic = input != 768;
     let temps = if hash == Hash::Sha256 {
-        104
+        SHA_TEMPS
     } else if dynamic {
         136
     } else {
@@ -625,7 +842,7 @@ fn schedule(hash: Hash, input: u32) -> TableSpec {
     );
     let src: Vec<_> = (0..input / 32).map(|i| word(258 + 32 * i)).collect();
     match hash {
-        Hash::Sha256 => g.sha(&src, 2),
+        Hash::Sha256 => g.sha(&src, 2, 8),
         Hash::Blake3 => g.blake(&src, 2, (!dynamic).then_some(64), false),
         _ => unreachable!(),
     }
@@ -663,31 +880,33 @@ pub(super) fn lamport() -> TableSpec {
 // just these writes. The emitted matrix and all wire numbers stay unchanged.
 pub(super) fn private_output(t: &mut TableSpec, hash: Hash) -> Result<()> {
     let scratch = 2 + t.public_ties + t.num_hints;
-    let temps = if hash == Hash::Sha256 { 104 } else { 264 };
-    let n = t
-        .forward_schedule
-        .len()
-        .checked_sub(temps)
-        .ok_or("missing scratch clears")?;
-    let mut ops = t.forward_schedule[..n].iter_mut().rev();
-    for i in (0..256).rev() {
-        // An overflow digit follows each final SHA word.
-        if hash == Hash::Sha256 && i % 32 == 31 {
-            if !matches!(ops.next(), Some(SkipAdd { .. })) {
-                return Err("missing SHA overflow".into());
+    if hash == Hash::Sha256 {
+        // The dedicated sink receives one low bit for each public bit.
+        // No adder carry or intermediate result uses this plane.
+        let mut bits = SHA_OUTPUT_ORDER
+            .into_iter()
+            .flat_map(|w| (0..32).map(move |j| 2 + 32 * w + j));
+        for op in &mut t.forward_schedule {
+            if let SkipAdd { dst_lo, .. } = op {
+                if *dst_lo == scratch + SHA_SINK as u32 {
+                    *dst_lo = bits.next().ok_or("extra SHA digest bit")?;
+                }
             }
         }
-        match (hash, ops.next()) {
-            (Hash::Sha256, Some(SkipAdd { dst_lo: dst, .. }))
-            | (Hash::Blake3, Some(Xor { dst, .. }))
-                if *dst == scratch =>
-            {
-                *dst = 2 + i
-            }
-            _ => return Err("unexpected hash feed-forward schedule".into()),
+        if bits.next().is_some() {
+            return Err("missing SHA digest bit".into());
         }
-        if hash == Hash::Blake3 && !matches!(ops.next(), Some(And { .. })) {
-            return Err("missing BLAKE3 feed-forward product".into());
+    } else {
+        let n = t
+            .forward_schedule
+            .len()
+            .checked_sub(264 + 256)
+            .ok_or("missing BLAKE3 digest")?;
+        for (i, op) in t.forward_schedule[n..n + 256].iter_mut().enumerate() {
+            match op {
+                SkipAdd { dst_lo, .. } if *dst_lo == scratch => *dst_lo = 2 + i as u32,
+                _ => return Err("unexpected BLAKE3 feed-forward schedule".into()),
+            }
         }
     }
     t.public_ties = 0;

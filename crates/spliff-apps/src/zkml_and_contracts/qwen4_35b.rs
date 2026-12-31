@@ -22,6 +22,26 @@ const MOE_LEGACY_NAME: &str = "qwen4-35b-a3b/moe-projections";
 const ROUTED_SALTED_NAME: &str = "qwen4-35b-a3b/routed-projections/v2";
 const MOE_SALTED_NAME: &str = "qwen4-35b-a3b/moe-projections/v2";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Unsalted,
+    Salted,
+    Tiled,
+}
+
+impl Version {
+    fn domain(self, moe: bool) -> &'static str {
+        match (moe, self) {
+            (true, Self::Tiled) => "qwen4-35b-a3b/moe-projections/v3",
+            (false, Self::Tiled) => "qwen4-35b-a3b/routed-projections/v3",
+            (true, Self::Salted) => MOE_SALTED_NAME,
+            (false, Self::Salted) => ROUTED_SALTED_NAME,
+            (true, Self::Unsalted) => MOE_LEGACY_NAME,
+            (false, Self::Unsalted) => ROUTED_LEGACY_NAME,
+        }
+    }
+}
+
 fn fresh_salt() -> Result<[u8; 32]> {
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).map_err(|_| "endpoint blinding entropy")?;
@@ -168,7 +188,7 @@ impl Projections {
             records.push(record);
         }
         let dense = Dense::load(self, Some((root, &mut f, &catalog)))?;
-        self.build(route, records, dots, dense, true, false)
+        self.build(route, records, dots, dense, Version::Tiled, false)
     }
 
     /// Reconstruct the key and statement from public parameters alone for
@@ -184,7 +204,7 @@ impl Projections {
         request: &[u8],
         digests: &[[u8; 32]],
     ) -> Result<(VerifierKey, Vec<u8>)> {
-        self.verifier_with_mode(model, request, digests, true)
+        self.verifier_with_mode(model, request, digests, Version::Tiled)
     }
 
     /// Reconstruct the key and statement for archived v1 statements whose
@@ -195,12 +215,16 @@ impl Projections {
         request: &[u8],
         digests: &[[u8; 32]],
     ) -> Result<(VerifierKey, Vec<u8>)> {
-        self.verifier_with_mode(model, request, digests, false)
+        self.verifier_with_mode(model, request, digests, Version::Unsalted)
     }
 
     fn digest_count(self) -> Result<usize> {
         let routed = self.ranks()?.len() * self.matrices().len();
-        let dense = if matches!(self.scope, Scope::Moe) { 5 } else { 0 };
+        let dense = if matches!(self.scope, Scope::Moe) {
+            5
+        } else {
+            0
+        };
         Ok(1 + 2 * (routed + dense))
     }
 
@@ -214,21 +238,17 @@ impl Projections {
         statement: &[u8],
     ) -> Result<(VerifierKey, Vec<u8>)> {
         let count = self.digest_count()?;
-        let (legacy, current) = if matches!(self.scope, Scope::Moe) {
-            (MOE_LEGACY_NAME, MOE_SALTED_NAME)
-        } else {
-            (ROUTED_LEGACY_NAME, ROUTED_SALTED_NAME)
-        };
+        let moe = matches!(self.scope, Scope::Moe);
+        let version = [Version::Tiled, Version::Salted, Version::Unsalted]
+            .into_iter()
+            .find(|v| has_statement_name(statement, count, v.domain(moe)))
+            .ok_or("unexpected projection statement domain")?;
         let digests = statement
             .get(..count * 32)
             .ok_or("short digest list")?
             .as_chunks::<32>()
             .0;
-        let salted = has_statement_name(statement, count, current);
-        if !salted && !has_statement_name(statement, count, legacy) {
-            return Err("unexpected projection statement domain".into());
-        }
-        let result = self.verifier_with_mode(model, request, digests, salted)?;
+        let result = self.verifier_with_mode(model, request, digests, version)?;
         if result.1 != statement {
             return Err("unexpected projection statement metadata".into());
         }
@@ -240,7 +260,7 @@ impl Projections {
         model: &[u8],
         request: &[u8],
         digests: &[[u8; 32]],
-        salted: bool,
+        version: Version,
     ) -> Result<(VerifierKey, Vec<u8>)> {
         let ranks = self.ranks()?;
         if model != router::KEY || request != REQUEST || digests.len() != self.digest_count()? {
@@ -262,7 +282,7 @@ impl Projections {
             vec![[[0; 64]; 4]; ranks.len()],
             dots,
             Dense::load(self, None)?,
-            salted,
+            version,
             true,
         )?;
         shape.statement[..32 * digests.len()].copy_from_slice(digests.as_flattened());
@@ -275,7 +295,7 @@ impl Projections {
         records: Vec<[[u8; 64]; 4]>,
         dots: Vec<Mat>,
         dense: Option<Dense>,
-        salted: bool,
+        version: Version,
         key_only: bool,
     ) -> Result<Witness> {
         const DOT: u16 = 1;
@@ -290,14 +310,11 @@ impl Projections {
             ranks.end as u8,
             self.matrices().start as u8,
         ]);
-        let name = match (dense.is_some(), salted) {
-            (true, true) => MOE_SALTED_NAME,
-            (true, false) => MOE_LEGACY_NAME,
-            (false, true) => ROUTED_SALTED_NAME,
-            (false, false) => ROUTED_LEGACY_NAME,
-        };
+        let name = version.domain(dense.is_some());
+        let salted = version != Version::Unsalted;
         let mut w = Witness::new(name, &public);
         let mut trees = Trees::new(key_only);
+        trees.archived = version != Version::Tiled;
         let scores = route.scores.map(u32::to_le_bytes);
         let probs = trees.hash(scores.as_flattened());
         probs.bind(&mut trees.links, 0, P(RANK, 0, router::SCORES), 1024);
@@ -354,23 +371,33 @@ impl Projections {
         let dense_rows = dense.map(|data| data.bind(&mut trees, &mut roots, public_id, salted));
         trees.install(&mut w)?;
         let n = *ends.last().unwrap();
-        let spec = if direct {
+        let spec = if !trees.archived {
+            products::tile_spec(DOT, &mut trees.links, 4, direct)
+        } else if direct {
             dot_table()
         } else {
             products::spec(DOT, &mut trees.links, 4)
         };
         w.table(spec, n, move |i, r| {
             let j = ends.partition_point(|&end| end <= i) - 1;
-            dots[j].write(i - ends[j], r, direct);
+            products::write_tile(&dots[j], i - ends[j], r, direct);
         });
         let ids = Arc::new(route.ids.to_vec());
-        router::decisions(&mut w, vec![route]);
+        if trees.archived {
+            router::archived_decisions(&mut w, 1);
+        } else {
+            router::decisions(&mut w, vec![route]);
+        }
         router::layer_table(&mut w, self.layer, ids, RouterPrivacy::PrivateMlweOneHot);
         if let Some((mats, edges)) = dense_rows {
-            let spec = products::spec(dense::TABLE, &mut trees.links, 8);
+            let spec = if trees.archived {
+                products::spec(dense::TABLE, &mut trees.links, 8)
+            } else {
+                products::tile_spec(dense::TABLE, &mut trees.links, 8, false)
+            };
             w.table(spec, *edges.last().unwrap(), move |i, r| {
                 let j = edges.partition_point(|&end| end <= i) - 1;
-                mats[j].write(i - edges[j], r, false);
+                products::write_tile(&mats[j], i - edges[j], r, false);
             });
         }
         trees.finish(&mut w, roots);
@@ -418,7 +445,7 @@ impl Mat {
         }
     }
 
-    // Keep each 512-wide prefix while checking the recorded endpoint.
+    // Keep each 128-wide prefix while checking the recorded endpoint.
     // Random access to a witness row then requires no preceding dots.
     fn checked(weights: Vec<u8>, x: Vec<u8>, y: Vec<u8>, pack: usize) -> Result<Self> {
         let width = x.len();
@@ -439,16 +466,18 @@ impl Mat {
         }
         use rayon::prelude::*;
         let product = if pack == 1 { dense::dot8 } else { dot };
-        let parts = width / WIDTH;
+        let parts = width / products::COLS;
         m.prefixes.resize(m.y.len() / 4 * parts, 0);
-        m.prefixes.par_chunks_exact_mut(parts)
+        m.prefixes
+            .par_chunks_exact_mut(parts)
             .zip_eq(m.weights.par_chunks_exact(width / pack))
             .zip_eq(m.y.par_chunks_exact(4))
             .with_min_len(32)
             .try_for_each(|((prefixes, row), out)| -> Result<()> {
                 let mut sum = 0i32;
-                for ((part, input), dst) in row.chunks_exact(WIDTH / pack)
-                    .zip(m.x.chunks_exact(WIDTH))
+                for ((part, input), dst) in row
+                    .chunks_exact(products::COLS / pack)
+                    .zip(m.x.chunks_exact(products::COLS))
                     .zip(prefixes)
                 {
                     sum += product(part, input);
@@ -497,6 +526,9 @@ impl Mat {
             ));
             roots.extend(blake3::hash(data).as_bytes());
         }
+        if !trees.archived {
+            return products::bind_tiles(self, trees, matrix, x, y, salt_off, ends, table);
+        }
         let base = *ends.last().unwrap();
         let parts = self.x.len() / WIDTH;
         let n = matrix.bytes / stride;
@@ -538,22 +570,6 @@ impl Mat {
             }
         }
         ends.push(base + n);
-    }
-
-    fn write(&self, i: usize, r: &mut Row, direct: bool) {
-        let start = i * WIDTH;
-        let offset = start % self.x.len();
-        let dense = self.weights.len() == self.x.len() * (self.y.len() / 4);
-        let pack = if dense { 1 } else { 2 };
-        let packed = &self.weights[start / pack..][..WIDTH / pack];
-        let x = &self.x[offset..][..WIDTH];
-        let before = if offset == 0 { 0 } else { self.prefixes[i - 1] };
-        let after = self.prefixes[i];
-        if direct {
-            put_dot(r, packed, x, before, after);
-        } else {
-            products::write(r, packed, x, before, after);
-        }
     }
 }
 
@@ -606,7 +622,11 @@ mod tests {
             .is_err());
         let (vk, expected) = spec.verifier(router::KEY, REQUEST, &[[23; 32]; 5])?;
         assert_eq!(&expected[..160], &[23; 160]);
-        let links = &vk.srel.hotwire.as_ref().unwrap().bindings;
+        let (vk_legacy, expected_legacy) =
+            spec.verifier_unsalted(router::KEY, REQUEST, &[[23; 32]; 5])?;
+        let links = &vk_legacy.srel.hotwire.as_ref().unwrap().bindings;
+        assert!(vk.srel.hotwire.as_ref().unwrap().bindings.len() < links.len());
+        assert_eq!(vk.srel.tables[1].num_wires, 12546);
         assert_eq!(
             links
                 .iter()
@@ -625,8 +645,6 @@ mod tests {
         assert!(copies
             .into_iter()
             .all(|(a, b)| b == a + 1 && b < 4096 && b % 4 != 0));
-        let (vk_legacy, expected_legacy) =
-            spec.verifier_unsalted(router::KEY, REQUEST, &[[23; 32]; 5])?;
         assert!(has_statement_name(&expected_legacy, 5, ROUTED_LEGACY_NAME));
         assert!(!has_statement_name(&expected, 5, ROUTED_LEGACY_NAME));
         assert_ne!(vk.srel.vk_digest(), vk_legacy.srel.vk_digest());

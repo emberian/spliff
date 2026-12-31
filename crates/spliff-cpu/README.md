@@ -78,15 +78,16 @@ the replay-only private router profiles.
 - Each CPU worker owns at most 2 MiB of packed W. Each Metal slot can
   hold up to eight of these panels. Additional memory includes
   the trace planes, V, public key and projection, and in-flight reductions.
-  The dense Accelerate replay projection contains 256 rows of f32. At
-  65,536 coordinates it occupies 64 MiB, shared by workers. Accelerate
-  selects the execution units. The signed projection
-  uses SGEMM with stripes of at most 1 MiB of expanded W. On Apple Silicon
-  the single-row fold consumes packed words directly with NEON. ARM
-  dot-product hardware accumulates byte popcounts with UDOT and signed
-  fold terms with SDOT. AVX2 accumulates up to 31 vector popcounts per
-  byte before widening. The AVX-512 kernel uses 6 by 4 tiles and masks
-  only the final incomplete vector.
+  On Apple Silicon with dot products, dense replay keeps the signs and
+  witness packed. UDOT accumulates byte popcounts and SDOT accumulates
+  signed fold terms. This path reports `spliff-cpu-neon-dotprod`.
+  The Accelerate fallback uses SGEMM with stripes of at most 1 MiB of
+  expanded W and a shared f32 projection (64 MiB at 65,536 coordinates).
+  Accelerate selects the execution units. AVX2 accumulates up to 31
+  vector popcounts per byte before widening. AVX-512 uses 6 by 4 Gram
+  tiles and 4 by 4 signed tiles, masking only the final incomplete vector.
+  The signed kernel reuses up to 64 columns of W per block, targeting
+  512 KiB across supported replay widths.
 - The XDNA 2 replay worker submits signed int8 products in tiles of
   256 rows by 256 columns with depth 16,384. The device returns i32
   partial sums. Replay binds 256 projection rows and a panel-local
@@ -123,6 +124,9 @@ the replay-only private router profiles.
   command GPU intervals. Overlapping jobs can make the sum exceed wall time.
 
 ## Reproduce
+
+See [hardware measurements and disassembly](ROOFLINE.md) for the
+Zen 5, Alder Lake and M2 Max comparison.
 
 Run from the workspace root without target-cpu overrides. Both examples
 use the same public AES counter fixture. The benchmark requires hardware

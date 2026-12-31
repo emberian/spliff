@@ -24,8 +24,32 @@ fn at(Port(t, r, w): Port, offset: usize) -> Port {
 
 struct Batch {
     spec: TableSpec,
-    rows: Vec<u8>,
+    rows: zeroize::Zeroizing<Vec<u64>>,
     public: Vec<u8>,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        if self.spec.num_hints != 0 {
+            self.rows.len() / self.spec.num_hints.div_ceil(64) as usize
+        } else {
+            self.public.len() / (4 * self.spec.public_ties.div_ceil(32) as usize)
+        }
+    }
+
+    fn emit(self, w: &mut Witness) {
+        let n = self.len();
+        let Self { spec, rows, public } = self;
+        let public = (!public.is_empty()).then_some(public);
+        if spec.num_hints == 0 {
+            let source = Packed::new(n, &spec, |_| {});
+            w.with_outputs(spec, source, public, 1);
+        } else {
+            // Arithmetic already writes padded words. The shared stream
+            // transposes pairs of 32-bit planes and handles partial tiles.
+            w.prepacked_table(spec, n, public, rows);
+        }
+    }
 }
 
 struct Circuit {
@@ -57,6 +81,36 @@ impl Circuit {
         id
     }
     fn row(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u8]) -> Port {
+        self.append(name, build, |batch| {
+            let n = batch.spec.public_ties as usize;
+            assert_eq!(n % 8, 0);
+            assert_eq!(data.len(), (n + batch.spec.num_hints as usize).div_ceil(8));
+            if n != 0 {
+                batch.public.extend_from_slice(&data[..n / 8]);
+                batch
+                    .public
+                    .resize(batch.public.len().next_multiple_of(4), 0);
+            }
+            for chunk in data[n / 8..].chunks(8) {
+                let mut bytes = [0; 8];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                batch.rows.push(u64::from_le_bytes(bytes));
+            }
+        })
+    }
+    fn words(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u64]) -> Port {
+        self.append(name, build, |batch| {
+            assert_eq!(batch.spec.public_ties, 0);
+            assert_eq!(data.len(), batch.spec.num_hints.div_ceil(64) as usize);
+            batch.rows.extend_from_slice(data);
+        })
+    }
+    fn append(
+        &self,
+        name: &str,
+        build: impl FnOnce() -> TableSpec,
+        write: impl FnOnce(&mut Batch),
+    ) -> Port {
         let mut batches = self.batches.borrow_mut();
         let mut index = self.index.borrow_mut();
         let id = if let Some(&id) = index.get(name) {
@@ -67,27 +121,15 @@ impl Circuit {
             let id = batches.len();
             batches.push(Batch {
                 spec,
-                rows: vec![],
+                rows: Default::default(),
                 public: vec![],
             });
             index.insert(name.into(), id);
             id
         };
         let b = &mut batches[id];
-        let n = b.spec.public_ties as usize;
-        let m = b.spec.num_hints as usize;
-        assert_eq!(n % 8, 0);
-        assert_eq!(data.len(), (n + m).div_ceil(8));
-        let row = if n == 0 {
-            b.rows.len() / data.len()
-        } else {
-            b.public.len() / (n.div_ceil(32) * 4)
-        };
-        if n != 0 {
-            b.public.extend(&data[..n / 8]);
-            b.public.resize(b.public.len().next_multiple_of(4), 0);
-        }
-        b.rows.extend(&data[n / 8..]);
+        let row = b.len();
+        write(b);
         Port(
             u16::try_from(usize::from(self.first) + id).expect("too many circuit tables"),
             u32::try_from(row).expect("too many circuit rows"),
@@ -128,27 +170,8 @@ impl Circuit {
         }
         assert_eq!(self.first as usize, w.srel.tables.len());
         assert_eq!(self.first_rom as usize, w.srel.shout_roms.len());
-        for Batch { spec, rows, public } in self.batches.into_inner() {
-            let m = spec.num_hints as usize;
-            let stride = m.div_ceil(8);
-            let n = if stride != 0 {
-                rows.len() / stride
-            } else {
-                public.len() / (4 * spec.public_ties.div_ceil(32) as usize)
-            };
-            w.output_table(
-                spec,
-                n,
-                (!public.is_empty()).then_some(public),
-                1,
-                move |i, r| {
-                    let src = &rows[i * stride..(i + 1) * stride];
-                    r.bytes(&src[..m / 8]);
-                    if m % 8 != 0 {
-                        r.put(src[m / 8] as u64, m % 8);
-                    }
-                },
-            );
+        for batch in self.batches.into_inner() {
+            batch.emit(w);
         }
         w.srel.shout_roms.extend(self.roms.into_inner());
         let hw = w.srel.hotwire.as_mut().ok_or("missing execution trace")?;
@@ -162,24 +185,46 @@ fn public_table(n: usize) -> TableSpec {
     crate::public_table("", u32::try_from(n).expect("public row width"), 0)
 }
 
-fn full(t: &mut TableSpec, a: u32, b: u32, c: u32) -> (u32, u32) {
-    let lo = t.num_wires;
-    t.num_wires += 2;
-    t.forward_schedule.push(BitSliceOp::SkipAdd {
-        dst_lo: lo,
-        dst_hi: lo + 1,
-        inputs: [a, a, b, b, c, c, 0],
-    });
-    linear(t, [(a, 1), (b, 1), (c, 1), (lo, -1), (lo + 1, -2)]);
-    (lo, lo + 1)
-}
-fn and(t: &mut TableSpec, a: u32, b: u32) -> u32 {
+fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
     let dst = t.num_wires;
     t.num_wires += 1;
-    t.forward_schedule.push(BitSliceOp::And { dst, a, b });
-    t.constraints.push(SparseRow::product(vec![(dst, 1)], a, b));
+    t.forward_schedule.push(BitSliceOp::Maj3 { dst, a, b, c });
+    t.constraints.push(SparseRow::affine_bit(vec![
+        (a, 1),
+        (b, 1),
+        (c, 1),
+        (dst, -2),
+    ]));
     dst
 }
+
+// Choose(e,f,g) = Maj(f,g,e XOR g). Each affine form must be a bit,
+// which determines the corresponding majority uniquely.
+fn choose(t: &mut TableSpec, tmp: u32, dst: u32, e: u32, f: u32, g: u32) {
+    let carry = t.num_wires;
+    t.num_wires += 1;
+    t.forward_schedule.push(BitSliceOp::SkipAdd {
+        dst_lo: tmp,
+        dst_hi: carry,
+        inputs: [e, e, g, g, 0, 0, 0],
+    });
+    t.forward_schedule.push(BitSliceOp::Maj3 {
+        dst,
+        a: f,
+        b: g,
+        c: tmp,
+    });
+    t.constraints
+        .push(SparseRow::affine_bit(vec![(e, 1), (g, 1), (carry, -2)]));
+    t.constraints.push(SparseRow::affine_bit(vec![
+        (f, 1),
+        (g, 2),
+        (e, 1),
+        (carry, -2),
+        (dst, -2),
+    ]));
+}
+
 fn le(x: &Nat, n: usize) -> Vec<u8> {
     let mut out = x.to_bytes_le();
     assert!(out.len() <= n);
@@ -226,13 +271,14 @@ pub(super) fn signatures(
         for j in 0..32 {
             c.copy(at(root, j * 8), sha::sha_byte(sha_table, first, 2, j), 8);
         }
-        for &end in &leader.sha_rows[1..] {
-            c.copy(
-                Port(sha_table, first as u32, 2),
-                Port(sha_table, end as u32, 2),
-                256,
-            );
-        }
+        copy_rows(
+            &mut c.edges.borrow_mut(),
+            Port(sha_table, first as u32, 2),
+            Port(sha_table, (first + ledger::SHRED_ROWS) as u32, 2),
+            256,
+            31,
+            ledger::SHRED_ROWS as u32,
+        );
     }
     let vote = bls::prove(&c, cert, &msg, voters, quorum, &xmd, sha_table)?;
     ledger::bind(&c, sha_table, claim, leaders, vote, quorum, cert);

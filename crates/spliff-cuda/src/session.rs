@@ -22,6 +22,9 @@ pub struct KernelTimes {
     pub fold_read_bytes: u64,
     pub upload_bytes: u64,
     pub download_bytes: u64,
+    /// Explicit host waits, excluding engine initialization and cleanup.
+    pub stream_syncs: u64,
+    pub event_syncs: u64,
 }
 
 struct Queue {
@@ -52,6 +55,7 @@ impl Queue {
         if let Some(n) = self.pending {
             // Wait only through this queue's last consumer, leaving
             // the other queue and later Gram computations in flight.
+            t.event_syncs += 1;
             d.sync_event(if n == 0 { self.trace[1] } else { self.time[n - 1][4] })?;
         }
         self.collect(d, t)
@@ -132,6 +136,7 @@ pub struct Session {
     #[cfg(test)]
     last_check: Vec<u32>,
     pub times: KernelTimes,
+    profile: Option<profile::Profile>,
     valid: bool,
 }
 
@@ -152,6 +157,9 @@ macro_rules! launch {
         }?
     }}
 }
+
+#[path = "profile.rs"]
+mod profile;
 
 #[path = "resident.rs"]
 pub(crate) mod resident;
@@ -224,6 +232,7 @@ impl Session {
             #[cfg(test)]
             last_check: Vec::new(),
             times: KernelTimes::default(),
+            profile: std::env::var_os("SPLIFF_CUDA_TIMINGS").map(|_| profile::Profile::default()),
             valid: true,
             d,
         };
@@ -365,6 +374,7 @@ impl Session {
                 self.d.upload(self.compute, self.table, src, TWIDDLE_WORDS)?;
             }
         }
+        self.times.stream_syncs += 1;
         self.d.sync(self.compute)?;
         self.key_blocks += 1;
         Ok(())
@@ -372,6 +382,7 @@ impl Session {
 
     fn setup_copy(&mut self, base: DevicePtr, words: &[u32]) -> Result<()> {
         self.stage_copy(base, words)?;
+        self.times.stream_syncs += 1;
         self.d.sync(self.compute)
     }
 
@@ -394,6 +405,7 @@ impl Session {
             while !src.is_empty() {
                 if used == INPUT_WORDS {
                     unsafe { self.d.upload(self.compute, base, h, used)? };
+                    self.times.stream_syncs += 1;
                     self.d.sync(self.compute)?;
                     base += 4 * used as u64;
                     used = 0;
@@ -429,22 +441,34 @@ impl Session {
         if !digits.len().is_multiple_of(2) {
             return Err("unpaired CUDA digits".into());
         }
+        // SAFETY: i16 has no padding. The upload copies the native bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(digits.as_ptr().cast::<i8>(), std::mem::size_of_val(digits))
+        };
+        self.stage_bytes(base, bytes)
+    }
+
+    fn stage_bytes(&mut self, base: DevicePtr, digits: &[i8]) -> Result<()> {
+        if !digits.len().is_multiple_of(4) {
+            return Err("incomplete CUDA upload word".into());
+        }
         self.queues[1].reclaim(&self.d, &mut self.times)?;
         let h = self.queues[1].host;
-        for (i, chunk) in digits.chunks(2 * INPUT_WORDS).enumerate() {
+        for (i, chunk) in digits.chunks(4 * INPUT_WORDS).enumerate() {
             if i != 0 {
+                self.times.stream_syncs += 1;
                 self.d.sync(self.compute)?;
             }
             // SAFETY: each chunk fits in the pinned queue and contains
-            // whole u32s. Copy as i16 so the source need not be u32-aligned.
+            // whole u32s. Copy as bytes so the source need not be u32-aligned.
             unsafe {
-                h.cast::<i16>()
+                h.cast::<i8>()
                     .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
                 self.d.upload(
                     self.compute,
                     base + 4 * (i * INPUT_WORDS) as u64,
                     h,
-                    chunk.len() / 2,
+                    chunk.len() / 4,
                 )?;
             }
             self.times.upload_bytes += std::mem::size_of_val(chunk) as u64;
@@ -528,6 +552,7 @@ impl Session {
             )?;
         }
         self.times.upload_bytes += 4 * (n + j.len() + 8) as u64;
+        self.times.stream_syncs += 1;
         self.d.sync(self.compute)
     }
 
@@ -581,8 +606,14 @@ impl Session {
             }
         };
         if count != 0 {
+            if let Some(timer) = self.profile.as_mut().filter(|_| p.work == Work::Resident) {
+                timer.start(&mut self.d, q.transfer, "trace_upload")?;
+            }
             unsafe {
                 self.d.upload(q.transfer, q.input, q.host, count)?;
+            }
+            if let Some(timer) = self.profile.as_ref().filter(|_| p.work == Work::Resident) {
+                timer.end(&self.d, q.transfer)?;
             }
         }
         self.times.upload_bytes += 4 * count as u64;
@@ -600,6 +631,9 @@ impl Session {
         self.times.panel_store_bytes += 4 * u64::from(columns) * u64::from(p.words);
         let v = self.ring + 4 * u64::from(p.words) * u64::from(columns);
         let tiles = columns * (p.words + p.vwords) / 128;
+        if p.work == Work::Resident {
+            self.start_interval("trace_pack")?;
+        }
         self.d.record(begin, self.compute)?;
         if let Source::Compact(hash, _) = source {
             let kind = hash as u32;
@@ -663,6 +697,9 @@ impl Session {
             );
         }
         self.d.record(end, self.compute)?;
+        if p.work == Work::Resident {
+            self.end_interval()?;
+        }
         if !matches!(p.work, Work::Replay(_)) {
             self.queues[id].pending = Some(0);
             return Ok(());
@@ -1146,6 +1183,7 @@ impl Session {
 
     pub fn reset_range(&mut self, p: &Plan, batch: usize) -> Result<()> {
         if batch > TREE * 8 / FRAGMENT_WORDS {
+            self.times.stream_syncs += 1;
             self.d.sync(self.compute)?;
             for q in &mut self.queues {
                 q.collect(&self.d, &mut self.times)?;
@@ -1209,10 +1247,12 @@ impl Session {
                 offset += n;
             }
         }
+        self.times.stream_syncs += 1;
         self.d.sync(self.compute)?;
         for q in &mut self.queues {
             q.collect(&self.d, &mut self.times)?;
         }
+        self.collect_intervals()?;
         self.times.download_bytes += 4 * offset as u64;
         // SAFETY: the stream initialized this prefix. The exclusive session
         // borrow prevents any subsequent DMA until the slices expire.

@@ -10,6 +10,8 @@ use std::arch::x86_64::*;
 pub use spliff_core::b4::PRIMES as P;
 use spliff_core::b4::{shoup, ROOTS as PSI};
 pub const SLOTS: usize = R * N;
+// The stage widths and both SIMD quotient bounds depend on these limits.
+const _: () = assert!(N == 256 && P[0] < 1 << 31 && P[1] < 1 << 31);
 
 fn rev(i: usize) -> usize {
     (i as u8).reverse_bits() as usize
@@ -239,19 +241,29 @@ macro_rules! transform {
                             x[j + 2 * Q] = add(minus, odd, p);
                             x[j + 3 * Q] = sub(minus, odd, p);
                         }
-                        for stage in 2..8 {
-                            let m = 1 << stage;
-                            let half = N / (m * 2);
-                            for i in 0..m {
-                                let t = $plan.twiddle[prime * N + m + i];
-                                for j in i * 2 * half..(i * 2 + 1) * half {
-                                    let a = x[j];
-                                    let b = mul(x[j + half], t, p);
-                                    x[j] = add(a, b, p);
-                                    x[j + half] = sub(a, b, p);
+                        // Fixed butterfly widths let LLVM unroll short
+                        // stages and prove both indices in range.
+                        let tw = &$plan.twiddle[prime * N..][..N];
+                        macro_rules! stage {
+                            ($half:literal) => {{
+                                const M: usize = N / (2 * $half);
+                                let blocks = x.as_chunks_mut::<{ 2 * $half }>().0;
+                                for (block, &t) in blocks.iter_mut().zip(&tw[M..2 * M]) {
+                                    for j in 0..$half {
+                                        let a = block[j];
+                                        let b = mul(block[j + $half], t, p);
+                                        block[j] = add(a, b, p);
+                                        block[j + $half] = sub(a, b, p);
+                                    }
                                 }
-                            }
+                            }};
                         }
+                        stage!(32);
+                        stage!(16);
+                        stage!(8);
+                        stage!(4);
+                        stage!(2);
+                        stage!(1);
                     }
                     let base = (r * 2 + prime) * slots;
                     let key = &$plan.key[base..base + slots];
@@ -364,11 +376,12 @@ unsafe fn neon(
         |a, b, p| red(vaddq_u32(a, b), p),
         |a, b, p| red(vsubq_u32(vaddq_u32(a, p), b), p),
         |a, t: [u32; 2], p| {
-            let z = vdupq_n_u32(t[1]);
-            let lo = vmull_u32(vget_low_u32(a), vget_low_u32(z));
-            let hi = vmull_high_u32(a, z);
-            let q = vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi));
-            red(vmlsq_u32(vmulq_n_u32(a, t[0]), q, p), p)
+            // t[1] >> 1 is floor(w * 2^31 / p). SQDMULH returns
+            // floor(a * (t[1] >> 1) / 2^31) without saturation. Since
+            // a < p < 2^31 the estimate is low by at most one.
+            let q = vqdmulhq_n_s32(vreinterpretq_s32_u32(a), (t[1] >> 1) as i32);
+            let r = vmlsq_u32(vmulq_n_u32(a, t[0]), vreinterpretq_u32_s32(q), p);
+            red(r, p)
         }
     );
 }
@@ -555,11 +568,17 @@ unsafe fn zen(
             std::mem::transmute::<__m256i, [u32; 8]>(_mm512_cvtepi64_epi32(red(r, p)))
         },
         |x: u32| _mm512_set1_epi64(x as i64),
-        |a, b, p| red(_mm512_add_epi64(a, b), p),
-        |a, b, p| red(_mm512_sub_epi64(_mm512_add_epi64(a, p), b), p),
+        // Keep the transform in [0, 2p). This is still below 2^32,
+        // so the Shoup estimate is at most one low even in the final MAC.
+        |a, b, p| red(_mm512_add_epi64(a, b), _mm512_add_epi64(p, p)),
+        |a, b, p| {
+            let twice = _mm512_add_epi64(p, p);
+            red(_mm512_sub_epi64(_mm512_add_epi64(a, twice), b), twice)
+        },
         |a, t: [u32; 2], p| {
-            let r = mac(zero, a, t, p);
-            red(_mm512_and_si512(r, _mm512_set1_epi64((1 << 52) - 1)), p)
+            let q = _mm512_srli_epi64::<32>(_mm512_mul_epu32(a, _mm512_set1_epi32(t[1] as i32)));
+            let u = _mm512_mul_epu32(a, _mm512_set1_epi32(t[0] as i32));
+            _mm512_sub_epi64(u, _mm512_mul_epu32(q, p))
         },
         mac
     );

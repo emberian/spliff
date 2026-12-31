@@ -37,8 +37,8 @@ fn check(name: &str, hints: &[bool], mut public: Vec<bool>) -> SrelBundle {
     let t = &s.tables[0];
     assert!((2..=65536).contains(&t.num_wires));
     if let Some((width, sums)) = match name {
-        "sha256" => Some((20562, 184)),
-        "blake3" => Some((16090, 224)),
+        "sha256" => Some((20465, 182)),
+        "blake3" => Some((15962, 224)),
         _ => None,
     } {
         assert_eq!(t.num_wires, width);
@@ -103,8 +103,8 @@ fn lean_bundles_roundtrip_and_enforce_known_answers() {
 
     // A zero input to round 0 gives lane 0 = 1. Before round 23
     // the public result is zero and the private state continues.
-    let mut hints = vec![false; 3234];
-    for i in [1600, 1624, 3224, 3228, 3232] {
+    let mut hints = vec![false; 1634];
+    for i in [1600, 1624, 1628, 1632] {
         hints[i] = true;
     }
     let public = vec![false; 1600];
@@ -115,13 +115,14 @@ fn lean_bundles_roundtrip_and_enforce_known_answers() {
     let (index, chunks, start, end) = &links.regions[0];
     assert_eq!(*index, 0);
     assert_eq!(*chunks, t.onehot_chunks);
-    assert_eq!((start.len(), end.len()), (1624, 1624));
-    hints[1624] = false;
-    assert!(!t.check_forward_satisfies_matrix(&public, &hints));
-    hints[1624] = true;
+    assert_eq!((start.len(), end.len()), (1605, 1605));
+    let mut row = t.checked_row(&public, &hints).unwrap();
+    assert!(row[end[0] as usize]);
+    row[end[0] as usize] = false;
+    assert!(!t.check_assignment(&row));
     // Still one-hot, but the pointer now disagrees with the round selector.
-    hints[3224] = false;
-    hints[3225] = true;
+    hints[1624] = false;
+    hints[1625] = true;
     assert!(!t.check_forward_satisfies_matrix(&public, &hints));
 }
 

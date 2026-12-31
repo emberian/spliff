@@ -4,7 +4,7 @@
 use super::{masks::MaskRing, Result};
 use rayon::prelude::*;
 use spliff_core::{
-    field::{add60, inner60, mul60, pow60, sub60},
+    field::{add60, mul60, pow60, sub60},
     transform_ring60, Ring60, P60, PM60_D, PM60_RANK,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -38,20 +38,41 @@ impl Threshold {
             return Ok(vec![1]);
         }
         // At zero, lambda_i = product(x_j) / (x_i * product_{j != i}(x_j - x_i)).
-        // Form both signed differences per pair, then invert the batch once.
+        let len = indices.len();
         let mut den: Vec<_> = indices.iter().map(|&i| i as u64 + 1).collect();
         let numerator = den.iter().copied().fold(1, mul60);
-        for (i, &x) in indices.iter().enumerate() {
-            for (j, &y) in indices[..i].iter().enumerate() {
-                if x == y {
+        let mut weights = Vec::with_capacity(len);
+        let first = *indices.iter().min().unwrap();
+        if indices.iter().max().unwrap() - first == len - 1 {
+            // Any permutation of a consecutive interval. At offset j the
+            // difference product is (-1)^j j! (len-1-j)!.
+            weights.push(1);
+            for j in 1..len {
+                weights.push(mul60(weights[j - 1], j as u64));
+            }
+            let mut seen = vec![false; len];
+            for (d, &i) in den.iter_mut().zip(indices) {
+                let j = i - first;
+                if std::mem::replace(&mut seen[j], true) {
                     return Err("duplicate roster position".into());
                 }
-                let delta = sub60(x as u64, y as u64);
-                den[j] = mul60(den[j], delta);
-                den[i] = mul60(den[i], P60 - delta);
+                let v = mul60(weights[j], weights[len - 1 - j]);
+                *d = mul60(*d, if j % 2 == 0 { v } else { P60 - v });
+            }
+            weights.clear();
+        } else {
+            for (i, &x) in indices.iter().enumerate() {
+                for (j, &y) in indices[..i].iter().enumerate() {
+                    if x == y {
+                        return Err("duplicate roster position".into());
+                    }
+                    let delta = sub60(x as u64, y as u64);
+                    den[j] = mul60(den[j], delta);
+                    den[i] = mul60(den[i], P60 - delta);
+                }
             }
         }
-        let mut weights = Vec::with_capacity(den.len());
+        // Invert all nonzero denominators together.
         let mut product = 1;
         for &d in &den {
             weights.push(product);
@@ -168,6 +189,29 @@ fn coeffs(mut x: Ring60) -> Ring60 {
     x
 }
 
+// Cache the key in the pointwise domain. A single transformed opening
+// serves all rank rows. On SIMD wasm keep zeroizable canonical slots
+// and let the core's packed inner product handle vector conversion.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use spliff_core::field::ntt16::{self, Spectrum};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+type Spectrum = Ring60;
+
+fn spectrum(ring: Ring60) -> Spectrum {
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    return ntt16::forward(&slots(ring));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    slots(ring)
+}
+
+fn image_row(row: &[Spectrum], input: &[Spectrum]) -> Ring60 {
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let result = ntt16::dot(std::iter::once((row, input)));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let result = spliff_core::field::inner60(row, input);
+    coeffs(result)
+}
+
 // Rejection sampling directly from OS entropy for the uniform setup,
 // independent Shamir coefficients and independent ternary masks.
 fn sample_ring(ternary: bool) -> Result<Ring60> {
@@ -224,15 +268,15 @@ impl CustodianShare {
 /// Each commitment row has an independent message polynomial followed
 /// by the same number of mask polynomials. The projection is separate.
 pub struct DelegationKey {
-    rows: [Vec<Ring60>; PM60_RANK],
-    j: Ring60,
+    rows: [Vec<Spectrum>; PM60_RANK],
+    j: Spectrum,
     aggregate: Option<Threshold>,
 }
 
 impl DelegationKey {
     /// Import a coefficient-domain matrix for dealer-side Shamir checks.
     /// Only uniform aggregate_setup keys support public aggregate openings.
-    pub fn new(mut rows: [Vec<Ring60>; PM60_RANK], j_blk: Ring60) -> Result<Self> {
+    pub fn new(rows: [Vec<Ring60>; PM60_RANK], j_blk: Ring60) -> Result<Self> {
         let width = rows[0].len();
         if width < 2
             || !canonical(&j_blk)
@@ -242,12 +286,9 @@ impl DelegationKey {
         {
             return Err("invalid PM60 delegation key".into());
         }
-        for poly in rows.iter_mut().flatten() {
-            transform_ring60(poly, false);
-        }
         Ok(Self {
-            rows,
-            j: slots(j_blk),
+            rows: rows.map(|row| row.into_iter().map(spectrum).collect()),
+            j: spectrum(j_blk),
             aggregate: None,
         })
     }
@@ -296,13 +337,20 @@ impl DelegationKey {
 
     pub fn image(&self, share: &CustodianShare) -> Result<ShareImage> {
         self.validate(share)?;
-        let mut x = Zeroizing::new(Vec::with_capacity(1 + share.mask.len()));
-        x.push(slots(share.witness));
-        x.extend(share.mask.iter().copied().map(slots));
-        Ok(ShareImage {
-            commitment: std::array::from_fn(|i| coeffs(inner60(&self.rows[i], &x))),
-            projection: coeffs(inner60(std::slice::from_ref(&self.j), &x[..1])),
-        })
+        Ok(self.image_into(
+            share,
+            &mut Zeroizing::new(Vec::with_capacity(self.rows[0].len())),
+        ))
+    }
+
+    fn image_into(&self, share: &CustodianShare, x: &mut Vec<Spectrum>) -> ShareImage {
+        x.clear();
+        x.push(spectrum(share.witness));
+        x.extend(share.mask.iter().copied().map(spectrum));
+        ShareImage {
+            commitment: std::array::from_fn(|i| image_row(&self.rows[i], x)),
+            projection: image_row(std::slice::from_ref(&self.j), &x[..1]),
+        }
     }
 
     /// Each input must be an independent call to masked_binary under
@@ -433,13 +481,17 @@ impl Custody<'_> {
         response: &ShareImage,
     ) -> Result<Option<ShareFault>> {
         let expected = self.key.image(self.share(i)?)?;
+        Ok(Self::fault(i, &expected, response))
+    }
+
+    fn fault(i: usize, expected: &ShareImage, response: &ShareImage) -> Option<ShareFault> {
         let commitment_failed = expected.commitment != response.commitment;
         let projection_failed = expected.projection != response.projection;
-        Ok((commitment_failed || projection_failed).then_some(ShareFault {
+        (commitment_failed || projection_failed).then_some(ShareFault {
             custodian: i,
             commitment_failed,
             projection_failed,
-        }))
+        })
     }
 
     /// Check a committee of any size >= t. Invalid rosters are protocol
@@ -448,6 +500,34 @@ impl Custody<'_> {
     pub fn audit(&self, responses: &[(usize, ShareImage)]) -> Result<Audit> {
         let indices: Vec<_> = responses.iter().map(|(i, _)| *i).collect();
         let weights = self.threshold.interpolation(&indices)?;
+        // The roster was validated before any lookup. Keep one scratch
+        // vector per worker and preserve authenticated response order.
+        let scratch = || Zeroizing::new(Vec::with_capacity(self.key.rows[0].len()));
+        let check = |buf: &mut Zeroizing<Vec<Spectrum>>, (i, y): &(usize, ShareImage)| {
+            let expected = self.key.image_into(&self.assigned[*i], buf);
+            Self::fault(*i, &expected, y)
+        };
+        let faults: Vec<_> = if responses.len() >= 4 {
+            responses
+                .par_iter()
+                .map_init(scratch, check)
+                .flatten()
+                .collect()
+        } else {
+            let mut buf = scratch();
+            responses
+                .iter()
+                .filter_map(|entry| check(&mut buf, entry))
+                .collect()
+        };
+        // Linearity makes the aggregate exact when every image matches.
+        // With faults we still report whether their weighted sum cancels.
+        if faults.is_empty() {
+            return Ok(Audit {
+                aggregate_matches: true,
+                faults,
+            });
+        }
         let mut opening = Zeroizing::new(CustodianShare::zero(self.key.mask_width()));
         let mut sum = ShareImage {
             commitment: [[0; PM60_D]; PM60_RANK],
@@ -466,16 +546,9 @@ impl Custody<'_> {
             }
         }
         let aggregate_matches = valid && self.key.image(&opening)? == sum;
-        // An indexed collection keeps faults in authenticated response order.
-        let check = |(i, y): &(usize, ShareImage)| self.verify_custodian_share(*i, y);
-        let checks: Result<Vec<_>> = if responses.len() >= 4 {
-            responses.par_iter().map(check).collect()
-        } else {
-            responses.iter().map(check).collect()
-        };
         Ok(Audit {
             aggregate_matches,
-            faults: checks?.into_iter().flatten().collect(),
+            faults,
         })
     }
 }

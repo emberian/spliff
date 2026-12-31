@@ -20,6 +20,8 @@ import PositiveConeGram.Falsifiers
 * Tooth 13 checks the arithmetic of a single tensor row.
 * Law 8 shows that omitting zero rings in `dotR60` preserves the commitment,
   any shared byte encoding and the wire distinguisher's advantage.
+* Tooth 15 checks the singleton-slot CRT leftover-hash entropy shortfall
+  against the full 255-support rank-12 root blinding thresholds.
 -/
 
 namespace Spliff.DesignLaws
@@ -1489,6 +1491,48 @@ theorem zero_plane_skip_byte_invariance {Coin : Type}
   rw [eq]
   exact ⟨fun _ => rfl, rfl⟩
 
+/-! ## Tooth 15. Singleton-slot LHL entropy shortfall vs 255-support root blinding -/
+
+/-- Tooth 15. At `V03.pcsRank = 12`, checking the 264-bit leftover-hash
+surplus only on the full eight-slot CRT support (`s = 8`, `64` field
+coordinates per ring, `8 * 8 * 12 * 60 + 264 = 46344`) admits `61`
+twelve-bit rings (`64 * 12 * 61 = 46848`), `49` fifteen-bit rings
+(`64 * 15 * 49 = 47040`), or `363` two-bit rings (`64 * 2 * 363 = 46464`).
+On a singleton CRT slot (`s = 1`, eight field coordinates per ring,
+`8 * 12 * 60 + 264 = 6024`), both `8 * 12 * 61 = 5856 < 6024` and
+`8 * 15 * 49 = 5880 < 6024` fall short, and the 264-bit surplus fails
+for every `B_blind < 63` (12-bit), `B_blind < 51` (15-bit),
+`B_blind < 377` (2-bit), `B_blind < 753` (1-bit), and `B_blind < 42`
+(18-bit), while `(753, 377, 63, 51, 42)` meets the bound on every
+nonempty slot count `s ∈ {1, …, 8}`. -/
+theorem singleton_slot_lhl_shortfall_witness :
+    let rank := V03.pcsRank
+    let cap8 := 8 * 8 * rank * 60
+    let cap1 := 8 * rank * 60
+    rank = 12 ∧
+    cap8 + 264 = 46344 ∧
+    cap1 + 264 = 6024 ∧
+    (64 * 12 * 61 = 46848 ∧ cap8 + 264 ≤ 64 * 12 * 61 ∧ cap1 + 264 ≤ 64 * 12 * 61 ∧
+     64 * 15 * 49 = 47040 ∧ cap8 + 264 ≤ 64 * 15 * 49 ∧
+     64 * 2 * 363 = 46464 ∧ cap8 + 264 ≤ 64 * 2 * 363) ∧
+    (8 * 12 * 61 = 5856 ∧ 8 * 12 * 61 < cap1 + 264 ∧
+     8 * 15 * 49 = 5880 ∧ 8 * 15 * 49 < cap1 + 264 ∧
+     8 * 2 * 363 = 5808 ∧ 8 * 2 * 376 = 6016 ∧ 8 * 2 * 376 < cap1 + 264 ∧
+     (∀ b : Fin 63, 8 * 12 * b.val < cap1 + 264) ∧
+     (∀ b : Fin 51, 8 * 15 * b.val < cap1 + 264) ∧
+     (∀ b : Fin 377, 8 * 2 * b.val < cap1 + 264) ∧
+     (∀ b : Fin 753, 8 * 1 * b.val < cap1 + 264) ∧
+     (∀ b : Fin 42, 8 * 18 * b.val < cap1 + 264)) ∧
+    (∀ s : Fin 8,
+      let slots := s.val + 1
+      let cap := slots * 8 * rank * 60
+      cap + 264 ≤ slots * 8 * 753 * 1 ∧
+      cap + 264 ≤ slots * 8 * 377 * 2 ∧
+      cap + 264 ≤ slots * 8 * 63 * 12 ∧
+      cap + 264 ≤ slots * 8 * 51 * 15 ∧
+      cap + 264 ≤ slots * 8 * 42 * 18) := by
+  decide +kernel
+
 end Spliff.DesignLaws
 
 open PositiveConeGram.AxiomAudit in
@@ -1514,3 +1558,4 @@ open PositiveConeGram.AxiomAudit in
   Spliff.DesignLaws.delegation_limbs
   Spliff.DesignLaws.flat_continuation_chain_soundness
   Spliff.DesignLaws.tooth13_rademacher_tensor_mod2_blindspot
+  Spliff.DesignLaws.singleton_slot_lhl_shortfall_witness

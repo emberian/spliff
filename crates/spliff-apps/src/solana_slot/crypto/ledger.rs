@@ -8,6 +8,7 @@ const NODE: &[u8] = b"\x01SOLANA_MERKLE_SHREDS_NODE";
 const PAYLOAD: usize = 26 + 88 - 64;
 const LEAF_BLOCKS: usize = 17;
 const DEPTH: usize = 6;
+pub(super) const SHRED_ROWS: usize = LEAF_BLOCKS + 2 * DEPTH;
 
 pub(in super::super) struct BlockClaim {
     pub slot: u64,
@@ -18,8 +19,46 @@ pub(in super::super) struct BlockClaim {
 struct LedgerHash<'a> {
     c: &'a Circuit,
     t: u16,
+    count: u16,
+    step: u32,
 }
 impl LedgerHash<'_> {
+    fn repeat(&self, count: usize, step: usize) -> Self {
+        Self {
+            c: self.c,
+            t: self.t,
+            count: count.try_into().unwrap(),
+            step: step.try_into().unwrap(),
+        }
+    }
+    fn copy(&self, a: Port, b: Port, bits: usize) {
+        copy_rows(
+            &mut self.c.edges.borrow_mut(),
+            a,
+            b,
+            bits.try_into().unwrap(),
+            self.count.into(),
+            self.step,
+        );
+    }
+    fn fixed(&self, start: Port, bytes: &[u8]) {
+        if self.count == 1 {
+            self.c.pin(start, bytes);
+            return;
+        }
+        let mut links = self.c.edges.borrow_mut();
+        for (i, bytes) in bytes.chunks(8).enumerate() {
+            let mut v = [0; 8];
+            v[..bytes.len()].copy_from_slice(bytes);
+            links.push(WireLink::PinStride(
+                at(start, i * 64),
+                bytes.len() as u8 * 8,
+                u64::from_le_bytes(v),
+                self.count,
+                self.step,
+            ));
+        }
+    }
     fn input(&self, start: usize, byte: usize) -> Port {
         sha::sha_byte(self.t, start, 514, byte)
     }
@@ -34,7 +73,7 @@ impl LedgerHash<'_> {
         while i < len {
             let n = (len - i).min(4 - i % 4).min(4 - (byte + i) % 4);
             i += n;
-            self.c.copy(
+            self.copy(
                 self.digest(end, i - 1),
                 self.input(start, byte + i - 1),
                 8 * n,
@@ -43,24 +82,37 @@ impl LedgerHash<'_> {
     }
     fn pin(&self, start: usize, mut byte: usize, mut src: &[u8]) {
         while !src.is_empty() {
+            if byte % 4 == 0 && src.len() >= 4 {
+                let n = (64 - byte % 64).min(src.len() / 4 * 4);
+                let mut words = [0; 64];
+                for (dst, word) in words.chunks_mut(4).zip(src[..n].chunks_exact(4)) {
+                    dst.copy_from_slice(
+                        &u32::from_be_bytes(word.try_into().unwrap()).to_le_bytes(),
+                    );
+                }
+                self.fixed(self.input(start, byte + 3), &words[..n]);
+                src = &src[n..];
+                byte += n;
+                continue;
+            }
             let n = src.len().min(4 - byte % 4);
             let mut word = [0; 4];
             for (dst, &x) in word.iter_mut().zip(src[..n].iter().rev()) {
                 *dst = x;
             }
-            self.c.pin(self.input(start, byte + n - 1), &word[..n]);
+            self.fixed(self.input(start, byte + n - 1), &word[..n]);
             byte += n;
             src = &src[n..];
         }
     }
     fn chain(&self, start: usize, n: usize) {
-        self.c.pin(
+        self.fixed(
             Port(self.t, start as u32, 258),
             IV.map(u32::to_le_bytes).as_flattened(),
         );
         let blocks = (n + 9).div_ceil(64);
         for j in 1..blocks {
-            self.c.copy(
+            self.copy(
                 Port(self.t, (start + j - 1) as u32, 2),
                 Port(self.t, (start + j) as u32, 258),
                 256,
@@ -90,26 +142,42 @@ impl LedgerHash<'_> {
         header[1..9].copy_from_slice(&slot.to_le_bytes());
         header[13..15].copy_from_slice(&50093u16.to_le_bytes());
         header[19..].copy_from_slice(&1u16.to_le_bytes());
+        let shreds = self.repeat(32, SHRED_ROWS);
         for (k, leader) in leaders.iter().enumerate() {
+            let start = self.leaf(leader.sha_rows[0]);
+            shreds.chain(start, LEAF.len() + 1019);
+            shreds.pin(start, 0, LEAF);
             header[15..19].copy_from_slice(&((32 * k) as u32).to_le_bytes());
+            shreds.pin(start, LEAF.len(), &header[..9]);
+            shreds.pin(start, LEAF.len() + 13, &header[13..]);
             for (j, &end) in leader.sha_rows.iter().enumerate() {
-                let start = self.leaf(end);
-                self.chain(start, LEAF.len() + 1019);
-                self.pin(start, 0, LEAF);
-                header[9..13].copy_from_slice(&((32 * k + j) as u32).to_le_bytes());
-                self.pin(start, LEAF.len(), &header);
-                if k != 0 {
-                    self.copy_digest(
-                        leaders[k - 1].sha_rows[0],
-                        start,
-                        LEAF.len() + 1051 - 64,
-                        32,
-                    );
-                }
-                for level in 0..DEPTH {
-                    let row = start + LEAF_BLOCKS + 2 * level;
-                    let left = (j >> level) & 1 == 0;
-                    self.node(row, left.then_some(row - 1), (!left).then_some(row - 1));
+                let leaf = start + j * SHRED_ROWS;
+                assert_eq!(self.leaf(end), leaf);
+                self.pin(leaf, LEAF.len() + 9, &((32 * k + j) as u32).to_le_bytes());
+            }
+            if k != 0 {
+                // The signature links equate every digest of the previous set.
+                shreds.copy_digest(
+                    leaders[k - 1].sha_rows[0],
+                    start,
+                    LEAF.len() + 1051 - 64,
+                    32,
+                );
+            }
+            for level in 0..DEPTH {
+                let row = start + LEAF_BLOCKS + 2 * level;
+                shreds.node(row, None, None);
+                // Encode the shorter of contiguous runs of identical
+                // sides or repetitions at the same offset in each period.
+                let run = 1 << level;
+                let count = run.max(32 / (2 * run));
+                let step = if run == count { 1 } else { 2 * run };
+                let branch = self.repeat(count, step * SHRED_ROWS);
+                for offset in 0..32 / count {
+                    let j = if step == 1 { offset * run } else { offset };
+                    let node = row + j * SHRED_ROWS;
+                    let side = (j >> level) & 1;
+                    branch.copy_digest(node - 1, node, NODE.len() + 20 * side, 20);
                 }
             }
         }
@@ -120,10 +188,9 @@ impl LedgerHash<'_> {
         self.pin(head, PAYLOAD, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 41, 0, 1]);
         let mut row = leaders.last().unwrap().sha_rows[31] + 1;
         self.chain(row, 44);
-        for j in 0..40 {
-            self.c
-                .copy(self.input(head, PAYLOAD + 14 + j), self.input(row, j), 8);
-        }
+        // The slot marker starts at the next whole SHA block.
+        assert_eq!(PAYLOAD + 14, 64);
+        self.c.copy(self.input(head, 67), self.input(row, 3), 320);
         self.pin(row, 40, &(roots.len() as u32).to_le_bytes());
         roots.push(row);
         row += 1;
@@ -163,7 +230,12 @@ pub(super) fn bind(
     quorum: u16,
     cert: &Cert,
 ) {
-    let h = LedgerHash { c, t: sha_table };
+    let h = LedgerHash {
+        c,
+        t: sha_table,
+        count: 1,
+        step: 1,
+    };
     let (own, next) = leaders.split_at(claim.fec);
     let id = h.slot(claim.slot, own);
     let footer = h.footer(own);

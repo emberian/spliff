@@ -32,69 +32,99 @@ const NEW: u32 = 8;
 /// The value before the access, read from the two Twist lanes.
 pub(super) const OLD: u32 = NEW + 64;
 
-// Read rs1, read rs2, then read and update rd. Both sources therefore
-// see the old value even when all three indices are identical.
-//
-// A record supplies the value after the access. A read leaves the cell
-// unchanged, so its record is also the value read. For a write the old
-// value stays inside this table: Twist reads it and nothing else uses it.
-pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32) -> u16 {
+// Both operands are read before the destination is updated, even if
+// their indices coincide. Pack a register event as 3 * cycle + port.
+pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32) -> (u16, u32) {
     let n = data.trace.pc.len();
     let mut t = table("registers", 134 + 10);
     let ptr = pointer(&mut t, 136, 5);
     decode_pointer(&mut t, &ptr, 3);
     let read = not(&mut t, 2);
-    for i in 0..64 {
-        let saved = and(&mut t, read, OLD + i);
-        t.constraints
-            .push(SparseRow::product(vec![(saved, 1)], read, NEW + i));
-    }
-    let mut regs = [0u64; 32];
     let id = w.srel.tables.len() as u16;
     let l = links(w);
-    for i in 0..n as u32 {
-        for (j, field) in [RS1, RS2, size].into_iter().enumerate() {
-            l.push(WireLink::Copy(
-                Port(0, i, base + field),
-                Port(id, 3 * i + j as u32, 2),
-                RECORD,
-            ));
+    // Both products share their entire 33-bit output. A read forces
+    // OLD = NEW, while a write forces just the shared output to zero.
+    for j in [0, 32] {
+        let out = t.num_wires;
+        t.num_wires += 33;
+        for b in [OLD + j, NEW + j] {
+            l.push(WireLink::Product {
+                table: id,
+                a: read,
+                b,
+                out,
+                a_bits: 1,
+                b_bits: 32,
+            });
         }
-        let d = data.at(i as usize);
-        regs[d.rd] = data.writeback(i as usize);
+        for i in 0..32 {
+            t.forward_schedule.push(BitSliceOp::And {
+                dst: out + i,
+                a: read,
+                b: OLD + j + i,
+            });
+        }
+        t.forward_schedule.push(BitSliceOp::Xor {
+            dst: out + 32,
+            a: 0,
+            b: 0,
+        });
     }
+    let mut regs = [0u64; 32];
+    let mut events = Vec::with_capacity(3 * n);
+    for i in 0..n {
+        let d = data.at(i);
+        for (j, used) in accesses(d.op).into_iter().enumerate() {
+            if used {
+                events.push((3 * i + j) as u32);
+            }
+        }
+        regs[d.rd] = data.writeback(i);
+    }
+    for (j, field) in [RS1, RS2, size].into_iter().enumerate() {
+        copies(
+            l,
+            (0, base + field),
+            (id, 2),
+            RECORD,
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &e)| (e % 3 == j as u32).then_some((e / 3, i as u32))),
+        );
+    }
+    let last = events.len();
     for i in 0..32 {
         l.push(WireLink::Pin(
-            Port(id, 3 * n as u32 + i, 2),
+            Port(id, last as u32 + i, 2),
             6,
             (i * 2).into(),
         ));
     }
     let data = data.clone();
-    w.packed(t, 3 * n + 32, move |out| {
-        let index = |i: usize| {
-            if i >= 3 * n {
-                i - 3 * n
-            } else {
-                let d = data.at(i / 3);
-                [d.a, d.b, d.rd][i % 3]
-            }
+    stream::install::<3>(w, t, last + 32, move |i, out| {
+        let (reg, write, old, new) = if i >= last {
+            let reg = i - last;
+            (reg, false, regs[reg], regs[reg])
+        } else {
+            let e = events[i] as usize;
+            let (cycle, j) = (e / 3, e % 3);
+            let d = data.at(cycle);
+            let old = data.trace.operands[cycle][j];
+            (
+                [d.a, d.b, d.rd][j],
+                j == 2,
+                old,
+                if j == 2 { data.writeback(cycle) } else { old },
+            )
         };
-        out.bits(6, |i| {
-            2 * index(i) as u64 + u64::from(i < 3 * n && i % 3 == 2)
-        });
-        out.generated::<2>(|i| {
-            if i >= 3 * n {
-                return [regs[i - 3 * n]; 2];
-            }
-            let old = data.trace.operands[i / 3][i % 3];
-            let new = if i % 3 == 2 { data.writeback(i / 3) } else { old };
-            [new, old]
-        });
-        out.pointer(5, |i| index(i) as u64);
+        out.put((2 * reg) as u64 + u64::from(write), 6);
+        out.put(new, 64);
+        out.put(old, 64);
+        out.pointer(reg as u64, 5);
     });
     twist(w, id, "registers", ptr, OLD, NEW);
-    id
+    (id, last as u32)
 }
 
 #[derive(Clone, Copy)]
@@ -111,16 +141,15 @@ pub(super) fn ram(
     w: &mut Witness,
     data: &Arc<Data>,
     code: &[u8],
-    chase: bool,
-    time: u8,
+    layout: Layout,
 ) -> Result<Option<Ram>> {
     if data.trace.mem.is_empty() {
         return Ok(None);
     }
-    let address_bits = if chase { 14 } else { 19 };
-    let encode = move |a: u64| if chase { ((a >> 48) << 1) | (a & 1) } else { a };
+    let Layout { chase, time, .. } = layout;
+    let address_bits = layout.address_bits();
     for &(_, a, _, _) in &data.trace.mem {
-        let v = encode(a);
+        let v = layout.encode(a);
         let decoded = if chase {
             ((v >> 1) << 48) | 0x1000 | (v & 1)
         } else {
@@ -147,27 +176,14 @@ pub(super) fn ram(
     let first = init.len();
     let last = first + data.trace.mem.len();
     let rows = last + if chase { 0 } else { 4 };
-    let delta = 2 + 2 * u32::from(address_bits);
-    let carry = delta + 64;
-    // Keep old, new, architectural word address and cycle contiguous.
-    let old = carry + 2;
+    // Twist already increments by NEW - OLD in each 32-bit lane.
+    // Do not witness a second wrapping delta or its two carries.
+    let old = 2 + 2 * u32::from(address_bits);
     let addr = old + 128;
-    let clock = addr + 64;
+    let clock = addr + u32::from(address_bits);
     let mut t = table("ram", clock + u32::from(time) - 2);
     let ptr = pointer(&mut t, 2, address_bits);
-    crate::add64(&mut t, old, delta, old + 64, carry);
-    if chase {
-        // The first digit mixes lane and node. The remaining digits
-        // are contiguous high bits of the architectural word address.
-        linear(&mut t, [(3, 1), (5, 1), (addr, -1)]);
-        linear(&mut t, [(4, 1), (5, 1), (addr + 48, -1)]);
-        decode_pointer(&mut t, &ptr[1..], addr + 49);
-        equal(&mut t, &bits(addr)[1..48], &constant(0x1000)[1..48]);
-        equal(&mut t, &bits(addr)[61..], &[0; 3]);
-    } else {
-        decode_pointer(&mut t, &ptr, addr);
-        equal(&mut t, &bits(addr)[19..], &[0; 45]);
-    }
+    decode_pointer(&mut t, &ptr, addr);
     let id = w.srel.tables.len() as u16;
     for i in (0..first).chain(last..rows) {
         let (a, v) = if i < first {
@@ -175,37 +191,32 @@ pub(super) fn ram(
         } else {
             (0x300000 / 8 + (i - last) as u64, 0)
         };
-        for (wire, b, x) in [(addr, 64, a), (delta, 64, v), (clock, time, 0)] {
-            links(w).push(WireLink::Pin(Port(id, i as u32, wire), b, x));
-        }
+        // Initialization sees zero by the Twist prefix rule. Terminal
+        // snapshots read the old value before clearing each distinct cell.
+        links(w).push(WireLink::Pin(
+            Port(id, i as u32, addr),
+            address_bits + time,
+            a,
+        ));
+        links(w).push(WireLink::Pin(Port(id, i as u32, old + 64), 64, v));
     }
     let data = data.clone();
-    w.packed(t, rows, move |out| {
-        let event = |i: usize| {
-            if i < first {
-                (0, START / 8 + i as u64, init[i], 0)
-            } else if i >= last {
-                (
-                    0,
-                    0x300000 / 8 + (i - last) as u64,
-                    0,
-                    final_words[i - last],
-                )
-            } else {
-                data.trace.mem[i - first]
-            }
+    stream::install::<4>(w, t, rows, move |i, out| {
+        let (cycle, a, old, new) = if i < first {
+            (0, START / 8 + i as u64, 0, init[i])
+        } else if i >= last {
+            (
+                0,
+                0x300000 / 8 + (i - last) as u64,
+                final_words[i - last],
+                0,
+            )
+        } else {
+            let (cycle, a, delta, old) = data.trace.mem[i - first];
+            (cycle, a, old, old.wrapping_add(delta))
         };
-        out.pointer(address_bits, |i| encode(event(i).1));
-        out.bits(64, |i| event(i).2);
-        out.bits(2, |i| {
-            let (_, _, d, old) = event(i);
-            crate::add64_carries(old, d)
-        });
-        out.generated::<3>(|i| {
-            let (_, a, d, old) = event(i);
-            [old, old.wrapping_add(d), a]
-        });
-        out.bits(time.into(), |i| event(i).0.into());
+        out.pointer(layout.encode(a), address_bits);
+        layout.write_memory(out, cycle, a, old, new);
     });
     twist(w, id, "ram", ptr, old, old + 64);
     Ok(Some(Ram {
@@ -213,4 +224,29 @@ pub(super) fn ram(
         first: first as u32,
         old,
     }))
+}
+
+impl Layout {
+    pub(super) fn address_bits(self) -> u8 {
+        if self.chase {
+            14
+        } else {
+            19
+        }
+    }
+
+    fn encode(self, a: u64) -> u64 {
+        if self.chase {
+            ((a >> 48) << 1) | (a & 1)
+        } else {
+            a
+        }
+    }
+
+    pub(super) fn write_memory(self, out: &mut Row, cycle: u32, a: u64, old: u64, new: u64) {
+        out.put(old, 64);
+        out.put(new, 64);
+        out.put(self.encode(a), self.address_bits().into());
+        out.put(cycle.into(), self.time.into());
+    }
 }

@@ -94,8 +94,8 @@ const ATTEMPTS: usize = 256;
 
 const _: () = {
     assert!(DIGIT_BITS as usize * LIMBS == 60 && DIGITS[1] == 1 << DIGIT_BITS);
-    // The predicate adds nine low bits and tests the rest.
-    assert!(BETA == 128 && DATA_BITS > 9 && DATA_BITS < 30);
+    // The predicate adds the low byte and tests the rest.
+    assert!(2 * BETA == 1 << LOW && DATA_BITS > LOW && DATA_BITS < 30);
     // Three Gaussians and the Rice parameter the verifier uses.
     assert!(LOG_SIGMA + 1 == K && 3 * (1u128 << (2 * LOG_SIGMA)) < 1 << (2 * K));
     // The Q100 exponent of the acceptance ratio is an exact shift.
@@ -253,175 +253,182 @@ pub(super) fn exponent(c: &[i8; PM60_D], s: &[i64], y: &[i64]) -> i128 {
 
 /// Whether a mask `u = y + 2^(bits-1)` in `[0, 2^bits)` and a shift
 /// `|v| <= BETA` give a response in the inner box. The shared circuit of
-/// `predicate` computes the conjunction of this over all coordinates.
+/// `Predicate` computes the conjunction of this over all coordinates.
 #[cfg(test)]
 pub(super) fn inner(u: u64, v: i64, bits: usize) -> bool {
     let s = u as i64 + v + BETA;
     (2 * BETA..1 << bits).contains(&s)
 }
 
-/// A plan with one row per data ring. Nodes `2..66` are the wires of the
-/// ring, then `bits` mask bits per coordinate, low bit first. The output
-/// node is 1 when all 64 responses of the ring lie in the inner box.
-///
-/// Coefficient i of `c W` is a signed sum of wires with weights of
-/// magnitude 1 and 2. A negative weight on `b` is the same weight on
-/// `1 - b` minus a constant, so `s = u + v + BETA` is a sum of
-/// nonnegative terms below `2^bits + 2 BETA`. Only its low nine bits need
-/// an adder: with carry `c9` into the upper part `h` of `u`,
-/// `s < 2 BETA` iff `h = 0`, `c9 = 0` and bit 8 is clear, and
-/// `s >= 2^bits` iff `h` is all ones and `c9 = 1`.
-pub(super) fn predicate(lift: &[i8; PM60_D], bits: usize) -> (trace::Plan, usize) {
-    const LOW: usize = 9;
-    assert!(bits > LOW && lift.iter().all(|c| c.unsigned_abs() <= 2));
-    let wire = |m: usize| 2 + m;
-    let mask = |i: usize, k: usize| 2 + PM60_D + i * bits + k;
-    let mut plan = trace::Plan::new(2 + PM60_D * (1 + bits));
-    let mut ok = Vec::with_capacity(PM60_D);
-    let mut columns: [VecDeque<usize>; LOW + 2] = array::from_fn(|_| VecDeque::new());
-    let mut high = Vec::with_capacity(bits - LOW);
-    for i in 0..PM60_D {
-        for column in &mut columns {
-            column.clear();
-        }
-        let mut negative = 0;
-        for (j, &w) in lift.iter().enumerate() {
-            let (m, w) = if j <= i {
-                (i - j, i64::from(w))
-            } else {
-                (PM60_D + i - j, -i64::from(w))
-            };
-            let node = match w {
-                0 => continue,
-                1.. => wire(m),
-                _ => {
-                    negative -= w;
-                    plan.not(wire(m))
-                }
-            };
-            columns[w.unsigned_abs() as usize - 1].push_back(node);
-        }
-        let constant = BETA - negative;
-        assert!(constant >= 0);
-        for (k, column) in columns.iter_mut().enumerate().take(LOW) {
-            if (constant >> k) & 1 == 1 {
-                column.push_back(trace::ONE);
-            }
-            column.push_back(mask(i, k));
-        }
-        // Carry-save reduction. The sum is below 2^(LOW + 1), so whatever
-        // reaches the last column is zero.
-        let mut sum = [trace::ZERO; LOW + 1];
-        for k in 0..=LOW {
-            while columns[k].len() > 1 {
-                let (a, b) = (
-                    columns[k].pop_front().unwrap(),
-                    columns[k].pop_front().unwrap(),
-                );
-                let (s, carry) = match columns[k].pop_front() {
-                    Some(c) => plan.adder(a, b, c),
-                    None => (plan.xor(a, b), plan.and(a, b)),
-                };
-                columns[k].push_back(s);
-                columns[k + 1].push_back(carry);
-            }
-            sum[k] = columns[k].pop_front().unwrap_or(trace::ZERO);
-        }
-        high.clear();
-        high.extend((LOW..bits).map(|k| mask(i, k)));
-        let ones = plan.all(&high);
-        for n in &mut high {
-            *n = plan.not(*n);
-        }
-        let zeros = plan.all(&high);
-        let (n8, n9) = (plan.not(sum[LOW - 1]), plan.not(sum[LOW]));
-        let under = plan.all(&[zeros, n9, n8]);
-        let over = plan.and(ones, sum[LOW]);
-        // The two failures exclude each other.
-        let fail = plan.xor(under, over);
-        ok.push(plan.not(fail));
-    }
-    let out = plan.all(&ok);
-    (plan, out)
+const LOW: usize = 8;
+
+/// One row per ring. The low byte of u plus v + 128 is in 0..=511.
+/// If its carry is zero, only high = 0 fails. If it is one, only
+/// high = all ones fails. Equivalently, every upper bit equals the
+/// carry on failure. Compare the upper bits in parallel with the adder.
+pub(super) struct Predicate {
+    bits: usize,
+    rings: usize,
+    plan: trace::Plan,
+    columns: [VecDeque<usize>; LOW + 1],
+    all: trace::Plan,
+    top: usize,
+    work: Zeroizing<Three<trace::Circuit>>,
 }
 
-/// Party `id`'s two components of the predicate inputs.
-pub(super) fn predicate_inputs(
-    id: usize,
-    wires: &Pair<Vec<u8>>,
-    coords: usize,
-    mask: &Pair<Vec<u8>>,
-    rings: usize,
-    bits: usize,
-) -> Vec<trace::Plane> {
-    let pitch = rings.div_ceil(64);
-    let mut nodes = vec![[0; 2]; (2 + PM60_D * (1 + bits)) * pitch];
-    for h in 0..2 {
-        for r in 0..rings {
-            let mut load =
-                |i: usize, b: u8| nodes[i * pitch + r / 64][h] |= u64::from(b) << (r % 64);
-            if (id + h).is_multiple_of(3) {
-                load(trace::ONE, 1);
-            }
-            for j in 0..PM60_D {
-                let i = r * PM60_D + j;
-                if i < coords {
-                    load(2 + j, trace::bit(&wires[h], i));
-                }
-            }
-        }
-        trace::unpack_rows(
-            &mask[h],
+impl Predicate {
+    pub fn new(rings: usize, bits: usize) -> Self {
+        assert!(rings > 0 && (LOW + 1..=64).contains(&bits));
+        let mut all = trace::Plan::new(2 + rings);
+        let top = all.all(&(2..2 + rings).collect::<Vec<_>>());
+        Self {
+            bits,
             rings,
-            PM60_D * bits,
-            &mut nodes[(2 + PM60_D) * pitch..],
-            h,
-        );
+            plan: trace::Plan::new(2 + PM60_D * (1 + bits)),
+            columns: array::from_fn(|_| VecDeque::with_capacity(PM60_D + 4)),
+            all,
+            top,
+            work: Zeroizing::new(Default::default()),
+        }
     }
-    nodes
-}
 
-/// Evaluate the predicate on every data ring, combine the rings, and open
-/// the one resulting bit. Nothing else about the mask or the wires leaves
-/// the sharing.
-pub(super) fn data_accept(
-    states: Three<&mut PartyState>,
-    inputs: Three<Vec<trace::Plane>>,
-    c: &[i8; PM60_D],
-    rings: usize,
-    bits: usize,
-    channel: &mut ChannelStats,
-) -> bool {
-    let [s0, s1, s2] = states;
-    let (plan, out) = predicate(c, bits);
-    let pitch = rings.div_ceil(64);
-    let nodes = Zeroizing::new(trace::run(
-        &plan,
-        [&mut *s0, &mut *s1, &mut *s2],
-        inputs,
-        rings,
-        channel,
-    ));
-    let mut all = trace::Plan::new(2 + rings);
-    let top = all.all(&(2..2 + rings).collect::<Vec<_>>());
-    let inputs = array::from_fn(|id| {
-        let mut v = vec![[0; 2]; 2 + rings];
+    fn compile(&mut self, lift: &[i8; PM60_D]) -> usize {
+        assert!(lift.iter().all(|c| c.unsigned_abs() <= 2));
+        let (bits, plan, columns) = (self.bits, &mut self.plan, &mut self.columns);
+        let wire = |m: usize| 2 + m;
+        let mask = |i: usize, k: usize| 2 + PM60_D + i * bits + k;
+        plan.reset(2 + PM60_D * (1 + bits));
+        let negated: [usize; PM60_D] = array::from_fn(|i| plan.not(wire(i)));
+        let mut ok = [0; PM60_D];
+        for (i, dst) in ok.iter_mut().enumerate() {
+            // Replace -w b with w (1-b) - w. The public bias covers
+            // every negative coefficient, including negacyclic wraps.
+            let mut constant = BETA;
+            for (j, &w) in lift.iter().enumerate() {
+                let (m, w) = if j <= i {
+                    (i - j, w)
+                } else {
+                    (PM60_D + i - j, -w)
+                };
+                let node = match w {
+                    0 => continue,
+                    1.. => wire(m),
+                    _ => {
+                        constant += i64::from(w);
+                        negated[m]
+                    }
+                };
+                columns[w.unsigned_abs() as usize - 1].push_back(node);
+            }
+            for k in 0..LOW {
+                let (lo, hi) = columns.split_at_mut(k + 1);
+                let (column, carries) = (&mut lo[k], &mut hi[0]);
+                if constant >> k & 1 != 0 {
+                    column.push_back(trace::ONE);
+                }
+                column.push_back(mask(i, k));
+                while column.len() > 3 {
+                    let a = column.pop_front().unwrap();
+                    let b = column.pop_front().unwrap();
+                    let c = column.pop_front().unwrap();
+                    let (s, carry) = plan.adder(a, b, c);
+                    column.push_back(s);
+                    carries.push_back(carry);
+                }
+                // The last sum of each column is an unused low bit.
+                let a = column.pop_front().unwrap();
+                if let Some(b) = column.pop_front() {
+                    let c = column.pop_front().unwrap_or(trace::ZERO);
+                    carries.push_back(plan.majority(a, b, c));
+                }
+            }
+            // The byte sum is below 512, so at most one carry is set.
+            let carry = columns[LOW]
+                .drain(..)
+                .fold(trace::ZERO, |a, b| plan.xor(a, b));
+            let opposite = plan.not(mask(i, LOW));
+            let mut high = [0; 64 - LOW - 1];
+            let high = &mut high[..bits - LOW - 1];
+            for (j, same) in high.iter_mut().enumerate() {
+                *same = plan.xor(opposite, mask(i, LOW + 1 + j));
+            }
+            let equal = plan.all(high);
+            let matches = plan.xor(opposite, carry);
+            let fail = plan.and(equal, matches);
+            *dst = plan.not(fail);
+        }
+        plan.all(&ok)
+    }
+
+    #[cfg(test)]
+    pub fn and_gates(&self) -> usize {
+        self.plan.and_gates()
+    }
+
+    pub fn load(&mut self, id: usize, wires: &Pair<Vec<u8>>, coords: usize, mask: &Pair<Vec<u8>>) {
+        let pitch = self.rings.div_ceil(64);
+        let len = (2 + PM60_D * (1 + self.bits)) * pitch;
+        let nodes = &mut self.work[id].nodes;
+        if nodes.len() < len {
+            nodes.resize(len, [0; 2]);
+        }
+        nodes[..len].fill([0; 2]);
         for h in 0..2 {
-            v[trace::ONE][h] = u64::from((id + h).is_multiple_of(3));
-            for r in 0..rings {
-                v[2 + r][h] = (nodes[id][out * pitch + r / 64][h] >> (r % 64)) & 1;
+            if (id + h).is_multiple_of(3) {
+                for (k, node) in nodes[pitch..2 * pitch].iter_mut().enumerate() {
+                    node[h] = u64::MAX >> (64 - (self.rings - 64 * k).min(64));
+                }
+            }
+            trace::unpack_prefix(
+                &wires[h],
+                self.rings,
+                PM60_D,
+                coords,
+                &mut nodes[2 * pitch..],
+                h,
+            );
+            trace::unpack_rows(
+                &mask[h],
+                self.rings,
+                PM60_D * self.bits,
+                &mut nodes[(2 + PM60_D) * pitch..],
+                h,
+            );
+        }
+    }
+
+    /// Combine the ring predicates in the same scratch and open one bit.
+    pub fn check(
+        &mut self,
+        mut states: Three<&mut PartyState>,
+        c: &[i8; PM60_D],
+        channel: &mut ChannelStats,
+    ) -> bool {
+        let out = self.compile(c);
+        let pitch = self.rings.div_ceil(64);
+        trace::run(
+            &self.plan,
+            states.each_mut().map(|s| &mut **s),
+            &mut self.work,
+            self.rings,
+            channel,
+        );
+        for p in self.work.iter_mut() {
+            // The output plane lies beyond the input prefix overwritten here.
+            debug_assert!(out * pitch >= 2 + self.rings);
+            let (inputs, result) = p.nodes.split_at_mut(out * pitch);
+            for (r, dst) in inputs[2..2 + self.rings].iter_mut().enumerate() {
+                *dst = result[r / 64].map(|v| v >> (r % 64) & 1);
             }
         }
-        v
-    });
-    drop(nodes);
-    let nodes = Zeroizing::new(trace::run(&all, [s0, s1, s2], inputs, 1, channel));
-    // Party p receives the component it lacks from party p+1.
-    let sent = channel.exchange(nodes.each_ref().map(|n| vec![(n[top][1] & 1) as u8]));
-    let opened: Three<u8> =
-        array::from_fn(|p| (nodes[p][top][0] ^ nodes[p][top][1]) as u8 & 1 ^ sent[p][0]);
-    assert!(opened[0] == opened[1] && opened[1] == opened[2]);
-    opened[0] == 1
+        trace::run(&self.all, states, &mut self.work, 1, channel);
+        let result = self.work.each_ref().map(|p| p.nodes[self.top]);
+        let sent = channel.exchange(result.map(|v| [v[1] as u8 & 1]));
+        let opened: Three<u8> =
+            array::from_fn(|i| (result[i][0] ^ result[i][1]) as u8 & 1 ^ sent[i][0]);
+        assert!(opened[0] == opened[1] && opened[1] == opened[2]);
+        opened[0] == 1
+    }
 }
 
 pub(super) struct Prover {
@@ -436,10 +443,11 @@ pub(super) struct Prover {
     endpoints: Pair<Pair<Slot8>>,
     table: Vec<Pair<Row>>,
     prefix: Slot8,
-    // One attempt.
+    live: usize,
+    // Reuse the same storage for every round and rejection attempt.
     y: Vec<Ring60>,
     y_short: Vec<i64>,
-    mask: Pair<Vec<u8>>,
+    packet: Vec<u8>,
 }
 
 /// A party's contribution on the bank and error coordinates: exactly
@@ -486,9 +494,13 @@ impl Drop for Prover {
         self.x.zeroize();
         self.y.zeroize();
         self.y_short.zeroize();
-        self.mask.zeroize();
+        self.packet.zeroize();
         self.table.zeroize();
-        for value in self.pads.iter_mut().chain(self.endpoints.iter_mut().flatten()) {
+        for value in self
+            .pads
+            .iter_mut()
+            .chain(self.endpoints.iter_mut().flatten())
+        {
             value.0.zeroize();
         }
         self.prefix.0.zeroize();
@@ -508,12 +520,20 @@ impl Prover {
         }
         // Only the dummy row ring needs replication for the local cross
         // products. Component p comes from edge stream p.
-        let groups = Zeroizing::new(state.uniform(PM60_D / LIMBS));
-        let pair = Zeroizing::new(
-            groups
-                .each_ref()
-                .map(|v| fields(v).flat_map(digits).collect::<Vec<_>>()),
-        );
+        let pair = Zeroizing::new(state.coins.each_mut().map(|rng| {
+            let mut groups = Zeroizing::new([0; 8 * PM60_D / LIMBS]);
+            PartyState::uniform(rng, &mut groups[..]);
+            let mut limbs = [0; PM60_D];
+            for (dst, v) in limbs
+                .as_chunks_mut::<LIMBS>()
+                .0
+                .iter_mut()
+                .zip(fields(&groups[..]))
+            {
+                *dst = digits(v);
+            }
+            limbs
+        }));
         // A witness-independent retry of probability below 2^-128 (see
         // MAX_ROUNDS), so the limb groups stay uniform up to that distance.
         let short = loop {
@@ -541,6 +561,7 @@ impl Prover {
             state,
             data,
             wires,
+            y_short: vec![0; short.len()],
             short,
             x: rings(&x),
             gaussian,
@@ -548,9 +569,9 @@ impl Prover {
             endpoints,
             table: vec![],
             prefix: Slot8::ZERO,
-            y: vec![],
-            y_short: vec![],
-            mask: Default::default(),
+            live: 0,
+            y: Vec::with_capacity(x.len() / PM60_D),
+            packet: vec![0; 8 * (x.len() - RANK * PM60_D)],
         })
     }
 
@@ -571,16 +592,23 @@ impl Prover {
         &self.y_short
     }
 
-    fn commit(&mut self, vk: &VerifierKey) -> Result<Vec<u8>> {
+    fn send(&mut self, words: &[u64]) -> &[u8] {
+        let packet = &mut self.packet[..8 * words.len()];
+        self.state.mask_into(packet, words.iter().copied());
+        packet
+    }
+
+    fn commit(&mut self, vk: &VerifierKey) -> Result<&[u8]> {
         let image = vk
             .terminal_key_slots
             .map(&self.x, RANK)
             .ok_or("terminal width")?;
-        Ok(self.state.masked(image.as_flattened().iter().copied()))
+        Ok(self.send(image.as_flattened()))
     }
 
     fn prepare(&mut self, sys: &System, gamma: Slot8, n: usize) {
         let mut power = Slot8::ONE;
+        self.live = sys.equations.len();
         self.table = vec![[Row::default(); 2]; n];
         for (dst, Equation(l, r, o)) in self.table.iter_mut().zip(&sys.equations) {
             for (h, v) in dst.iter_mut().enumerate() {
@@ -615,10 +643,22 @@ impl Prover {
             .add(b.mul(self.pads[2 * i + 1]))
     }
 
-    fn round(&mut self, i: usize) -> Vec<u8> {
-        let mut evaluations = [0, 1, 2].map(|t| self.libra(i, Slot8::from_scalar(t)));
-        for pair in self.table.chunks_exact(2) {
-            let [a, b] = [pair[0], pair[1]];
+    // Only the equation prefix and the final pair containing the
+    // dummy endpoints can contribute. Their positions are public.
+    fn pairs(&self) -> impl Iterator<Item = usize> + use<> {
+        let last = self.table.len() / 2 - 1;
+        (0..self.live.div_ceil(2).min(last)).chain([last])
+    }
+
+    fn round(&mut self, i: usize) -> &[u8] {
+        // Evaluate prefix/2 + (1-2t)u + t(t-1)v at t = 0, 1, 2.
+        let half = self.prefix.scale(P60.div_ceil(2));
+        let (u, v) = (self.pads[2 * i], self.pads[2 * i + 1]);
+        let one = half.sub(u);
+        let delta = v.sub(u);
+        let mut evaluations = [half.add(u), one, one.add(delta).add(delta)];
+        for j in self.pairs() {
+            let (a, b) = (self.table[2 * j], self.table[2 * j + 1]);
             let two = array::from_fn(|h| {
                 let extrapolate = |x: Slot8, y: Slot8| y.add(y).sub(x);
                 Row {
@@ -632,68 +672,74 @@ impl Prover {
             }
         }
         let words = evaluations.map(|s| s.0);
-        self.state.masked(words.as_flattened().iter().copied())
+        self.send(words.as_flattened())
     }
 
     fn bind(&mut self, i: usize, t: Slot8) {
         self.prefix = self.libra(i, t);
         let half = self.table.len() / 2;
-        for j in 0..half {
+        for j in self.pairs() {
             self.table[j] =
                 array::from_fn(|h| self.table[2 * j][h].fold(self.table[2 * j + 1][h], t));
         }
+        let live = self.live.div_ceil(2);
+        if live < half - 1 {
+            // Clear former equation rows in the gap before the folded dummy.
+            for row in &mut self.table[live..self.live.min(half - 1)] {
+                row.zeroize();
+            }
+        }
+        self.live = live;
         for row in &mut self.table[half..] {
             row.zeroize();
         }
         self.table.truncate(half);
     }
 
-    fn finish(&mut self) -> Vec<u8> {
+    fn finish(&mut self) -> &[u8] {
         let a = self.table[0][0];
-        self.state
-            .masked([a.l.0, a.r.0].as_flattened().iter().copied())
+        self.send([a.l.0, a.r.0].as_flattened())
     }
 
-    fn ties(&mut self, rows: &Rows) -> Vec<u8> {
-        let images = rows
-            .each_ref()
-            .map(|row| inner60(row, &self.x[..row.len()]));
-        self.state.masked(images.as_flattened().iter().copied())
+    fn ties(&mut self, rows: &Rows) -> &[u8] {
+        let images = tie_images(rows, &self.x);
+        self.send(images.as_flattened())
     }
 
-    /// Fresh masks for one attempt, then the mask image and its ties.
-    fn mask(&mut self, d: trace::DaBits, vk: &VerifierKey, rows: &Rows) -> Result<Vec<u8>> {
-        let offset = if self.state.id == 0 {
-            1 << (DATA_BITS - 1)
-        } else {
-            0
-        };
-        // This party's additive component of the shared uniform mask.
-        let mut y = Zeroizing::new(Vec::with_capacity(self.x.len() * PM60_D));
-        y.extend(d.field[0]
-            .chunks_exact(DATA_BITS)
-            .map(|limbs| {
-                let v = limbs
-                    .iter()
-                    .enumerate()
-                    .fold(0, |v, (k, &b)| add60(v, mul60(1 << k, b)));
-                sub60(v, offset) as i64
-            }));
-        assert_eq!(y.len(), self.data_len());
-        y.extend_from_slice(self.draw_short());
+    /// Each mask coordinate is an additive share of the weighted sum
+    /// of 26 shared bits. Assemble one ring at a time in coefficient order.
+    fn mask(&mut self, d: &trace::DaBits, vk: &VerifierKey, rows: &Rows) -> Result<&[u8]> {
+        let offset = u64::from(self.state.id == 0) << (DATA_BITS - 1);
+        self.draw_short();
         self.y.clear();
-        self.y.extend(y.chunks_exact(PM60_D).map(slots60));
-        self.mask.zeroize();
-        self.mask = d.bits;
-        let mut image = vk
+        let mut coeff = Zeroizing::new([0i64; PM60_D]);
+        for ring in d.field.chunks_exact(PM60_D * DATA_BITS * 8) {
+            for (dst, limbs) in coeff.iter_mut().zip(ring.chunks_exact(DATA_BITS * 8)) {
+                let v = fields(limbs)
+                    .enumerate()
+                    .fold(0, |v, (k, b)| add60(v, mul60(1 << k, b)));
+                *dst = sub60(v, offset) as i64;
+            }
+            self.y.push(slots60(&coeff[..]));
+        }
+        assert_eq!(self.y.len() * PM60_D, self.data_len());
+        self.y
+            .extend(self.y_short.chunks_exact(PM60_D).map(slots60));
+        let image = vk
             .terminal_key_slots
             .map(&self.y, RANK)
             .ok_or("terminal width")?;
-        let ties = rows
-            .each_ref()
-            .map(|row| inner60(row, &self.y[..row.len()]));
-        image.extend_from_slice(&ties);
-        Ok(self.state.masked(image.as_flattened().iter().copied()))
+        let ties = tie_images(rows, &self.y);
+        let packet = &mut self.packet[..8 * PM60_D * (RANK + TIES)];
+        self.state.mask_into(
+            packet,
+            image
+                .as_flattened()
+                .iter()
+                .chain(ties.as_flattened())
+                .copied(),
+        );
+        Ok(packet)
     }
 
     /// The rejection test on this party's own short vector, error block
@@ -704,16 +750,20 @@ impl Prover {
         u8::from(accepts(t, self.gaussian.neg_log_q100()))
     }
 
-    fn respond(&mut self, c: &Ring60) -> Vec<u8> {
-        let z: Vec<_> = self
-            .x
+    fn respond(&mut self, c: &Ring60) -> &[u8] {
+        let z = self.x[..self.x.len() - RANK]
             .iter()
             .zip(&self.y)
-            .take(self.x.len() - RANK)
-            .map(|(x, y)| add_product(y, c, x))
-            .collect();
-        self.state.masked(z.as_flattened().iter().copied())
+            .flat_map(|(x, y)| add_product(y, c, x));
+        self.state.mask_into(&mut self.packet, z);
+        &self.packet
     }
+}
+
+/// The public projection has a zero suffix on the free salt. Keep the
+/// entire salt in the root, rejection test, norm bound and response.
+fn tie_images(rows: &Rows, x: &[Ring60]) -> [Ring60; TIES] {
+    rows.each_ref().map(|row| inner60(row, &x[..row.len()]))
 }
 
 #[cfg(test)]
@@ -737,7 +787,8 @@ impl Prover {
             prefix: Slot8::ZERO,
             y: vec![],
             y_short: vec![],
-            mask: Default::default(),
+            live: 0,
+            packet: vec![],
         })
     }
 
@@ -767,8 +818,13 @@ fn sumcheck_rounds(
     let mut claim = Slot8::ZERO;
     for i in 0..n.ilog2() as usize {
         let parallel = n >> i >= 256;
-        let values = open(channel, map_parties(parties.each_mut(), parallel, |p| p.round(i)));
-        let [zero, one, two] = array::from_fn(|j| Slot8(values.as_chunks::<8>().0[j]));
+        let mut values = [[0; 8]; 3];
+        open(
+            channel,
+            map_parties(parties.each_mut(), parallel, |p| p.round(i)),
+            values.as_flattened_mut(),
+        );
+        let [zero, one, two] = values.map(Slot8);
         if zero.add(one) != claim {
             return Err("inconsistent shared row claim".into());
         }
@@ -778,8 +834,12 @@ fn sumcheck_rounds(
         claim = sumcheck::next(claim, zero, two, r);
         map_parties(parties.each_mut(), parallel, |p| p.bind(i, r));
     }
-    let final_values = open(channel, parties.each_mut().map(Prover::finish));
-    let ab = final_values.as_chunks::<8>().0;
+    let mut ab = [[0; 8]; 2];
+    open(
+        channel,
+        parties.each_mut().map(Prover::finish),
+        ab.as_flattened_mut(),
+    );
     proof.sumcheck_rounds.push((Slot8(ab[0]), Slot8(ab[1])));
     Ok(())
 }
@@ -792,42 +852,50 @@ fn opening(
     traffic: &mut Traffic,
 ) -> Result<Attempts> {
     let mut tr = terminal::begin(proof);
-    let (rows, rhs) = sumcheck::linear(sys, &mut tr, proof).ok_or("linear projection")?;
-    let ties = open(
+    let (mut rows, rhs) = sumcheck::linear(sys, &mut tr, proof).ok_or("linear projection")?;
+    let width = rows[0].len();
+    // Inspect only verifier-derived coefficients, never either secret share.
+    for row in &mut rows {
+        let live = row
+            .iter()
+            .rposition(|v| *v != [0; PM60_D])
+            .map_or(0, |i| i + 1);
+        row.truncate(live);
+    }
+    open(
         &mut traffic.proof,
         parties.each_mut().map(|p| p.ties(&rows)),
+        proof.linear_tie_rings.as_flattened_mut(),
     );
-    proof.linear_tie_rings = ties.as_chunks::<PM60_D>().0.try_into()?;
     terminal::check_constants(&proof.linear_tie_rings, rhs).ok_or("invalid shared witness")?;
     tr.absorb_rings(b"linear", &proof.linear_tie_rings);
     let anchor = tr.squeeze_digest(b"terminal");
     let roots: Vec<_> = proof.root_commitment.iter().map(expand_root).collect();
     let coords = parties[0].data[0].len();
     let start = parties[0].data_len();
+    let mut d = trace::DaBits::new(start * DATA_BITS);
+    let mut predicate = Predicate::new(start / PM60_D, DATA_BITS);
+    let mut images = vec![[0; PM60_D]; RANK + TIES];
+    let mut response = vec![[0; PM60_D]; width];
+    let mut z = Vec::with_capacity(width * PM60_D);
     let mut attempts = Attempts::default();
     for _ in 0..ATTEMPTS {
         attempts.masks += 1;
-        let d = trace::dabits(
+        trace::dabits(
             parties.each_mut().map(|p| &mut p.state),
-            start * DATA_BITS,
+            &mut d,
             &mut traffic.setup,
         );
-        let [a, b, c] = parties.each_mut();
-        let [x, y, z] = d;
-        let [a, b, c] = map_parties([(a, x), (b, y), (c, z)], true, |(p, mask)| {
-            p.mask(mask, vk, &rows)
+        let [a, b, c] = map_parties(parties.each_mut(), true, |p| {
+            p.mask(&d[p.state.id], vk, &rows)
         });
-        let images = open(&mut traffic.proof, [a?, b?, c?]);
-        let (w, nonce_ties) = images.as_chunks::<PM60_D>().0.split_at(RANK);
-        let high: Vec<_> = w
-            .iter()
-            .copied()
-            .map(|mut row| {
-                transform_ring60(&mut row, true);
-                row.map(|v| high_bits(v, K + 2))
-            })
-            .collect();
-        let digest = terminal::nonce(&anchor, &high, nonce_ties.try_into()?);
+        open(&mut traffic.proof, [a?, b?, c?], images.as_flattened_mut());
+        let (high, nonce_ties) = images.split_at_mut(RANK);
+        for row in high.iter_mut() {
+            transform_ring60(row, true);
+            *row = row.map(|v| high_bits(v, K + 2));
+        }
+        let digest = terminal::nonce(&anchor, high, (&*nonce_ties).try_into()?);
         let lift = lift(&digest);
         // A function of public values. All parties retry together.
         if !terminal::profile_operator_bound(PROFILE, &lift) {
@@ -837,7 +905,7 @@ fn opening(
         // In the ideal unclamped test each bit has probability 1/M.
         let bits = traffic
             .proof
-            .broadcast(map_parties(parties.each_mut(), true, |p| vec![p.local(&lift)]));
+            .broadcast(map_parties(parties.each_mut(), true, |p| [p.local(&lift)]));
         for (n, b) in attempts.accepts.iter_mut().zip(&bits) {
             *n += usize::from(b[0]);
         }
@@ -846,16 +914,12 @@ fn opening(
         }
         attempts.data += 1;
         let before = traffic.proof;
-        let inputs = array::from_fn(|id| {
-            let p = &parties[id];
-            predicate_inputs(id, &p.wires, coords, &p.mask, start / PM60_D, DATA_BITS)
-        });
-        let accepted = data_accept(
+        for (id, p) in parties.iter().enumerate() {
+            predicate.load(id, &p.wires, coords, &d[id].bits);
+        }
+        let accepted = predicate.check(
             parties.each_mut().map(|p| &mut p.state),
-            inputs,
             &lift,
-            start / PM60_D,
-            DATA_BITS,
             &mut traffic.proof,
         );
         attempts.predicate.rounds += traffic.proof.rounds - before.rounds;
@@ -866,22 +930,23 @@ fn opening(
         }
         attempts.opened += 1;
         let c = slots60(&lift.map(i64::from));
-        let mut z = open(
+        open(
             &mut traffic.proof,
             parties.each_mut().map(|p| p.respond(&c)),
+            response.as_flattened_mut(),
         );
-        let v = z.as_chunks_mut::<PM60_D>().0;
-        let mut base = terminal::hint_base(vk, v, &roots, &c).ok_or("response width")?;
-        for ring in v {
+        let mut base = terminal::hint_base(vk, &response, &roots, &c).ok_or("response width")?;
+        z.clear();
+        for ring in &mut response {
             transform_ring60(ring, true);
+            z.extend(ring.map(centered));
         }
-        let z: Vec<_> = z.into_iter().map(centered).collect();
         // Tail events of an opened, witness-independent response.
-        let Some(hint) = pack_hint(&base, &high, K + 2) else {
+        let Some(hint) = pack_hint(&base, high, K + 2) else {
             continue;
         };
         let carry = use_hint(&mut base, &hint, K + 2).ok_or("invalid carries")?;
-        let bound = (2 * ((rows[0].len() + RANK) * PM60_D) as u128) << (2 * K);
+        let bound = (2 * ((width + RANK) * PM60_D) as u128) << (2 * K);
         if norm_sq(&z) + carry > bound || z.iter().any(|v| v.unsigned_abs() > 12u64 << K) {
             continue;
         }
@@ -933,21 +998,16 @@ pub fn prove_rep3(vk: &VerifierKey, statement: &[u8], hints: Three<HintShare>) -
     let [a, b, c] = map_parties(parties.each_mut(), true, |p| p.commit(vk));
     // Participants see the exact image. The receipt contains its rounding.
     // The conditional root bound credits one honest party's salt and errors.
-    let images = open(&mut traffic.proof, [a?, b?, c?]);
+    let mut images = vec![[0; PM60_D]; RANK];
+    open(&mut traffic.proof, [a?, b?, c?], images.as_flattened_mut());
     let mut proof = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest: *blake3::hash(statement).as_bytes(),
         profile: PROFILE,
         columns: 1,
         tables,
-        root_commitment: images
-            .as_chunks::<PM60_D>()
-            .0
-            .iter()
-            .copied()
-            .map(compress_root)
-            .collect(),
-        sumcheck_rounds: vec![],
+        root_commitment: images.into_iter().map(compress_root).collect(),
+        sumcheck_rounds: Vec::with_capacity(rounds + 1),
         cascade_commitments: vec![],
         linear_tie_rings: [[0; PM60_D]; TIES],
         schnorr_digest: [0; 32],

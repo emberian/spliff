@@ -20,6 +20,7 @@ fn kernel_source_hash() -> u128 {
         "kernels/ampere.cu",
         "kernels/compact.cuh",
         "kernels/quotient.cuh",
+        "kernels/radix4.cuh",
     ] {
         println!("cargo:rerun-if-changed={path}");
         feed(path.as_bytes());

@@ -8,7 +8,7 @@ use spliff_core::{
     srel::{Port, WireLink},
     HotwireLinkSpec,
 };
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 fn read_batch(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -23,30 +23,20 @@ fn read_batch(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     Ok(data)
 }
 
-#[derive(Default)]
+mod nodes;
+use nodes::*;
+
+#[derive(Default, zeroize::ZeroizeOnDrop)]
 struct Auxiliary {
-    root: Node,
-    // (false, true, select) for both Merkle order and WOTS advancement.
-    choices: Vec<(Node, Node, bool)>,
+    // Seeded SHA chaining value, or the four BLAKE3 seed words.
+    key: [u32; 8],
+    index: u32,
+    addresses: [(u64, u32); 7],
+    pairs: Vec<([u8; 32], u32)>,
     digests: Vec<Node>,
+    wots: Vec<(Node, u8)>,
     chains: Vec<Chain>,
     steps: Vec<Step>,
-}
-
-impl Drop for Auxiliary {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-
-        self.root.zeroize();
-        for (a, b, select) in &mut self.choices {
-            a.zeroize();
-            b.zeroize();
-            select.zeroize();
-        }
-        self.digests.zeroize();
-        self.chains.zeroize();
-        self.steps.zeroize();
-    }
 }
 
 #[derive(zeroize::Zeroize)]
@@ -62,7 +52,6 @@ struct Step {
     chain: u8,
     stage: u8,
     input: Node,
-    output: Node,
     clock: usize,
 }
 
@@ -70,8 +59,8 @@ struct Step {
 const ACTIVE: usize = 3 * 58 - 106;
 const CYCLES: usize = 2 * 58 + ACTIVE;
 
-// Each record owns a fixed range of the final stream. Pre-filled slots
-// cover inactive steps without temporary per-signature block vectors.
+// The general stream contains only seed, message, FORS leaf and
+// multi-block hashes. Fixed-size node hashes live in their own rows.
 struct Trace<'a> {
     rows: &'a mut [Block],
     written: usize,
@@ -97,7 +86,8 @@ type Node = [u8; 16];
 fn node(bytes: &[u8]) -> Node {
     bytes[..16].try_into().unwrap()
 }
-fn pair(rows: &mut Trace, cur: Node, sibling: &[u8], right: bool) -> [u8; 32] {
+fn pair(rows: &mut Trace, cur: Node, sibling: &[u8], pos: u32) -> [u8; 32] {
+    let right = pos & 1 != 0;
     let mut b = [0; 32];
     let mask = 0u8.wrapping_sub(right as u8);
     for i in 0..16 {
@@ -105,7 +95,7 @@ fn pair(rows: &mut Trace, cur: Node, sibling: &[u8], right: bool) -> [u8; 32] {
         b[i] = cur[i] ^ swap;
         b[16 + i] = sibling[i] ^ swap;
     }
-    rows.aux.choices.push((node(&b), node(&b[16..]), right));
+    rows.aux.pairs.push((b, pos));
     b
 }
 
@@ -116,6 +106,19 @@ fn seed(rows: &mut Trace, seed: &[u8]) -> [u32; 8] {
     row.words = row.words.map(u32::swap_bytes);
     rows.push(row);
     row.sha()
+}
+
+// All seeded SHA nodes fit in the block following the seed. Use the
+// native compressor directly, keeping that block off the general stream.
+fn sha_node(mut cv: [u32; 8], addr: &[u8], message: &[u8]) -> Node {
+    let n = addr.len() + message.len();
+    let mut block = [0; 64];
+    block[..addr.len()].copy_from_slice(addr);
+    block[addr.len()..n].copy_from_slice(message);
+    block[n] = 128;
+    block[56..].copy_from_slice(&((64 + n as u64) * 8).to_be_bytes());
+    sha2::compress256(&mut cv, &[block.into()]);
+    std::array::from_fn(|i| cv[i / 4].to_be_bytes()[i % 4])
 }
 
 fn slh_digits(v: Node) -> [u8; 35] {
@@ -133,25 +136,24 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
     let msg = &rec[32..64];
     let sig = &rec[64..];
     let input_iv = seed(rows, &pk[..16]);
+    rows.aux.key = input_iv;
     let h = sha_chain(rows, IV, 0, &[&sig[..16], pk, &[0, 0], msg]);
     let d = sha_chain(rows, IV, 0, &[&sig[..16], &pk[..16], &h, &[0; 4]]);
     let mut tree = u64::from_be_bytes(d[20..28].try_into().unwrap()) & ((1 << 54) - 1);
     let mut leaf = u16::from_be_bytes([d[28], d[29]]) as u32 & 511;
     let hash = |t: &mut Trace, layer: u8, tree: u64, typ: u8, k: u32, x: u32, y: u32, m: &[u8]| {
-        node(&sha_chain(
-            t,
-            input_iv,
-            64,
-            &[
-                &[layer],
-                &tree.to_be_bytes(),
-                &[typ],
-                &k.to_be_bytes(),
-                &x.to_be_bytes(),
-                &y.to_be_bytes(),
-                m,
-            ],
-        ))
+        let mut addr = [0; 22];
+        addr[0] = layer;
+        addr[1..9].copy_from_slice(&tree.to_be_bytes());
+        addr[9] = typ;
+        addr[10..14].copy_from_slice(&k.to_be_bytes());
+        addr[14..18].copy_from_slice(&x.to_be_bytes());
+        addr[18..22].copy_from_slice(&y.to_be_bytes());
+        if typ == 0 || typ == 2 || (typ == 3 && x != 0) {
+            sha_node(input_iv, &addr, m)
+        } else {
+            node(&sha_chain(t, input_iv, 64, &[&addr, m]))
+        }
     };
     let mut roots = [[0; 16]; 14];
     let mut path = sig[16..].chunks_exact(16);
@@ -163,17 +165,15 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
         let mut pos = ((j as u32) << 12) | idx;
         let mut v = hash(rows, 0, tree, 3, leaf, 0, pos, path.next().unwrap());
         for level in 1..=12 {
-            let lr = pair(rows, v, path.next().unwrap(), pos & 1 != 0);
+            let lr = pair(rows, v, path.next().unwrap(), pos);
             pos >>= 1;
             v = hash(rows, 0, tree, 3, leaf, level, pos, &lr);
         }
         roots[j] = v;
     }
     let mut v = hash(rows, 0, tree, 4, leaf, 0, 0, roots.as_flattened());
-    // One FORS segment and seven fixed-height XMSS segments.
-    assert_eq!(rows.written, 1 + 4 + 14 * 13 + 4);
-    rows.written = 544;
     for layer in 0..7 {
+        rows.aux.addresses[layer as usize] = (tree, leaf);
         rows.aux.digests.push(v);
         let digits = slh_digits(v);
         let mut ends = [[0; 16]; 35];
@@ -182,7 +182,10 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
             for step in 0..15 {
                 let b = hash(rows, layer, tree, 0, leaf, i as u32, step, &a);
                 let active = step >= digit as u32;
-                rows.aux.choices.push((a, b, active));
+                if step % 3 == 0 {
+                    let flags = (7 << digit.saturating_sub(step as u8).min(3)) & 7;
+                    rows.aux.wots.push((a, flags));
+                }
                 let mask = 0u8.wrapping_sub(active as u8);
                 for (x, y) in a.iter_mut().zip(b) {
                     *x ^= (*x ^ y) & mask;
@@ -193,7 +196,7 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
         v = hash(rows, layer, tree, 1, leaf, 0, 0, ends.as_flattened());
         let mut pos = leaf;
         for level in 1..=9 {
-            let lr = pair(rows, v, path.next().unwrap(), pos & 1 != 0);
+            let lr = pair(rows, v, path.next().unwrap(), pos);
             pos >>= 1;
             v = hash(rows, layer, tree, 2, 0, level, pos, &lr);
         }
@@ -206,19 +209,35 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
 fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
     let seed_bytes = &rec[..16];
     let idx = u32::from_le_bytes(rec[64..68].try_into()?);
+    rows.aux.index = idx;
+    let iv = if sha { seed(rows, seed_bytes) } else { IV };
+    rows.aux.key = if sha {
+        iv
+    } else {
+        Block::new(IV, seed_bytes, 0).words[..8].try_into()?
+    };
     let mut msg = [0; 48];
     msg[..32].copy_from_slice(&rec[32..64]);
     let mut len = 32;
     for (layer, sig) in rec[68..].chunks_exact(1200).enumerate() {
-        let start = rows.written;
         let e = idx >> (16 * layer);
-        let iv = if sha { seed(rows, seed_bytes) } else { IV };
         let hash = |rows: &mut Trace, tag: u8, hi: u32, lo: u32, m: &[u8]| {
             let mut addr = [0; 16];
             addr[..4].copy_from_slice(&lo.to_le_bytes());
             addr[4..8].copy_from_slice(
                 &(hi | ((layer as u32) << 23) | ((tag as u32) << 24)).to_le_bytes(),
             );
+            if tag != 12 && tag != 2 {
+                if sha {
+                    return sha_node(iv, &addr, m);
+                }
+                let mut block = [0; 64];
+                block[..16].copy_from_slice(seed_bytes);
+                block[16..32].copy_from_slice(&addr);
+                block[32..].copy_from_slice(m);
+                let cv = Block::new(IV, &block, 11).blake();
+                return std::array::from_fn(|i| cv[i / 4].to_le_bytes()[i % 4]);
+            }
             if sha {
                 return node(&sha_chain(rows, iv, 64, &[&addr, m]));
             }
@@ -238,9 +257,6 @@ fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
         };
         msg[len..len + 16].copy_from_slice(&sig[..16]);
         let digest = hash(rows, 12, 0, e, &msg[..len + 16]);
-        if layer == 1 {
-            rows.push(Block::new(IV, &[0; 64], if sha { 0 } else { 11 }));
-        }
         let digits: [u8; 58] = std::array::from_fn(|i| (digest[i / 4] >> (2 * (i % 4))) & 3);
         if digits.iter().copied().sum::<u8>() != 106 || digest[14] >> 4 != 0 || digest[15] != 0 {
             return Err("invalid leanXMSS codeword".into());
@@ -262,7 +278,6 @@ fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
                     chain: j as u8,
                     stage,
                     input: *value,
-                    output,
                     clock,
                 });
                 *value = output;
@@ -277,14 +292,11 @@ fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
             clock += 1;
         }
         debug_assert_eq!(clock, (layer + 1) * CYCLES);
-        // Preserve the native segment size, including its reserved slots.
-        rows.written += 114 - ACTIVE;
         let mut v = hash(rows, 2, 0, e, chains.as_flattened());
         for (i, sibling) in sig[944..].chunks_exact(16).enumerate() {
-            let lr = pair(rows, v, sibling, e >> i & 1 != 0);
+            let lr = pair(rows, v, sibling, e >> i);
             v = hash(rows, 3, i as u32 + 1, e >> (i + 1), &lr);
         }
-        debug_assert_eq!(rows.written - start, 147 + sha as usize);
         msg[..16].copy_from_slice(&v);
         len = 16;
     }
@@ -296,11 +308,11 @@ fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
 // Only the SHA compression boundary reverses bytes within each word.
 const HASH: u16 = 0;
 const PUBLIC: u16 = 1;
-const MUX: u16 = 2;
-const DIGITS: u16 = 3;
-const BEGIN: u16 = 4;
-const STEP: u16 = 5;
-const END: u16 = 6;
+const PATH: u16 = 2;
+const WOTS: u16 = 3;
+const BEGIN: u16 = 3;
+const STEP: u16 = 4;
+const END: u16 = 5;
 const OUT: u32 = 2;
 const CV: u32 = OUT + 256;
 const MSG: u32 = CV + 256;
@@ -345,10 +357,9 @@ fn swap_words(bits: &mut [Bit]) {
 struct Wiring {
     sha: bool,
     row: u32,
-    choice: u32,
+    path: u32,
     links: Vec<WireLink>,
     previous: Bits,
-    pad: Option<Port>,
 }
 
 impl Wiring {
@@ -383,7 +394,7 @@ impl Wiring {
         }
     }
 
-    // Repeated WOTS addresses and padding share aligned word runs.
+    // Repeated addresses and padding share aligned word runs.
     // Only syntactically identical bits may alias, never two openings.
     fn message(&mut self, row: u32, block: Bits) {
         let mut next = block.clone();
@@ -400,23 +411,6 @@ impl Wiring {
         }
         self.bind(Port(HASH, row, MSG), &next);
         self.previous = block;
-    }
-
-    fn padding(&mut self, count: u32) {
-        for _ in 0..count {
-            if let Some(pad) = self.pad {
-                self.links.push(WireLink::Copy(
-                    pad,
-                    Port(HASH, self.row, CV),
-                    if self.sha { 768 } else { 832 },
-                ));
-                self.row += 1;
-                self.previous.clear();
-            } else {
-                self.pad = Some(Port(HASH, self.row, CV));
-                self.block(None, fixed(0, 512), 11);
-            }
-        }
     }
 
     fn block(&mut self, cv: Option<Port>, mut block: Bits, flags: u32) -> Port {
@@ -480,7 +474,7 @@ impl Wiring {
         out
     }
 
-    // Store mux and chain nodes in compression word order so aligned
+    // Store path and chain nodes in compression word order so aligned
     // 128-bit operands use a single link, including on SHA-256.
     fn node(&self, p: Port) -> Bits {
         let mut bits = wires(p, 128);
@@ -497,21 +491,51 @@ impl Wiring {
         self.bind(p, &value);
     }
 
-    fn mux(&mut self, select: Bit) -> u32 {
-        let r = self.choice;
-        self.choice += 1;
-        self.bind(Port(MUX, r, 258), &[select]);
-        r
-    }
-
-    // The node arriving from the previous hash must be the child chosen
-    // by the actual address bit. The other child is a signature opening.
-    fn pair(&mut self, child: &[Bit], right: Bit) -> Bits {
-        let r = self.mux(right);
-        self.bind_node(Port(MUX, r, 259), child.to_vec());
-        let mut left = self.node(Port(MUX, r, 2));
-        left.extend(self.node(Port(MUX, r, 130)));
-        left
+    // Each row consumes consecutive direction bits of the same bound
+    // address. The higher bits also enter every parent hash.
+    fn merkle(
+        &mut self,
+        mut v: Bits,
+        key: Port,
+        pos: &[Bit],
+        layer: usize,
+        slh_addr: Option<(&[Bit], &[Bit])>,
+    ) -> Bits {
+        let layout = PathLayout::new(slh_addr.is_some(), self.sha);
+        let fors = slh_addr.is_some_and(|(_, leaf)| !leaf.is_empty());
+        let depth = if fors {
+            12
+        } else if layout.slh {
+            9
+        } else {
+            16
+        };
+        for first in (0..depth).step_by(layout.levels) {
+            let row = self.path;
+            self.path += 1;
+            let port = |wire| Port(PATH, row, wire);
+            self.bind_node(port(layout.child), v);
+            self.links.push(WireLink::Copy(
+                key,
+                port(layout.key),
+                key_bits(self.sha) as u16,
+            ));
+            let mut address = pos[first..].to_vec();
+            address.resize((layout.addr - layout.pos) as usize, Bit::Fixed(false));
+            if let Some((tree, leaf)) = slh_addr {
+                address.extend(tree);
+                address.resize(16 + 54, Bit::Fixed(false));
+                address.extend(leaf);
+                address.resize(16 + 63, Bit::Fixed(false));
+            }
+            address.extend(fixed(
+                layout.code(layer, fors, first + 1),
+                (layout.child - layout.tag) as usize,
+            ));
+            self.bind(port(layout.pos), &address);
+            v = self.node(port(layout.child + 128));
+        }
+        v
     }
 
     fn slh(&mut self, public: &[Bit]) -> Bits {
@@ -558,55 +582,54 @@ impl Wiring {
             // FORS reads 12-bit indices in big-endian bit order.
             let mut pos: Bits = (j * 12..j * 12 + 12).rev().map(|i| d[i ^ 7]).collect();
             pos.extend(fixed(j as u64, 4));
-            let mut v = th(self, 0, &tree, 3, &leaf, 0, &pos, vec![Bit::Private; 128]);
-            for level in 1..=12 {
-                let lr = self.pair(&v, pos[level - 1]);
-                v = th(self, 0, &tree, 3, &leaf, level as u32, &pos[level..], lr);
-            }
-            roots.extend(v);
+            let v = th(self, 0, &tree, 3, &leaf, 0, &pos, vec![Bit::Private; 128]);
+            roots.extend(self.merkle(v, iv, &pos, 0, Some((&tree, &leaf))));
         }
         let mut v = th(self, 0, &tree, 4, &leaf, 0, &[], roots);
-        assert_eq!(self.row, 191);
-        self.padding(544 - self.row);
         for layer in 0..7 {
-            self.bind(Port(DIGITS, layer, 2), &v);
+            let digits = digit_base(true, layer);
+            self.bind(Port(PUBLIC, 0, digits), &v);
             let mut ends = vec![];
+            let base = (layer * 35 * 5) as u32;
+            self.links
+                .push(WireLink::Copy(iv, Port(WOTS, base, WOTS_KEY), 256));
+            let mut addr = tree.clone();
+            addr.resize(54, Bit::Fixed(false));
+            addr.extend(&leaf);
+            self.bind(Port(WOTS, base, WOTS_ADDR), &addr);
             for chain in 0..35 {
-                let mut a = vec![Bit::Private; 128];
-                for stage in 0..15 {
-                    let active = Bit::Wire(Port(DIGITS, layer, 142 + 15 * chain + stage));
-                    let r = self.mux(active);
-                    self.bind_node(Port(MUX, r, 2), a);
-                    let prev = self.node(Port(MUX, r, 2));
-                    let out = th(
-                        self,
-                        layer as u8,
-                        &tree,
-                        0,
-                        &leaf,
-                        chain,
-                        &fixed(stage.into(), 4),
-                        prev,
-                    );
-                    self.bind_node(Port(MUX, r, 130), out);
-                    a = self.node(Port(MUX, r, 259));
+                for part in 0..5 {
+                    let row = base + (chain * 5 + part) as u32;
+                    let port = |w| Port(WOTS, row, w);
+                    if row != base {
+                        self.links.push(WireLink::Copy(
+                            Port(WOTS, base, WOTS_KEY),
+                            port(WOTS_KEY),
+                            256 + 63,
+                        ));
+                    }
+                    self.links.push(WireLink::Pin(
+                        port(WOTS_TAG),
+                        21,
+                        wots_tag(layer, chain, part * 3),
+                    ));
+                    let flags = digits + 140 + (15 * chain + 3 * part) as u32;
+                    self.links
+                        .push(WireLink::Copy(Port(PUBLIC, 0, flags), port(WOTS_ACTIVE), 3));
+                    if part != 0 {
+                        self.links.push(WireLink::Copy(
+                            Port(WOTS, row - 1, WOTS_OUT),
+                            port(2),
+                            128,
+                        ));
+                    }
+                    if part == 4 {
+                        ends.extend(self.node(port(WOTS_OUT)));
+                    }
                 }
-                ends.extend(a);
             }
             v = th(self, layer as u8, &tree, 1, &leaf, 0, &[], ends);
-            for level in 1..=9 {
-                let lr = self.pair(&v, leaf[level - 1]);
-                v = th(
-                    self,
-                    layer as u8,
-                    &tree,
-                    2,
-                    &[],
-                    level as u32,
-                    &leaf[level..],
-                    lr,
-                );
-            }
+            v = self.merkle(v, iv, &leaf, layer, Some((&tree, &[])));
             if layer < 6 {
                 leaf = tree.drain(..9).collect();
             }
@@ -617,16 +640,16 @@ impl Wiring {
     fn lean(&mut self, public: &[Bit]) -> Bits {
         let seed = &public[..128];
         let mut msg = public[256..512].to_vec();
+        let iv = self.sha.then(|| self.seed(seed));
+        let key = iv.unwrap_or(Port(PUBLIC, 0, 2));
         for layer in 0..2 {
             let e = &public[512 + 16 * layer..];
-            let iv = self.sha.then(|| self.seed(seed));
-            let th = |c: &mut Self, tag: Bits, height: usize, m: Bits| {
+            let th = |c: &mut Self, tag: u64, m: Bits| {
                 let mut data = if c.sha { vec![] } else { seed.to_vec() };
-                let mut addr = e[height..].to_vec();
-                addr.resize(32, Bit::Fixed(false));
-                addr.extend(fixed(height as u64, 23));
+                let mut addr = e.to_vec();
+                addr.resize(55, Bit::Fixed(false));
                 addr.extend(fixed(layer as u64, 1));
-                addr.extend(tag);
+                addr.extend(fixed(tag, 8));
                 addr.extend(fixed(0, 64));
                 data.extend(addr);
                 data.extend(m);
@@ -635,109 +658,98 @@ impl Wiring {
                 out
             };
             msg.extend([Bit::Private; 128]); // rho
-            let d = th(self, fixed(12, 8), 0, msg);
-            self.bind(Port(DIGITS, layer as u32, 2), &d);
-            if layer == 1 {
-                self.padding(1);
-            }
+            let d = th(self, 12, msg);
+            let digits = digit_base(false, layer);
+            self.bind(Port(PUBLIC, 0, digits), &d);
             let mut ends = vec![];
             for j in 0..58 {
                 let row = (layer * 58 + j) as u32;
-                self.bind(
+                self.links.push(WireLink::Copy(
+                    Port(PUBLIC, 0, digits + 2 * j as u32),
                     Port(BEGIN, row, STAGE),
-                    &wires(Port(DIGITS, layer as u32, 2 + 2 * j as u32), 2),
-                );
-                ends.extend(self.node(Port(END, row, VALUE)));
+                    2,
+                ));
+                ends.extend(self.node(Port(END, row, STAGE)));
             }
-            for i in 0..ACTIVE {
-                let row = (layer * ACTIVE + i) as u32;
-                let mut tag = fixed(1, 5);
-                tag.extend(wires(Port(STEP, row, STAGE), 2));
-                tag.push(Bit::Fixed(false));
-                let mut m = self.node(Port(STEP, row, VALUE));
-                m.extend(wires(Port(STEP, row, CHAIN), 6));
-                m.extend(fixed(0, 122));
-                let out = th(self, tag, 0, m);
-                self.bind_node(Port(STEP, row, VALUE + 128), out);
+            let base = (layer * ACTIVE) as u32;
+            self.links.push(WireLink::Copy(
+                key,
+                Port(STEP, base, STEP_KEY),
+                key_bits(self.sha) as u16,
+            ));
+            let mut index = e.to_vec();
+            index.resize(32, Bit::Fixed(false));
+            self.bind(Port(STEP, base, STEP_KEY + key_bits(self.sha)), &index);
+            for i in 1..ACTIVE as u32 {
+                self.links.push(WireLink::Copy(
+                    Port(STEP, base, STEP_KEY),
+                    Port(STEP, base + i, STEP_KEY),
+                    (key_bits(self.sha) + 32) as u16,
+                ));
             }
-            self.padding((114 - ACTIVE) as u32);
-            msg = th(self, fixed(2, 8), 0, ends);
-            for i in 0..16 {
-                let lr = self.pair(&msg, e[i]);
-                msg = th(self, fixed(3, 8), i + 1, lr);
-            }
+            msg = th(self, 2, ends);
+            msg = self.merkle(msg, key, e, layer, None);
         }
         msg
     }
 }
 
-// z = a + select*(b-a). Keep just one auxiliary product per bit.
-fn choices() -> TableSpec {
-    let mut t = table("tree_mux", 257);
-    t.num_wires += 256;
-    for i in 0..128 {
-        let (a, b, select, z, tmp) = (2 + i, 130 + i, 258, 259 + i, 387 + i);
-        t.forward_schedule.extend([
-            BitSliceOp::Xor { dst: z, a, b },
-            BitSliceOp::And {
-                dst: z,
-                a: z,
-                b: select,
-            },
-            BitSliceOp::Xor { dst: z, a: z, b: a },
-            BitSliceOp::And {
-                dst: tmp,
-                a,
-                b: select,
-            },
-        ]);
-        t.constraints
-            .push(SparseRow::product(vec![(tmp, 1)], a, select));
-        t.constraints.push(SparseRow::product(
-            vec![(z, 1), (tmp, 1), (a, -1)],
-            b,
-            select,
-        ));
+// Keep each digest and its codeword in the public record's row. The
+// computed root can then be tied directly to the public key.
+fn digit_base(slh: bool, layer: usize) -> u32 {
+    if slh {
+        514 + layer as u32 * 665
+    } else {
+        546 + layer as u32 * 128
     }
-    t
 }
 
-fn digits(slh: bool) -> TableSpec {
-    if !slh {
-        let mut t = table("lean_codeword", 128);
-        let mut sum: Vec<_> = (0..116).map(|i| (2 + i, 1 << (i % 2))).collect();
-        sum.push((1, -106));
-        linear(&mut t, sum);
-        linear(&mut t, (118..130).map(|i| (i, 1)));
-        return t;
-    }
-    let mut t = table("wots_digits", 140 + 35 * 15);
-    // First 32 nibbles in high-low order, then the three big-endian
-    // checksum nibbles. A monotone string with 15-d ones is [step >= d].
-    let mut checksum = vec![(1, -15, 5)];
-    for i in 0..35 {
-        let base = if i < 32 {
-            2 + 4 * (i ^ 1)
-        } else {
-            130 + (34 - i) * 4
-        };
-        let mut count = vec![(1, -15)];
-        for bit in 0..4 {
-            count.push((base + bit, 1 << bit));
-            let shift = if i < 32 { bit } else { base + bit - 130 };
-            checksum.push((base + bit, 1, shift as u8));
+fn statement_table(slh: bool) -> TableSpec {
+    let mut t = if slh {
+        public_table("slh_record", 512, 7 * 665)
+    } else {
+        public_table("lean_record", 544, 2 * 128)
+    };
+    for layer in 0..if slh { 7 } else { 2 } {
+        let start = digit_base(slh, layer);
+        if !slh {
+            let mut sum: Vec<_> = (0..116).map(|i| (start + i, 1 << (i % 2))).collect();
+            sum.push((1, -106));
+            linear(&mut t, sum);
+            linear(&mut t, (116..128).map(|i| (start + i, 1)));
+            continue;
         }
-        for j in 0..15 {
-            let active = 142 + i * 15 + j;
-            count.push((active, 1));
-            if j != 0 {
-                t.constraints
-                    .push(SparseRow::affine_bit(vec![(active, 1), (active - 1, -1)]));
+        // High-low message nibbles followed by the big-endian checksum.
+        // A monotone string with 15-d ones is exactly [step >= d].
+        let mut checksum = vec![(1, -15, 5)];
+        for i in 0..35 {
+            let base = if i < 32 {
+                start + 4 * (i ^ 1)
+            } else {
+                start + 128 + (34 - i) * 4
+            };
+            let mut count = vec![(1, -15)];
+            for bit in 0..4 {
+                count.push((base + bit, 1 << bit));
+                let shift = if i < 32 {
+                    bit
+                } else {
+                    base + bit - start - 128
+                };
+                checksum.push((base + bit, 1, shift as u8));
             }
+            for j in 0..15 {
+                let active = start + 140 + i * 15 + j;
+                count.push((active, 1));
+                if j != 0 {
+                    t.constraints
+                        .push(SparseRow::affine_bit(vec![(active, 1), (active - 1, -1)]));
+                }
+            }
+            linear(&mut t, count);
         }
-        linear(&mut t, count);
+        t.constraints.push(SparseRow::weighted(checksum));
     }
-    t.constraints.push(SparseRow::weighted(checksum));
     t
 }
 
@@ -760,20 +772,15 @@ fn write_node(r: &mut Row, sha: bool, mut node: Node) {
     r.bytes(&node);
 }
 
-fn lean_chain_tables(
-    w: &mut Witness,
-    sha: bool,
-    aux: Arc<Vec<Auxiliary>>,
-    hw: &mut HotwireLinkSpec,
-) {
+fn lean_chain_tables(w: &mut Witness, sha: bool, aux: &[Auxiliary], hw: &mut HotwireLinkSpec) {
     let groups = 2 * aux.len();
     let total = groups * CYCLES;
     let bits = total.next_power_of_two().ilog2();
     for id in [BEGIN, STEP, END] {
         let (name, per, clock) = match id {
             BEGIN => ("lean_begin", 58, VALUE + 128),
-            STEP => ("lean_step", ACTIVE, VALUE + 258),
-            _ => ("lean_end", 58, VALUE + 128),
+            STEP => ("lean_step", ACTIVE, STEP_KEY + key_bits(sha) + 32),
+            _ => ("lean_end", 58, STAGE + 128),
         };
         let mut t = table(name, clock - 2 + 3 * bits);
         let ptr = pointer(&mut t, clock, bits as u8);
@@ -794,16 +801,19 @@ fn lean_chain_tables(
         }
         t.constraints.push(SparseRow::weighted(limit));
         let mut state = vec![1];
-        state.extend(CHAIN..VALUE + 128);
+        state.extend(CHAIN..STAGE);
+        if id == END {
+            state.extend([1, 1]);
+            state.extend(STAGE..STAGE + 128);
+        } else {
+            state.extend(STAGE..VALUE + 128);
+        }
         let idle = vec![0; state.len()];
         let (before, after) = match id {
             BEGIN => (idle, state),
-            END => {
-                linear(&mut t, [(STAGE, 1), (STAGE + 1, 1), (1, -2)]);
-                (state, idle)
-            }
+            END => (state, idle),
             _ => {
-                let next = VALUE + 256;
+                let next = VALUE + 128;
                 // No wrap from 3 to 0. The incoming step bits also
                 // supply the domain tag of this exact compression.
                 linear(
@@ -819,7 +829,9 @@ fn lean_chain_tables(
                 let mut after = vec![1];
                 after.extend(CHAIN..STAGE);
                 after.extend(next..next + 2);
-                after.extend(VALUE + 128..VALUE + 256);
+                let output;
+                (t, output) = lean_step(t, sha);
+                after.extend(output..output + 128);
                 (state, after)
             }
         };
@@ -830,23 +842,42 @@ fn lean_chain_tables(
                     .push(WireLink::Pin(Port(id, 0, chunk.base_wire), 1, 1));
             }
         }
-        for row in 0..groups * per {
-            let group = (row / per) as u64;
-            let pin = if id == STEP {
-                WireLink::Pin(Port(id, row as u32, GROUP), 12, group)
-            } else {
-                WireLink::Pin(
-                    Port(id, row as u32, CHAIN),
-                    18,
-                    group << 6 | (row % per) as u64,
-                )
-            };
-            hw.bindings.push(pin);
+        // Group IDs are constant across a layer. Pin the chain number
+        // across all layers and copy both fields to the matching end.
+        if id == END {
+            copy_rows(
+                &mut hw.bindings,
+                Port(BEGIN, 0, CHAIN),
+                Port(END, 0, CHAIN),
+                18,
+                groups * per,
+                1,
+            );
+        } else {
+            for group in 0..groups {
+                hw.bindings.push(WireLink::PinStride(
+                    Port(id, (group * per) as u32, GROUP),
+                    12,
+                    group as u64,
+                    per as u16,
+                    1,
+                ));
+            }
+            if id == BEGIN {
+                for j in 0..58 {
+                    hw.bindings.push(WireLink::PinStride(
+                        Port(BEGIN, j, CHAIN),
+                        6,
+                        j as u64,
+                        groups as u16,
+                        58,
+                    ));
+                }
+            }
         }
-        let rows = aux.clone();
-        let idx = w.table(t, groups * per, move |i, r| {
+        let idx = packed_rows(w, t, groups * per, None, |i, r| {
             let group = i / per;
-            let record = &rows[group / 2];
+            let record = &aux[group / 2];
             let j = i % per;
             let time = if id == STEP {
                 let s = &record.steps[i % (2 * per)];
@@ -854,8 +885,9 @@ fn lean_chain_tables(
                 r.put(group as u64, 12);
                 r.put(s.stage.into(), 2);
                 write_node(r, sha, s.input);
-                write_node(r, sha, s.output);
                 r.put(u64::from(s.stage + 1), 2);
+                write_key(r, record, sha);
+                r.put((record.index >> (16 * (group % 2))).into(), 32);
                 s.clock
             } else {
                 let c = &record.chains[i % (2 * per)];
@@ -866,7 +898,6 @@ fn lean_chain_tables(
                     write_node(r, sha, c.start);
                     c.clock
                 } else {
-                    r.put(3, 2);
                     write_node(r, sha, c.end);
                     c.clock + 4 - c.digit as usize
                 }
@@ -899,83 +930,133 @@ fn repeat_links(links: &mut [WireLink], n: usize, w: &Witness) {
     }
 }
 
+fn write_key(r: &mut Row, record: &Auxiliary, sha: bool) {
+    for &word in &record.key[..if sha { 8 } else { 4 }] {
+        r.put(word.into(), 32);
+    }
+}
+
+// Each worker writes disjoint, word-aligned rows. The shared stream
+// transposes 32 lanes at a time and serves repeated reads from planes.
+fn packed_rows(
+    w: &mut Witness,
+    t: TableSpec,
+    rows: usize,
+    public: Option<Vec<u8>>,
+    emit: impl Fn(usize, &mut Row) + Sync,
+) -> u16 {
+    let width = t.num_hints as usize;
+    let words = width.div_ceil(64);
+    let mut data = Zeroizing::new(vec![0u64; rows * words]);
+    data.par_chunks_exact_mut(words)
+        .enumerate()
+        .with_min_len(64)
+        .for_each(|(i, data)| {
+            let mut r = Row { data, pos: 0 };
+            emit(i, &mut r);
+            assert_eq!(r.pos, width);
+        });
+    w.prepacked_table(t, rows, public, data)
+}
+
 fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, slh: bool) {
     let n = aux.len();
+    let sha = hash == Hash::Sha256;
     let mut plan = Wiring {
-        sha: hash == Hash::Sha256,
+        sha,
         row: 0,
-        choice: 0,
+        path: 0,
         links: vec![],
         previous: vec![],
-        pad: None,
     };
-    let width = if slh { 512 } else { 544 };
-    let inputs = wires(Port(PUBLIC, 0, 2), width);
+    let t = statement_table(slh);
+    let inputs = wires(Port(PUBLIC, 0, 2), t.public_ties as usize);
     let root = if slh {
         plan.slh(&inputs)
     } else {
         plan.lean(&inputs)
     };
-    let computed = 2 + width as u32;
-    plan.bind(Port(PUBLIC, 0, computed), &root);
+    plan.bind(Port(PUBLIC, 0, 130), &root);
     assert_eq!(plan.row as u64 * n as u64, w.streams[0].total_rows());
 
     let mut hw = HotwireLinkSpec {
         regions: vec![],
         virtual_reads: vec![],
-        bindings: Vec::with_capacity(plan.links.len() + if slh { 0 } else { n * 2 * CYCLES }),
+        bindings: Vec::with_capacity(plan.links.len() + if slh { 18 } else { 4 * n + 80 }),
     };
-    let time = if slh { n.next_power_of_two().ilog2().max(1) } else { 0 };
-    // The last compression supplies the computed root through Hotwire.
-    // Compare it to the public key in four exact 32-bit limbs.
-    let mut t = public_table("tree_root", width as u32, 128 + 2 * time);
-    for word in 0..4 {
-        t.constraints.push(SparseRow::weighted((0..32).flat_map(|j| {
-            let i = word * 32 + j;
-            [(computed + i, 1, j as u8), (130 + i, -1, j as u8)]
-        })));
-    }
+    let id = packed_rows(w, t, n, Some(public), |i, r| {
+        for &digest in &aux[i].digests {
+            r.bytes(&digest);
+            if slh {
+                let digits = slh_digits(digest);
+                for &d in digits[32..].iter().rev() {
+                    r.put(d.into(), 4);
+                }
+                for d in digits {
+                    r.put((0x7fff << d) & 0x7fff, 15);
+                }
+            }
+        }
+    });
+    assert_eq!(id, PUBLIC);
+
+    let layout = PathLayout::new(slh, sha);
+    let per = plan.path as usize;
+    let path = layout.table(&mut hw.bindings);
+    let id = packed_rows(w, path, n * per, None, |i, r| {
+        let record = &aux[i / per];
+        let start = (i % per) * layout.levels;
+        let pairs = &record.pairs[start..][..layout.levels];
+        for (pair, _) in pairs {
+            write_node(r, sha, node(pair));
+            write_node(r, sha, node(&pair[16..]));
+        }
+        write_key(r, record, sha);
+        let (layer, fors, height) = if slh {
+            let fors = start < 14 * 12;
+            let (layer, height) = if fors {
+                (0, start % 12)
+            } else {
+                let pos = start - 14 * 12;
+                (pos / 9, pos % 9)
+            };
+            let (tree, leaf) = record.addresses[layer];
+            r.put(pairs[0].1.into(), 16);
+            r.put(tree, 54);
+            r.put(if fors { leaf.into() } else { 0 }, 9);
+            (layer, fors, height)
+        } else {
+            r.put(pairs[0].1.into(), 32);
+            (start / 16, false, start % 16)
+        };
+        r.put(
+            layout.code(layer, fors, height + 1),
+            (layout.child - layout.tag) as usize,
+        );
+    });
+    assert_eq!(id, PATH);
     if slh {
-        let clock = pointer(&mut t, computed + 128, time as u8);
-        hw.regions.push((PUBLIC, clock, vec![], vec![]));
+        let t = wots_table(&mut hw.bindings);
+        let id = packed_rows(w, t, n * WOTS_ROWS, None, |i, r| {
+            let record = &aux[i / WOTS_ROWS];
+            let j = i % WOTS_ROWS;
+            let layer = j / (35 * 5);
+            let (start, flags) = record.wots[j];
+            let (tree, leaf) = record.addresses[layer];
+            write_node(r, true, start);
+            write_key(r, record, true);
+            r.put(tree, 54);
+            r.put(leaf.into(), 9);
+            r.put(wots_tag(layer, j / 5 % 35, j % 5 * 3), 21);
+            r.put(flags.into(), 3);
+        });
+        assert_eq!(id, WOTS);
+    } else {
+        lean_chain_tables(w, sha, &aux, &mut hw);
     }
-    let aux = Arc::new(aux);
-    let roots = aux.clone();
-    w.output_table(t, n, Some(public), 1, move |i, r| {
-        r.bytes(&roots[i].root);
-        if slh {
-            r.pointer(i as u64, time as u8);
-        }
-    });
-    let rows = aux.clone();
-    let sha = plan.sha;
-    let per = plan.choice as usize;
-    w.table(choices(), n * per, move |i, r| {
-        let (a, b, select) = rows[i / per].choices[i % per];
-        write_node(r, sha, a);
-        write_node(r, sha, b);
-        r.put(select.into(), 1);
-    });
-    let rows = aux.clone();
-    let per = if slh { 7 } else { 2 };
-    w.table(digits(slh), n * per, move |i, r| {
-        let digest = rows[i / per].digests[i % per];
-        r.bytes(&digest);
-        if slh {
-            let digits = slh_digits(digest);
-            for &d in digits[32..].iter().rev() {
-                r.put(d.into(), 4);
-            }
-            for d in digits {
-                r.put((0x7fff << d) & 0x7fff, 15);
-            }
-        }
-    });
-    if !slh {
-        lean_chain_tables(w, sha, aux, &mut hw);
-    }
-    // Coalesce within the template before multiplying by the batch.
-    hw.coalesce_bindings();
+    aux.into_par_iter().for_each(drop);
+    // Product links already apply to every row. Only the fixed template
+    // needs relocation by the per-record row pitches.
     let mut template = HotwireLinkSpec {
         regions: vec![],
         virtual_reads: vec![],
@@ -1012,9 +1093,9 @@ pub fn batch(profile: &str, input: Option<&Path>, count: Option<usize>) -> Resul
 
 fn tree_shape(profile: &str) -> Result<(usize, usize, usize, Hash)> {
     Ok(match profile {
-        "slh-dsa-64" => (7920, 64, 4352, Hash::Sha256),
-        "leanxmss-sha256" => (2468, 1408, 296, Hash::Sha256),
-        "leanxmss-blake3" => (2468, 1408, 294, Hash::Blake3),
+        "slh-dsa-64" => (7920, 64, 93, Hash::Sha256),
+        "leanxmss-sha256" => (2468, 1408, 34, Hash::Sha256),
+        "leanxmss-blake3" => (2468, 1408, 33, Hash::Blake3),
         _ => return Err("unknown signature suite".into()),
     })
 }
@@ -1042,14 +1123,16 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
     let mut rows = vec![pad; n * per];
     let mut aux: Vec<_> = (0..n)
         .map(|_| Auxiliary {
-            choices: Vec::with_capacity(if slh_profile { 14 * 12 + 7 * (35 * 15 + 9) } else { 32 }),
+            pairs: Vec::with_capacity(if slh_profile { 14 * 12 + 7 * 9 } else { 32 }),
+            wots: Vec::with_capacity(if slh_profile { WOTS_ROWS } else { 0 }),
             digests: Vec::with_capacity(if slh_profile { 7 } else { 2 }),
             chains: Vec::with_capacity(if slh_profile { 0 } else { 2 * 58 }),
             steps: Vec::with_capacity(if slh_profile { 0 } else { 2 * ACTIVE }),
             ..Auxiliary::default()
         })
         .collect();
-    let result = data.par_chunks_exact(stride)
+    let result = data
+        .par_chunks_exact(stride)
         .zip(rows.par_chunks_exact_mut(per))
         .zip(aux.par_iter_mut())
         .try_for_each(|((rec, rows), aux)| -> Result<()> {
@@ -1063,7 +1146,6 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
             } else {
                 lean(&mut trace, hash == Hash::Sha256, rec)?
             };
-            trace.aux.root = actual;
             assert_eq!(trace.written, per);
             if actual != node(&rec[16..32]) {
                 return Err("signature root mismatch".into());
@@ -1125,7 +1207,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         rec[16..32].copy_from_slice(&0xc9d0e8db940a5503b22f7139fb72732eu128.to_be_bytes());
         rec[64..80].fill(0x55);
-        let mut blocks = vec![Block::new(IV, &[0; 64], 0); 4352];
+        let mut blocks = vec![Block::new(IV, &[0; 64], 0); 93];
         let mut aux = Auxiliary::default();
         slh(
             &mut Trace {
@@ -1190,9 +1272,6 @@ mod tests {
         record
     }
 
-    // The native check `slh` and the wiring `Wiring::slh` on a record this
-    // code did not produce: pure SLH-DSA-SHA2-128s, empty context, 32-byte
-    // message. One changed byte anywhere in the record must fail the root.
     #[test]
     fn strided_tree_template() -> Result<()> {
         let record = fixture("slh-dsa-64");
@@ -1202,9 +1281,14 @@ mod tests {
         let packed = &three.srel.hotwire.as_ref().unwrap().bindings;
         assert_eq!(packed.len(), template.len());
         for (&run, &single) in packed.iter().zip(template) {
+            if matches!(single, WireLink::Product { .. }) {
+                assert_eq!(run, single);
+                continue;
+            }
             assert_eq!(run.repetitions(), 3);
             assert_eq!(run.instance(0), Some(single));
-            let at = |Port(t, r, w)| Port(t, r + 2 * one.streams[t as usize].total_rows() as u32, w);
+            let at =
+                |Port(t, r, w)| Port(t, r + 2 * one.streams[t as usize].total_rows() as u32, w);
             let last = match single {
                 WireLink::Copy(a, b, n) => WireLink::Copy(at(a), at(b), n),
                 WireLink::Pin(a, n, x) => WireLink::Pin(at(a), n, x),
@@ -1216,11 +1300,16 @@ mod tests {
     }
 
     #[test]
-    fn slh_known_answer() -> Result<()> {
+    fn slh_known_answer_and_lean_chaining() -> Result<()> {
         let record = slh_kat_record();
         let w = tree_batch("slh-dsa-64", &record, Some(1))?;
         assert_eq!(w.statement[..64], record[..64]);
         check_chain(&w, false);
+        // Two records exercise both within-layer and across-record strides.
+        for profile in ["leanxmss-blake3", "leanxmss-sha256"] {
+            let records = fixture(profile).repeat(2);
+            check_chain(&tree_batch(profile, &records, Some(2))?, false);
+        }
         for (byte, part) in [
             (3, "PK.seed"),
             (20, "PK.root"),
@@ -1278,14 +1367,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn lean_chaining() -> Result<()> {
-        for profile in ["leanxmss-blake3", "leanxmss-sha256"] {
-            check_chain(&tree_batch(profile, &fixture(profile), Some(1))?, false);
-        }
-        Ok(())
-    }
-
     // Evaluate each table independently, then check the decoded fixed
     // links and ordered states on the resulting assignments.
     type Rows = Vec<Vec<Vec<bool>>>;
@@ -1293,15 +1374,33 @@ mod tests {
     fn linked(s: &SrelBundle, rows: &Rows) -> bool {
         let hw = s.hotwire.as_ref().unwrap();
         let get = |Port(t, r, w): Port, n: usize| &rows[t as usize][r as usize][w as usize..][..n];
-        for binding in hw.bindings.iter().flat_map(|&b| {
-            (0..b.repetitions()).map(move |i| b.instance(i).unwrap())
-        }) {
+        for binding in hw
+            .bindings
+            .iter()
+            .flat_map(|&b| (0..b.repetitions()).map(move |i| b.instance(i).unwrap()))
+        {
             let ok = match binding {
                 WireLink::Copy(a, b, n) => get(a, n.into()) == get(b, n.into()),
                 WireLink::Pin(a, n, v) => get(a, n.into())
                     .iter()
                     .enumerate()
                     .all(|(j, &b)| b == (v >> j & 1 == 1)),
+                WireLink::Product {
+                    table,
+                    a,
+                    b,
+                    out,
+                    a_bits,
+                    b_bits,
+                } => rows[table as usize].iter().all(|row| {
+                    let read = |w: u32, n: u8| {
+                        row[w as usize..][..n as usize]
+                            .iter()
+                            .rev()
+                            .fold(0u64, |x, &bit| (x << 1) | u64::from(bit))
+                    };
+                    read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits)
+                }),
                 _ => unreachable!(),
             };
             if !ok {
@@ -1382,15 +1481,39 @@ mod tests {
         let sha = w.srel.name != "leanxmss-blake3";
         let s = SrelBundle::decode(&w.srel.encode()).unwrap();
         assert!(w.srel == s);
+        let counts = w
+            .streams
+            .iter()
+            .map(|stream| stream.total_rows() as usize)
+            .collect();
+        let layout = spliff_verify::links::fold::Layout::new(&s, counts, &w.statement).unwrap();
+        assert!(
+            spliff_verify::folded::FoldedLayout::new(&s, &layout)
+                .unwrap()
+                .non_linear
+        );
         let vk = VerifierKey::from_srel(s);
         let mut rows: Rows = w
             .streams
             .iter()
             .enumerate()
             .map(|(t, stream)| {
-                (0..stream.total_rows())
+                let spec = &vk.srel.tables[t];
+                let n = stream.total_rows() as usize;
+                let mut p = vec![!0; n * spec.public_ties.div_ceil(32) as usize];
+                let mut h = vec![!0; n.div_ceil(32) * spec.num_hints as usize];
+                stream.fill_batch(0, n, &mut p, &mut h);
+                (0..n)
                     .into_par_iter()
-                    .map(|r| crate::tests::check_row(w, t, r))
+                    .with_min_len(8)
+                    .map_init(
+                        || spec.row_evaluator().unwrap(),
+                        |eval, i| {
+                            eval.evaluate_packed(&p, &h, n, i)
+                                .unwrap_or_else(|| panic!("{} row {i}", spec.name))
+                                .to_vec()
+                        },
+                    )
                     .collect()
             })
             .collect();
@@ -1403,18 +1526,36 @@ mod tests {
             wrong[32] ^= 1;
             assert!(!vk.verify(&wrong, &proof));
             let mut changed = spliff_core::SpliffProof::from_bytes(&proof).unwrap();
-            assert!(changed.tables[0].num_panels > 1);
+            assert!(changed.tables.iter().any(|table| table.num_panels > 1));
             changed.sumcheck_rounds[0].0 .0[0] ^= 1;
             assert!(!vk.verify(&w.statement, &changed.to_bytes()));
         }
-        let digest = &mut rows[DIGITS as usize][0];
-        digest[2] ^= true;
-        assert!(!vk.srel.tables[DIGITS as usize].check_assignment(digest));
-        digest[2] ^= true;
+        let digest = &mut rows[PUBLIC as usize][0];
+        let first = digit_base(slh, 0) as usize;
+        digest[first] ^= true;
+        assert!(!vk.srel.tables[PUBLIC as usize].check_assignment(digest));
+        digest[first] ^= true;
+
+        // A forged high bit of an unsigned mask satisfies the local
+        // matrix but must fail its exact-width product binding.
+        for &link in &vk.srel.hotwire.as_ref().unwrap().bindings {
+            if let WireLink::Product {
+                table, out, b_bits, ..
+            } = link
+            {
+                let high = (out + u32::from(b_bits)) as usize;
+                let table = table as usize;
+                rows[table][0][high] ^= true;
+                assert!(vk.srel.tables[table].check_assignment(&rows[table][0]));
+                assert!(!linked(&vk.srel, &rows));
+                rows[table][0][high] ^= true;
+                break;
+            }
+        }
         let active = if slh {
-            168 + rows[MUX as usize][168..168 + 525]
+            rows[WOTS as usize]
                 .iter()
-                .position(|r| r[258])
+                .position(|r| r[WOTS_ACTIVE as usize])
                 .unwrap()
         } else {
             rows[BEGIN as usize]
@@ -1422,9 +1563,9 @@ mod tests {
                 .position(|r| !r[STAGE as usize])
                 .unwrap()
         };
-        let child = rows[0].len() - 2;
-        let mux_row = rows[MUX as usize].len() - 2;
-        let side = usize::from(!rows[MUX as usize][mux_row][258]);
+        let path = PathLayout::new(slh, sha);
+        let parent = rows[PATH as usize].len() - 2;
+        let side = usize::from(!rows[PATH as usize][parent][path.pos as usize + path.levels - 1]);
 
         let mut reject = |changes: &[Replace<'_>]| {
             let mut streams = w.streams();
@@ -1459,21 +1600,17 @@ mod tests {
             }
         };
 
-        // Change just the unselected sibling and rehash the child with
-        // the same CV and address. Leave the parent input unchanged.
-        let mut gate = Replace::new(w, MUX, mux_row);
-        gate.hints[128 * side + if sha { 24 } else { 0 }] ^= 1;
-        let offset = if slh {
-            22
-        } else if sha {
-            16
-        } else {
-            32
-        };
-        let byte = (offset + 16 * side) ^ if sha { 3 } else { 0 };
-        let mut block = Replace::new(w, HASH, child);
-        block.hints[256 + 8 * byte] ^= 1;
-        reject(&[gate, block]);
+        // Change the last sibling in a packed row. Its preceding hashes
+        // still check, but the next row must reject the changed digest.
+        let mut gate = Replace::new(w, PATH, parent);
+        gate.hints[256 * (path.levels - 1) + 128 * side] ^= 1;
+        reject(&[gate]);
+
+        // Changing a selected interior child breaks the local matrix.
+        let mut interior = Replace::new(w, PATH, parent);
+        interior.hints[256 * (path.levels - 1) + 128 * (1 - side)] ^= 1;
+        let h: Vec<_> = interior.hints.iter().map(|&x| x != 0).collect();
+        assert!(!vk.srel.tables[PATH as usize].check_forward_satisfies_matrix(&[], &h));
 
         // Break the CV supplied to the second message block.
         let continuation = if sha { 2 } else { 1 };
@@ -1481,14 +1618,18 @@ mod tests {
         cv.hints[0] ^= 1;
         reject(&[cv]);
 
-        // Substitute a different well-formed codeword or checksum row.
-        let mut digits = Replace::new(w, DIGITS, 1);
-        digits.row = 0;
+        // Substitute a different well-formed codeword or checksum.
+        let mut digits = Replace::new(w, PUBLIC, 0);
+        let size = (digit_base(slh, 1) - digit_base(slh, 0)) as usize;
+        digits.hints.copy_within(size..2 * size, 0);
         reject(&[digits]);
         if slh {
-            let mut step = Replace::new(w, MUX, active);
-            step.hints[256] = 0;
+            let mut step = Replace::new(w, WOTS, active);
+            step.hints[(WOTS_ACTIVE - 2) as usize] = 0;
             reject(&[step]);
+            let mut boundary = Replace::new(w, WOTS, 1);
+            boundary.hints[0] ^= 1;
+            reject(&[boundary]);
         } else {
             let mut start = Replace::new(w, BEGIN, active);
             start.hints[(STAGE - 2) as usize] = 1;
@@ -1503,9 +1644,6 @@ mod tests {
         for byte in [0, 16, 32, if slh { 63 } else { 67 }] {
             let mut claim = Replace::new(w, PUBLIC, 0);
             claim.public[byte / 4] ^= 1 << (8 * (byte % 4));
-            if byte == 16 {
-                claim.hints[0] ^= 1;
-            }
             reject(&[claim]);
         }
     }
@@ -1519,7 +1657,11 @@ mod tests {
         // A whole compression is wider than the direct opening. Exercise
         // the identical selector and both fixed link kinds on two nodes.
         let mut w = Witness::new("direct_tree_mux", &[]);
-        w.table(choices(), 2, |i, r| {
+        let mut mux = table("tree_mux", 257);
+        mux.num_wires += 128;
+        let mut bindings = vec![];
+        choose(&mut mux, &mut bindings, 0, 2, 130, 258, 259, true);
+        w.table(mux, 2, |i, r| {
             r.bytes(&[0x55; 16]);
             r.bytes(&[0xaa; 16]);
             r.put(i as u64, 1);
@@ -1535,14 +1677,15 @@ mod tests {
             1,
             |_, _| {},
         );
+        bindings.extend([
+            WireLink::Pin(Port(0, 0, 258), 1, 0),
+            WireLink::Pin(Port(0, 1, 258), 1, 1),
+            WireLink::Copy(Port(0, 0, 259), Port(1, 0, 2), 128),
+            WireLink::Copy(Port(0, 1, 259), Port(1, 0, 130), 128),
+        ]);
         w.srel.hotwire = Some(HotwireLinkSpec {
             regions: vec![(1, vec![], vec![], vec![])],
-            bindings: vec![
-                WireLink::Pin(Port(0, 0, 258), 1, 0),
-                WireLink::Pin(Port(0, 1, 258), 1, 1),
-                WireLink::Copy(Port(0, 0, 259), Port(1, 0, 2), 128),
-                WireLink::Copy(Port(0, 1, 259), Port(1, 0, 130), 128),
-            ],
+            bindings,
             virtual_reads: vec![],
         });
         let vk = VerifierKey::from_srel(w.srel.clone());
@@ -1635,14 +1778,14 @@ mod tests {
     fn tree_batches() -> Result<()> {
         let dir = std::env::var_os("BATCH_DIR").ok_or("missing BATCH_DIR")?;
         for (profile, count, per, width) in [
-            ("slh-dsa-64", 64, 4352, hashes::SHA_BITS),
-            ("leanxmss-sha256", 1408, 296, hashes::SHA_BITS),
-            ("leanxmss-blake3", 1408, 294, hashes::BLAKE_BITS),
+            ("slh-dsa-64", 64, 93, hashes::SHA_BITS),
+            ("leanxmss-sha256", 1408, 34, hashes::SHA_BITS),
+            ("leanxmss-blake3", 1408, 33, hashes::BLAKE_BITS),
         ] {
             let w = batch(profile, Some(Path::new(&dir)), None)?;
             crate::tests::check_stage1(&w, 0);
             let streams = w.streams();
-            assert_eq!(streams.len(), if profile == "slh-dsa-64" { 4 } else { 7 });
+            assert_eq!(streams.len(), if profile == "slh-dsa-64" { 4 } else { 6 });
             assert_eq!(streams[0].total_rows(), count * per);
             assert_eq!(streams[1].total_rows(), count);
             let counts: Vec<_> = streams.iter().map(|s| s.total_rows() as usize).collect();

@@ -235,10 +235,49 @@ def lower (name : String) (d : ConeDesc) : Except String TableSpec := do
   let out ← d.outputs.toArray.mapM (lookup refs)
   return ((publish out).run t).2
 
+/-- Recover the product from the low bit and carry of the keyed sum. -/
+theorem simonBit_iff (x y b z key dst m : Bool) :
+    let k : Int := if key then -2 else 2
+    let p := (x.toNat : Int) + y.toNat + k*b.toNat + k*z.toNat -
+      k*dst.toNat - 2*k*m.toNat - (if key then 2 else 0)
+    (p = 0 ∨ p = 1) ↔
+      (dst.toNat : Int) + 2*m.toNat = (b.toNat : Int) + z.toNat + ((x && y) ^^ key).toNat := by
+  decide +revert +kernel
+
+private def simonProgramCompact : Gen Unit := do
+  let tmp := 258
+  modify fun t => {t with numWires := tmp+1}
+  let mut a := (Array.range 64).map fun i => 130+i
+  let mut b := (Array.range 64).map fun i => 194+i
+  for key in Circuits.keys, r in [:68] do
+    let mut next := #[]
+    for j in [:64] do
+      let x := a[(j+63)%64]!
+      let y := a[(j+56)%64]!
+      let z := a[(j+62)%64]!
+      let w := (← get).numWires
+      let dst := if r < 66 then w else 2+64*(67-r)+j
+      let carry := if r < 66 then w+1 else w
+      let flip := key.testBit j
+      modify fun t => {t with numWires := carry+1, forwardSchedule := t.forwardSchedule.push (.and tmp x y)}
+      if flip then modify fun t => {t with forwardSchedule := t.forwardSchedule.push (.not tmp tmp)}
+      let op := BitSliceOp.skipAdd (if r < 66 then dst else tmp) carry (fullInputs b[j]! z tmp 0)
+      modify fun t => {t with forwardSchedule := t.forwardSchedule.push op}
+      let k : Int8 := if flip then -2 else 2
+      let ts := #[(x,1),(y,1),(b[j]!,k),(z,k),(dst,-k),(carry,-2*k)]
+      row (if flip then ts.push (1,-2) else ts) .affineBit
+      next := next.push dst
+    b := a
+    a := next
+  modify fun t => {t with forwardSchedule := t.forwardSchedule.push (.xor tmp 0 0)}
+  row #[(tmp,1)]
+
+def simonCompact := (simonProgramCompact.run (startTable "simon128" 128 128)).2
+
 /-! ## Keccak-f[1600]
 
 One permutation is a chain of 24 rows. Hints are the input state, 24
-round selectors, output state and the cycle pointer in 2+2+1 bits.
+round selectors and the cycle pointer in 2+2+1 bits.
 The last row alone exposes its result. The constants use the lane
 ordering in ZkEvm/KeccakSponge.lean. -/
 
@@ -260,13 +299,33 @@ private def keccakRot : Array Nat := #[
   18,  2, 61, 56, 14
 ]
 
-private def keccakRound (base : Wire) : Gen (Array Wire) := do
+private def scratchOp (instr : BitSliceOp) : Gen Unit :=
+  modify fun t => { t with forwardSchedule := t.forwardSchedule.push instr }
+
+/-- A subset sum of one-hot indicators equals their XOR. -/
+private def selected (tmp : Wire) (xs : Array Wire) : Gen Wire := do
+  let mut v := 0
+  for x in xs do
+    if v == 0 then v := x
+    else
+      scratchOp (.xor tmp v x)
+      v := tmp
+  return v
+
+private def keccakRound (base tmp : Wire) : Gen (Array Wire) := do
   let input := fun p i => base+64*p+i
   let mut col := #[]
   for x in [:5] do
     for i in [:64] do
-      let z ← parity3 (input x i) (input (x+5) i) (input (x+10) i)
-      col := col.push (← parity3 z (input (x+15) i) (input (x+20) i))
+      let bits := (Array.range 5).map fun y => input (x+5*y) i
+      let d ← emit (fun d => .skipAdd d (d+1) (Vector.ofFn fun j => bits.getD j.val 0)) 2
+      let mut v := bits[0]!
+      for j in [1:4] do
+        scratchOp (.xor tmp v bits[j]!)
+        v := tmp
+      let parity ← emit (.xor · v bits[4]!)
+      row (bits.map (·,1) ++ #[(parity,-1),(d,-2),(d+1,-4)])
+      col := col.push parity
   let mut b := Array.replicate 1600 0
   for x in [:5] do
     for y in [:5] do
@@ -279,54 +338,73 @@ private def keccakRound (base : Wire) : Gen (Array Wire) := do
   for p in [:25] do
     let lane := fun x i => b[64*(5*(p/5)+x%5)+i]!
     for i in [:64] do
-      let z ← product (← inv (lane (p+1) i)) (lane (p+2) i)
-      let mut rc := 0
+      let x := lane p i
+      let y := lane (p+1) i
+      let z := lane (p+2) i
+      scratchOp (.not tmp y)
+      scratchOp (.and tmp tmp z)
+      let mut bits := #[]
       if p == 0 then
         for r in [:24] do
-          if keccakRC[r]!.toNat.testBit i then
-            let bit := base+1600+r
-            if rc == 0 then rc := bit
-            else
-              let u ← emit (.xor · rc bit)
-              row #[(u,1),(rc,-1),(bit,-1)]
-              rc := u
-      out := out.push (← parity3 (lane p i) z rc)
+          if keccakRC[r]!.toNat.testBit i then bits := bits.push (base+1600+r)
+      let rc ← selected (tmp+1) bits
+      let w ← emit (fun w => .skipAdd w (w+1) (fullInputs x tmp rc 0)) 2
+      -- w + 2m - x - rc is the χ product. Checking its parity
+      -- against (1-y) and z pins the product and both adder outputs.
+      row (#[(1,1),(y,-1),(z,1),(w,-2),(w+1,-4),(x,2)] ++ bits.map (·,2)) .affineBit
+      out := out.push w
   return out
+
+private def roundDigit (tmp sel offset bit : Nat) : Gen Wire := do
+  let ids := ((Array.range 24).filter fun r => ((r+offset)%24).testBit bit).map (sel+·)
+  let sum ← selected tmp ids
+  let d ← emit (.xor · sum 0)
+  row ((ids.map (·,1)).push (d,-1))
+  return d
 
 private def keccakProgram : Gen (Region × Array Wire) := do
   let base := 1602
   let sel := base+1600
-  let dst := sel+24
+  let tmp := (← get).numWires
+  modify fun t => {t with numWires := tmp+2}
   row (((Array.range 24).map fun i => (sel+i,1)).push (1,-1))
-  let out ← keccakRound base
-  for i in [:1600] do
-    row #[(out[i]!,1),(dst+i,-1)]
-    row #[(2+i,1)] (.product (dst+i) (sel+23))
+  let out ← keccakRound base tmp
   let prev ← inv sel
-  let next ← inv (sel+23)
   let mut starts := #[]
   let mut ends := #[]
   for i in [:1600] do
-    starts := starts.push (← product (base+i) prev)
-    ends := ends.push (← product (dst+i) next)
-  for i in [:24] do
-    starts := starts.push (sel+i)
-    ends := ends.push (sel+(i+23)%24)
+    let a := base+i
+    let u := out[i]!
+    let pub := 2+i
+    let first ← emit (fun w => .skipAdd tmp w (fullInputs a prev 0 0))
+    row #[(a,1),(prev,1),(first,-2)] .affineBit
+    row #[(u,1),(sel+23,1),(pub,-2)] .affineBit
+    let last ← emit (.xor · u pub)
+    row #[(u,1),(pub,-1),(last,-1)]
+    starts := starts.push first
+    ends := ends.push last
+  -- Five bits distinguish all 24 phases and wrap 23 back to zero.
+  for i in [:5] do
+    starts := starts.push (← roundDigit tmp sel 0 i)
+    ends := ends.push (← roundDigit tmp sel 1 i)
   let addr := (← get).numWires
   for i in [:10] do
-    let _ ← emit (.hint · (3224+i))
+    let _ ← emit (.hint · (1624+i))
   let chunks : Array OneHotChunkSpec := #[⟨addr,2⟩,⟨addr+4,2⟩,⟨addr+8,1⟩]
-  modify fun t => {t with onehotChunks := chunks, numHints := 3234}
+  modify fun t => {t with onehotChunks := chunks, numHints := 1634}
   -- Pin the selector to the decoded cycle. This also excludes 24..31.
   let mut eq := (Array.range 24).map fun i => (sel+i,i.toInt8)
   for c in chunks, scale in #[1,4,16] do
     for v in [:2^c.logWidth.toNat] do
       eq := eq.push (c.baseWire+v,-(v*scale).toInt8)
   row eq
+  for d in [tmp,tmp+1] do
+    scratchOp (.xor d 0 0)
+    row #[(d,1)]
   return (⟨0,chunks,starts,ends⟩,out)
 
 def keccak : SrelBundle × Array Wire :=
-  let ((region,out),t) := keccakProgram.run (startTable "keccak_round" 3224 1600)
+  let ((region,out),t) := keccakProgram.run (startTable "keccak_round" 1624 1600)
   ({name := "keccak", tables := #[t], hotwire := some ⟨#[region],#[],#[]⟩},out)
 
 end Build
@@ -590,19 +668,18 @@ private def keccakCases (t : TableSpec) (hw : HotwireLinkSpec) (out : Array Wire
   let zero := Array.replicate 1600 false
   let mut rows := #[]
   let mut state := zero
-  let mut prev := zero ++ bits 24 (· == 0)
+  let mut prev := zero ++ Array.replicate 5 false
   for r in [:24] do
     let head := state ++ bits 24 (· == r)
     let ptr := bits 4 (· == r%4) ++ bits 4 (· == r/4%4) ++ bits 2 (· == r/16)
-    let some w := runForward t zero (head ++ zero ++ ptr) | throw "Keccak schedule"
-    state := out.map fun i => w[i]!
     let pub := if r == 23 then bits 1600 (unpack zeroPermutation 64) else zero
-    let hints := head ++ state ++ ptr
+    let hints := head ++ ptr
     rows := rows.push (Example.mk pub hints)
     let some actual := runForward t pub hints | throw "Keccak row"
+    state := out.map fun i => actual[i]!
     unless prev == link.startWires.map (fun i => actual[i]!) do throw s!"Keccak link {r}"
     prev := link.endWires.map fun i => actual[i]!
-  unless prev == zero ++ bits 24 (· == 0) do throw "Keccak cycle closure"
+  unless prev == zero ++ Array.replicate 5 false do throw "Keccak cycle closure"
   return rows.toList
 
 inductive Generator where
@@ -612,11 +689,9 @@ def prepare : Generator → Except String Plan
   | .sha256 => .ok (hashPlan "sha256" Weighted.sha256 sha256CompactReference
       (shaShape "abc").sample abc)
   | .blake3 => .ok (hashPlan "blake3" Weighted.blake3 blake3Reference blake3KatInput blake3KatHash)
-  | .simon128 => do
-    let d := ConeDesc.ofMachine "simon128" (simonRun plain).2
-    let t ← Build.lower d.key d
-    return ⟨{name := "simon128", tables := #[t]}, fun _ =>
-      [⟨bits (64*cipher.size) (unpack cipher 64), bits d.inputs plain⟩]⟩
+  | .simon128 =>
+    .ok ⟨{name := "simon128", tables := #[Build.simonCompact]}, fun _ =>
+      [⟨bits (64*cipher.size) (unpack cipher 64), bits 128 plain⟩]⟩
   | .keccak => do
     let (s,out) := Build.keccak
     let some t := s.tables[0]? | throw "missing Keccak table"

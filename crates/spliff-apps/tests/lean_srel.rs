@@ -55,7 +55,7 @@ fn weighted_hashes_match_lean() {
 fn simon128_matches_lean() {
     let w = batch(Hash::Simon128, 33, false).unwrap();
     let bytes = include_bytes!("../../../srel/simon128.srel");
-    assert_eq!(w.srel.tables[0].num_wires, 15_457);
+    assert_eq!(w.srel.tables[0].num_wires, 8_835);
     assert!(w.srel.encode() == bytes);
 }
 

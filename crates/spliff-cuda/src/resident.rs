@@ -54,6 +54,9 @@ fn spectrum_basis_matches_prepared_key() {
     }
 }
 
+#[path = "radix4.rs"]
+pub(crate) mod radix4;
+
 #[path = "quotient.rs"]
 mod quotient;
 
@@ -79,6 +82,7 @@ impl Drop for State<'_> {
     // Always release proof-local allocations, even on a failed trace.
     // Keep the scrub flag through the last free and attempt every cleanup.
     fn drop(&mut self) {
+        self.gpu.report_intervals("resident");
         let w0 = self.w0.release(&mut self.gpu);
         self.buffers.extend(self.spectrum.take());
         let own = self.gpu.retire_buffers(&self.buffers);
@@ -263,6 +267,7 @@ pub(crate) fn packed(
     let upload = |gpu: &mut Session| {
         gpu.begin()?;
         gpu.stage_u64s(ptr, [words])?;
+        gpu.times.stream_syncs += 1;
         gpu.d.sync(gpu.compute)?;
         gpu.complete();
         Ok(())
@@ -304,12 +309,16 @@ fn stacked_images(
     for first in (0..n).step_by(stripe as usize) {
         let count = stripe.min(n - first);
         let words = count * rings * 8;
+        gpu.start_interval("splf_stack")?;
         launch!(gpu,@kernel,[words.div_ceil(256),1,1],256,
                     src,gpu.ring,wr,k,np,pack,first,words);
+        gpu.end_interval()?;
+        gpu.start_interval("b4_commit")?;
         gpu.commit_dense_with_key(
             gpu.ring, rings, count, gpu.serialized, 0, gpu.key,
             privacy == PrivacyMode::ZkStructuralZeroSkip,
         )?;
+        gpu.end_interval()?;
         out.extend_from_slice(gpu.read(gpu.serialized, count as usize * CM_WORDS)?);
     }
     gpu.complete();
@@ -444,10 +453,14 @@ impl State<'_> {
                 let dest = self.buffers[t] + (start * fl.w_rings[t] * 8) as u64;
                 let words = count as u32 * k * wr;
                 let v = gpu.ring + 4 * u64::from(plan.words) * count as u64 * u64::from(k);
+                gpu.start_interval("splf_rows")?;
                 launch!(gpu, @rows_fn, [words.div_ceil(256),1,1],256,
                         gpu.ring,dest,plan.words,wr,words);
+                gpu.end_interval()?;
+                gpu.start_interval("splf_gram_u64")?;
                 launch!(gpu, @gram_fn, [k/32,k/32,count as u32],128,
                         gpu.ring,v,gpu.gram,k,plan.words,plan.vwords,plan.wires,partial);
+                gpu.end_interval()?;
             }
         }
         let invalid = gpu.read(gpu.invalid, 1)?[0];
@@ -476,8 +489,10 @@ impl State<'_> {
         for first in (0..n).step_by(RING_BYTES / 8) {
             let count = (n - first).min(RING_BYTES / 8) as u32;
             let first = first as u32;
+            gpu.start_interval("splf_links")?;
             launch!(gpu, @gather, [count.div_ceil(256),1,1], 256,
                     ptr, gpu.program, gpu.ring, stride, selected, first, count);
+            gpu.end_interval()?;
             let words = gpu.read(gpu.ring, 2 * count as usize)?;
             out.extend(
                 words
@@ -517,8 +532,10 @@ impl State<'_> {
                     for first in (0..n).step_by(BATCH) {
                         let count = (n - first).min(BATCH) as u32;
                         let first = first as u32;
+                        gpu.start_interval("splf_commit")?;
                         launch!(gpu, @kernel, [count.div_ceil(16),span as u32,1],512,
                             w,gpu.program,gpu.ring,wr,k,np,pack,first,count,sb,rank,dense);
+                        gpu.end_interval()?;
                         let data = gpu.read(gpu.ring, span * count as usize * 128)?;
                         images.extend(data.chunks_exact(128).map(|v| {
                             std::array::from_fn(|i| {
@@ -572,8 +589,12 @@ impl State<'_> {
             PrivacyMode::ZkStructuralZeroSkip => gpu.program,
             PrivacyMode::ZkConstantTime => 0,
         };
+        gpu.start_interval("splf_spectrum")?;
         launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr,active);
+        gpu.end_interval()?;
+        gpu.start_interval("splf_tree_dot")?;
         launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile,active);
+        gpu.end_interval()?;
         let out = gpu
             .read(gpu.tile, n * S1_RANK * 256)?
             .chunks_exact(S1_RANK * 256)
@@ -629,8 +650,10 @@ impl State<'_> {
             let wr = fl.w_rings[t] as u32;
             let np = fl.p_cnt[t] as u32;
             let table = fl.j_base(t, 0) >> 6;
-            launch!(gpu,@kernel,[k,BIN1_R as u32,1],256,
+            gpu.start_interval("splf_project")?;
+            launch!(gpu,@kernel,[k,BIN1_R as u32 / 4,1],256,
                     w,gpu.program,s2,mask,gpu.bin,wr,k,np,table,pitch,l1,l2,l3,sparse);
+            gpu.end_interval()?;
         }
         let [y, g] = gpu.read_many([
             (gpu.bin, fl.k * BIN1_R),
@@ -686,8 +709,10 @@ impl State<'_> {
                 let count = batch.min(fl.p_cnt[t] - p) as u32;
                 let first = p as u32;
                 let tiles = count * wires.div_ceil(32);
+                gpu.start_interval("splf_z")?;
                 launch!(gpu,@kernel,[tiles.div_ceil(8),1,1],256,
                         w,gpu.program,gpu.ring,wr,wires,k,first,count,invalid,sparse);
+                gpu.end_interval()?;
                 let last = t + 1 == self.buffers.len() && p + count as usize == fl.p_cnt[t];
                 let rows = count as usize * wires as usize;
                 let [data, flag] = gpu.read_many([
@@ -743,6 +768,10 @@ impl ResidentFold for State<'_> {
             );
         }
         self.tree(key, digits).map_err(failure)
+    }
+
+    fn supports_w0_tree(&self) -> bool {
+        true
     }
 
     fn retain_w0(&mut self, source: W0Source) {

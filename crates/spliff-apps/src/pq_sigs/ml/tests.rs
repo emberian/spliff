@@ -14,8 +14,9 @@ fn holds(rows: &Rows, link: WireLink) -> bool {
             .iter()
             .enumerate()
             .all(|(i, &b)| b == (v >> i & 1 != 0)),
-        WireLink::CopyStride(..) | WireLink::PinStride(..) => (0..link.repetitions())
-            .all(|i| holds(rows, link.instance(i).unwrap())),
+        WireLink::CopyStride(..) | WireLink::PinStride(..) => {
+            (0..link.repetitions()).all(|i| holds(rows, link.instance(i).unwrap()))
+        }
         WireLink::Product {
             table,
             a,
@@ -126,30 +127,38 @@ fn coordinated_edits_fail_the_serialized_relation() -> Result<()> {
         }
     };
 
-    // Change z in range, including both distances and its residue.
-    // Repair every butterfly, then propagate the resulting NTT to the
-    // product table. Even with a fresh quotient, the old w cannot match.
-    let orig = rows[az][0].clone();
-    let z = if field(&orig, coeff::Z, 23) == 0 {
-        1
-    } else {
-        0
+    // Mutations here rebuild the whole coefficient block, including
+    // every auxiliary distance and carry, before testing the links.
+    let replace = |src: &[bool], new_z: Option<i64>, clear: Option<usize>| {
+        let mut z: [i64; coeff::LANES as usize] =
+            from_fn(|i| field(src, coeff::Z + 23 * i as u32, 23));
+        let w: [i64; coeff::LANES as usize] = from_fn(|i| field(src, coeff::W + 23 * i as u32, 23));
+        let mut h: [bool; coeff::LANES as usize] = from_fn(|i| src[coeff::HINT as usize + i]);
+        if let Some(x) = new_z {
+            z[0] = x;
+        }
+        if let Some(i) = clear {
+            h[i] = false;
+        }
+        rebuild(&s.tables[az], |row| coeff::write(row, &z, &w, &h))
     };
-    let r = field(&orig, coeff::W, 23);
-    let hint = orig[coeff::HINT as usize];
-    rows[az][0] = rebuild(&s.tables[az], |row| coeff::write(row, z, r, hint));
+    let orig = rows[az][0].clone();
+    let z = i64::from(field(&orig, coeff::Z, 23) == 0);
+    rows[az][0] = replace(&orig, Some(z), None);
     assert_eq!(
         failures(&rows),
         [Copy(
             Port(az as u16, 0, coeff::Z),
             Port(ntt as u16, 0, 2),
-            23
+            23 * coeff::LANES as u16
         )]
     );
+    // Recompute the transform and every quotient. Even with a fresh
+    // pointwise quotient the old w cannot match modulo Q.
     let orig_ntt = rows[ntt][0].clone();
     let mut poly = from_fn(|i| field(&orig_ntt, 2 + 23 * i as u32, 23));
     poly[0] = z;
-    rows[ntt][0] = rebuild(&s.tables[ntt], |row| ntt::write_transform(row, poly));
+    rows[ntt][0] = rebuild(&s.tables[ntt], |row| ntt::write_transform(row, &poly));
     let [Copy(src, Port(dst, 0, base), width)]: [WireLink; 1] = failures(&rows).try_into().unwrap()
     else {
         panic!("expected NTT edge")
@@ -168,21 +177,23 @@ fn coordinated_edits_fail_the_serialized_relation() -> Result<()> {
     rows[ntt][0] = orig_ntt;
     rows[az][0] = orig;
 
-    // Remove a hint and recompute its valid UseHint result, the packed
-    // bitmap and the weight slack. Only the six-bit absorption edge fails.
-    let j = rows[az]
-        .iter()
-        .position(|v| v[coeff::HINT as usize])
+    // Recompute the Popcount schedule when replacing the bitmap.
+    let rebuild_challenge = |src: &[bool]| {
+        s.tables[ch].checked_row(
+            &src[2..SEED as usize],
+            &src[SEED as usize..][..s.tables[ch].num_hints as usize],
+        )
+    };
+    let index = (0..1024)
+        .find(|&i| rows[ch][0][HINTS as usize + i])
         .unwrap();
+    let j = index / coeff::LANES as usize;
     let saved = rows[az][j].clone();
     let saved_ch = rows[ch][0].clone();
-    let z = field(&saved, coeff::Z, 23);
-    let z = if z > Q / 2 { z - Q } else { z };
-    let r = field(&saved, coeff::W, 23);
-    rows[az][j] = rebuild(&s.tables[az], |row| coeff::write(row, z, r, false));
-    rows[ch][0][HINTS as usize + j] = false;
+    rows[az][j] = replace(&saved, None, Some(index % coeff::LANES as usize));
+    rows[ch][0][HINTS as usize + index] = false;
     insert(&mut rows[ch][0], SLACK, 7, field(&saved_ch, SLACK, 7) + 1);
-    assert!(s.tables[ch].check_assignment(&rows[ch][0]));
+    rows[ch][0] = rebuild_challenge(&rows[ch][0]).unwrap();
     let bad = failures(&rows);
     assert!(!bad.is_empty() && bad.iter().all(|edge| matches!(edge, Copy(Port(a,k,b),Port(d,_,_),_) if *a as usize==az && *k as usize==j && *b>=coeff::W1 && *d as usize==abs)));
     rows[az][j] = saved;
@@ -213,7 +224,16 @@ fn coordinated_edits_fail_the_serialized_relation() -> Result<()> {
     heavy[HINTS as usize..SLACK as usize].fill(false);
     heavy[HINTS as usize..][..81].fill(true);
     insert(&mut heavy, SLACK, 7, 0);
-    assert!(!s.tables[ch].check_assignment(&heavy));
+    assert!(rebuild_challenge(&heavy).is_none());
+    for name in ["sample_rejection", "sample_in_ball", "ntt256"] {
+        let i = id(name);
+        let t = &s.tables[i];
+        for bit in [2, t.num_wires / 2, t.num_wires - 1] {
+            rows[i][0][bit as usize] ^= true;
+            assert!(!t.check_assignment(&rows[i][0]), "{name} wire {bit}");
+            rows[i][0][bit as usize] ^= true;
+        }
+    }
     // Keep the local challenge equality true. Both external endpoints
     // must independently reject the replacement.
     for b in [SEED, DIGEST] {
@@ -235,7 +255,7 @@ fn canonical_residues_and_extreme_coefficients() {
     let t = coeff::spec();
     // (w, HighBits(w), UseHint(1,w)). Cover the closed positive tie,
     // zero-low decrement, and the exceptional interval adjacent to Q.
-    for (w, hi, adjusted) in [
+    let cases = [
         (0, 0, 43),
         (1, 0, 1),
         (95232, 0, 1),
@@ -245,18 +265,22 @@ fn canonical_residues_and_extreme_coefficients() {
         (Q - 95233, 43, 0),
         (Q - 95232, 0, 43),
         (Q - 1, 0, 43),
-    ] {
-        for z in [-MAX_Z, 0, MAX_Z] {
-            for hint in [false, true] {
-                let mut row = rebuild(&t, |r| coeff::write(r, z, w, hint));
-                assert_eq!(field(&row, coeff::W1, 6), if hint { adjusted } else { hi });
-                for j in 2..row.len() {
-                    row[j] ^= true;
-                    assert!(!t.check_assignment(&row), "wire {j} w={w} z={z}");
-                    row[j] ^= true;
-                }
-            }
-        }
+    ];
+    let z: [i64; coeff::LANES as usize] = from_fn(|i| [-MAX_Z, 0, MAX_Z][i % 3].rem_euclid(Q));
+    let w: [i64; coeff::LANES as usize] = from_fn(|i| cases[i / 6 % cases.len()].0);
+    let hints: [bool; coeff::LANES as usize] = from_fn(|i| i % 6 >= 3);
+    let mut row = rebuild(&t, |r| coeff::write(r, &z, &w, &hints));
+    for (i, &hint) in hints.iter().enumerate() {
+        let (_, hi, adjusted) = cases[i / 6 % cases.len()];
+        assert_eq!(
+            field(&row, coeff::W1 + 6 * i as u32, 6),
+            if hint { adjusted } else { hi }
+        );
+    }
+    for j in 2..row.len() {
+        row[j] ^= true;
+        assert!(!t.check_assignment(&row), "wire {j}");
+        row[j] ^= true;
     }
 }
 
@@ -283,7 +307,7 @@ fn mixed_keys_and_non_power_of_two_batches() -> Result<()> {
         .unwrap();
     check_stage1(&w, product);
     let t = &w.srel.tables[product];
-    assert_eq!((t.num_wires, t.constraints.len()), (501, 1));
+    assert_eq!((t.num_wires, t.constraints.len()), (13210, 32));
     let mut products = 0;
     for &link in &w.srel.hotwire.as_ref().unwrap().bindings {
         if let WireLink::Product {
@@ -296,16 +320,16 @@ fn mixed_keys_and_non_power_of_two_batches() -> Result<()> {
         {
             assert_eq!((table as usize, a_bits, b_bits), (product, 23, 23));
             for bit in [out, out + 22, out + 23, out + 45] {
-                rows[product][1024][bit as usize] ^= true;
+                rows[product][ntt::RUNS][bit as usize] ^= true;
                 assert!(!holds(&rows, link));
-                assert!(!t.check_assignment(&rows[product][1024]));
-                rows[product][1024][bit as usize] ^= true;
+                assert!(!t.check_assignment(&rows[product][ntt::RUNS]));
+                rows[product][ntt::RUNS][bit as usize] ^= true;
             }
             products += 1;
         }
     }
-    assert_eq!(products, 5);
-    rows[product][1024][2] ^= true;
+    assert_eq!(products, 5 * t.constraints.len());
+    rows[product][ntt::RUNS][2] ^= true;
     assert!(w
         .srel
         .hotwire
@@ -322,7 +346,7 @@ fn mixed_keys_and_non_power_of_two_batches() -> Result<()> {
 fn full_batch() -> Result<()> {
     let w = batch(None, 1024)?;
     layout(&w);
-    for (id, rows) in [8192, 1048576, 1024, 7168, 9216, 1024, 131072, 1024]
+    for (id, rows) in [8192, 16384, 1024, 7168, 9216, 1024, 1024, 1024]
         .into_iter()
         .enumerate()
     {
@@ -341,7 +365,7 @@ fn verifier_shape_and_extra_squeeze() -> Result<()> {
     assert!(ml_dsa44_relation(&public, &[0]).is_err());
     assert!(ml_dsa44_relation(&public[..PUBLIC - 1], &[1]).is_err());
     let (s, statement) = ml_dsa44_relation(&public, &[2])?;
-    let counts = vec![9, 1024, 1, 7, 9, 1, 264, 1];
+    let counts = vec![9, 16, 1, 7, 9, 1, 2, 1];
     Layout::new(&s, counts, &statement).unwrap();
     let links = &s.hotwire.as_ref().unwrap().bindings;
     assert!(links.contains(&Copy(Port(0, 0, OUT), Port(0, 1, INPUT), 1600)));
@@ -353,7 +377,7 @@ fn verifier_shape_and_extra_squeeze() -> Result<()> {
         .unwrap() as u16;
     assert!(links
         .iter()
-        .any(|e| matches!(e,Copy(Port(0,1,OUT),Port(t,128,_),8) if *t==trial)));
+        .any(|e| matches!(e,Copy(Port(0,1,OUT),Port(t,1,_),1088) if *t==trial)));
     Ok(())
 }
 
@@ -390,7 +414,11 @@ fn one_signature_receipts() -> Result<()> {
             }
         }
     }
-    let ch = key.tables.iter().position(|t| t.name == "challenge").unwrap();
+    let ch = key
+        .tables
+        .iter()
+        .position(|t| t.name == "challenge")
+        .unwrap();
     let t = &key.tables[ch];
     assert_eq!(streams[ch].total_rows(), 1);
     let changed = Changed(streams[ch]);
@@ -429,11 +457,24 @@ fn strided_public_batch_size() -> Result<()> {
         WireLink::PinStride(..) => 26,
         _ => unreachable!(),
     };
-    let expanded: usize = links.iter().map(|l| payload(&l.instance(0).unwrap()) * usize::from(l.repetitions())).sum();
+    let expanded: usize = links
+        .iter()
+        .map(|l| payload(&l.instance(0).unwrap()) * usize::from(l.repetitions()))
+        .sum();
     let compact: usize = links.iter().map(payload).sum();
-    eprintln!("ML-DSA-44 {n} bindings {count} -> {}, bytes {expanded} -> {compact}, relation {} -> {}", links.len(), bytes.len()+expanded-compact, bytes.len());
-    assert!(compact*64 < expanded);
+    eprintln!(
+        "ML-DSA-44 {n} bindings {count} -> {}, bytes {expanded} -> {compact}, relation {} -> {}",
+        links.len(),
+        bytes.len() + expanded - compact,
+        bytes.len()
+    );
+    assert!(compact * 16 < expanded);
     assert!(SrelBundle::decode(&bytes) == Some(s.clone()));
-    Layout::new(&s, vec![8192, 1048576, 1024, 7168, 9216, 1024, 131072, 1024], &stmt).unwrap();
+    Layout::new(
+        &s,
+        vec![8192, 16384, 1024, 7168, 9216, 1024, 1024, 1024],
+        &stmt,
+    )
+    .unwrap();
     Ok(())
 }

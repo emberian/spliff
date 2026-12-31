@@ -150,6 +150,18 @@ def gramMat {N K : Nat} (U W : Fin N → Fin K → Int) (a b : Fin K) : Int :=
 def rep3LocalGram {N K : Nat} (U W : Fin N → Fin K → Int) (a b : Fin K) : Int :=
   gramMat U U a b + gramMat U W a b + gramMat W U a b
 
+/-- Each tile of `GramShare::triangle` reuses the sum of the two left
+components across columns. The identity also holds after reduction modulo 2^32. -/
+theorem rep3_local_gram_factored {N K : Nat} (U W : Fin N → Fin K → Int) (a b : Fin K) :
+    rep3LocalGram U W a b =
+      finSum fun i : Fin N => (U i a + W i a) * U i b + U i a * W i b := by
+  unfold rep3LocalGram gramMat
+  rw [← finSum_add, ← finSum_add]
+  apply finSum_congr
+  intro i
+  rw [Int.add_mul]
+  omega
+
 private theorem gramMat_symm_add {N K : Nat} (U W : Fin N → Fin K → Int) (a b : Fin K) :
     gramMat U W a b + gramMat W U a b = gramMat U W b a + gramMat W U b a := by
   have h1 : gramMat U W a b = gramMat W U b a := by
@@ -1324,8 +1336,20 @@ theorem acceptingMasks_eq (beta top : Nat) (v : Int)
   repeat' split
   all_goals omega
 
-/-- The nine low adder bits and their carry in `direct.rs::predicate`.
-The upper 17 bits of u are tested for all zeros or all ones. -/
+/-- The byte carry used by `direct.rs::Predicate` is a bit. Rejection means
+that all 18 upper bits of the mask equal this carry. In particular the
+carry-save column of weight 256 cannot contain two set bits. -/
+theorem tag5_byte_predicate (u v : Int) (hu : 0 ≤ u ∧ u < 2^26) (hv : -128 ≤ v ∧ v ≤ 128) :
+    let low := u % 256 + v + 128
+    let carry := low / 256
+    (0 ≤ low ∧ low < 512) ∧ (carry = 0 ∨ carry = 1) ∧
+      (boxAccepts 128 (2^26) v u ↔ u / 256 ≠ 262143 * carry) := by
+  intro low carry
+  unfold boxAccepts
+  dsimp [carry, low]
+  omega
+
+/-- The equivalent split at bit nine, with the same accepting-mask count. -/
 theorem tag5_predicate (u v : Int) (hu : 0 ≤ u ∧ u < 2^26) (hv : -128 ≤ v ∧ v ≤ 128) :
     let low := u % 512 + v + 128
     let high := u / 512

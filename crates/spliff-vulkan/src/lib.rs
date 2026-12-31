@@ -4,6 +4,8 @@
 mod device;
 mod digest;
 mod panel;
+mod quotient;
+mod radix4;
 mod resident;
 #[cfg(test)]
 mod tests;
@@ -130,6 +132,14 @@ impl FusedTableEngine for VulkanRdnaEngine {
 
     fn name(&self) -> &'static str {
         "spliff-vulkan-rdna"
+    }
+
+    fn radix4_tail(
+        &self,
+        input: &spliff_prover::stage1::Radix4Tail<'_>,
+        bind: &mut spliff_prover::stage1::Radix4Bind<'_>,
+    ) -> resident::Proof<spliff_core::E4> {
+        radix4::run(self, input, bind)
     }
 
     fn packed_b4(

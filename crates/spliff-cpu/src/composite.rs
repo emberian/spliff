@@ -575,6 +575,14 @@ impl FusedTableEngine for CompositeEngine {
         "spliff-composite"
     }
 
+    fn radix4_tail(
+        &self,
+        input: &spliff_prover::stage1::Radix4Tail<'_>,
+        bind: &mut spliff_prover::stage1::Radix4Bind<'_>,
+    ) -> Result<spliff_core::E4, ProveError> {
+        self.try_shared(|engine| engine.radix4_tail(input, bind))
+    }
+
     fn resident_b4_fold<'a>(
         &'a self,
         s: &'a SrelBundle,

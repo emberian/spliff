@@ -53,12 +53,20 @@ impl Isa {
     pub fn dotprod() -> bool {
         std::arch::is_aarch64_feature_detected!("dotprod")
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn use_accelerate(self) -> bool {
+        // Packed byte counts and UDOT avoid expanding the public masks
+        // and streaming a new f32 witness stripe for every SGEMM.
+        self == Self::Neon && !Self::dotprod()
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Scalar => "spliff-cpu-scalar",
             #[cfg(target_arch = "aarch64")]
             Self::Neon => {
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && Self::dotprod() {
+                    "spliff-cpu-neon-dotprod"
+                } else if cfg!(target_os = "macos") {
                     "spliff-cpu-neon-accelerate"
                 } else {
                     "spliff-cpu-neon"

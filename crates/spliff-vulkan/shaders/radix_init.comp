@@ -1,0 +1,32 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "radix4.glsl"
+layout(std430,binding=0) readonly buffer Digits { uint d[]; };
+uint four(uint x) {
+    // Each byte is in -2..1. Bias in its own two low bits.
+    x^=0x02020202u;
+    return (x&3)|((x>>6)&12)|((x>>12)&48)|((x>>18)&192);
+}
+void main() {
+    uint j=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*128;
+    if(p.step==1) {
+        a[BOUND+j]=interpolate(a[TABLE+(j&255u)],a[TABLE+(j>>8)],a[0]);
+        return;
+    }
+    uint first=2*j, i=p.base+first, ring=i/64;
+    F scale=ring<p.data ? times(a[p.high+first/64],a[SCALE]) : F(0);
+    F tau=a[p.tau+first/64];
+    uint packed=0;
+    for(uint k=0;k<2;k++) {
+        uint lo=(i+k)%64;
+        F l=ring<p.data ? times(scale,a[LOW+lo]) :
+            (ring-p.data<p.pads ? a[PADS+(ring-p.data)*64+lo] : F(0));
+        row[2*(first+k)]=l;
+        row[2*(first+k)+1]=times(tau,a[TAU+lo]);
+        uint off=p.digits+2*(first+k);
+        uint c=first+k<p.count ? four(d[off])|(four(d[off+1])<<8) : 0xaaaau;
+        packed|=c<<(k*16);
+    }
+    codes[16*p.n+j]=packed;
+}

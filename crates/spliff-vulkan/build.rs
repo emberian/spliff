@@ -1,6 +1,6 @@
 use std::{env, fs, io, path::PathBuf, process::Command};
 
-const KERNELS: [&str; 14] = [
+const KERNELS: [&str; 20] = [
     "trace_bitslice",
     "trace_window",
     "trace_sha256",
@@ -15,6 +15,12 @@ const KERNELS: [&str; 14] = [
     "pm60",
     "spectrum",
     "tree_dot",
+    "trace_keccak",
+    "quotient_ntt",
+    "quotient_dot",
+    "radix_init",
+    "radix_bind",
+    "radix_grid",
 ];
 
 fn main() {
@@ -101,6 +107,7 @@ fn main() {
         println!("cargo:warning=Vulkan disabled. Install glslc or glslangValidator with SPIR-V 1.6 support and rebuild.");
     }
     let mut registry = format!("const SHADERS: &[&[u8]] = &[{kernels}];\n");
+    registry.push_str(&format!("const KERNEL_NAMES: &[&str] = &{KERNELS:?};\n"));
     for (id, name) in KERNELS.iter().enumerate() {
         registry.push_str(&format!(
             "pub const {}: usize = {id};\n",

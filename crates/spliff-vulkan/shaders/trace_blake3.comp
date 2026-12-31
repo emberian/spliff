@@ -1,10 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define SCRATCH_WORDS 8u
+#define SCRATCH_TAIL 8u
 #include "trace_weighted.glsl"
 
 void halfG(inout Writer w,inout uint a,inout uint b,inout uint c,inout uint d,
-           uint msg,uint r,uint s,bool product) {
+           uint msg,uint r,uint s,bool product,bool finish) {
     uvec2 x=uvec2(a,0);
     plus(x,b); plus(x,msg);
     a=x.x; word(w,a); bits(w,x.y,2);
@@ -13,6 +14,7 @@ void halfG(inout Writer w,inout uint a,inout uint b,inout uint c,inout uint d,
     uint carry;
     c=uaddCarry(c,d,carry);
     word(w,c); bits(w,carry,1);
+    if(finish) return;
     word(w,b&c);
     b=ror(b^c,s);
 }
@@ -22,16 +24,16 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
     for(uint round=0;round<7;round++) {
         // The first four d operands are constants, so the descriptor
         // omits those products. All other products precede rotation.
-#define G(i,j,k,l,x,y,emit) halfG(w,a.i,b.j,c.k,d.l,x,16,12,emit); \
-                            halfG(w,a.i,b.j,c.k,d.l,y,8,7,true);
-        G(x,x,x,x,m0.x,m0.y,round!=0)
-        G(y,y,y,y,m0.z,m0.w,round!=0)
-        G(z,z,z,z,m1.x,m1.y,round!=0)
-        G(w,w,w,w,m1.z,m1.w,round!=0)
-        G(x,y,z,w,m2.x,m2.y,true)
-        G(y,z,w,x,m2.z,m2.w,true)
-        G(z,w,x,y,m3.x,m3.y,true)
-        G(w,x,y,z,m3.z,m3.w,true)
+#define G(i,j,k,l,x,y,emit,diagonal) halfG(w,a.i,b.j,c.k,d.l,x,16,12,emit,false); \
+                            halfG(w,a.i,b.j,c.k,d.l,y,8,7,true,round==6 && diagonal);
+        G(x,x,x,x,m0.x,m0.y,round!=0,false)
+        G(y,y,y,y,m0.z,m0.w,round!=0,false)
+        G(z,z,z,z,m1.x,m1.y,round!=0,false)
+        G(w,w,w,w,m1.z,m1.w,round!=0,false)
+        G(x,y,z,w,m2.x,m2.y,true,true)
+        G(y,z,w,x,m2.z,m2.w,true,true)
+        G(z,w,x,y,m3.x,m3.y,true,true)
+        G(w,x,y,z,m3.z,m3.w,true,true)
         if(round==6) break;
         uvec4 n0=uvec4(m0.z,m1.z,m0.w,m2.z);
         uvec4 n1=uvec4(m1.w,m0.x,m1.x,m3.y);
@@ -39,7 +41,10 @@ void render(inout Writer w,uvec4 h0,uvec4 h1,uvec4 m0,uvec4 m1,uvec4 m2,uvec4 m3
         uvec4 n3=uvec4(m2.y,m3.z,m3.w,m2.x);
         m0=n0; m1=n1; m2=n2; m3=n3;
     }
-    a&=c; b&=d;
+    a&=c;
+    b=(b>>7)|(b<<25);
+    uvec4 rot=(c.yzwx>>7)|(c.yzwx<<25);
+    b=(b&rot)|((b^rot)&d);
     word(w,a.x); word(w,a.y); word(w,a.z); word(w,a.w);
     word(w,b.x); word(w,b.y); word(w,b.z); word(w,b.w);
 }

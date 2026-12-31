@@ -199,7 +199,9 @@ impl CpuEngine {
                 plan.project(self.isa, &s.j, w, &scratch.selected, &mut scratch.packed, y)
             }
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            (Isa::Neon, None) => s.projection().project_into(w, &mut scratch.projection, y),
+            (isa, None) if isa.use_accelerate() => {
+                s.projection().project_into(w, &mut scratch.projection, y)
+            }
             _ => {
                 let (diff, neg, bias) = s.signed_j();
                 product::signed_counts_into(self.isa, diff, neg, bias, w, s.stride, y);
@@ -315,16 +317,29 @@ impl FusedTableEngine for CpuEngine {
         let begin = Instant::now();
         let s = Session::new(spec, inputs.total_rows(), fold_seed, privacy);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.isa == Isa::Neon && s.count > 0 && s.compact.is_none() {
+        if self.isa.use_accelerate() && s.count > 0 && s.compact.is_none() {
             s.prepare_projection();
         }
         let mut fold = Reduction::new(&s, table_idx, self.name());
-        schedule::run(
-            s.count,
-            || Scratch(Batch::buffer(s.stride * 32), privacy),
-            |index, slot| self.batch(&s, index, inputs, slot),
-            |index, slot| fold.push_single(&s, index, slot),
-        );
+        let mut run = || {
+            schedule::run(
+                s.count,
+                || Scratch(Batch::buffer(s.stride * 32), privacy),
+                |index, slot| self.batch(&s, index, inputs, slot),
+                |index, slot| fold.push_single(&s, index, slot),
+            );
+        };
+        // The ordered consumer also computes panels. Run it on a placed
+        // worker so a serial caller cannot compete with one of the other
+        // producers on the same core while a pool thread sits idle.
+        if s.count > 1
+            && rayon::current_num_threads() > 1
+            && rayon::current_thread_index().is_none()
+        {
+            rayon::scope(|_| run());
+        } else {
+            run();
+        }
         fold.finish(&s, begin.elapsed().as_secs_f64() * 1e3)
     }
 }

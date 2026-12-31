@@ -149,8 +149,10 @@ pub(super) unsafe fn transpose_zen(w: &[__m512i], out: &mut [u32], stride: usize
                 );
                 for row in start..n.min(start + 8) {
                     let m = _mm512_movepi8_mask(x);
-                    out[row * stride + block * 2] = m as u32;
-                    out[row * stride + block * 2 + 1] = (m >> 32) as u32;
+                    // Store both halves together so KMOVQ can write the
+                    // mask directly, even for an unaligned row.
+                    let start = row * stride + block * 2;
+                    out[start..start + 2].copy_from_slice(&[m as u32, (m >> 32) as u32]);
                     x = _mm512_add_epi8(x, x);
                 }
                 v = v.map(|x| _mm512_srli_epi32::<8>(x));

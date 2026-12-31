@@ -171,12 +171,22 @@ fn commit_level_plane_major(
     get: &RingReader<'_>,
     r_blk: usize,
     privacy: PrivacyMode,
+    repeated: &[bool],
 ) -> Vec<[i32; PM60_D]> {
+    // Full blocks of encoded logical zero have the same nonzero image.
+    // The key columns restart at zero in each block.
+    let shared = repeated.iter().position(|&same| same).map(|j| {
+        let start = j * r_blk;
+        BlockScratch::default().commit(key, (start..start + r_blk).map(get), privacy)
+    });
     let m = len.div_ceil(r_blk);
     let m_pad = m.next_power_of_two();
     let block_imgs: Vec<_> = (0..m)
         .into_par_iter()
         .map_init(BlockScratch::default, |scratch, j| {
+            if repeated.get(j) == Some(&true) {
+                return shared.unwrap();
+            }
             let start = j * r_blk;
             let end = (start + r_blk).min(len);
             scratch.commit(key, (start..end).map(get), privacy)
@@ -269,6 +279,7 @@ impl PcsTree {
         get: &RingReader<'_>,
         engine: Option<&mut (dyn crate::stage1::ResidentFold + '_)>,
         privacy: PrivacyMode,
+        repeated: &[bool],
     ) -> Result<Levels, crate::ProveError> {
         if len <= PCS_LEAF_MAX {
             return Ok(vec![(0..len).map(get).collect()]);
@@ -290,7 +301,7 @@ impl PcsTree {
         #[cfg(target_family = "wasm")]
         let _ = engine;
         Ok(higher(commit_level_plane_major(
-            key, len, get, width, privacy,
+            key, len, get, width, privacy, repeated,
         )))
     }
 
@@ -319,7 +330,7 @@ impl PcsTree {
             }
             let r_blk = block_width_for_tree(len);
             let cur = levels.last().unwrap();
-            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, privacy);
+            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, privacy, &[]);
             levels.push(next);
         }
         levels

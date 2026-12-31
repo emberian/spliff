@@ -179,9 +179,9 @@ macro_rules! tiles {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! signed_tiles {
     ($diff:ident, $neg:ident, $bias:ident, $b:ident, $stride:ident, $out:ident,
-     $rows:literal, $cols:literal, |$d:ident,$n:ident,$y:ident| $body:block) => {{
+     $rows:literal, $cols:literal, $width:expr, |$d:ident,$n:ident,$y:ident| $body:block) => {{
         let (m, cols) = ($diff.len() / $stride, $b.len() / $stride);
-        let block = 32 / $cols * $cols;
+        let block = $width / $cols * $cols;
         for first in (0..cols).step_by(block) {
             for i in (0..m).step_by($rows) {
                 let $d: [*const u32; $rows] =
@@ -289,7 +289,7 @@ unsafe fn neon_signed(
     stride: usize,
     out: &mut [i32],
 ) {
-    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, |d, n, y| {
+    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, 32, |d, n, y| {
         neon_signed_tile::<false>(d, n, y, stride)
     });
 }
@@ -304,7 +304,7 @@ unsafe fn neon_signed_dotprod(
     stride: usize,
     out: &mut [i32],
 ) {
-    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, |d, n, y| {
+    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, 32, |d, n, y| {
         neon_signed_tile::<true>(d, n, y, stride)
     });
 }
@@ -459,7 +459,7 @@ unsafe fn avx2_signed(
     stride: usize,
     out: &mut [i32],
 ) {
-    signed_tiles!(diff, neg, bias, b, stride, out, 2, 3, |d, n, y| {
+    signed_tiles!(diff, neg, bias, b, stride, out, 2, 3, 32, |d, n, y| {
         avx2_signed_tile(d, n, y, stride)
     });
 }
@@ -575,7 +575,10 @@ unsafe fn zen_signed(
     stride: usize,
     out: &mut [i32],
 ) {
-    signed_tiles!(diff, neg, bias, b, stride, out, 6, 4, |d, n, y| {
+    // Two pointers per sign row plus four columns fit in registers.
+    // Reuse up to 512 KiB of W per sweep of the two sign planes.
+    let width = (128 * 1024 / stride).clamp(4, 64);
+    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, width, |d, n, y| {
         zen_signed_tile(d, n, y, stride)
     });
 }
@@ -584,28 +587,26 @@ unsafe fn zen_signed(
 #[target_feature(enable = "avx512f,avx512vpopcntdq")]
 #[inline(never)]
 unsafe fn zen_signed_tile(
-    d: [*const u32; 6],
-    n: [*const u32; 6],
+    d: [*const u32; 4],
+    n: [*const u32; 4],
     y: [*const u32; 4],
     stride: usize,
-) -> [[i32; 4]; 6] {
+) -> [[i32; 4]; 4] {
     let full = stride / 16 * 16;
     let tail = (1u16 << (stride % 16)) - 1;
-    let mut sums = [[_mm512_setzero_si512(); 4]; 6];
+    let mut sums = [[_mm512_setzero_si512(); 4]; 4];
     macro_rules! step {
         ($load:expr) => {{
             let load = $load;
             let right = y.map(load);
-            for r in 0..6 {
+            for r in 0..4 {
                 let diff = load(d[r]);
                 let neg = load(n[r]);
                 for c in 0..4 {
                     // 0x28 = (A ^ B) & C for A = right[c], B = neg, C = diff.
                     sums[r][c] = _mm512_add_epi64(
                         sums[r][c],
-                        _mm512_popcnt_epi64(_mm512_ternarylogic_epi32::<0x28>(
-                            right[c], neg, diff,
-                        )),
+                        _mm512_popcnt_epi64(_mm512_ternarylogic_epi64::<0x28>(right[c], neg, diff)),
                     );
                 }
             }
@@ -864,7 +865,7 @@ fn packed_product_tiles_and_byte_overflow_boundary() {
     for stride in [
         1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 123, 124, 125, 128, 247, 248, 249, 256, 1904,
     ] {
-        let mut data = vec![u32::MAX; (7 + 33) * stride];
+        let mut data = vec![u32::MAX; (7 + 65) * stride];
         for varied in [false, true] {
             if varied {
                 for (i, x) in data.iter_mut().enumerate() {
@@ -874,7 +875,7 @@ fn packed_product_tiles_and_byte_overflow_boundary() {
                 }
             }
             let (a, b) = data.split_at(7 * stride);
-            let weights: Vec<_> = (0..33).map(|i| (128 + 121 * i) as i8).collect();
+            let weights: Vec<_> = (0..65).map(|i| (128 + 121 * i) as i8).collect();
             let expected = fold(Isa::Scalar, b, stride, &weights);
             #[cfg(target_arch = "aarch64")]
             if variants.contains(&Isa::Neon) {

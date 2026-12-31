@@ -136,13 +136,21 @@ pub(super) fn zero(t: &mut TableSpec, x: Word) -> u32 {
 // The matrix keeps only the carry at each 32-bit boundary. For
 // subtraction the schedule complements y in scratch and the equation
 // uses 2^32 - 1 - y directly.
-fn arithmetic(t: &mut TableSpec, a: Word, b: Word, mut carry: u32, sub: bool) -> (Word, u32) {
+pub(super) fn arithmetic(
+    t: &mut TableSpec,
+    a: Word,
+    b: Word,
+    mut carry: u32,
+    sub: bool,
+    output: Option<Word>,
+    word: bool,
+) -> (Word, u32) {
     let scratch = t.num_hints + 2;
-    let mut z = [0; 64];
-    for start in [0, 32] {
+    let mut z = output.unwrap_or([0; 64]);
+    for start in (0..if word { 32 } else { 64 }).step_by(32) {
         let base = t.num_wires;
-        let cout = base + 32;
-        t.num_wires += 33;
+        let cout = base + if output.is_some() { 0 } else { 32 };
+        t.num_wires = cout + 1;
         let mut eq = Vec::with_capacity(100);
         eq.extend([(carry, 1, 0), (cout, -1, 32)]);
         if sub {
@@ -151,20 +159,35 @@ fn arithmetic(t: &mut TableSpec, a: Word, b: Word, mut carry: u32, sub: bool) ->
         for i in 0..32 {
             let j = start + i;
             let (x, y) = (a[j], b[j]);
-            z[j] = base + i as u32;
-            let next = if i == 31 { cout } else { scratch };
+            if output.is_none() {
+                z[j] = base + i as u32;
+            }
             let sign = if sub { -1 } else { 1 };
             eq.extend([(x, 1, i as u8), (y, sign, i as u8), (z[j], -1, i as u8)]);
             let y = if sub {
-                t.forward_schedule.push(BitSliceOp::Not { dst: scratch + 1, a: y });
+                t.forward_schedule.push(BitSliceOp::Not {
+                    dst: scratch + 1,
+                    a: y,
+                });
                 scratch + 1
             } else {
                 y
             };
-            t.forward_schedule.push(BitSliceOp::SkipAdd {
-                dst_lo: z[j],
-                dst_hi: next,
-                inputs: [x, x, y, y, carry, carry, 0],
+            // When the result is an existing port, compute just the carry.
+            let next = if i == 31 { cout } else { scratch };
+            t.forward_schedule.push(if output.is_some() {
+                BitSliceOp::Maj3 {
+                    dst: next,
+                    a: x,
+                    b: y,
+                    c: carry,
+                }
+            } else {
+                BitSliceOp::SkipAdd {
+                    dst_lo: z[j],
+                    dst_hi: next,
+                    inputs: [x, x, y, y, carry, carry, 0],
+                }
             });
             carry = next;
         }
@@ -173,10 +196,10 @@ fn arithmetic(t: &mut TableSpec, a: Word, b: Word, mut carry: u32, sub: bool) ->
     (z, carry)
 }
 pub(super) fn add(t: &mut TableSpec, a: Word, b: Word, carry: u32) -> (Word, u32) {
-    arithmetic(t, a, b, carry, false)
+    arithmetic(t, a, b, carry, false, None, false)
 }
 pub(super) fn sub(t: &mut TableSpec, x: Word, y: Word) -> (Word, u32) {
-    let (diff, ge) = arithmetic(t, x, y, 1, true);
+    let (diff, ge) = arithmetic(t, x, y, 1, true, None, false);
     (diff, not(t, ge))
 }
 pub(super) fn negate_if(t: &mut TableSpec, x: Word, sign: u32) -> Word {
@@ -185,29 +208,4 @@ pub(super) fn negate_if(t: &mut TableSpec, x: Word, sign: u32) -> Word {
     }
     let flipped = x.map(|b| xor(t, b, sign));
     add(t, flipped, [0; 64], sign).0
-}
-pub(super) fn mux(t: &mut TableSpec, c: u32, yes: Word, no: Word) -> Word {
-    let scratch = t.num_hints + 2;
-    from_fn(|i| {
-        let (a, b) = (yes[i], no[i]);
-        if a == b {
-            return a;
-        }
-        let selected = and(t, c, a);
-        if b == 0 {
-            return selected;
-        }
-        // If a and b differ, the third vote selects a exactly when c
-        // is set. The matrix checks dst = c*a + b - c*b.
-        let dst = t.num_wires;
-        t.num_wires += 1;
-        t.forward_schedule.push(BitSliceOp::Xor { dst: scratch, a: c, b });
-        t.forward_schedule.push(BitSliceOp::Maj3 { dst, a, b, c: scratch });
-        t.constraints.push(SparseRow::product(
-            vec![(selected, 1), (b, 1), (dst, -1)],
-            c,
-            b,
-        ));
-        dst
-    })
 }

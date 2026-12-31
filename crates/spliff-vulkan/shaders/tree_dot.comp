@@ -2,6 +2,7 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_GOOGLE_include_directive : require
 #include "field.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
 layout(push_constant) uniform Params { uint src,dst,ranks,mode; } p;
@@ -11,9 +12,14 @@ void main() {
     uint64_t sum=0;
     for(uint i=0;i<2048;i+=DOT_CHUNK) {
         Wide acc=Wide(0ul,0ul);
-        for(uint j=0;j<DOT_CHUNK;j++) {
-            uint64_t x=a[src+(i+j)*128];
-            if(p.mode==0u || x!=0ul) mac(acc,x,a[key+(i+j)*128]);
+        // Issue eight independent reads before testing for empty
+        // frequencies. A per-word branch otherwise serializes the loads.
+        for(uint j=0;j<DOT_CHUNK;j+=8) {
+            uint64_t x[8];
+            [[unroll]] for(uint k=0;k<8;k++) x[k]=a[src+(i+j+k)*128];
+            [[unroll]] for(uint k=0;k<8;k++) {
+                if(p.mode==0u || x[k]!=0ul) mac(acc,x[k],a[key+(i+j+k)*128]);
+            }
         }
         sum+=finish60(acc);
     }

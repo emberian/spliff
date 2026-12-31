@@ -16,30 +16,125 @@ pub(super) fn lattice(
     key: &[Ring60],
     z: &[Bits],
     err: &[Bits],
-) -> Vec<Bits> {
+) -> (Vec<Bits>, Vec<Bits>) {
     let cols = z.len() / 64;
     let rank = profile.rank();
-    // Make the unrotated digit runs the first physical occurrences.
-    // Later rotations can then use contiguous copy ranges.
-    let a = |s: usize, r: usize, j: usize| key[r * cols + j / 8][8 * s + j % 8];
-    let dots: [usize; 8] = from_fn(|s| {
-        g.stage("matrix-dot", 1, |k| {
-            let v: Vec<_> = (0..cols * 8).map(|_| k.input(DIGIT)).collect();
-            for r in 0..rank {
-                let mut e = vec![];
-                for (j, b) in v.iter().enumerate() {
-                    unsigned(&mut e, b, codec::centered(a(s, r, j)).into());
-                }
-                unsigned(&mut e, &k.input(60), -1);
-                k.residue(e);
-            }
-        })
-    });
-    let tr = ring_transform_stage(g, "ring-tr-s32", 32, true, 0);
-    let zs: Vec<_> = z
+    // Store each coefficient across all columns contiguously. Rotating a
+    // slot then copies two runs per digit, independent of the column count.
+    let a = |s: usize, r: usize, j: usize| key[r * cols + j % cols][8 * s + j / cols];
+    // Compile the large fixed coefficient tables independently. Indexed
+    // collection preserves the slot order used by the generated key.
+    let first = g.stages.len();
+    if g.record {
+        use rayon::prelude::*;
+        let dots: Vec<_> = (0..8)
+            .into_par_iter()
+            .map(|s| {
+                Stage::new("matrix-dot", 1, |k| {
+                    let v: Vec<_> = (0..cols * 8).map(|_| k.input(DIGIT)).collect();
+                    for r in 0..rank {
+                        let mut e = vec![];
+                        for (j, b) in v.iter().enumerate() {
+                            unsigned(&mut e, b, codec::centered(a(s, r, j)).into());
+                        }
+                        unsigned(&mut e, &k.input(60), -1);
+                        k.residue(e);
+                    }
+                })
+            })
+            .collect();
+        g.stages.extend(dots);
+    }
+    let mut zs: Vec<_> = z
         .chunks_exact(64)
-        .map(|v| call_ring_transform(g, tr, v, true, 0))
+        .map(|ring| ring_slots(g, ring, true, 0))
         .collect();
+    let twisted: Vec<Vec<Bits>> = zs
+        .iter()
+        .map(|slots| {
+            slots
+                .iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    // The constant coefficient never wraps.
+                    if i % 8 == 0 {
+                        vec![]
+                    } else {
+                        g.bits(mul60(TWISTS[i / 8], g.value(x)), 60)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let tr = ring_transform_stage(g, "ring-tr-s32", 32, true, 0);
+    for (ring, slots) in z.chunks_exact(64).zip(&zs) {
+        g.call(
+            tr,
+            ring.iter()
+                .step_by(8)
+                .chain(slots.iter().step_by(8))
+                .flatten()
+                .copied(),
+        );
+    }
+    // Batch columns in the same digit order as matrix-dot. The short
+    // group has its own width, so it adds no padded products.
+    const GROUP: usize = 8;
+    let full = cols / GROUP * GROUP;
+    for (start, end, width) in [(0, full, GROUP), (full, cols, cols - full)] {
+        if start == end {
+            continue;
+        }
+        let wrap = g.stage("matrix-wrap", 1, |k| {
+            let inputs: Vec<Ext> = (0..width).map(|_| from_fn(|_| k.input(32))).collect();
+            let [plain, wrapped] = from_fn(|_| {
+                let mut v: Vec<Ext> = (0..width).map(|_| from_fn(|_| vec![])).collect();
+                for s in 0..8 {
+                    for _ in 0..DIGITS {
+                        for col in &mut v {
+                            col[s].extend(k.input(DIGIT));
+                        }
+                    }
+                }
+                v
+            });
+            for col in 0..width {
+                k.check_transform(&inputs[col], &plain[col], true, 0);
+                for (s, t) in TWISTS.into_iter().enumerate() {
+                    let mut e = vec![];
+                    unsigned(&mut e, &plain[col][s], codec::centered(t).into());
+                    unsigned(&mut e, &wrapped[col][s], -1);
+                    k.residue(e);
+                }
+            }
+        });
+        let mut args = Vec::with_capacity(width * 8 * (32 + 120));
+        for base in (start..end).step_by(width) {
+            for i in 1..8 {
+                args.clear();
+                for col in base..base + width {
+                    args.extend(
+                        z[64 * col + i..]
+                            .iter()
+                            .step_by(8)
+                            .take(8)
+                            .flatten()
+                            .copied(),
+                    );
+                }
+                for v in [&zs, &twisted] {
+                    for s in 0..8 {
+                        for d in 0..DIGITS {
+                            for col in &v[base..base + width] {
+                                args.extend_from_slice(&col[8 * s + i][d * DIGIT..(d + 1) * DIGIT]);
+                            }
+                        }
+                    }
+                }
+                g.call(wrap, args.iter().copied());
+            }
+        }
+    }
     let image = {
         let inputs: Vec<Ring60> = zs.iter().map(|v| from_fn(|i| g.value(&v[i]))).collect();
         let mut u = Vec::with_capacity(64 * rank);
@@ -53,49 +148,32 @@ pub(super) fn lattice(
         }
         u
     };
-    let wrap = g.stage("matrix-wrap", 1, |k| {
-        for t in TWISTS {
-            let mut e = vec![];
-            unsigned(&mut e, &k.input(60), codec::centered(t).into());
-            unsigned(&mut e, &k.input(60), -1);
-            k.residue(e);
-        }
-    });
-    let mut twisted = zs.clone();
-    for (src, dst) in zs.iter().zip(&mut twisted) {
-        // z_0 never wraps.
-        for i in 1..8 {
-            let mut args = vec![];
-            for (s, t) in TWISTS.into_iter().enumerate() {
-                let j = 8 * s + i;
-                dst[j] = g.bits(mul60(t, g.value(&src[j])), 60);
-                args.extend(&src[j]);
-                args.extend(&dst[j]);
-            }
-            g.call(wrap, args);
-        }
-    }
     let mut parts = vec![vec![]; rank * 64];
-    for (s, stage) in dots.into_iter().enumerate() {
+    let mut args = Vec::with_capacity(cols * 8 * DIGIT + rank * 60);
+    let mut acc = vec![0; rank];
+    for s in 0..8 {
         for i in [7, 0, 1, 2, 3, 4, 5, 6] {
             for d in 0..DIGITS {
-                let mut args = vec![];
-                let mut acc = vec![0; rank];
+                args.clear();
+                acc.fill(0);
                 for j in 0..cols * 8 {
-                    let v = if i >= j % 8 { &zs } else { &twisted };
-                    let b = &v[j / 8][8 * s + (8 + i - j % 8) % 8][d * DIGIT..(d + 1) * DIGIT];
+                    let v = if i >= j / cols { &zs } else { &twisted };
+                    let b =
+                        &v[j % cols][8 * s + (8 + i - j / cols) % 8][d * DIGIT..(d + 1) * DIGIT];
                     args.extend(b);
                     let val = g.value(b);
                     for (r, x) in acc.iter_mut().enumerate() {
-                        *x = add60(*x, mul60(a(s, r, j), val));
+                        *x += u128::from(a(s, r, j)) * u128::from(val);
                     }
                 }
-                for (r, x) in acc.into_iter().enumerate() {
-                    let b = g.bits(x, 60);
+                // Fewer than 512 products of a 60-bit weight and a
+                // 20-bit digit fit exactly in one u128 accumulator.
+                for (r, &x) in acc.iter().enumerate() {
+                    let b = g.bits((x % u128::from(P60)) as u64, 60);
                     args.extend(&b);
                     parts[64 * r + 8 * s + i].extend(b);
                 }
-                g.call(stage, args);
+                g.call(first + s, args.iter().copied());
             }
         }
     }
@@ -119,16 +197,13 @@ pub(super) fn lattice(
     });
     for r in 0..rank {
         for i in 0..8 {
-            let mut args = vec![];
-            for v in [&image[..], err, &parts] {
-                for j in 0..8 {
-                    args.extend(&v[64 * r + 8 * j + i]);
-                }
-            }
-            g.call(combine, args);
+            let row = [&image[..], err, &parts]
+                .into_iter()
+                .flat_map(|v| v[64 * r + i..].iter().step_by(8).take(8));
+            g.call(combine, row.flatten().copied());
         }
     }
-    image
+    (image, zs.swap_remove(0))
 }
 
 // Four pairwise coprime primes, each with a primitive 128th root.
@@ -166,10 +241,18 @@ impl Kernel {
         v
     }
 
-    fn nonce_product(&mut self, m: i128, root: i128) {
-        let c: Vec<_> = (0..64).map(|_| self.input(6)).collect();
-        let t: Vec<_> = (0..64).map(|_| self.input(42)).collect();
-        let y: Vec<_> = (0..64).map(|_| self.input(54)).collect();
+    // The four congruences must use the very same signed lift.
+    fn nonce_product(&mut self, fields: &[(i128, i128)]) -> [Bits; 64] {
+        let c: [Bits; 64] = from_fn(|_| self.input(6));
+        let t: [Bits; 64] = from_fn(|_| self.input(42));
+        let y = from_fn(|_| self.input(54));
+        for &(m, root) in fields {
+            self.nonce_field(m, root, &c, &t, &y);
+        }
+        y
+    }
+
+    fn nonce_field(&mut self, m: i128, root: i128, c: &[Bits], t: &[Bits], y: &[Bits]) {
         let mut powers = [1; 128];
         for i in 1..128 {
             powers[i] = powers[i - 1] * root % m;
@@ -191,7 +274,7 @@ impl Kernel {
                     self.small_value(e, m)
                 })
             };
-            let (cc, tt, yy) = (inner(&c, true), inner(&t, false), inner(&y, true));
+            let (cc, tt, yy) = (inner(c, true), inner(t, false), inner(y, true));
             for i in (r..128).step_by(16) {
                 let eval = |a: &Ext| {
                     let mut e = vec![];
@@ -203,7 +286,7 @@ impl Kernel {
                 let x = self.small_value(eval(&cc), m);
                 let z = self.small_value(eval(&tt), m);
                 let mut e = eval(&yy);
-                self.product(&mut e, &x, &z, -1, false, false);
+                unsigned(&mut e, &self.mul_unsigned(&x, &z), -1);
                 self.small_zero(e, m);
             }
         }
@@ -218,21 +301,23 @@ pub(super) fn nonce(
     image: &[Bits],
     drop: u32,
 ) {
-    let checks = FIELDS.map(|(m, r)| g.stage("nonce-ntt", 1, |k| k.nonce_product(m, r)));
-    let check = g.stage("nonce-image", 8, |k| {
-        let mut e = vec![];
-        signed(&mut e, &k.input(54), 1 << DROP_T);
-        unsigned(&mut e, &k.input((60 - drop) as usize), 1 << drop);
-        unsigned(&mut e, &k.input(60), -1);
-        k.residue(e);
+    let check = g.stage("nonce-ntt", 1, |k| {
+        let products = k.nonce_product(&FIELDS);
+        for y in &products {
+            let mut e = vec![];
+            signed(&mut e, y, 1 << DROP_T);
+            unsigned(&mut e, &k.input((60 - drop) as usize), 1 << drop);
+            unsigned(&mut e, &k.input(60), -1);
+            k.residue(e);
+        }
     });
-    let cs = c.concat();
+    let mut args = Vec::with_capacity(64 * (6 + 42 + 54 + 120 - drop as usize));
+    args.extend(c.iter().flatten().copied());
     let challenge: [i64; 64] = from_fn(|j| i64::from((g.value(&c[j]) as i8) << 2 >> 2));
     for r in 0..roots.len() / 64 {
         let root = &roots[64 * r..64 * r + 64];
         let coeffs: [i64; 64] = from_fn(|i| g.value(&root[i]) as i64);
-        let mut args = Vec::with_capacity(64 * (6 + 42 + 54));
-        args.extend_from_slice(&cs);
+        args.truncate(64 * 6);
         args.extend(root.iter().flatten().copied());
         for i in 0..64 {
             let mut prod = 0i64;
@@ -242,12 +327,12 @@ pub(super) fn nonce(
             }
             let y = g.bits(prod as u64, 54);
             args.extend(&y);
-            let j = 64 * r + i;
-            g.call(check, [y, high[j].clone(), image[j].clone()].concat());
         }
-        for id in checks {
-            g.call(id, args.clone());
+        for j in 64 * r..64 * (r + 1) {
+            args.extend(&high[j]);
+            args.extend(&image[j]);
         }
+        g.call(check, args.iter().copied());
     }
 }
 
@@ -261,7 +346,11 @@ mod tests {
         // Only the omitted prime can detect this different lift.
         let _guard = super::super::tests::lock();
         let mut g = Graph::new(true, SlotProduct::Ntt16);
-        let checks = FIELDS.map(|(m, r)| g.stage("nonce-ntt", 1, |k| k.nonce_product(m, r)));
+        let checks = FIELDS.map(|field| {
+            g.stage("nonce-ntt", 1, |k| {
+                k.nonce_product(&[field]);
+            })
+        });
         let root = (1u64 << 42) - 1;
         for omitted in 0..=4 {
             let mut args = vec![];

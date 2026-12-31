@@ -1,8 +1,8 @@
 import Spliff.Srel.Codec
 
 /-! The RV64IM bundle fixes the SHA-256 guest's first 7,000 retirements.
-    This prefix uses RAM, direct logic and immediate shifts. Only register
-    shifts use the byte ROM in the general Rust VM. -/
+    This prefix uses RAM, direct logic and immediate shifts. Register
+    shifts in the general VM use bounded products of one-hot powers. -/
 namespace Spliff.Srel.Vm
 open Build
 set_option autoImplicit false
@@ -163,8 +163,8 @@ theorem mul_iff (x y lo : UInt64) :
   · intro eq
     exact ⟨UInt64.ofNatLT _ lt,(productRows_iff ..).mpr ⟨eq,rfl⟩⟩
 
-/-- The two dividend rows in `multiply::exact_sum`. Only the middle
-    carry is allocated. The high limb has no outgoing carry. -/
+/-- Factored specification of the dividend sum. The fused form
+    includes the remainder directly in the product windows. -/
 def ExactSum (lo r x : UInt64) : Prop :=
   ∃ mid : Bool,
     lo.toNat % 2^32 + r.toNat % 2^32 = x.toNat % 2^32 + 2^32 * mid.toNat ∧
@@ -214,6 +214,52 @@ theorem divisionRows_iff (x b q r : UInt64) :
   · rintro ⟨hq, hr⟩
     rw [hq, hr, Nat.mul_comm, Nat.add_comm]
     exact ⟨decomp, Nat.mod_lt _ pos⟩
+
+/-- Division combines the remainder and the six shifted products in
+    the same windows. Even with seven summands, three bits suffice. -/
+private theorem fusedCarry (a b c d e f r j carry : Nat) (h : carry ≤ 6) :
+    (window [a,b,c,d,e,f,r] j + carry) / 2^32 ≤ 6 := by
+  simp only [window, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]
+  omega
+
+theorem fusedWindows_iff (a b c d e f : Nat) (r x : UInt64)
+    (h : ∀ z ∈ [a,b,c,d,e,f], z < 2^128) :
+    let xs := [a,b,c,d,e,f,r.toNat]
+    Windows xs x 0 ↔ xs.sum = x.toNat := by
+  intro xs
+  have rb := r.toNat_lt
+  have xb := x.toNat_lt
+  have bound : ∀ z ∈ xs, z < 2^128 := by
+    intro z hz
+    simp [xs] at hz
+    by_cases he : z = r.toNat
+    · omega
+    · exact h z (by simp; grind)
+  have sum := reassemble xs bound
+  simp only [Windows, show (0 : UInt64).toNat = 0 by rfl]
+  constructor
+  · rintro ⟨_,_,_,h₀,h₁,h₂,h₃⟩
+    omega
+  · intro hx
+    let c₀ := (window xs 0 + 0) / 2^32
+    let c₁ := (window xs 1 + c₀) / 2^32
+    let c₂ := (window xs 2 + c₁) / 2^32
+    have h₀ : c₀ ≤ 6 := fusedCarry a b c d e f _ 0 0 (by decide)
+    have h₁ : c₁ ≤ 6 := fusedCarry a b c d e f _ 1 c₀ h₀
+    have h₂ : c₂ ≤ 6 := fusedCarry a b c d e f _ 2 c₁ h₁
+    refine ⟨⟨c₀,by omega⟩,⟨c₁,by omega⟩,⟨c₂,by omega⟩,?_⟩
+    dsimp only [c₂,c₁,c₀]
+    omega
+
+/-- The quotient count equation forces all 64 bits exactly when
+    the divisor is zero and imposes no other restriction. -/
+theorem quotientCount_iff (count : Nat) (zero : Bool) (hc : count ≤ 64) :
+    (∃ slack : Fin 128, count = 64 * zero.toNat + slack.val) ↔
+      (zero = true → count = 64) := by
+  cases zero
+  · exact ⟨fun _ h => by contradiction, fun _ => ⟨⟨count,by omega⟩,by simp⟩⟩
+  · simp only [Bool.toNat_true, Nat.mul_one, true_implies]
+    exact ⟨fun ⟨_,h⟩ => by omega, fun h => ⟨0,by simp [h]⟩⟩
 
 end Mul
 
@@ -283,15 +329,6 @@ private def program (code : ByteArray) (width : Nat) : Array (Array Int64) := Id
     for k in [:5] do cols := cols.modify k (·.set! i values[k]!)
   return cols
 
-/-- Register shifts use one 32-bit ROM limb for left, right, arithmetic
-    right and left spill, then one byte for the right spill. -/
-def bytePair (j : Nat) : Array Int64 :=
-  let x := j%256
-  let s := j/256%8
-  let a := ((x.toUInt8.toInt8 >>> s.toInt8).toUInt8).toNat
-  #[((x <<< s)%256 + (x >>> s)*256 + a*65536 + (x <<< s)/256*16777216).toInt64,
-    ((x*256 >>> s)%256).toInt64]
-
 private abbrev Word := Array Wire
 private abbrev Terms := Array (Wire × Int8)
 
@@ -333,15 +370,6 @@ private def inv (a : Wire) : Gen Wire := do
   row #[(d,1),(a,1),(1,-1)]
   return d
 
-private def prod (a b : Wire) : Gen Wire := do
-  if a == 0 || b == 0 then return 0
-  if a == 1 then return b
-  if b == 1 || a == b then return a
-  let d ← alloc
-  op (.and d a b)
-  row #[(d,1)] (.product a b)
-  return d
-
 private def anyBit (x : Word) : Gen Wire := do
   let mut a := x[0]!
   for b in x.extract 1 x.size do
@@ -363,37 +391,54 @@ private def nonzero64 (xs : Word) : Gen Wire := do
   let hi ← countBitsOf (xs.extract 31 62)
   anyBit (← countBitsOf (lo ++ hi ++ xs.extract 62 64))
 
-private def limb (x y z : Word) (cin : Option Wire) (cout : Wire) (start : Nat) : Gen Unit := do
-  let mut eq := #[term cout (-1) 32]
-  if let some b := cin then eq := eq.push (term b 1)
-  for i in [:32] do
-    let j := start+i
-    eq := eq ++ #[term x[j]! 1 i,term y[j]! 1 i,term z[j]! (-1) i]
-  row eq .weighted
-
-private def update (x delta z carry : Wire) : Gen Unit := do
-  limb (wires x) (wires delta) (wires z) none carry 0
-  limb (wires x) (wires delta) (wires z) (some carry) (carry+1) 32
-
-private def add (x y : Word) (cin := 0) (sub := false) : Gen (Word × Wire) := do
+-- When z is already a port, majority computes just the carry. A fresh
+-- result uses SkipAdd. The limb equation is identical in both cases.
+private def add (x y : Word) (cin := 0) (sub := false)
+    (output : Option Word := none) (limbs := 2) : Gen (Word × Wire) := do
   let scratch := (← get).numHints+2
   let mut carry := cin
-  let mut z := #[]
-  for j in [:2] do
-    let d ← alloc 33
-    let mut eq := #[term carry 1,term (d+32) (-1) 32]
+  let mut z := output.getD (lit 0)
+  for j in [:limbs] do
+    let d ← alloc (if output.isSome then 1 else 33)
+    let cout := if output.isSome then d else d+32
+    let mut eq := #[term carry 1,term cout (-1) 32]
     if sub then eq := eq ++ #[term 1 1 32,term 1 (-1)]
     for i in [:32] do
-      let a := x[32*j+i]!
-      let b := y[32*j+i]!
-      let next := if i == 31 then d+32 else scratch
+      let k := 32*j+i
+      let a := x[k]!
+      let b := y[k]!
+      let next := if i == 31 then cout else scratch
       if sub then op (.not (scratch+1) b)
-      op (.skipAdd (d+i) next (fullInputs a (if sub then scratch+1 else b) carry 0))
-      eq := eq ++ #[term a 1 i,term b (if sub then -1 else 1) i,term (d+i) (-1) i]
+      let rhs := if sub then scratch+1 else b
+      if output.isSome then op (.maj3 next a rhs carry)
+      else
+        op (.skipAdd (d+i) next (fullInputs a rhs carry 0))
+        z := z.set! k (d+i)
+      eq := eq ++ #[term a 1 i,term b (if sub then -1 else 1) i,term z[k]! (-1) i]
       carry := next
-      z := z.push (d+i)
     row eq .weighted
   return (z,carry)
+
+/-- Two unsigned products with a shared output check a read without
+    restricting the new value of a write. -/
+theorem readMask_iff (read : Bool) (old new : Nat) :
+    (∃ z, read.toNat * old = z ∧ read.toNat * new = z) ↔
+      (read = true → old = new) := by
+  cases read <;> simp [eq_comm]
+
+/-- The low thirteen and negative high six slack bits exclude all words
+    occupied by the image at a fixed byte lane. -/
+theorem storeGap_iff (a gap : Nat) (ha : a < 2^19) (hg : gap ≤ 2^15) :
+    (∃ lo hi : Nat, ∃ above : Bool, lo < 2^13 ∧ hi < 64 ∧
+      a + 8192*hi = lo + above.toNat * (2^19 + gap)) ↔ a < 8192 ∨ 8192 + gap ≤ a := by
+  constructor
+  · rintro ⟨lo,hi,b,hl,hh,h⟩
+    cases b <;> simp at h <;> omega
+  · rintro (h|h)
+    · exact ⟨a,0,false,h,by decide,by simp⟩
+    · refine ⟨(a-gap)%8192,64-(a-gap)/8192,true,by omega,by omega,?_⟩
+      simp
+      omega
 
 -- In this image the PC has nine bits and the clock has thirteen.
 -- The current PC, cycle and successor occupy 18 + 26 + 18 hints.
@@ -413,8 +458,10 @@ private def retire : TableSpec :=
     digit successor (packet+257)
     row #[(packet+44,1),(packet+114,1)]
     row #[(write,1),(1,-1)]
+    let pad ← alloc
+    op (.xor pad 0 0)
     let enabled ← anyBit (wires (write+1) 5)
-    for i in [:64] do
+    for i in [:6] do
       row #[(write+6+i,1)] (.product (packet+184+i) enabled) : Gen Unit).run t |>.2
 
 private def registers : TableSpec :=
@@ -422,16 +469,14 @@ private def registers : TableSpec :=
   (do
     digit t.onehotChunks 3
     let read ← inv 2
-    for i in [:64] do
-      let saved ← prod read (72+i)
-      row #[(saved,1)] (.product read (8+i)) : Gen Unit).run t |>.2
+    for j in [0,32] do
+      let d ← alloc 33
+      for i in [:32] do op (.and (d+i) read (72+j+i))
+      op (.xor (d+32) 0 0) : Gen Unit).run t |>.2
 
 private def ram : TableSpec :=
-  let t := {startTable "ram" 309 0 with onehotChunks := chunks 2 19}
-  (do
-    update 106 40 170 104
-    digit t.onehotChunks 234
-    same (wires 253 45) (lit 0 45) : Gen Unit).run t |>.2
+  let t := {startTable "ram" 198 0 with onehotChunks := chunks 2 19}
+  (digit t.onehotChunks 168).run t |>.2
 
 private def lanes (name : String) (id width old new : Nat)
     (ptr : Array OneHotChunkSpec) : Array TwistMemSpec :=
@@ -452,8 +497,9 @@ private def extra := 2+size
 
 private def advance (opcode : Nat) : Gen Unit := do
   if opcode == 0x67 then
-    let (dst,_) ← add x imm
-    same (dst.set! 0 0) (pc 259)
+    let low ← alloc
+    op (.xor low x[0]! imm[0]!)
+    let _ ← add x imm 0 false (some ((pc 259).set! 0 low))
     return
   let mut take := 0
   if opcode == 0xe3 then
@@ -464,21 +510,29 @@ private def advance (opcode : Nat) : Gen Unit := do
   for i in [:9] do
     eq := eq ++ #[term (250+i) 1 (i+2),term (259+i) (-1) (i+2)]
   if take != 0 then
-    for i in [:32] do
-      eq := eq.push (term (← prod take imm[i]!) (if i == 31 then -1 else 1) i)
+    let d ← alloc 14
+    for i in [:13] do
+      op (.and (d+i) take imm[i]!)
+      eq := eq.push (term (d+i) (if i == 12 then -1 else 1) i)
+    op (.xor (d+13) 0 0)
   row eq .weighted
 
 private def memoryResult (opcode offset : Nat) : Gen Word := do
   let old := wires extra
   let new := wires (extra+64)
-  let addr := wires (extra+128)
+  let addr := wires (extra+128) 19
   let width := if opcode.testBit 7 then 64 else 32
   let start := offset*8
-  same (wires (extra+192) 13) (wires 268 13)
-  let (effective,_) ← add x imm
-  same effective (lit offset 3 ++ addr.extract 0 61)
-  same (addr.extract 61 64) (lit 0 3)
+  same (wires (extra+147) 13) (wires 268 13)
+  let _ ← add x imm 0 false (some (lit offset 3 ++ addr ++ lit 0 42))
   if opcode%128 == 0x23 then
+    let gap := (1192-offset+7)/8
+    let z := extra+160
+    let mut eq := #[term (z+19) (-1) 19]
+    for i in [:19] do
+      eq := eq ++ #[term addr[i]! 1 i,term (z+i) (if i < 13 then -1 else 1) i]
+      if gap.testBit i then eq := eq.push (term (z+19) (-1) i)
+    row eq .weighted
     same new (old.extract 0 start ++ y.extract 0 width ++ old.extract (start+width) 64)
   else same new old
   return sext (old.extract start (start+width))
@@ -516,13 +570,41 @@ def kernelName (opcode offset : Nat) : String :=
   let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
   s!"isa_{hex (opcode/256)}{hex (opcode/16)}{hex opcode}_{offset}"
 
+private def accesses (opcode : Nat) : Array Bool :=
+  let code := opcode % 128
+  #[![0x37,0x17,0x6f].contains code, [0x33,0x3b,0x63,0x23].contains code,
+    ![0x63,0x23].contains code]
+
+-- Coalesce adjacent copies with the same two strides. Every run in
+-- this image fits in the 16-bit count field.
+private def copies (links : Array WireLink) (src a dst b width : Nat)
+    (rows : Array (Nat × Nat)) : Array WireLink := Id.run do
+  let mut result := links
+  let mut i := 0
+  while i < rows.size do
+    let (x,y) := rows[i]!
+    let p : Port := ⟨src,x,a⟩
+    let q : Port := ⟨dst,y,b⟩
+    if i+1 == rows.size then
+      result := result.push (.copy p q width)
+      break
+    let da := rows[i+1]!.1 - x
+    let db := rows[i+1]!.2 - y
+    let mut n := 2
+    while i+n < rows.size && rows[i+n]! == (x+n*da,y+n*db) do n := n+1
+    result := result.push (.copyStride p q width n da db)
+    i := i+n
+  return result
+
 private def kernel (opcode offset : Nat) : TableSpec :=
   let mem := opcode%128 == 3 || opcode%128 == 0x23
-  let len := if mem then 205 else 0
-  let temps := if opcode == 0xe3 then 2 else 1
+  let len := if opcode%128 == 0x23 then 180 else if mem then 160 else 0
+  let temps := if opcode == 0xe3 then 2 else if mem || [0x13,0x17,0x1b,0x33,0x67].contains opcode then 1 else 0
   (do
     let scratch ← alloc temps
     same (wires 2 12) (lit opcode 12)
+    if !(accesses opcode)[0]! then same x (lit 0)
+    if !(accesses opcode)[1]! then same y (lit 0)
     advance opcode
     let mut out := lit 0
     if mem then out ← memoryResult opcode offset
@@ -530,8 +612,10 @@ private def kernel (opcode offset : Nat) : TableSpec :=
     else if [0x233,0x333,0x3b3].contains opcode then out ← logicResult opcode
     else if opcode == 0x37 then out := imm
     else if opcode == 0x17 || opcode == 0x67 then
-      out := (← add (pc 250) (if opcode == 0x17 then imm else lit 4)).1
-    else if opcode != 0xe3 then out := (← add x (if opcode == 0x33 then y else imm)).1
+      out := (← add (pc 250) (if opcode == 0x17 then imm else lit 4) 0 false (some (wires 186))).1
+    else if opcode != 0xe3 then
+      out := (← add x (if opcode == 0x33 then y else imm) 0 false (some (wires 186))
+        (if opcode == 0x1b then 1 else 2)).1
     if opcode == 0x1b || opcode == 0x29b then out := sext (out.extract 0 32)
     same (wires 186) out
     for i in [:temps] do
@@ -583,13 +667,22 @@ def rv64im (code : ByteArray) : Option SrelBundle := do
   let count := rows.size
   let mut tables := #[retire,registers,ram]
   let mut bindings : Array WireLink := #[
-    .pin ⟨0,0,packet+248⟩ 9 0,
+    .pin ⟨0,0,packet+248⟩ 9 0,.product 0 417 (packet+190) (write+12) 1 58,
     .rom 0 0 packet 12,.rom 0 1 (write+1) 5,.rom 0 2 (packet+45) 5,
     .rom 0 3 (packet+115) 5,.rom 0 4 (packet+12) 32]
-  for i in [:count] do
-    for (k,w,n) in [(0,packet+44,70),(1,packet+114,70),(2,write,70)] do
-      bindings := bindings.push (.copy ⟨0,i,w⟩ ⟨1,3*i+k,2⟩ n)
-  for i in [:32] do bindings := bindings.push (.pin ⟨1,3*count+i,2⟩ 6 (2*i).toUInt64)
+  for j in [:2] do
+    for w in [72,8] do
+      bindings := bindings.push (.product 1 146 (w+32*j) (147+33*j) 1 32)
+  let mut ports : Array (Array (Nat × Nat)) := #[#[],#[],#[]]
+  let mut lastReg := 0
+  for (opcode,_,cycle,_) in rows do
+    for active in accesses opcode, j in [:3] do
+      if active then
+        ports := ports.modify j (·.push (cycle,lastReg))
+        lastReg := lastReg+1
+  for port in ports, w in [packet+44,packet+114,write] do
+    bindings := copies bindings 0 w 1 2 70 port
+  for i in [:32] do bindings := bindings.push (.pin ⟨1,lastReg+i,2⟩ 6 (2*i).toUInt64)
   bindings := bindings ++ #[.memory 0 72 32,.memory 1 104 32,.memory 2 (packet+266) 13]
   let first := code.size/8
   let last := first + (rows.filter fun r => r.1%128 == 3 || r.1%128 == 0x23).size
@@ -599,34 +692,39 @@ def rv64im (code : ByteArray) : Option SrelBundle := do
       let mut v := 0
       if i < first then
         for j in [:8] do v := v + (code[8*i+j]!.toNat <<< (8*j))
-      bindings := bindings ++ #[.pin ⟨2,i,234⟩ 64 address.toUInt64,
-        .pin ⟨2,i,40⟩ 64 v.toUInt64,.pin ⟨2,i,298⟩ 13 0]
-  bindings := bindings ++ #[.memory 3 106 32,.memory 4 138 32]
+      bindings := bindings ++ #[.pin ⟨2,i,168⟩ 32 address.toUInt64,
+        .pin ⟨2,i,104⟩ 64 v.toUInt64]
+  bindings := bindings ++ #[.memory 3 40 32,.memory 4 72 32]
   let mut bound := 0
   for (opcode,lane) in kernelKeys do
     let id := tables.size
-    let mut rowIdx := 0
+    let mut packets := #[]
+    let mut memory := #[]
     for (tagId,k,cycle,aux) in rows do
       if tagId != opcode || k != lane then continue
-      bindings := bindings.push (.copy ⟨0,cycle,packet⟩ ⟨id,rowIdx,2⟩ size)
+      let rowIdx := packets.size
+      packets := packets.push (cycle,rowIdx)
       if opcode%128 == 3 || opcode%128 == 0x23 then
-        bindings := bindings.push (.copy ⟨id,rowIdx,extra⟩ ⟨2,first+aux,106⟩ 205)
-      rowIdx := rowIdx+1
-    if rowIdx > 0 then tables := tables.push (kernel opcode lane)
-    bound := bound + rowIdx
+        memory := memory.push (rowIdx,first+aux)
+    if packets.isEmpty then continue
+    if opcode == 0xe3 then bindings := bindings.push (.product id 366 14 367 1 13)
+    bindings := copies bindings 0 packet id 2 size packets
+    bindings := copies bindings id extra 2 40 160 memory
+    tables := tables.push (kernel opcode lane)
+    bound := bound + packets.size
   guard (bound == count && count == 7000)
   let out := tables.size
   bindings := bindings.push (.copy ⟨0,count-1,packet+257⟩ ⟨out,0,2626⟩ 9)
   for i in [:32] do
-    bindings := bindings.push (.copy ⟨1,3*count+i,72⟩ ⟨out,0,322+64*i⟩ 64)
+    bindings := bindings.push (.copy ⟨1,lastReg+i,72⟩ ⟨out,0,322+64*i⟩ 64)
   for i in [:4] do
-    bindings := bindings.push (.copy ⟨2,last+i,106⟩ ⟨out,0,2370+64*i⟩ 64)
+    bindings := bindings.push (.copy ⟨2,last+i,40⟩ ⟨out,0,2370+64*i⟩ 64)
   let clock : TwistMemSpec := ⟨"retirement_index",1,1,0,#[⟨0,1⟩],#[(1,1)]⟩
   let region : Region := ⟨0,cycles,wires 2 18,wires 46 18⟩
   return {
     name := "rv64im/sha256", tables := tables.push exitTable
     shoutRoms := #[⟨"decoded_program",9,cols,0,ip,0⟩]
-    twistMemories := lanes "registers" 1 5 72 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 106 170 (chunks 2 19)
+    twistMemories := lanes "registers" 1 5 72 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 40 104 (chunks 2 19)
     hotwire := some ⟨#[region],#[],bindings⟩ }
 
 /-- Build the canonical local smoke hint vector for a VM table. -/

@@ -1,5 +1,6 @@
 //! One fresh process per measurement. Verify saved files with the
 //! b4_standalone example's single-core verification mode.
+mod common;
 use spliff_apps::{hashes, pq_sigs, rv64im, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_cpu::composite::CompositeEngine;
@@ -63,22 +64,31 @@ fn main() -> Result<()> {
         }
         _ => return Err("expected cuda or cpu+cuda".into()),
     };
-    let w = match name.as_str() {
-        "rv64im" => rv64im::execute("fibonacci", n)?,
-        "ml-dsa-44" => pq_sigs::batch(name, None, Some(n))?,
-        "leanxmss-blake3" | "slh-dsa-64" => {
-            pq_sigs::batch(name, Some(Path::new("batch")), Some(n))?
-        }
-        _ => hashes::batch(hashes::Hash::parse(name)?, n, false)?,
+    let w;
+    let selector = common::OneHot(n as u64);
+    let (relation, statement, streams) = if name == "onehot" {
+        (
+            common::onehot().encode(),
+            &[][..],
+            vec![&selector as &dyn spliff_prover::TableInputStream],
+        )
+    } else {
+        w = match name.as_str() {
+            "rv64im" => rv64im::execute("fibonacci", n)?,
+            "ml-dsa-44" => pq_sigs::batch(name, None, Some(n))?,
+            "leanxmss-blake3" | "slh-dsa-64" => {
+                pq_sigs::batch(name, Some(Path::new("batch")), Some(n))?
+            }
+            _ => hashes::batch(hashes::Hash::parse(name)?, n, false)?,
+        };
+        (w.srel.encode(), w.statement.as_slice(), w.streams())
     };
-    let relation = w.srel.encode();
     let vk = VerifierKey::from_srel(SrelBundle::decode(&relation).ok_or("invalid SREL")?);
-    let streams = w.streams();
     eprintln!(
         "cores={} rows={:?} wires={:?}",
         spliff_cpu::physical_core_count(),
         streams.iter().map(|s| s.total_rows()).collect::<Vec<_>>(),
-        w.srel
+        vk.srel
             .tables
             .iter()
             .map(|t| t.num_wires)
@@ -89,12 +99,12 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let proof = match scheme.as_str() {
         "b4" => {
-            prove_b4_standalone_with_engine(&*engine, &vk, &w.statement, &streams, privacy, profile)
+            prove_b4_standalone_with_engine(&*engine, &vk, statement, &streams, privacy, profile)
         }
         "pm60" => prove_folded_standalone_with_engine(
             Some(&*engine),
             &vk,
-            &w.statement,
+            statement,
             &streams,
             privacy,
             profile,
@@ -107,17 +117,23 @@ fn main() -> Result<()> {
     let receipt = SpliffProof::from_bytes(&proof).ok_or("bad proof encoding")?;
     assert!(!receipt.needs_replay());
     assert_eq!(receipt.profile, profile);
-    assert!(vk.verify(&w.statement, &proof));
+    assert_eq!(receipt.columns, if scheme == "b4" { 5 } else { 3 });
+    let verify = Instant::now();
+    assert!(vk.verify_hiding(statement, &proof, profile));
+    eprintln!(
+        "verify_hiding=ok verify_ms={:.3} privacy={privacy:?}",
+        verify.elapsed().as_secs_f64() * 1000.
+    );
     let path = Path::new(dir);
     fs::create_dir_all(path)?;
     fs::write(path.join("relation.srel"), relation)?;
-    fs::write(path.join("statement.bin"), &w.statement)?;
+    fs::write(path.join("statement.bin"), statement)?;
     fs::write(path.join("proof.bin"), &proof)?;
     println!(
         "receipt,{name},{n},{scheme},{backend},{},{ms:.3},{peak:.3},{},{}",
         receipt.columns,
         proof.len(),
-        blake3::hash(&w.statement)
+        blake3::hash(statement)
     );
     Ok(())
 }

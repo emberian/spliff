@@ -35,9 +35,8 @@ use spliff_core::{field::*, TableSpec};
 use std::array;
 use zeroize::{Zeroize, Zeroizing};
 
-/// A full 68-round SIMON128/128 permutation with a public output.
-/// The CLI evaluates its shared trace and returns it privately to the
-/// input owner for the wide, single-row PCS proof.
+/// All 68 rounds with a public output. The compact hash table fits a
+/// direct tag-5 receipt. A wider external fixture uses owner finalization.
 pub fn simon128() -> Result<Witness> {
     crate::hashes::batch(crate::hashes::Hash::Simon128, 1, false)
 }
@@ -51,6 +50,10 @@ pub use trace::trace_rep3;
 
 type Pair<T> = [T; 2];
 type Three<T> = [T; 3];
+
+fn zip_parties<T, U>([a, b, c]: Three<T>, [x, y, z]: Three<U>) -> Three<(T, U)> {
+    [(a, x), (b, y), (c, z)]
+}
 
 // Each party owns its edge streams. Join in roster order before exchanging
 // messages so worker scheduling cannot change the transcript.
@@ -81,9 +84,9 @@ impl ChannelStats {
         self.bytes_per_party + self.broadcast_bytes_per_party
     }
 
-    fn send(&mut self, packets: &Three<Vec<u8>>, broadcast: bool) {
-        let n = packets[0].len();
-        assert!(packets.iter().all(|b| b.len() == n));
+    fn send(&mut self, packets: &Three<impl AsRef<[u8]>>, broadcast: bool) {
+        let n = packets[0].as_ref().len();
+        assert!(packets.iter().all(|b| b.as_ref().len() == n));
         self.rounds += 1;
         self.bytes_per_party += n;
         if broadcast {
@@ -91,22 +94,14 @@ impl ChannelStats {
         }
     }
 
-    // p sends component p to p-1. Move ownership of each buffer.
-    fn exchange(&mut self, mut packets: Three<Vec<u8>>) -> Three<Vec<u8>> {
+    // p sends component p to p-1. Rotate borrows when the sender keeps the buffer.
+    fn exchange<T: AsRef<[u8]>>(&mut self, mut packets: Three<T>) -> Three<T> {
         self.send(&packets, false);
         packets.rotate_left(1);
         packets
     }
 
-    // The sender keeps its component for the next round.
-    fn exchange_refs<'a>(&mut self, packets: &'a Three<Vec<u8>>) -> Three<&'a [u8]> {
-        self.send(packets, false);
-        let mut received = packets.each_ref().map(Vec::as_slice);
-        received.rotate_left(1);
-        received
-    }
-
-    fn broadcast(&mut self, packets: Three<Vec<u8>>) -> Three<Vec<u8>> {
+    fn broadcast<T: AsRef<[u8]>>(&mut self, packets: Three<T>) -> Three<T> {
         self.send(&packets, true);
         packets
     }
@@ -134,10 +129,10 @@ impl PartyState {
     fn setup(channel: &mut ChannelStats) -> Result<Three<Self>> {
         let mut keys = Zeroizing::new([[0; 32]; 3]);
         entropy(keys.as_flattened_mut())?;
-        let received = Zeroizing::new(channel.exchange(keys.each_ref().map(|k| k.to_vec())));
+        let received = channel.exchange(keys.each_ref());
         Ok(array::from_fn(|id| Self {
             id,
-            coins: [&keys[id], received[id].as_slice().try_into().unwrap()].map(|key| {
+            coins: [&keys[id], received[id]].map(|key| {
                 blake3::Hasher::new_keyed(key)
                     .update(b"spliff/rep3/session/v1")
                     .finalize_xof()
@@ -153,30 +148,31 @@ impl PartyState {
         })
     }
 
-    /// `n` canonical field elements from each edge stream. The two
-    /// holders of a stream read the same block and then the same
-    /// replacements for its noncanonical words, in order.
-    fn uniform(&mut self, n: usize) -> Pair<Vec<u8>> {
-        self.coins.each_mut().map(|rng| {
-            let mut block = vec![0; n * 8];
-            rng.fill(&mut block);
-            for word in block.as_chunks_mut::<8>().0 {
-                while u64::from_le_bytes(*word) >> 4 >= P60 {
-                    rng.fill(word);
-                }
-                *word = (u64::from_le_bytes(*word) >> 4).to_le_bytes();
+    /// Consume canonical words in the same order at both ends of each edge.
+    fn uniform(rng: &mut blake3::OutputReader, block: &mut [u8]) {
+        rng.fill(block);
+        for word in block.as_chunks_mut::<8>().0 {
+            while u64::from_le_bytes(*word) >> 4 >= P60 {
+                rng.fill(word);
             }
-            block
-        })
+            *word = (u64::from_le_bytes(*word) >> 4).to_le_bytes();
+        }
     }
 
-    fn masked(&mut self, values: impl ExactSizeIterator<Item = u64>) -> Vec<u8> {
-        let [mut bytes, mut b] = self.uniform(values.len());
-        for ((v, left), right) in values.zip(bytes.as_chunks_mut::<8>().0).zip(fields(&b)) {
-            *left = add60(v, sub60(u64::from_le_bytes(*left), right)).to_le_bytes();
+    // Overwrite the left mask in place. Rejection sampling is synchronized
+    // by public block boundaries, independently of every value being masked.
+    fn mask_into(&mut self, packet: &mut [u8], mut values: impl Iterator<Item = u64>) {
+        let [left, right] = &mut self.coins;
+        let mut pad = Zeroizing::new([0; 4096]);
+        for block in packet.chunks_mut(pad.len()) {
+            let other = &mut pad[..block.len()];
+            Self::uniform(left, block);
+            Self::uniform(right, other);
+            for (a, b) in block.as_chunks_mut::<8>().0.iter_mut().zip(fields(other)) {
+                *a = add60(values.next().unwrap(), sub60(u64::from_le_bytes(*a), b)).to_le_bytes();
+            }
         }
-        b.zeroize();
-        bytes
+        assert!(values.next().is_none());
     }
 }
 
@@ -188,13 +184,12 @@ fn fields(buf: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
         .map(u64::from_le_bytes)
 }
 
-fn open(channel: &mut ChannelStats, packets: Three<Vec<u8>>) -> Vec<u64> {
+fn open(channel: &mut ChannelStats, packets: Three<&[u8]>, out: &mut [u64]) {
     let [a, b, c] = channel.broadcast(packets);
-    fields(&a)
-        .zip(fields(&b))
-        .zip(fields(&c))
-        .map(|((a, b), c)| add60(add60(a, b), c))
-        .collect()
+    assert_eq!(a.len(), out.len() * 8);
+    for (dst, ((a, b), c)) in out.iter_mut().zip(fields(a).zip(fields(b)).zip(fields(c))) {
+        *dst = add60(add60(a, b), c);
+    }
 }
 
 /// Private inputs delivered by the owner, independently of online proving.

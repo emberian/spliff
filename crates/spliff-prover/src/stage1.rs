@@ -219,6 +219,11 @@ pub trait ResidentFold {
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>, ProveError> {
         Err(ProveError::Unsupported)
     }
+    /// Opt in to a separate sequence of tree batches for the radix-four
+    /// digits of W0, after the C and Z sources have been processed.
+    fn supports_w0_tree(&self) -> bool {
+        false
+    }
     /// Select the source of the next sequence of tree batches. A device
     /// may retain these digits until the coefficient challenges are known.
     fn retain_w0(&mut self, _source: W0Source) {}
@@ -237,3 +242,22 @@ pub trait ResidentFold {
     /// Per table, [live panel, wire, challenge].
     fn fold(&mut self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
 }
+
+/// Unpadded signed digits and factored weights after two radix-four rounds.
+/// Each coefficient has eight consecutive digits. An absent coefficient
+/// has eight zero digits. The table contains the two bound bits and shift.
+pub struct Radix4Tail<'a> {
+    pub digits: &'a [i8],
+    pub linear: &'a spliff_verify::pcs::layers::Linear<'a>,
+    pub high: &'a [spliff_core::E4],
+    pub low: &'a [spliff_core::E4],
+    pub tau_hi: &'a [spliff_core::E4],
+    pub tau_lo: &'a [spliff_core::E4],
+    pub table: [spliff_core::E4; 256],
+    pub factors: [[spliff_core::E4; 3]; 6],
+}
+
+/// Send six evaluations to the host transcript. Receive the challenge
+/// and the three fixed polynomial factors for the remaining rounds.
+pub type Radix4Bind<'a> =
+    dyn FnMut([spliff_core::E4; 6]) -> Option<[spliff_core::E4; 4]> + 'a;

@@ -39,6 +39,7 @@ struct State<'a> {
     b4: bool,
     cache: crate::w0::Cache<'a>,
     trace: Option<Storage<'a>>,
+    split: Option<crate::quotient::Key<'a>>,
     fl: &'a FoldedLayout,
     tables: Vec<Table>,
 }
@@ -46,6 +47,9 @@ struct State<'a> {
 impl Drop for State<'_> {
     fn drop(&mut self) {
         let mut storages = self.cache.take_storages();
+        if let Some(key) = self.split.take() {
+            storages.push(key.buffer);
+        }
         if let Some(trace) = self.trace.take() {
             storages.push(trace);
         }
@@ -162,6 +166,7 @@ pub fn trace<'a>(
     let mut state = State {
         gpu,
         trace: Some(storage),
+        split: None,
         fl,
         tables,
         engine,
@@ -330,7 +335,11 @@ impl ResidentFold for State<'_> {
             W0Source::C => self.fl.c_total,
             W0Source::Z => self.fl.z_total,
         };
-        self.cache.select(source, len);
+        // A smaller C/Z level stays on the host. Do not accidentally
+        // retain the subsequent, much larger radix-four tree as C or Z.
+        if len > 16384 {
+            self.cache.select(source, len);
+        }
     }
 
     fn finish_w0<'a>(mut self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
@@ -347,7 +356,23 @@ impl ResidentFold for State<'_> {
         let [t] = self.tables.as_slice() else {
             return Err(Layout);
         };
-        stacked(&mut self.gpu, self.fl, t.offset, t.pitch)
+        let images = stacked(&mut self.gpu, self.fl, t.offset, t.pitch)?;
+        if self.split.is_none() {
+            let (_, pack, panels) = shape(self.fl)?;
+            let key = crate::quotient::Key::prepare(&mut self.gpu, t.width, pack, panels);
+            self.gpu.bind_aux(self.trace.as_ref());
+            self.split = key?;
+        }
+        Ok(images)
+    }
+
+    fn b4_contractions(&mut self, z: &[FoldRow]) -> Proof<Vec<[spliff_core::B4Ring; 2]>> {
+        self.cache.invalidate();
+        let key = self.split.take().ok_or(Unsupported)?;
+        let result = key.contract(&mut self.gpu, z);
+        self.gpu.bind_aux(self.trace.as_ref());
+        self.gpu.release(key.buffer).map_err(failure)?;
+        result
     }
     fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {
         self.cache.invalidate();

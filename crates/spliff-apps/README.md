@@ -114,9 +114,10 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
 
 ## Inputs and scope
 
-* Hashes use deterministic inputs. SHA-256, BLAKE3 and SIMON load the
-  repository's `srel/` files when present. Weighted SHA-256 and BLAKE3
-  use 20,562 and 16,090 wires per row, respectively, packing three and
+* Hashes use deterministic inputs. The default streams transpose immutable
+  inputs once into 64-row groups. Set `SPLIFF_SREL_DIR` to load emitted
+  fixtures. Weighted SHA-256 and BLAKE3 use 20,465 and 15,962 wires
+  per row, respectively, packing three and
   four rows per column. The Rust builder also supports variable BLAKE3
   lengths, counters and flags.
 * What one hash row proves, with its output public and its input private:
@@ -138,10 +139,11 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   input, so a row then says only that its output lies in the image of the
   compression function.
 * The default Keccak-f[1600] table handles all 24 rounds in one row of
-  103,047 wires with 1,600 input hints and a 1,600-bit output. Each
+  102,724 wires with 1,600 input hints and a 1,600-bit output. Each
   internal boundary combines χ and the next θ in one adder per bit.
   The column quotient recovers the fifth θ bit. Standalone permutations
-  need no Hotwire links.
+  need no Hotwire links. Each χ product is evaluated once, for 38,400
+  scheduled AND operations in the permutation.
   `--fastbool` retains the linked round reference. Set `SPLIFF_SREL_DIR`
   to require specific hash fixtures, including the linked Lean Keccak
   fixture. Row counts and public statement layouts differ between the
@@ -153,14 +155,13 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   independent key pairs. Save all three files to verify the same batch
   again. Regenerating the batch changes its public keys.
 * Each tree record contains 32 public key bytes, 32 message bytes and a
-  7,856-byte SLH-DSA or 2,404-byte leanXMSS signature. Fixed segment
-  capacities include inactive compression slots. The full batches have
-  one compression stream and a separate public root table. The frontend
-  checks every root and the leanXMSS codeword before returning a witness.
-  Private compression schedules compute the output directly. The leanXMSS
-  BLAKE3 schedule reuses 128 output planes for temporary lanes, leaving
-  room for variable lengths and flags at 16,090 wires. Solana uses both
-  halves of the 512-bit XOF output and a variable 64-bit counter.
+  7,856-byte SLH-DSA signature or a 2,404-byte leanXMSS signature.
+  leanXMSS also includes a four-byte index. SLH-DSA packs three WOTS+
+  steps or three Merkle levels per row. leanXMSS packs two Merkle levels
+  per row and hashes each active chain step in its Hotwire transition.
+  The public record row checks the private digits and binds the final
+  digest directly to the public root. The frontend checks every root
+  and leanXMSS codeword before returning a witness.
 * ML-DSA-44 accepts a concatenation of 1,312-byte public keys, 32-byte
   messages and 2,420-byte signatures, interleaved per record. Without a file
   it signs deterministic benchmark messages using a public test seed.

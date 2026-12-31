@@ -37,31 +37,45 @@ pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
     {
         return Err("unexpected Fibonacci loop".into());
     }
-    let rows = (n - 4).div_ceil(5);
+    let iterations = (n - 4).div_ceil(5);
+    // Amortize the input pair and clock over sixteen consecutive ADDs.
+    // The exit reads exactly the requested prefix of the final row.
+    let batch = iterations.min(16);
+    let rows = iterations.div_ceil(batch);
+    let tail = (iterations - 1) % batch;
     let last = (rows - 1) as u32;
     let time = rows.next_power_of_two().ilog2().max(1) as u8;
     let mut w = Witness::new(&format!("rv64im/fibonacci/{n}"), &[]);
     // Hint X,Y. Forward-evaluate Z=X+Y with two checked 32-bit carries.
     let mut t = table("retire_5", 128 + 2 * time as u32);
     let clock = pointer(&mut t, 130, time);
-    let z = t.num_wires;
-    t.num_wires += 66;
-    let mut cin = 0;
-    for limb in 0..2 {
-        let cout = z + 64 + limb;
-        let mut eq = vec![(cin, 1, 0), (cout, -1, 32)];
-        for j in 0..32 {
-            let i = 32 * limb + j;
-            let (x, y) = (2 + i, 66 + i);
-            t.forward_schedule.push(BitSliceOp::SkipAdd {
-                dst_lo: z + i,
-                dst_hi: cout,
-                inputs: [x, x, y, y, cin, cin, 0],
-            });
-            cin = cout;
-            eq.extend([(x, 1, j as u8), (y, 1, j as u8), (z + i, -1, j as u8)]);
+    let mut pair = [2, 66];
+    let mut outputs = [0; 3];
+    for step in 0..batch {
+        let [x, y] = pair;
+        let z = t.num_wires;
+        t.num_wires += 66;
+        let mut cin = 0;
+        for limb in 0..2 {
+            let cout = z + 64 + limb;
+            let mut eq = vec![(cin, 1, 0), (cout, -1, 32)];
+            for j in 0..32 {
+                let i = 32 * limb + j;
+                let (a, b) = (x + i, y + i);
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo: z + i,
+                    dst_hi: cout,
+                    inputs: [a, a, b, b, cin, cin, 0],
+                });
+                cin = cout;
+                eq.extend([(a, 1, j as u8), (b, 1, j as u8), (z + i, -1, j as u8)]);
+            }
+            t.constraints.push(SparseRow::weighted(eq));
         }
-        t.constraints.push(SparseRow::weighted(eq));
+        if step == tail {
+            outputs = [x, y, z];
+        }
+        pair = [y, z];
     }
     let mut bindings = vec![
         WireLink::Pin(Port(0, 0, 2), 64, 0),
@@ -73,16 +87,19 @@ pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
             bindings.push(WireLink::Pin(Port(0, r, c.base_wire + digit), 1, 1));
         }
     }
-    // The checked image executes one wrapping ADD per row, including
-    // the last partial iteration. Store each consecutive value once.
-    let mut values = Vec::with_capacity(rows + 2);
-    values.extend([0u64, 1]);
-    for i in 0..rows {
-        values.push(values[i].wrapping_add(values[i + 1]));
+    let mut values = Vec::with_capacity(rows);
+    let (mut x, mut y) = (0u64, 1u64);
+    for i in 0..iterations {
+        if i % batch == 0 {
+            values.push([x, y]);
+        }
+        if i + 1 < iterations {
+            (x, y) = (y, x.wrapping_add(y));
+        }
     }
-    let (x, y, sum) = (values[rows - 1], values[rows], values[rows + 1]);
+    let sum = x.wrapping_add(y);
     w.packed(t, rows, move |out| {
-        out.generated::<2>(|i| [values[i], values[i + 1]]);
+        out.generated::<2>(|i| values[i]);
         out.pointer(time, |i| i as u64);
     });
     // Public image digest, PC, 32 registers and four RAM words.
@@ -103,21 +120,9 @@ pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
         let register = i / 8;
         let output = 2 + 8 * i as u32;
         let src = match register {
-            11 => z, // t1
-            15 => {
-                if steps >= 2 {
-                    66
-                } else {
-                    2
-                }
-            } // a0
-            16 => {
-                if steps >= 3 {
-                    z
-                } else {
-                    66
-                }
-            } // a1
+            11 => outputs[2],                           // t1
+            15 => outputs[usize::from(steps >= 2)],     // a0
+            16 => outputs[1 + usize::from(steps >= 3)], // a1
             _ => {
                 for b in 0..8 {
                     linear(&mut exit, [(output + b, 1), (((byte >> b) & 1) as u32, -1)]);
@@ -136,7 +141,7 @@ pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
             0,
             clock,
             (2..130).collect(),
-            (66..130).chain(z..z + 64).collect(),
+            pair.into_iter().flat_map(|w| w..w + 64).collect(),
         )],
         bindings,
         virtual_reads: vec![],

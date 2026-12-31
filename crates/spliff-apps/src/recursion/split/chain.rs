@@ -39,14 +39,13 @@ fn extend(
     let setup = Setup::new(profile)?;
     let (p, statement) = setup.child(profile, private.map(|x| x.0))?;
     let mut g = Graph::new(true, SlotProduct::Ntt16);
-    let mut s = Step::new(true, &setup.t, head.step);
+    let mut s = Step::new(true, head.step);
     let (iv, out) = graph(
         &mut g,
         &p,
         statement,
         &setup.key,
         head.matrix,
-        &setup.t,
         Some(&mut s),
     )?;
     let input = private.map_or([0; 32], |x| x.1);

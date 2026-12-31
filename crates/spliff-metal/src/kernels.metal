@@ -102,6 +102,15 @@ kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
 kernel void pack_columns(constant Shape& s [[buffer(0)]],
         device const uint* planes [[buffer(1)]],device uint* w [[buffer(2)]],
         uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    // Aligned rows have no inter-column padding. Read 32 adjacent planes
+    // once, including for one-hot tables, and produce 32 words per group.
+    if((s.width&255)==0) {
+        uint row=32*pos.y+lane, pitch=s.width/32;
+        uint plane=32*pos.y<s.rows ? planes[pos.y*s.width+32*pos.x+lane] : 0;
+        uint packed=transpose32(plane,lane);
+        if(row<s.cols*s.pack) w[row*pitch+pos.x]=row<s.rows ? packed : 0;
+        return;
+    }
     uint idx=pos.x*32+lane, row=pos.y*s.pack+idx/s.width;
     uint bit=0;
     if (idx<s.pack*s.width && row<s.rows)
@@ -119,11 +128,21 @@ kernel void pack_cone(constant Shape& s [[buffer(0)]], device const uint* w [[bu
         device const uint* desc [[buffer(2)]], device uint* v [[buffer(3)]],
         device atomic_uint* invalid [[buffer(4)]],
         uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    uint i=pos.x*32+lane, bit=0;
-    if(i<s.nonlinear*s.pack) {
-        uint r=i%s.nonlinear, base=(i/s.nonlinear)*s.width;
+    uint dst=s.kind==STANDALONE ? (pos.y%s.capacity)*(s.cols/s.capacity)+pos.y/s.capacity : pos.y;
+    device const uint* line=w+pos.y*s.stride;
+    uint physical=s.pack*s.width, full=physical/32, groups=(full+31)/32;
+    if(pos.x<groups) {
+        uint word=pos.x*32+lane;
+        if(word<full) v[dst*s.vs+word]=line[word];
+        return;
+    }
+    uint word=full+pos.x-groups, i=word*32+lane, bit=0;
+    if(i<physical) {
+        bit=wire_bit(line,i);
+    } else if(i<s.nonlinear*s.pack) {
+        uint extra=s.nonlinear-s.width, idx=i-physical;
+        uint r=s.width+idx%extra, base=(idx/extra)*s.width;
         uint x=desc[2ul*r], y=desc[2ul*r+1];
-        device const uint* line=w+pos.y*s.stride;
         if(x>>31) {
             int sum=0;
             for(uint j=0;j<y;j++) {
@@ -138,9 +157,7 @@ kernel void pack_cone(constant Shape& s [[buffer(0)]], device const uint* w [[bu
         }
     }
     uint packed=simd_sum(bit<<lane);
-    // For a global Gram, place all panels of one column consecutively.
-    uint dst=s.kind==STANDALONE ? (pos.y%s.capacity)*(s.cols/s.capacity)+pos.y/s.capacity : pos.y;
-    if(!lane) v[dst*s.vs+pos.x]=packed;
+    if(!lane) v[dst*s.vs+word]=packed;
 }
 
 inline uint frequency(uint slot) {
@@ -522,7 +539,7 @@ kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
     z[(pos.y*s.stride+word)*32+lane]=sum;
 }
 
-// One SIMD group owns one response. All panels use the same logical
+// Four columns share the same sign and masks. All panels use the same logical
 // column. The physical row pitch excludes the tensor's structural zeros.
 kernel void standalone_project(constant uint* dims [[buffer(0)]],
         device const uint* w [[buffer(1)]], device const int* s1 [[buffer(2)]],
@@ -532,18 +549,24 @@ kernel void standalone_project(constant uint* dims [[buffer(0)]],
     uint k=dims[0], pitch=dims[1], panels=dims[2], pad=dims[3];
     uint l1=dims[4], l2=dims[5], l3=dims[6], r=pos.y;
     uint m2=(1u<<l2)-1, m3=(1u<<l3)-1;
-    int sum=0;
-    for (uint i=lane;i<panels*pitch;i+=32) {
-        uint p=i/pitch, j=i%pitch, idx=p*pad+j;
-        int sign=s1[(r<<l1)+(idx>>(l2+l3))]*s2[(r<<l2)+((idx>>l3)&m2)];
-        if (sign) {
-            uint v=w[(p*k+pos.x)*pitch+j];
-            uint2 m=masks[(r<<l3)+(idx&m3)];
-            sum+=sign*(int(popcount(v&m.x))-int(popcount(v&m.y)));
+    uint col=4*pos.x;
+    int4 sum=0;
+    for(uint p=0;p<panels;++p) {
+        for(uint j=lane;j<pitch;j+=32) {
+            uint idx=p*pad+j;
+            int sign=s1[(r<<l1)+(idx>>(l2+l3))]*s2[(r<<l2)+((idx>>l3)&m2)];
+            if (sign) {
+                uint4 v;
+                #pragma unroll
+                for(uint c=0;c<4;c++)
+                    v[c]=w[(p*k+min(k-1,col+c))*pitch+j];
+                uint2 m=masks[(r<<l3)+(idx&m3)];
+                sum+=sign*(int4(popcount(v&m.x))-int4(popcount(v&m.y)));
+            }
         }
     }
-    int total=simd_sum(sum);
-    if(!lane) y[pos.x*BIN1_R+r]=total;
+    int4 total=simd_sum(sum);
+    if(!lane) for(uint c=0;c<4 && col+c<k;c++) y[(col+c)*BIN1_R+r]=total[c];
 }
 
 // Transpose once per 32 columns and reuse the word across all challenges.

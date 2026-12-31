@@ -1,11 +1,9 @@
-//! Karatsuba over radix-2^24 digits. The two evaluations of this plan
-//! emit the table once and fill its hints for every multiplication.
+//! The same Karatsuba plan builds the matrix and fills the product hints.
+//! A leaf is shared when an odd split passes a digit through unchanged.
 use super::*;
 
-const DIGIT: usize = 24;
+const DIGIT: usize = 26;
 
-// A pair of corresponding limbs of a and b. The same width and index
-// in the witness scratch space serve both operands.
 #[derive(Clone, Copy)]
 struct Pair {
     wire: [u32; 2],
@@ -17,64 +15,91 @@ struct Product {
     a: Pair,
     b: Pair,
     out: u32,
-    // Signed powers of two in the expansion of this leaf product.
     shifts: Vec<(usize, i8)>,
 }
 
-#[derive(Default)]
 pub(super) struct Products {
+    inputs: Vec<Pair>,
     sums: Vec<(Pair, Pair, Pair)>,
     products: Vec<Product>,
-    pub bits: usize,
+    pub end: usize,
 }
 
 impl Products {
-    pub fn new(bytes: usize) -> Self {
-        let mut plan = Self::default();
-        let width = 8 * bytes;
-        let input: Vec<_> = (0..width)
+    pub fn new(width: usize, operands: [usize; 2], start: usize) -> Self {
+        let inputs: Vec<_> = (0..width)
             .step_by(DIGIT)
             .enumerate()
             .map(|(index, i)| Pair {
-                wire: [2 + i as u32, 2 + (width + i) as u32],
+                wire: operands.map(|offset| (2 + offset + i) as u32),
                 bits: (width - i).min(DIGIT) as u8,
                 index,
             })
             .collect();
-        // Append hints after the existing a, b, q, r prefix.
-        plan.split(&input, &[(0, 1)], 2 + 4 * width, input.len());
+        let mut plan = Self {
+            inputs: Vec::new(),
+            sums: Vec::new(),
+            products: Vec::new(),
+            end: start,
+        };
+        plan.split(&inputs, &[(0, 1)], inputs.len());
+        plan.inputs = inputs;
+        // A shared digit can occur at opposite signs at the same power
+        // of the radix. Combine first: those terms can extend beyond the
+        // actual product width when the top limb is short.
+        for p in &mut plan.products {
+            p.shifts.retain(|&(_, sign)| sign != 0);
+            let bits = usize::from(p.a.bits + p.b.bits);
+            assert!(p.shifts.iter().all(|&(shift, _)| shift + bits <= 2 * width));
+        }
         plan
     }
 
-    fn split(&mut self, x: &[Pair], shifts: &[(usize, i8)], base: usize, inputs: usize) {
-        if x.len() <= 2 {
+    fn split(&mut self, x: &[Pair], shifts: &[(usize, i8)], inputs: usize) {
+        // Each sum can grow by one bit. Stop before a further sum could
+        // require a 30 x 30 product, and multiply that small block directly.
+        if x.len() == 1 || x.iter().any(|p| p.bits == 29) {
             for (i, &a) in x.iter().enumerate() {
                 for (j, &b) in x.iter().enumerate() {
-                    assert!(a.bits + b.bits <= 59);
-                    self.products.push(Product {
-                        a,
-                        b,
-                        out: (base + self.bits) as u32,
-                        shifts: shifts
-                            .iter()
-                            .map(|&(s, c)| (s + DIGIT * (i + j), c))
-                            .collect(),
-                    });
-                    self.bits += usize::from(a.bits + b.bits);
+                    let p = match self
+                        .products
+                        .iter_mut()
+                        .find(|p| p.a.index == a.index && p.b.index == b.index)
+                    {
+                        Some(p) => p,
+                        None => {
+                            assert!(a.bits + b.bits <= 59);
+                            self.products.push(Product {
+                                a,
+                                b,
+                                out: (2 + self.end) as u32,
+                                shifts: Vec::new(),
+                            });
+                            self.end += usize::from(a.bits + b.bits);
+                            self.products.last_mut().unwrap()
+                        }
+                    };
+                    for &(s, c) in shifts {
+                        let shift = s + DIGIT * (i + j);
+                        if let Some((_, coeff)) = p.shifts.iter_mut().find(|entry| entry.0 == shift)
+                        {
+                            *coeff += c;
+                        } else {
+                            p.shifts.push((shift, c));
+                        }
+                    }
                 }
             }
             return;
         }
 
-        // With B = 2^(24h), expand as
+        // With B = 2^(DIGIT*h), expand as
         // (1-B) lo*lo' + (B²-B) hi*hi' + B (lo+hi)*(lo'+hi').
-        // Add corresponding digits without carrying. An unpaired digit
-        // of the longer low half passes through unchanged.
         let h = x.len().div_ceil(2);
         let (lo, hi) = x.split_at(h);
         let mut sum = lo.to_vec();
         for ((dst, &a), &b) in sum.iter_mut().zip(lo).zip(hi) {
-            let wire = (base + self.bits) as u32;
+            let wire = (2 + self.end) as u32;
             let bits = a.bits.max(b.bits) + 1;
             *dst = Pair {
                 wire: [wire, wire + u32::from(bits)],
@@ -82,18 +107,31 @@ impl Products {
                 index: inputs + self.sums.len(),
             };
             self.sums.push((a, b, *dst));
-            self.bits += 2 * usize::from(bits);
+            self.end += 2 * usize::from(bits);
         }
         let offset = DIGIT * h;
-        let middle: Vec<_> = shifts.iter().map(|&(s, c)| (s + offset, c)).collect();
         for (part, shift) in [(lo, 0), (hi, 2 * offset)] {
             let weights: Vec<_> = shifts
                 .iter()
                 .flat_map(|&(s, c)| [(s + shift, c), (s + offset, -c)])
                 .collect();
-            self.split(part, &weights, base, inputs);
+            self.split(part, &weights, inputs);
         }
-        self.split(&sum, &middle, base, inputs);
+        let middle: Vec<_> = shifts.iter().map(|&(s, c)| (s + offset, c)).collect();
+        self.split(&sum, &middle, inputs);
+    }
+
+    pub fn scratch_len(&self) -> usize {
+        self.inputs.len() + self.sums.len()
+    }
+
+    // A shifted leaf supplies at most one radix-65536 digit to any column.
+    pub fn column_bound(&self) -> i64 {
+        self.products
+            .iter()
+            .flat_map(|p| &p.shifts)
+            .map(|&(_, c)| i64::from(c).abs())
+            .sum()
     }
 
     pub fn links(&self, table: u16, links: &mut Vec<WireLink>) {
@@ -117,8 +155,6 @@ impl Products {
                 ));
             }
         }
-        // Split the linked output at column boundaries so no large
-        // coefficient is needed, even in the 1024-column folded layout.
         for p in &self.products {
             for &(shift, sign) in &p.shifts {
                 for bit in 0..usize::from(p.a.bits + p.b.bits) {
@@ -129,19 +165,17 @@ impl Products {
         }
     }
 
-    pub fn write(
-        &self,
-        src: &[u8],
-        columns: &mut [i64],
-        hints: &mut Row<'_>,
-        values: &mut Vec<[u64; 2]>,
-    ) {
-        let (a, b) = src.split_at(src.len() / 2);
-        let digit = |x: &[u8]| x.iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+    pub fn write(&self, columns: &mut [i64], hints: &mut Row<'_>, values: &mut Vec<[u64; 2]>) {
         values.clear();
-        values.reserve(a.len().div_ceil(3) + self.sums.len());
-        for (x, y) in a.chunks(3).zip(b.chunks(3)) {
-            values.push([digit(x), digit(y)]);
+        for pair in &self.inputs {
+            values.push(pair.wire.map(|w| {
+                let bit = w as usize - 2;
+                let mut x = hints.data[bit / 64] >> (bit % 64);
+                if bit % 64 + pair.bits as usize > 64 {
+                    x |= hints.data[bit / 64 + 1] << (64 - bit % 64);
+                }
+                x & ((1 << pair.bits) - 1)
+            }));
         }
         for &(x, y, sum) in &self.sums {
             let pair = std::array::from_fn(|side| values[x.index][side] + values[y.index][side]);
@@ -154,18 +188,18 @@ impl Products {
         for p in &self.products {
             let v = values[p.a.index][0] * values[p.b.index][1];
             hints.pos = p.out as usize - 2;
-            hints.put(v, usize::from(p.a.bits + p.b.bits));
+            let bits = usize::from(p.a.bits + p.b.bits);
+            hints.put(v, bits);
             for &(shift, sign) in &p.shifts {
-                // The shift is 0 or 8. At most three levels of sums
-                // make each operand at most 27 bits, so this fits in u64.
-                let mut word = v << (shift % 16);
-                let mut i = shift / 16;
-                for _ in (0..usize::from(p.a.bits + p.b.bits) + shift % 16).step_by(16) {
-                    columns[i] += i64::from(sign) * (word & 65535) as i64;
+                // A 58-bit leaf may start as late as bit 14 in a column.
+                let mut word = u128::from(v) << (shift % 16);
+                let count = (bits + shift % 16).div_ceil(16);
+                for column in &mut columns[shift / 16..][..count] {
+                    *column += i64::from(sign) * (word & 65535) as i64;
                     word >>= 16;
-                    i += 1;
                 }
             }
         }
+        hints.pos = self.end;
     }
 }

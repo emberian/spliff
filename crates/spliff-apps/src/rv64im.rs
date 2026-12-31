@@ -9,6 +9,7 @@ mod gates;
 mod multiply;
 mod relation;
 pub mod rollup;
+mod stream;
 
 const START: u64 = 0x10000;
 pub const GUESTS: [&str; 5] = [
@@ -118,32 +119,40 @@ struct Trace {
     pc: Vec<u16>,
     mem: Vec<(u32, u64, u64, u64)>,
     operands: Vec<[u64; 4]>,
-    pairs: Vec<(u32, u64, u64)>,
 }
 
 fn run(code: &[u8], n: usize) -> Result<(Machine, Trace, Vec<Decoded>)> {
-    interpret(code, n, &[], None)
+    let rom = decode_image(code)?;
+    let mut state = Machine::default();
+    let trace = interpret(&mut state, code, &rom, n, &[], None)?;
+    Ok((state, trace, rom))
 }
 
-fn interpret(
-    code: &[u8],
-    n: usize,
-    input: &[u32],
-    expected_pcs: Option<&[u16]>,
-) -> Result<(Machine, Trace, Vec<Decoded>)> {
+fn decode_image(code: &[u8]) -> Result<Vec<Decoded>> {
     if code.len() > 4 * (1 << 16) || code.len() % 4 != 0 {
         return Err("invalid RV64IM image length".into());
     }
-    let cycles = u32::try_from(n)?;
-    let rom: Vec<_> = code
+    Ok(code
         .chunks_exact(4)
         .map(|b| decode(u32::from_le_bytes(b.try_into().unwrap())))
-        .collect();
-    let mut state = Machine {
-        pc: START,
-        ram: HashMap::with_capacity(code.len().div_ceil(8) + input.len().div_ceil(2)),
-        ..Default::default()
-    };
+        .collect())
+}
+
+fn interpret(
+    state: &mut Machine,
+    code: &[u8],
+    rom: &[Decoded],
+    n: usize,
+    input: &[u32],
+    expected_pcs: Option<&[u16]>,
+) -> Result<Trace> {
+    let cycles = u32::try_from(n)?;
+    state.pc = START;
+    state.regs.fill(0);
+    state.ram.clear();
+    state
+        .ram
+        .reserve(code.len().div_ceil(8) + input.len().div_ceil(2));
     for (i, chunk) in code.chunks(8).enumerate() {
         let mut b = [0; 8];
         b[..chunk.len()].copy_from_slice(chunk);
@@ -258,10 +267,6 @@ fn interpret(
                 if reg && high == 1 {
                     muldiv(x, y, f, word).0
                 } else {
-                    if record && reg && matches!(f, 1 | 5) {
-                        t.pairs
-                            .push((cycle, x, 0x0101_0101_0101_0101 * (shift & 7)));
-                    }
                     let sub = f == 0 && reg && high == 32;
                     match f {
                         0 if sub => x.wrapping_sub(rhs),
@@ -297,7 +302,13 @@ fn interpret(
             val = val as i32 as u64
         }
         if record {
-            t.operands.push([x, y, state.regs[rd], val]);
+            let [rs1, rs2, _] = relation::accesses(op);
+            t.operands.push([
+                if rs1 { x } else { 0 },
+                if rs2 { y } else { 0 },
+                state.regs[rd],
+                val,
+            ]);
             t.pc.push(idx as u16);
         }
         if rd == 0 {
@@ -306,7 +317,7 @@ fn interpret(
         state.regs[rd] = val;
         state.pc = next;
     }
-    Ok((state, t, rom))
+    Ok(t)
 }
 
 // In a small straight-line program with one back edge, the current
@@ -375,7 +386,7 @@ fn build(guest: &str, code: &[u8], n: usize) -> Result<Witness> {
 ///   shift;
 /// * the low three bits of every effective address, which select the lane
 ///   of a load or store inside its 64-bit RAM word;
-/// * the order of RAM accesses and of register-amount shifts, and with it
+/// * the order of RAM and register accesses, and with it
 ///   the height of every table.
 ///
 /// Register values, word addresses and branch outcomes are not in the key.
@@ -495,6 +506,8 @@ fn witness(
         pc_bits,
         time,
         edge,
+        image_bytes: code.len() as u32,
+        chase: guest == "ram_pointer_chase",
     };
     let packet = layout.retire(&mut w, &mut steps, &rom, ip, cycles, start, end);
     if state.pc < START || state.pc % 4 != 0 {
@@ -510,46 +523,32 @@ fn witness(
         final_pc,
     });
     let rows = data.clone();
-    w.packed(steps, n, move |out| {
-        let pc = &rows.trace.pc;
-        out.split(
-            width as usize,
-            |out| {
-                if edge.is_some() {
-                    out.bits(width as usize, |i| 1 << pc[i]);
-                } else {
-                    out.pointer(pc_bits, |i| pc[i].into());
-                }
-            },
-            |out| {
-                out.pointer(time, |i| i as u64);
-                let successor =
-                    |i: usize| pc.get(i + 1).copied().map(u64::from).unwrap_or(final_pc);
-                if let Some((branch, target)) = edge {
-                    out.bits(2, |i| {
-                        if pc[i] as usize != branch {
-                            0
-                        } else if successor(i) == target as u64 {
-                            2
-                        } else {
-                            1
-                        }
-                    });
-                } else {
-                    out.pointer(pc_bits, successor);
-                }
-            },
-        );
-        layout.write_retire(out, &rows);
+    stream::install::<8>(&mut w, steps, n, move |i, out| {
+        let pc = rows.trace.pc[i] as usize;
+        if edge.is_some() {
+            out.select(pc, width as usize);
+        } else {
+            out.pointer(pc as u64, pc_bits);
+        }
+        out.pointer(i as u64, time);
+        let successor = rows.next(i);
+        if let Some((branch, target)) = edge {
+            let direction = if pc != branch {
+                0
+            } else if successor == target as u64 {
+                2
+            } else {
+                1
+            };
+            out.put(direction, 2);
+        } else {
+            out.pointer(successor, pc_bits);
+        }
+        layout.write_packet(out, &rows, i);
+        out.put(1 + 2 * rows.at(i).rd as u64, 6);
+        out.put(rows.writeback(i), 64);
     });
-    layout.install(
-        &mut w,
-        data,
-        packet,
-        code,
-        public,
-        guest == "ram_pointer_chase",
-    )?;
+    layout.install(&mut w, data, packet, code, public)?;
     Ok(w)
 }
 
@@ -599,79 +598,29 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn packed_auxiliary_clocks() -> Result<()> {
-        // No built-in guest shifts by a register amount. This program
-        // does so 192 times, far enough apart for a two-bit clock digit.
-        let mut words = vec![0x89abc0b7u32, 0xdef08093];
-        for shift in 0..64 {
-            words.push(shift << 20 | 0x113);
-            for (top, f) in [(0, 1), (0, 5), (32, 5)] {
-                words.push(top << 25 | 2 << 20 | 1 << 15 | f << 12 | 3 << 7 | 0x33);
-            }
-        }
-        let shifts = words.len();
-        words.push(0x73);
-        let shifter: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mut byte_rows = 0;
-        for (guest, n) in [
-            ("sha256", 7000),
-            ("ram_pointer_chase", 83_000),
-            ("shifter", shifts),
-        ] {
-            let code = if guest == "shifter" {
-                &shifter[..]
-            } else {
-                image(guest)?
-            };
+    fn packed_ram_clocks() -> Result<()> {
+        for (guest, n) in [("sha256", 7000), ("ram_pointer_chase", 83_000)] {
+            let code = image(guest)?;
             let (_, trace, _) = run(code, n)?;
             let w = build(guest, code, n)?;
-            for (id, t) in w.srel.tables.iter().enumerate().skip(1) {
-                let time = n.next_power_of_two().ilog2() as usize;
-                let digit = if t.name == "byte_ops" {
-                    time.div_ceil(8)
-                } else {
-                    time
-                };
-                let (first, rows) = match t.name.as_str() {
-                    "ram" => (
-                        if guest == "ram_pointer_chase" {
-                            0
-                        } else {
-                            code.len().div_ceil(8)
-                        },
-                        trace.mem.len(),
-                    ),
-                    "byte_ops" => (0, 8 * trace.pairs.len()),
-                    _ => continue,
-                };
-                if t.name == "byte_ops" {
-                    assert_eq!(digit, 2);
-                    byte_rows += rows;
-                }
-                assert!(w.streams()[id].total_rows() as usize >= first + rows);
-                let read = |i: usize| {
-                    let bits = crate::tests::check_row(&w, id, (first + i) as u64);
-                    let end = 2 + t.num_hints as usize;
-                    bits[end - digit..end]
-                        .iter()
-                        .rev()
-                        .fold(0u32, |a, b| (a << 1) | *b as u32)
-                };
-                for row in [0, 1, 31, rows / 2, rows - 1] {
-                    match t.name.as_str() {
-                        "ram" => assert_eq!(read(row), trace.mem[row].0),
-                        "byte_ops" => {
-                            let value = (0..8)
-                                .rev()
-                                .fold(0u32, |v, j| (v << digit) | read(8 * (row / 8) + j));
-                            assert_eq!(value, trace.pairs[row / 8].0);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
+            let id = w.srel.tables.iter().position(|t| t.name == "ram").unwrap();
+            let first = if guest == "ram_pointer_chase" {
+                0
+            } else {
+                code.len().div_ceil(8)
+            };
+            let end = 2 + w.srel.tables[id].num_hints as usize;
+            let time = n.next_power_of_two().ilog2() as usize;
+            let rows = trace.mem.len();
+            for i in [0, 1, 31, rows / 2, rows - 1] {
+                let bits = crate::tests::check_row(&w, id, (first + i) as u64);
+                let clock = bits[end - time..end]
+                    .iter()
+                    .rev()
+                    .fold(0u32, |a, b| (a << 1) | *b as u32);
+                assert_eq!(clock, trace.mem[i].0);
             }
         }
-        assert_eq!(byte_rows, 8 * 192);
         Ok(())
     }
 
@@ -777,7 +726,7 @@ fn linked_guest_uses_shared_columns() {
                     .len(),
                 1
             );
-            assert_eq!(w.streams()[0].total_rows(), 25);
+            assert_eq!(w.streams()[0].total_rows(), 2);
             assert!(!w.srel.hotwire.as_ref().unwrap().bindings.is_empty());
             assert!(w.srel.tables[0].constraints.iter().all(|c| c.is_linear()));
         } else {
@@ -804,8 +753,8 @@ fn full_fibonacci_stream() -> Result<()> {
     let w = execute("fibonacci", n)?;
     let table = &w.srel.tables[0];
     let rows = w.streams[0].total_rows() as usize;
-    assert_eq!(table.num_wires, 240);
-    assert!(rows * table.num_wires as usize + 2626 < 48 * n + 3000);
+    assert_eq!(table.num_wires, 1222);
+    assert!(rows * table.num_wires as usize + 2626 < 16 * n + 3000);
     let mut h = vec![0; table.num_hints as usize * 256];
     let timer = std::time::Instant::now();
     for start in (0..rows).step_by(8192) {

@@ -56,9 +56,18 @@ pub(super) fn fill_inputs<'a>(
     public
 }
 
+// A common permutation of cone coordinates leaves every Gram entry
+// unchanged. Copy 32 full physical words per SIMD group, then evaluate
+// the last partial word and the virtual suffix one word per group.
+pub(super) fn cone_groups(width: usize, pack: usize, vs: usize) -> usize {
+    let full = width * pack / 32;
+    full.div_ceil(32) + (vs - full)
+}
+
 pub(super) struct TracePlan {
     pub kind: u32,
     pub program: Buffer,
+    aligned_words: usize,
 }
 
 impl TracePlan {
@@ -69,14 +78,36 @@ impl TracePlan {
         } else {
             d.buffer(0)
         };
-        Self { kind, program }
+        // Both B4 and standalone strides then contain only full rows.
+        let aligned_words = if t.num_wires % 256 == 0 {
+            t.num_wires as usize / 32
+        } else {
+            0
+        };
+        Self {
+            kind,
+            program,
+            aligned_words,
+        }
+    }
+
+    // The compiled writers produce the complete virtual suffix in
+    // whole words. A partial standalone panel has extra complement
+    // coordinates, so retain the general evaluator for that case.
+    pub fn writes_cone(&self, width: usize, vc: usize) -> bool {
+        match self.kind {
+            2 => vc == width + (if width == 20562 { 544 } else { 416 }) * 32,
+            3 => vc == width + (if width == 16090 { 228 } else { 216 }) * 32,
+            4 => vc == width + (if width == 103047 { 1710 } else { 1720 }) * 32,
+            _ => false,
+        }
     }
 
     pub fn scratch(&self, d: &Job<'_>, t: &TableSpec, rows: usize) -> Buffer {
         d.buffer(if self.kind == 0 {
             rows.div_ceil(32) * t.num_wires as usize
         } else {
-            rows * 24
+            rows * (t.num_hints as usize / 32)
         })
     }
 
@@ -87,6 +118,7 @@ impl TracePlan {
         cmd: &mut Commands<'a>,
         [shape, inputs, scratch, w]: [&'a Buffer; 4],
         [rows, cols, stride]: [usize; 3],
+        cone: Option<(&'a Buffer, &'a Buffer)>,
     ) {
         if self.kind == 0 {
             cmd.dispatch(
@@ -94,20 +126,33 @@ impl TracePlan {
                 &[shape, &self.program, inputs, scratch],
                 [rows.div_ceil(32), 1, 1],
             );
-            cmd.dispatch(
-                Kernel::pack_columns,
-                &[shape, scratch, w],
-                [stride, cols, 1],
-            );
+            let grid = if self.aligned_words > 0 {
+                let padded_rows = cols * (stride / self.aligned_words);
+                [self.aligned_words, padded_rows.div_ceil(32), 1]
+            } else {
+                [stride, cols, 1]
+            };
+            cmd.dispatch(Kernel::pack_columns, &[shape, scratch, w], grid);
         } else {
             cmd.dispatch(
                 Kernel::unpack_hints,
                 &[shape, inputs, scratch],
-                [24, rows.div_ceil(32), 1],
+                [if self.kind == 4 { 50 } else { 24 }, rows.div_ceil(32), 1],
             );
+            // Trace-only calls set vs=0. No cone or error buffer is touched.
+            let (v, bad) = cone.unwrap_or((&self.program, &self.program));
+            if self.kind == 4 {
+                debug_assert_eq!(rows, cols);
+                cmd.dispatch(
+                    Kernel::keccak_table,
+                    &[shape, inputs, w, scratch, v, bad],
+                    [rows, 1, 1],
+                );
+                return;
+            }
             cmd.dispatch(
                 Kernel::compiled_table,
-                &[shape, inputs, w, scratch],
+                &[shape, inputs, w, scratch, v],
                 [cols.div_ceil(32), 1, 1],
             );
         }
@@ -155,6 +200,7 @@ enum Source<'a> {
 }
 
 struct Static {
+    fused_cone: bool,
     rings: Vec<u32>,
     active: Buffer,
     max_splits: usize,
@@ -299,6 +345,7 @@ impl Slot {
                 &mut cmd,
                 [&self.shape, &self.inputs, &self.planes, &self.w],
                 [grid.rows, grid.cols, s.stride],
+                Some((&self.v, &self.check)),
             );
         }
         cmd.commit()
@@ -310,19 +357,28 @@ impl Slot {
         a: &'a Static,
         s: &Session,
         grid: Grid,
-    ) -> Pending<'a> {
+        profile: bool,
+    ) -> (Option<Pending<'a>>, Option<Pending<'a>>, Pending<'a>) {
         let mut cmd = d.commands(pool);
         let tiles = grid.cols.min(s.capacity).div_ceil(4);
         let splits = self.splits;
         // SAFETY: the queue orders these reads after trace and packing.
         unsafe {
-            if !self.direct {
+            if !self.direct && !a.fused_cone {
                 cmd.dispatch(
                     Kernel::pack_cone,
                     &[&self.shape, &self.w, &a.indices, &self.v, &self.check],
-                    [s.vstride, grid.cols, 1],
+                    [
+                        cone_groups(s.spec.num_wires as usize, s.pack, s.vstride),
+                        grid.cols,
+                        1,
+                    ],
                 );
             }
+            // Only split the serial encoder when collecting GPU timestamps.
+            // Queue all the work before waiting, as in the normal path.
+            let cone = (profile && !self.direct && !a.fused_cone)
+                .then(|| std::mem::replace(&mut cmd, d.commands(pool)).commit());
             if grid.cols == WIDE_COLS && !a.starts.is_empty() {
                 self.encode_wide(&mut cmd, a);
             } else {
@@ -346,6 +402,7 @@ impl Slot {
                     ],
                 );
             }
+            let b4 = profile.then(|| std::mem::replace(&mut cmd, d.commands(pool)).commit());
             cmd.dispatch(
                 Kernel::bin1_packed,
                 &[&self.shape, &self.w, &a.j, &self.bin1, &a.bias],
@@ -356,8 +413,8 @@ impl Slot {
                 &[&self.shape, &self.v, &self.gram],
                 [tiles, tiles, grid.panels],
             );
+            (cone, b4, cmd.commit())
         }
-        cmd.commit()
     }
     // SAFETY: full dense grid only. Each 16-ring stripe fits the
     // shared scratch. The same serial queue orders the two slots.
@@ -545,6 +602,7 @@ impl<'a> Pipeline<'a> {
     ) -> Vec<(Panel, Products)> {
         assert!(range.len() <= self.slots.len() * self.limit);
         let pool = Pool::new();
+        let profile = std::env::var_os("SPLIFF_METAL_TIMINGS").is_some();
         let mut pending = Vec::with_capacity(self.slots.len());
         let mut results = Vec::with_capacity(range.len());
         for (slot, first) in self.slots.iter_mut().zip(range.clone().step_by(self.limit)) {
@@ -553,7 +611,7 @@ impl<'a> Pipeline<'a> {
                 .collect();
             let grid = slot.fill(s, &panels, &self.plan, self.source);
             let trace = slot.trace(self.d, &pool, &self.plan, s, grid);
-            let submitted = slot.submit(self.d, &pool, &self.plan, s, grid);
+            let submitted = slot.submit(self.d, &pool, &self.plan, s, grid, profile);
             pending.push((&*slot, panels, grid, trace, submitted));
         }
         let mut folds = Vec::with_capacity(pending.len());
@@ -561,23 +619,38 @@ impl<'a> Pipeline<'a> {
             pending.into_iter().zip(&mut self.alpha)
         {
             let trace_ms = trace.wait();
-            submitted.wait();
+            let (cone, b4, gram_bin) = submitted;
+            let cone_ms = cone.map_or(0., Pending::wait);
+            let b4_ms = b4.map_or(0., Pending::wait);
+            let gram_bin_ms = gram_bin.wait();
+            let bind_start = profile.then(Instant::now);
             if let Some(out) = output.take() {
                 // SAFETY: the direct trace of the first column wrote the check buffer.
                 out.copy_from_slice(unsafe { slot.check.read(out.len()) });
             }
             let products = slot.bind(s, panels, grid, trace_ms, binding);
+            if let Some(start) = bind_start {
+                let bind_ms = start.elapsed().as_secs_f64() * 1000.;
+                eprintln!("metal trace={trace_ms:.6} cone={cone_ms:.6} b4={b4_ms:.6} gram_bin={gram_bin_ms:.6} bind={bind_ms:.6}");
+            }
             let fold = slot.fold(self.d, &pool, s, &products, alpha);
             folds.push((slot, products, fold));
         }
         for (slot, mut batch, fold) in folds {
-            fold.wait();
+            let fold_ms = fold.wait();
+            let handoff = profile.then(Instant::now);
             // SAFETY: the fold wrote all 32 signed coordinates per word.
             let z = unsafe { slot.z.read_signed(batch.len() * s.stride * 32) };
             for ((_, products), row) in batch.iter_mut().zip(z.chunks_exact(s.stride * 32)) {
                 products.z = row.to_vec();
             }
             results.extend(batch);
+            if let Some(start) = handoff {
+                eprintln!(
+                    "metal fold={fold_ms:.6} handoff={:.6}",
+                    start.elapsed().as_secs_f64() * 1000.
+                );
+            }
         }
         results
     }
@@ -649,6 +722,9 @@ impl Static {
                 && s.cone.rows.len() <= u32::MAX as usize / s.pack
         );
         let trace = (!direct).then(|| TracePlan::new(d, spec));
+        let fused_cone = trace
+            .as_ref()
+            .is_some_and(|t| t.writes_cone(spec.num_wires as usize, s.cone.rows.len()));
         let (diff, neg, bias) = s.signed_j();
         let mut j = d.buffer(diff.len() + neg.len());
         j.write(diff);
@@ -690,7 +766,8 @@ impl Static {
             mask: d.upload(&hot.mask),
             powers: d.upload(&hot.powers),
             chunks: d.upload(hot.chunks.as_flattened()),
-            indices: if direct {
+            fused_cone,
+            indices: if direct || fused_cone {
                 d.buffer(0)
             } else {
                 d.upload(&s.cone.encode())
@@ -910,6 +987,7 @@ impl MetalAmxEngine {
                     &mut cmd,
                     [&shape, &inputs, &scratch, &w],
                     [rows, cols, stride],
+                    None,
                 );
             }
             cmd.commit().wait();

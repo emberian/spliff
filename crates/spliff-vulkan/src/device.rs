@@ -1,5 +1,6 @@
 //! One queue, one command pool, one arena. The enclosing mutex serializes submissions.
 //! All offsets exposed to the kernels and callers are in u32 words.
+mod profile;
 use ash::{vk, Device, Entry, Instance};
 use spliff_core::PrivacyMode;
 use std::sync::{Mutex, MutexGuard};
@@ -53,6 +54,7 @@ pub struct Gpu {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     queries: vk::QueryPool,
+    profile: Option<std::cell::RefCell<profile::Profile>>,
     fence: vk::Fence,
     period: f64,
     valid_bits: u32,
@@ -159,6 +161,9 @@ impl<'a> Lease<'a> {
         guard.privacy = privacy;
         Ok(Self(guard))
     }
+    pub fn storage_limit(&self) -> usize {
+        self.max_storage as usize
+    }
     pub fn alloc(&self, words: usize) -> Result<Storage<'a>> {
         if words == 0 || words > (self.max_storage / 4) as usize {
             return Err("unsupported storage range".into());
@@ -197,6 +202,9 @@ impl Drop for Lease<'_> {
         self.bind_aux(None);
         if let Err(msg) = self.scrub() {
             eprintln!("Vulkan arena scrub failed: {msg}");
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.get_mut().report();
         }
     }
 }
@@ -267,9 +275,9 @@ impl Loader {
                     || props.max_compute_workgroup_subgroups < 4
                     || !props.required_subgroup_size_stages.contains(compute)
                     || !sub.supported_stages.contains(compute)
-                    || !sub
-                        .supported_operations
-                        .contains(vk::SubgroupFeatureFlags::SHUFFLE | vk::SubgroupFeatureFlags::VOTE)
+                    || !sub.supported_operations.contains(
+                        vk::SubgroupFeatureFlags::SHUFFLE | vk::SubgroupFeatureFlags::VOTE,
+                    )
                 {
                     continue;
                 }
@@ -395,6 +403,7 @@ impl Gpu {
                 arena_dirty: Cell::new(false),
                 privacy: PrivacyMode::default(),
                 queries: Default::default(),
+                profile: profile::Profile::enabled(),
                 fence: Default::default(),
                 period: f64::from(props.limits.timestamp_period),
                 valid_bits,
@@ -496,12 +505,22 @@ impl Gpu {
             .create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(4),
+                    .query_count(self.query_count()),
                 None,
             )
             .map_err(err)?;
         for (kernel, bytes) in SHADERS.iter().enumerate() {
-            if !self.int64 && matches!(kernel, PM60 | SPECTRUM | TREE_DOT) {
+            if !self.int64
+                && matches!(
+                    kernel,
+                    PM60 | SPECTRUM
+                        | TREE_DOT
+                        | QUOTIENT_DOT
+                        | RADIX_INIT
+                        | RADIX_BIND
+                        | RADIX_GRID
+                )
+            {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
@@ -563,6 +582,7 @@ impl Gpu {
     pub fn store(&self, dst: &Storage<'_>, offset: u32, src: Range<u32>) {
         assert!(src.end <= ARENA_WORDS && offset as usize + src.len() <= dst.words as usize);
         self.barrier();
+        let end = self.profile_start("store", src.len());
         unsafe {
             self.device.cmd_copy_buffer(
                 self.cmd,
@@ -571,6 +591,7 @@ impl Gpu {
                 &[copy(src).dst_offset(u64::from(offset) * 4)],
             );
         }
+        self.profile_end(end);
     }
 
     pub fn load(&self, src: &Storage<'_>, range: Range<u32>, offset: u32) {
@@ -580,10 +601,12 @@ impl Gpu {
             .src_offset(u64::from(range.start) * 4)
             .dst_offset(u64::from(offset) * 4)
             .size(range.len() as u64 * 4);
+        let end = self.profile_start("load", range.len());
         unsafe {
             self.device
                 .cmd_copy_buffer(self.cmd, src.buffer.handle, self.vram.handle, &[region]);
         }
+        self.profile_end(end);
     }
 
     fn touch_staging(&self, end: u32) {
@@ -617,6 +640,29 @@ impl Gpu {
         }
     }
 
+    /// Input digits form a dense, word-aligned byte stream.
+    pub fn upload_bytes(&self, offset: u32, bytes: &[i8]) {
+        assert!(bytes.len().is_multiple_of(4));
+        assert!(offset <= ARENA_WORDS && bytes.len() / 4 <= (ARENA_WORDS - offset) as usize);
+        self.touch_staging(offset + (bytes.len() / 4) as u32);
+        // SAFETY: each byte of the checked, idle staging range is overwritten.
+        #[cfg(target_endian = "little")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.mapped.0.add(offset as usize).cast(),
+                bytes.len(),
+            );
+        }
+        #[cfg(target_endian = "big")]
+        for (j, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            self.upload(
+                offset + j as u32,
+                &[u32::from_le_bytes(chunk.map(|v| v as u8))],
+            );
+        }
+    }
+
     /// Pack straight into staging. The input need only be aligned for i16.
     pub fn upload_digits(&self, offset: u32, digits: &[i16]) -> u32 {
         let (pairs, tail) = digits.as_chunks::<2>();
@@ -628,7 +674,8 @@ impl Gpu {
         unsafe {
             let dst = self.mapped.0.add(offset as usize);
             for (i, &[lo, hi]) in pairs.iter().enumerate() {
-                dst.add(i).write(lo as u16 as u32 | ((hi as u16 as u32) << 16));
+                dst.add(i)
+                    .write(lo as u16 as u32 | ((hi as u16 as u32) << 16));
             }
         }
         end
@@ -668,7 +715,10 @@ impl Gpu {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(err)?;
-            d.cmd_reset_query_pool(self.cmd, self.queries, 0, 4);
+            if let Some(profile) = &self.profile {
+                profile.borrow_mut().pending.clear();
+            }
+            d.cmd_reset_query_pool(self.cmd, self.queries, 0, self.query_count());
             if !upload.is_empty() {
                 self.copy_upload(upload);
             }
@@ -688,6 +738,7 @@ impl Gpu {
     }
 
     pub fn copy_upload(&self, range: Range<u32>) {
+        let end = self.profile_start("upload", range.len());
         unsafe {
             self.device.cmd_copy_buffer(
                 self.cmd,
@@ -696,11 +747,13 @@ impl Gpu {
                 &[copy(range)],
             );
         }
+        self.profile_end(end);
     }
 
     pub fn copy_download(&self, range: Range<u32>) {
         self.touch_staging(range.end);
         self.barrier();
+        let end = self.profile_start("readback", range.len());
         unsafe {
             self.device.cmd_copy_buffer(
                 self.cmd,
@@ -709,6 +762,7 @@ impl Gpu {
                 &[copy(range)],
             );
         }
+        self.profile_end(end);
     }
 
     pub fn clear(&self, clear: Range<u32>) {
@@ -749,7 +803,9 @@ impl Gpu {
                 0,
                 bytes,
             );
+            let end = self.profile_dispatch(kernel);
             self.device.cmd_dispatch(self.cmd, x, y, 1);
+            self.profile_end(end);
         }
     }
 
@@ -788,12 +844,14 @@ impl Gpu {
             self.stamp(2);
             if !download.is_empty() {
                 self.touch_staging(download.end);
+                let end = self.profile_start("readback", download.len());
                 d.cmd_copy_buffer(
                     self.cmd,
                     self.vram.handle,
                     self.staging.handle,
                     &[copy(download)],
                 );
+                self.profile_end(end);
                 d.cmd_pipeline_barrier(
                     self.cmd,
                     vk::PipelineStageFlags::TRANSFER,
@@ -814,6 +872,7 @@ impl Gpu {
             d.get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64)
                 .map_err(err)?;
             let mask = u64::MAX >> (64 - self.valid_bits);
+            self.collect_profile(mask)?;
             Ok(std::array::from_fn(|i| {
                 (t[i + 1].wrapping_sub(t[i]) & mask) as f64 * self.period * 1e-6
             }))
@@ -823,6 +882,7 @@ impl Gpu {
         unsafe {
             let d = &self.device;
             d.end_command_buffer(self.cmd).map_err(err)?;
+            self.record_submission();
             d.queue_submit(
                 self.queue,
                 &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],

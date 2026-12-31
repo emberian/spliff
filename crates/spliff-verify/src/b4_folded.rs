@@ -204,6 +204,71 @@ pub fn coefficients(rings: usize) -> Vec<B4Ring> {
     key
 }
 
+type Factors = [[u64; 4]; 2];
+
+#[inline]
+fn contract(polys: &[B4Ring], factors: &[Factors]) -> E4 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime dispatch includes OS support for YMM registers.
+        return unsafe { contract_avx2(polys, factors) };
+    }
+    contract_scalar(polys, factors)
+}
+
+// Each prime contributes two digits below 2^16. Even the low
+// half sums at most 4 * B4_RANK * B4_N products below 2^48.
+fn contract_scalar(polys: &[B4Ring], factors: &[Factors]) -> E4 {
+    let mut lo = [0u64; 4];
+    let mut hi = [0u64; 4];
+    let mut blocks = factors.chunks_exact(B4_N);
+    for poly in polys {
+        for plane in [&poly.p1, &poly.p2] {
+            for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
+                for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
+                    for limb in 0..4 {
+                        lo[limb] += u64::from(e[limb] as u32) * u64::from(digit);
+                        hi[limb] += (e[limb] >> 32) * u64::from(digit);
+                    }
+                }
+            }
+        }
+    }
+    combine(lo, hi)
+}
+
+fn combine(lo: [u64; 4], hi: [u64; 4]) -> E4 {
+    E4(core::array::from_fn(|i| {
+        red128_p60(u128::from(lo[i]) + (u128::from(hi[i]) << 32))
+    }))
+}
+
+// Each factor has four contiguous limbs. Broadcast a key digit and
+// accumulate both halves of all four products before reducing.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn contract_avx2(polys: &[B4Ring], factors: &[Factors]) -> E4 {
+    use core::arch::x86_64::*;
+    let mut lo = _mm256_setzero_si256();
+    let mut hi = _mm256_setzero_si256();
+    let mut blocks = factors.chunks_exact(B4_N);
+    for poly in polys {
+        for plane in [&poly.p1, &poly.p2] {
+            for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
+                for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
+                    let d = _mm256_set1_epi32(digit as i32);
+                    // SAFETY: e contains exactly four u64s, no alignment required.
+                    let w = unsafe { _mm256_loadu_si256(e.as_ptr().cast()) };
+                    lo = _mm256_add_epi64(lo, _mm256_mul_epu32(w, d));
+                    hi = _mm256_add_epi64(hi, _mm256_mul_epu32(_mm256_srli_epi64::<32>(w), d));
+                }
+            }
+        }
+    }
+    // SAFETY: each vector consists of four initialized u64 lanes.
+    unsafe { combine(core::mem::transmute(lo), core::mem::transmute(hi)) }
+}
+
 fn key_eval(
     key: &[B4Ring],
     weights: &Weights,
@@ -253,7 +318,7 @@ fn key_eval(
                 factors.push([0, 1].map(|i| {
                     let a = weights[chunk][i].mul(kernel[0][d]);
                     let v = a.add(next[i].mul(kernel[1][d]));
-                    v.0.map(|w| [w as u32, (w >> 32) as u32])
+                    v.0
                 }));
             }
         }
@@ -263,27 +328,7 @@ fn key_eval(
     let evaluate = |(index, polys): (usize, &[B4Ring])| {
         let panel = lane[index / stride];
         let row = rows[index % stride];
-        // Each prime contributes two digits below 2^16. Even the low
-        // half sums at most 4 * B4_RANK * B4_N products below 2^48.
-        let mut lo = [0u64; 4];
-        let mut hi = [0u64; 4];
-        let mut blocks = factors.chunks_exact(B4_N);
-        for poly in &polys[..shape.rank] {
-            for plane in [&poly.p1, &poly.p2] {
-                for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
-                    for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
-                        for limb in 0..4 {
-                            let [a, b] = e[limb];
-                            lo[limb] += u64::from(a) * u64::from(digit);
-                            hi[limb] += u64::from(b) * u64::from(digit);
-                        }
-                    }
-                }
-            }
-        }
-        let dot = E4(core::array::from_fn(|i| {
-            red128_p60(u128::from(lo[i]) + (u128::from(hi[i]) << 32))
-        }));
+        let dot = contract(&polys[..shape.rank], &factors);
         panel.mul(row).mul(dot)
     };
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -492,5 +537,20 @@ mod tests {
             assert_eq!(shape.image_words(), 3072);
             assert_eq!(shape.c_len, n * RINGS * C_DIGITS);
         }
+    }
+}
+
+#[test]
+fn bridge_limb_contraction_matches_scalar() {
+    let mut tr = Transcript::cascade();
+    let factors: Vec<_> = (0..2 * B4_N * B4_RANK)
+        .map(|_| [tr.draw_e4(b"lo").0, tr.draw_e4(b"hi").0])
+        .collect();
+    let key = b4::key(1);
+    for n in [1, B4_RANK] {
+        assert_eq!(
+            contract(&key[..n], &factors),
+            contract_scalar(&key[..n], &factors)
+        );
     }
 }

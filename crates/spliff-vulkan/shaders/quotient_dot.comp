@@ -1,0 +1,25 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x=128) in;
+layout(std430,binding=0) writeonly buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Scratch { uvec2 freq[]; };
+layout(push_constant) uniform Params { uint blocks,dst; } p;
+void main() {
+    uint j=gl_WorkGroupID.x/2, batch=gl_WorkGroupID.y;
+    uint f=gl_LocalInvocationID.x+128*(gl_WorkGroupID.x&1u);
+    uint key=j*p.blocks*256+f, z=(4*B4_RANK+batch)*p.blocks*256+f;
+    // At most 4096 canonical products. Sum the low and high words
+    // separately, then reduce once per output frequency.
+    u64vec2 lo=u64vec2(0), hi=u64vec2(0);
+    for(uint i=0;i<p.blocks;i++) {
+        uvec2 h,l;
+        umulExtended(freq[key+i*256],freq[z+i*256],h,l);
+        lo+=l;
+        hi+=h;
+    }
+    const u64vec2 P=u64vec2(2013265921ul,2130706433ul);
+    uvec2 result=uvec2((((hi%P)<<32)+lo)%P);
+    uint dst=p.dst+(batch*4*B4_RANK+j)*512+(bitfieldReverse(f)>>24);
+    a[dst]=result.x;
+    a[dst+256]=result.y;
+}

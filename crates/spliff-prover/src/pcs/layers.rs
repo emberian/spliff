@@ -74,6 +74,7 @@ fn draw_pads(codec: PadCodec, data: &mut [Ring]) -> Result<()> {
 }
 
 pub(crate) fn pads(n: usize) -> Result<(Zeroizing<Vec<Ring>>, Zeroizing<Vec<E4>>)> {
+    let _span = spliff_verify::profile::Span::new("pads");
     let mut data = Zeroizing::new(vec![[0; 64]; PadCodec::WIDE.rings(n)]);
     draw_pads(PadCodec::WIDE, &mut data)?;
     let values = Zeroizing::new(PadCodec::WIDE.values(&data));
@@ -111,6 +112,7 @@ pub(crate) fn hide_tree(
     profile: TerminalProfile,
     privacy: PrivacyMode,
 ) -> Result<PcsTree> {
+    let _span = spliff_verify::profile::Span::new("hide_tree");
     let top = levels.last_mut().ok_or(ProveError::Layout)?;
     let start = top.len() + bank.len();
     if start + BLIND > PCS_BLOCK {
@@ -227,6 +229,7 @@ impl Columns {
 pub(crate) struct Committed {
     shape: Shape,
     digits: Zeroizing<Vec<i8>>,
+    repeated: Vec<bool>,
     pub linear: Zeroizing<Vec<E4>>,
     masks: Zeroizing<Vec<E4>>,
     tree: Option<PcsTree>,
@@ -241,9 +244,11 @@ impl Committed {
         read: &RingReader<'_>,
         profile: TerminalProfile,
         privacy: PrivacyMode,
+        resident: Option<&mut (dyn crate::stage1::ResidentFold + '_)>,
     ) -> Result<Self> {
         let (bank, linear) = pads(2 * vars(shape.data))?;
         let (mask_bank, masks) = pads(shape.masks())?;
+        let mut timer = spliff_verify::profile::Span::new("digits");
         let mut data = Zeroizing::new(vec![0i8; shape.size * 64]);
         data.par_chunks_mut(64 * PLANES)
             .enumerate()
@@ -258,12 +263,56 @@ impl Committed {
                 }
                 Ok::<_, ProveError>(())
             })?;
+        // The encoding of zero depends on the sign plane. Only complete
+        // blocks can reuse the same image and the same partial evaluation.
+        let repeated = if !shape.leaf() && skips_zero_rings(privacy) {
+            let zero = digits(0, shape.narrow).unwrap();
+            data.par_chunks_exact(PCS_BLOCK * PM60_D)
+                .map(|block| block.chunks_exact(PLANES).all(|d| d == zero))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "folded-profile")]
+        if shape.narrow && privacy == PrivacyMode::ZkStructuralZeroSkip {
+            timer.next("census");
+            let rows = &data[..shape.data * 64 * PLANES];
+            let zero = rows
+                .par_chunks_exact(64 * PLANES)
+                .filter(|r| {
+                    r.chunks_exact(8)
+                        .all(|d| d == [-2, -2, -2, -2, -2, -2, -2, 1])
+                })
+                .count();
+            let encoded = rows.par_chunks_exact(64).filter(|r| **r == [0; 64]).count();
+            eprintln!(
+                "w0 logical={} zero={zero} encoded={} encoded_zero={encoded} repeated={} digit_bytes={}",
+                shape.data,
+                rows.len() / 64,
+                repeated.iter().filter(|&&v| v).count(),
+                data.len()
+            );
+        }
+        timer.next(if shape.leaf() {
+            "columns"
+        } else if shape.narrow {
+            "w0_source"
+        } else {
+            "next_source"
+        });
         let (tree, columns, roots) = if shape.leaf() {
             let (cols, roots) = Columns::commit(key, &data, &mask_bank, profile, privacy)?;
             (None, Some(cols), roots)
         } else {
-            let levels =
-                PcsTree::source_levels(key, shape.size, &|i| Self::ring(&data, i), None, privacy)?;
+            let levels = PcsTree::source_levels(
+                key,
+                shape.size,
+                &|i| Self::ring(&data, i),
+                resident,
+                privacy,
+                &repeated,
+            )?;
+            timer.next("hide_source");
             let tree = hide_tree(levels, key, &mask_bank, profile, privacy)?;
             let roots = tree.root.to_vec();
             (Some(tree), None, roots)
@@ -271,6 +320,7 @@ impl Committed {
         Ok(Self {
             shape,
             digits: data,
+            repeated,
             linear,
             masks,
             tree,
@@ -299,6 +349,7 @@ fn open_columns(
     claim: E4,
     privacy: PrivacyMode,
 ) -> Result<Opening> {
+    let _span = spliff_verify::profile::Span::new("open_columns");
     let x = *r.last().ok_or(ProveError::Layout)?;
     let weights = eq_e4(&r[6..12]);
     let z: Vec<_> = cols
@@ -440,6 +491,7 @@ fn operators(key: &PcsKey, lay: &Layer, c: &[Ring], end: &Endpoint, ch: &Checks)
 }
 
 pub(crate) fn prove(
+    engine: Option<&dyn crate::FusedTableEngine>,
     key: &PcsKey,
     tr: &mut Transcript,
     roots: &mut Vec<Ring60>,
@@ -460,6 +512,8 @@ pub(crate) fn prove(
             .as_ref()
             .map_or(&[][..], |c| c.partials.as_slice());
         let (r, last, w) = range::prove(
+            engine.filter(|_| privacy == PrivacyMode::ZkStructuralZeroSkip),
+            privacy,
             tr,
             sink,
             &linear,
@@ -486,16 +540,31 @@ pub(crate) fn prove(
         let end = Endpoint::new(tr, r, last, w, at);
         let tree = current.tree.ok_or(ProveError::Layout)?;
         let lay = Layer::new(shape).ok_or(ProveError::Layout)?;
+        let mut timer = spliff_verify::profile::Span::new("partials");
         let row = eq_e4(&end.r[6..17]);
         let read = |i| Committed::ring(&current.digits, i);
         let mut z = vec![[0; 64]; PCS_Z_RINGS * lay.mp];
-        for j in 0..lay.m {
+        // Blocks are independent until their plane-major scatter.
+        let partial = |j: usize| {
             let start = j * PCS_BLOCK;
-            let vals = block_partial(
+            block_partial(
                 &row,
                 (start..shape.size.min(start + PCS_BLOCK)).map(read),
                 privacy,
-            );
+            )
+        };
+        let shared = current.repeated.iter().position(|&same| same).map(partial);
+        let partials: Vec<_> = (0..lay.m)
+            .into_par_iter()
+            .map(|j| {
+                if current.repeated.get(j) == Some(&true) {
+                    shared.unwrap()
+                } else {
+                    partial(j)
+                }
+            })
+            .collect();
+        for (j, vals) in partials.iter().enumerate() {
             for (k, value) in vals.iter().enumerate() {
                 for (l, &limb) in value.0.iter().enumerate() {
                     for (d, digit) in decomp_u60(limb).into_iter().enumerate() {
@@ -504,13 +573,17 @@ pub(crate) fn prove(
                 }
             }
         }
+        drop(partials);
+        timer.next("z_tree");
         let z = PcsTree::build_levels(key, z, privacy);
         let z = hide_tree(z, key, &[], profile, privacy)?;
         roots.extend_from_slice(&z.root);
         tr.absorb_rings(b"layer/u-z", &z.root);
         let c = fold_challenges(tr, b"layer/fold", lay.m);
         let coins: Vec<_> = c.iter().map(|a| a.map(i32::from)).collect();
+        timer.next("fold_blocks");
         let folded = fold_blocks(&coins, PCS_BLOCK, shape.size, &read, privacy);
+        timer.next("repack");
         let mut data = Zeroizing::new(vec![[0; 64]; lay.next.data]);
         for (i, x) in folded.iter().enumerate() {
             for (a, &b) in data[lay.w.offset + i].iter_mut().zip(x) {
@@ -532,10 +605,12 @@ pub(crate) fn prove(
             }
             data[lay.low[i].offset..][..PCS_ULO_RINGS].copy_from_slice(lo);
         }
-        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy)?;
+        drop(timer);
+        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy, None)?;
         roots.extend_from_slice(&next.roots);
         tr.absorb_rings(b"layer/next", &next.roots);
         let checks = Checks::new(tr, &lay, &c, &end, [&tree.root, &z.root]);
+        let _span = spliff_verify::profile::Span::new("layer_linear");
         let ops = operators(key, &lay, &coins, &end, &checks);
         claim = checks.target;
         let mask = LinearMask::new(&next.linear, &mut claim);
@@ -567,6 +642,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_digit_blocks_match_dense_commitment() {
+        let key = PcsKey::universal();
+        // The tree uses shorter blocks at small sizes. Use the width of
+        // an internal radix-four layer, plus a ragged final block.
+        let len = PCS_BLOCK * 9 + 7;
+        assert_eq!(block_width_for_tree(len), PCS_BLOCK);
+        for narrow in [true, false] {
+            let zero = digits(0, narrow).unwrap();
+            let mut data = zero.repeat(len * PM60_D / PLANES);
+            data[PCS_BLOCK * PM60_D] = 1;
+            let read = |i| Committed::ring(&data, i);
+            let levels = PcsTree::source_levels(
+                key,
+                len,
+                &read,
+                None,
+                PrivacyMode::ZkStructuralZeroSkip,
+                &[true, false, true, true, true, true, true, true, true],
+            )
+            .unwrap();
+            let dense =
+                PcsTree::source_levels(key, len, &read, None, PrivacyMode::ZkConstantTime, &[])
+                    .unwrap();
+            assert_eq!(levels, dense);
+            assert_eq!(levels[1][0], levels[1][2]);
+            assert_ne!(levels[1][0], levels[1][1]);
+        }
+    }
+
+    #[test]
     fn hidden_source_matches_materialized_tree() {
         let key = PcsKey::universal();
         let len = PCS_LEAF_MAX + 1;
@@ -584,7 +689,7 @@ mod tests {
                 PrivacyMode::ZkStructuralZeroSkip,
             ),
         ] {
-            let levels = PcsTree::source_levels(key, len, &get, None, mode).unwrap();
+            let levels = PcsTree::source_levels(key, len, &get, None, mode, &[]).unwrap();
             let tree = hide_tree(levels, key, &bank, profile, mode).unwrap();
             assert!(tree.levels[0].is_empty());
             let full = PcsTree::commit_with(key, (0..len).map(get).collect(), mode);

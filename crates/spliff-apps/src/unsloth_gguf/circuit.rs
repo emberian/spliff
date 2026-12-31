@@ -1,12 +1,12 @@
 //! Specialize fixed links to a *public* routing schedule.
 //! `verifier()` reads the pinned catalog (`ud-q4km.pub`) and, for
 //! `Scope::Layer`, opens the two immutable GGUF shards under `root/UD-Q4_K_M/`
-//! to authenticate and pin the 27 active weight slices; it never opens a
-//! trace capture or runs model inference.
+//! to authenticate the 27 active weight slices. The key stores their integer
+//! fields in Shout ROMs with a fixed address for every projection row.
 use super::{
-    blocks::{Activation, Block},
+    blocks::BlockShape,
     catalog::Catalog,
-    trace::{self, Capture, Route},
+    trace::{self, Capture, Matrix, Route},
     *,
 };
 use crate::{pointer, public_table, Packed, Row};
@@ -73,7 +73,7 @@ pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
 ///   catalog digest) and builds the router relation from `tokens` and `ids`.
 /// - `Scope::Layer` also opens the immutable GGUF shards under `root/UD-Q4_K_M/`,
 ///   verifying each of the 27 active expert and shared slices against the pinned
-///   catalog before pinning their factored integer weight fields into the key.
+///   catalog before building the coefficient ROMs in the key.
 ///
 /// Callers must check that the requested schedule is used and supply the
 /// intended public endpoints to `VerifierKey::verify`.
@@ -94,8 +94,11 @@ pub fn verifier_for_statement(
     statement: &[u8],
 ) -> Result<VerifierKey> {
     let count = scope.schedule_len(tokens.len())?;
-    let headers = statement.get(..HEADER_BYTES * count).ok_or("missing public schedule")?;
-    let ids: Vec<[u8; ACTIVE]> = headers.chunks_exact(HEADER_BYTES)
+    let headers = statement
+        .get(..HEADER_BYTES * count)
+        .ok_or("missing public schedule")?;
+    let ids: Vec<[u8; ACTIVE]> = headers
+        .chunks_exact(HEADER_BYTES)
         .map(|row| row[16..16 + ACTIVE].try_into().unwrap())
         .collect();
     Ok(VerifierKey::from_srel(
@@ -120,14 +123,6 @@ fn pin(links: &mut Vec<WireLink>, p: P, bytes: &[u8]) {
             (s.len() * 8) as u8,
             u64::from_le_bytes(word),
         ));
-    }
-}
-
-fn pin_bits(links: &mut [WireLink], p: P, words: &[u64], bits: usize) {
-    debug_assert_eq!(links.len(), bits.div_ceil(64));
-    for (k, (link, &value)) in links.iter_mut().zip(words).enumerate() {
-        let len = (bits - 64 * k).min(64);
-        *link = Pin(P(p.0, p.1, p.2 + 64 * k as u32), len as u8, value);
     }
 }
 
@@ -206,7 +201,9 @@ fn build(
     );
     let ptr = pointer(&mut spec, 2 + width, bits);
     if live {
-        let stream = Packed::new(routes.len(), &spec, move |out| out.pointer(bits, |i| i as u64));
+        let stream = Packed::new(routes.len(), &spec, move |out| {
+            out.pointer(bits, |i| i as u64)
+        });
         w.with_outputs(spec, stream, Some(headers), 1);
     } else {
         key_table(&mut w, spec, routes.len());
@@ -240,7 +237,15 @@ fn build(
                     Arc::default()
                 };
                 let source = if proj == 2 { slot + 1 } else { 0 };
-                Ok((kind, Matrix { raw, x, source, inputs }))
+                Ok((
+                    kind,
+                    Matrix {
+                        raw,
+                        x,
+                        source,
+                        inputs,
+                    },
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         for (kind, matrix) in matrices {
@@ -313,21 +318,21 @@ fn router(
     // Public scores, stable index suffixes and strictness. Fixed copies
     // connect every comparator to the original 256 public score words.
     const N: usize = EXPERTS + ACTIVE - 1;
-    let mut spec = public_table("ud_stable_top8_256", 96, 30 + 30 + 38);
-    for (x, slack) in [(2, 98), (34, 128)] {
-        let mut range = Equation::default();
-        range.word(x, 32, 1, 0);
-        range.word(slack, 30, 1, 0);
-        range.constant(-i64::from(1f32.to_bits()));
-        range.check(&mut spec);
-    }
+    // A nonnegative gap between the full keys implies score_b <= score_a
+    // because the suffix difference is at most 255. One range check bounds both.
+    let mut spec = public_table("ud_stable_top8_256", 96, 30 + 38);
+    let mut range = Equation::default();
+    range.word(2, 32, 1, 0);
+    range.word(98, 30, 1, 0);
+    range.constant(-i64::from(1f32.to_bits()));
+    range.check(&mut spec);
     let mut gap = Equation::default();
-    gap.word(2, 30, 1, 8);
+    gap.word(2, 32, 1, 8);
     gap.word(66, 8, 1, 0);
-    gap.word(34, 30, -1, 8);
+    gap.word(34, 32, -1, 8);
     gap.word(74, 8, -1, 0);
     gap.word(82, 1, -1, 0);
-    gap.word(158, 38, -1, 0);
+    gap.word(128, 38, -1, 0);
     gap.check(&mut spec);
     let rows = capture.map_or(0, |r| r.len() * N);
     links.reserve(routes.len() * (2 * N + ACTIVE - 1));
@@ -372,11 +377,7 @@ fn router(
             public.extend(suffix);
             let key = |i: u8| (u64::from(r.scores[i as usize]) << 8) + u64::from(!i);
             let margin = key(a).saturating_sub(key(b) + u64::from(strict));
-            hints.push((
-                1f32.to_bits() - r.scores[a as usize],
-                1f32.to_bits() - r.scores[b as usize],
-                margin,
-            ));
+            hints.push((1f32.to_bits() - r.scores[a as usize], margin));
         }
     }
     if capture.is_none() {
@@ -385,22 +386,12 @@ fn router(
     }
     let stream = Packed::new(rows, &spec, move |out| {
         out.split(
-            60,
-            |dst| {
-                dst.bits(30, |i| hints[i].0.into());
-                dst.bits(30, |i| hints[i].1.into());
-            },
-            |dst| dst.bits(38, |i| hints[i].2),
+            30,
+            |dst| dst.bits(30, |i| hints[i].0.into()),
+            |dst| dst.bits(38, |i| hints[i].1),
         )
     });
     w.with_outputs(spec, stream, Some(public), 1);
-}
-
-struct Matrix {
-    raw: Vec<u8>,
-    x: Arc<[Activation]>,
-    source: usize,
-    inputs: usize,
 }
 
 struct ActivationIndex {
@@ -432,7 +423,7 @@ fn activation_table(
                 e.insert(next_row);
                 next_row += 1;
                 if let Some(a) = m.x.get(part) {
-                    values.extend(a.x.iter().map(|&x| x as u8 ^ 128));
+                    values.extend(a.x().iter().map(|&x| x as u8 ^ 128));
                     values.extend(a.d.to_le_bytes());
                 }
             }
@@ -447,125 +438,65 @@ fn activation_table(
     ActivationIndex { table, rows }
 }
 
-#[derive(Clone, Copy)]
-struct BlockShape {
-    q_bits: usize,
-    groups: usize,
-    sub_len: usize,
-    scale_bits: usize,
-    scale_bias: u8,
-    q_bias: u8,
-    u_bits: usize,
-    r_bits: usize,
-    w_sum_bits: usize,
-    w_sum_bias: i32,
-    has_min: bool,
+fn product(
+    links: &mut Vec<WireLink>,
+    table: u16,
+    a: u32,
+    a_bits: usize,
+    b: u32,
+    b_bits: usize,
+    out: u32,
+) {
+    links.push(Product {
+        table,
+        a,
+        b,
+        out,
+        a_bits: a_bits as u8,
+        b_bits: b_bits as u8,
+    });
 }
 
-impl BlockShape {
-    fn for_kind(kind: Kind) -> Self {
-        match kind {
-            Kind::Q4 => Self {
-                q_bits: 4,
-                groups: 8,
-                sub_len: 32,
-                scale_bits: 6,
-                scale_bias: 0,
-                q_bias: 0,
-                u_bits: 17,
-                r_bits: 0,
-                w_sum_bits: 18,
-                w_sum_bias: 0,
-                has_min: true,
-            },
-            Kind::Q5 => Self {
-                q_bits: 5,
-                groups: 8,
-                sub_len: 32,
-                scale_bits: 6,
-                scale_bias: 0,
-                q_bias: 0,
-                u_bits: 18,
-                r_bits: 0,
-                w_sum_bits: 19,
-                w_sum_bias: 0,
-                has_min: true,
-            },
-            Kind::Q6 => Self {
-                q_bits: 6,
-                groups: 16,
-                sub_len: 16,
-                scale_bits: 8,
-                scale_bias: 7,
-                q_bias: 5,
-                u_bits: 18,
-                r_bits: 12,
-                w_sum_bits: 22,
-                w_sum_bias: 1 << 20,
-                has_min: false,
-            },
-            Kind::Iq4Xs => Self {
-                q_bits: 8,
-                groups: 8,
-                sub_len: 32,
-                scale_bits: 6,
-                scale_bias: 5,
-                q_bias: 7,
-                u_bits: 21,
-                r_bits: 13,
-                w_sum_bits: 21,
-                w_sum_bias: 1 << 20,
-                has_min: false,
-            },
-            Kind::Q8 => Self {
-                q_bits: 8,
-                groups: 0,
-                sub_len: 0,
-                scale_bits: 0,
-                scale_bias: 0,
-                q_bias: 7,
-                u_bits: 0,
-                r_bits: 0,
-                w_sum_bits: 0,
-                w_sum_bias: 0,
-                has_min: false,
-            },
-            _ => unreachable!(),
+/// Pin the radix-four row address. Low digits repeat with a fixed stride,
+/// high digits stay constant over each run. No padded ROM entry is reachable.
+fn pin_address(links: &mut Vec<WireLink>, table: u16, start: u32, rows: usize, bits: u8) {
+    let low = (bits / 2).next_multiple_of(2);
+    let step = 1usize << low;
+    let mut digit = |row: usize, offset, value, width, count: usize, stride: usize| {
+        let mut words = [0];
+        Row {
+            data: &mut words,
+            pos: 0,
         }
-    }
-
-    fn coeff_bits(self, n: usize) -> usize {
-        n * self.q_bits
-            + self.groups * self.scale_bits
-            + if self.has_min { 8 * 6 } else { 0 }
-            + self.w_sum_bits
-    }
-
-    fn group_aux_bits(self) -> usize {
-        if self.groups == 0 {
-            0
+        .pointer(value, width);
+        let p = P(table, row as u32, start + offset);
+        if count == 1 {
+            links.push(Pin(p, 2 * width, words[0]));
         } else {
-            self.u_bits
-                + (self.scale_bits + self.u_bits)
-                + if self.r_bits > 0 {
-                    self.r_bits + (self.scale_bits + self.r_bits)
-                } else {
-                    0
-                }
+            links.push(PinStride(
+                p,
+                2 * width,
+                words[0],
+                count.try_into().unwrap(),
+                stride as u32,
+            ));
         }
+    };
+    for i in 0..step.min(rows) {
+        digit(i, 0, i as u64, low, (rows - i).div_ceil(step), step);
     }
-
-    fn aux_bits(self, n: usize) -> usize {
-        n * (self.q_bits + 8)
-            + self.groups * self.group_aux_bits()
-            + if self.has_min { 8 * (13 + 19) } else { 0 }
+    for i in (0..rows).step_by(step) {
+        digit(
+            i,
+            2 * u32::from(low),
+            (i / step) as u64,
+            bits - low,
+            step.min(rows - i),
+            1,
+        );
     }
 }
 
-// A row shares one activation block among 1024 weights. Grouping output
-// channels cuts the fan-out without combining super-block accumulators.
-// For K-quants and IQ4_XS, group scales are factored out of the per-weight
-// pins into per-group products, cutting pinned weight bits and hint wires.
 fn projections(
     w: &mut Witness,
     links: &mut Vec<WireLink>,
@@ -576,318 +507,161 @@ fn projections(
 ) {
     let table = w.srel.tables.len() as u16;
     let (n, size) = kind.layout();
-    let group = 1024 / n;
-    let shape = BlockShape::for_kind(kind);
-    let outputs = if shape.has_min { 64 } else { 32 };
-    let public = group * outputs;
-    let coeff = shape.coeff_bits(n);
-    let aux = shape.aux_bits(n);
-    let x_hint_bits = 8 * n;
-    let total_coeff = group * coeff;
-    let width = x_hint_bits + total_coeff + group * aux;
-    let mut spec = public_table(
-        &format!("ud_{kind:?}_integer_blocks"),
-        public as u32,
-        width as u32,
-    );
-    let x_base = 2 + public as u32;
-    let coeff_base = x_base + x_hint_bits as u32;
-    let aux_base = coeff_base + total_coeff as u32;
-    let g_stride = shape.group_aux_bits() as u32;
-    for j in 0..group {
-        let c_start = coeff_base + (j * coeff) as u32;
-        let s_start = c_start + (n * shape.q_bits) as u32;
-        let m_start = s_start + (shape.groups * shape.scale_bits) as u32;
-        let w_start = m_start + if shape.has_min { 48 } else { 0 };
-        let a_start = aux_base + (j * aux) as u32;
-        let g_start = a_start + (n * (shape.q_bits + 8)) as u32;
-        let min_aux_start = g_start + shape.groups as u32 * g_stride;
-        let endpoint = 2 + (j * outputs) as u32;
-        for i in 0..n {
-            let a = c_start + (i * shape.q_bits) as u32;
-            let b = x_base + 8 * i as u32;
-            let out = a_start + (i * (shape.q_bits + 8)) as u32;
-            links.push(Product {
-                table,
-                a,
-                b,
-                out,
-                a_bits: shape.q_bits as u8,
-                b_bits: 8,
-            });
-        }
-        let mut sum = Equation::default();
-        if shape.groups == 0 {
-            for i in 0..n {
-                let a = c_start + (i * shape.q_bits) as u32;
-                let b = x_base + 8 * i as u32;
-                let out = a_start + (i * (shape.q_bits + 8)) as u32;
-                sum.word(out, (shape.q_bits + 8) as u32, 1, 0);
-                sum.word(a, shape.q_bits as u32, -1, 7);
-                sum.word(b, 8, -1, shape.q_bias);
-            }
-            sum.constant(128 * (1i64 << shape.q_bias) * n as i64);
-        } else {
-            for g in 0..shape.groups {
-                let s_wire = s_start + (g * shape.scale_bits) as u32;
-                let u_wire = g_start + g as u32 * g_stride;
-                let t_wire = u_wire + shape.u_bits as u32;
-                let mut u_eq = Equation::default();
-                for i in 0..shape.sub_len {
-                    let idx = g * shape.sub_len + i;
-                    let p_wire = a_start + (idx * (shape.q_bits + 8)) as u32;
-                    u_eq.word(p_wire, (shape.q_bits + 8) as u32, 1, 0);
-                }
-                u_eq.word(u_wire, shape.u_bits as u32, -1, 0);
-                u_eq.check(&mut spec);
-                links.push(Product {
-                    table,
-                    a: s_wire,
-                    b: u_wire,
-                    out: t_wire,
-                    a_bits: shape.scale_bits as u8,
-                    b_bits: shape.u_bits as u8,
-                });
-                sum.word(t_wire, (shape.scale_bits + shape.u_bits) as u32, 1, 0);
-                if shape.scale_bias != 0 {
-                    sum.word(u_wire, shape.u_bits as u32, -1, shape.scale_bias);
-                }
-                if shape.r_bits > 0 {
-                    let r_wire = t_wire + (shape.scale_bits + shape.u_bits) as u32;
-                    let mr_wire = r_wire + shape.r_bits as u32;
-                    let mut r_eq = Equation::default();
-                    for i in 0..shape.sub_len {
-                        let idx = g * shape.sub_len + i;
-                        r_eq.word(x_base + 8 * idx as u32, 8, 1, 0);
-                    }
-                    r_eq.word(r_wire, shape.r_bits as u32, -1, 0);
-                    r_eq.check(&mut spec);
-                    links.push(Product {
-                        table,
-                        a: s_wire,
-                        b: r_wire,
-                        out: mr_wire,
-                        a_bits: shape.scale_bits as u8,
-                        b_bits: shape.r_bits as u8,
-                    });
-                    sum.word(
-                        mr_wire,
-                        (shape.scale_bits + shape.r_bits) as u32,
-                        -1,
-                        shape.q_bias,
-                    );
-                    sum.word(
-                        r_wire,
-                        shape.r_bits as u32,
-                        1,
-                        shape.scale_bias + shape.q_bias,
-                    );
-                }
-            }
-            sum.word(w_start, shape.w_sum_bits as u32, -1, 7);
-            if shape.w_sum_bias != 0 {
-                sum.constant(128 * i64::from(shape.w_sum_bias));
-            }
-        }
-        sum.signed_output(endpoint);
-        sum.check(&mut spec);
-        if shape.has_min {
-            let mut min_eq = Equation::default();
-            for k in 0..8 {
-                let a = m_start + 6 * k as u32;
-                let b = min_aux_start + 32 * k as u32;
-                let mut subtotal = Equation::default();
-                for i in 0..32 {
-                    subtotal.word(x_base + 8 * (k * 32 + i) as u32, 8, 1, 0);
-                }
-                subtotal.word(b, 13, -1, 0);
-                subtotal.check(&mut spec);
-                links.push(Product {
-                    table,
-                    a,
-                    b,
-                    out: b + 13,
-                    a_bits: 6,
-                    b_bits: 13,
-                });
-                min_eq.word(b + 13, 19, 1, 0);
-                min_eq.word(a, 6, -1, 12);
-            }
-            min_eq.signed_output(endpoint + 32);
-            min_eq.check(&mut spec);
-        }
-    }
+    let channels = 1024 / n;
     let rows = matrices
         .iter()
-        .map(|m| m.raw.len() / size / group)
+        .map(|m| m.raw.len() / size / channels)
         .sum::<usize>();
-    let row_words = width.div_ceil(64);
-    let mut values = vec![0; if live { rows * public / 8 } else { 0 }];
-    let mut data = zeroize::Zeroizing::new(vec![0; if live { rows * row_words } else { 0 }]);
-    let mut row = 0u32;
-    links.reserve(rows * total_coeff.div_ceil(64) + matrices.len() * 128);
-    for matrix in matrices {
-        let parts = matrix.inputs / n;
-        let ch_outputs = matrix.raw.len() / size / parts;
-        assert_eq!(ch_outputs % group, 0);
-        let groups = ch_outputs / group;
-        let base_row = row;
-        for part in 0..parts {
-            let act_row = act.rows[&(matrix.source, part)];
-            let first_row = base_row + part as u32;
-            links.push(Copy(
-                P(act.table, act_row, 2),
-                P(table, first_row, x_base),
-                x_hint_bits as u16,
+    let shape = BlockShape::for_kind(kind);
+    let outputs = if shape.has_min() { 64 } else { 32 };
+    let public = channels * outputs;
+    let coeff = shape.coeff_bits(n);
+    let total_coeff = channels * coeff;
+    let q_bits = shape.q_bits;
+    let product_bits = q_bits + 8;
+    let sub_len = n / shape.groups.max(1);
+    let x_base = 2 + public as u32;
+    let coeff_base = x_base + (8 * n) as u32;
+    let products = coeff_base + total_coeff as u32;
+    let sums = products + (1024 * product_bits) as u32;
+    let subtotals = sums + if shape.has_min() { 8 * 13 } else { 0 };
+    let address = subtotals + (channels * shape.groups * shape.group_bits()) as u32;
+    // Shout requires at least two address chunks. Split at an even bit
+    // boundary so the repeated low digits are whole one-hot chunks.
+    let bits = (rows.next_power_of_two().ilog2() as u8).max(4);
+    let width = address - x_base + 2 * u32::from(bits);
+    let mut spec = public_table(&format!("ud_{kind:?}_integer_blocks"), public as u32, width);
+
+    if shape.has_min() {
+        for g in 0..8 {
+            let mut sum = Equation::default();
+            for i in 0..32 {
+                sum.word(x_base + 8 * (32 * g + i), 8, 1, 0);
+            }
+            sum.word(sums + 13 * g, 13, -1, 0);
+            sum.check(&mut spec);
+        }
+    }
+    for j in 0..channels {
+        let q_base = coeff_base + (j * coeff) as u32;
+        let scales = q_base + (n * q_bits) as u32;
+        let mins = scales + (shape.groups * shape.scale_bits) as u32;
+        let endpoint = 2 + (j * outputs) as u32;
+        let mut acc = Equation::default();
+        let mut min = Equation::default();
+        for g in 0..shape.groups.max(1) {
+            let mut dot = Equation::default();
+            for i in g * sub_len..(g + 1) * sub_len {
+                let q = q_base + (i * q_bits) as u32;
+                let x = x_base + (8 * i) as u32;
+                let p = products + ((j * n + i) * product_bits) as u32;
+                // A reversed pair would also commit both outer cross terms.
+                // Scalar products keep exactly q_bits + 8 wires per weight.
+                product(links, table, q, q_bits, x, 8, p);
+                dot.word(p, product_bits as u32, 1, 0);
+                dot.word(q, q_bits as u32, -1, 7);
+                if shape.q_offset != 0 {
+                    dot.word(x, 8, -1, shape.q_offset.trailing_zeros() as u8);
+                }
+            }
+            dot.constant(i64::from(
+                shape.center + 128 * shape.q_offset * sub_len as i32,
             ));
-            crate::copy_rows(
-                links,
-                P(table, first_row, x_base),
-                P(table, first_row + parts as u32, x_base),
-                x_hint_bits as u16,
-                groups - 1,
-                parts as u32,
+            if shape.groups == 0 {
+                acc = dot;
+                break;
+            }
+            let s = scales + (g * shape.scale_bits) as u32;
+            let u = subtotals + ((j * shape.groups + g) * shape.group_bits()) as u32;
+            let p = u + shape.u_bits as u32;
+            let len = shape.u_bits + shape.scale_bits;
+            dot.word(u, shape.u_bits as u32, -1, 0);
+            dot.check(&mut spec);
+            product(links, table, s, shape.scale_bits, u, shape.u_bits, p);
+            // (s-S)(U-C) = sU - Cs - SU + SC.
+            acc.word(p, len as u32, 1, 0);
+            acc.word(
+                s,
+                shape.scale_bits as u32,
+                -1,
+                shape.center.trailing_zeros() as u8,
             );
+            if shape.scale_offset != 0 {
+                acc.word(
+                    u,
+                    shape.u_bits as u32,
+                    -1,
+                    shape.scale_offset.trailing_zeros() as u8,
+                );
+            }
+            if shape.has_min() {
+                let m = mins + (6 * g) as u32;
+                let out = p + len as u32;
+                product(links, table, m, 6, sums + (13 * g) as u32, 13, out);
+                min.word(out, 19, 1, 0);
+                min.word(m, 6, -1, 12);
+            }
         }
-        // Each task owns one consecutive row of pins and, for a live trace,
-        // its matching output and hint slices. Keep channel-major row order.
-        let count = groups * parts;
-        let pin_count = total_coeff.div_ceil(64);
-        let first_pin = links.len();
-        links.resize(first_pin + count * pin_count, Pin(P(table, 0, 0), 1, 0));
-        let pins = links[first_pin..].par_chunks_exact_mut(pin_count);
-        let encode = |blocks: &mut Vec<Block>,
-                      idx: usize,
-                      pins: &mut [WireLink],
-                      out: &mut [u8],
-                      hints: &mut [u64]| {
-            let first = idx / parts * group;
-            let part = idx % parts;
-            blocks.clear();
-            for j in 0..group {
-                let at = ((first + j) * parts + part) * size;
-                blocks.push(Block::decode(kind, &matrix.raw[at..at + size]));
-            }
-            let mut coeff_words = [0u64; 140];
-            debug_assert!(total_coeff.div_ceil(64) <= coeff_words.len());
-            let mut coeff_row = Row {
-                data: &mut coeff_words,
-                pos: 0,
-            };
-            for block in blocks.iter() {
-                for &q in &block.q[..n] {
-                    coeff_row.put(u64::from(q), shape.q_bits);
-                }
-                for &sc in &block.scales[..shape.groups] {
-                    coeff_row.put(u64::from(sc), shape.scale_bits);
-                }
-                if shape.has_min {
-                    for &m in &block.min {
-                        coeff_row.put(u64::from(m), 6);
-                    }
-                }
-                if shape.w_sum_bits > 0 {
-                    let w_sum: i32 = block.w[..n].iter().map(|&v| i32::from(v)).sum();
-                    coeff_row.put((w_sum + shape.w_sum_bias) as u64, shape.w_sum_bits);
-                }
-            }
-            debug_assert_eq!(coeff_row.pos, total_coeff);
-            pin_bits(
-                pins,
-                P(table, base_row + idx as u32, coeff_base),
-                &coeff_words,
-                total_coeff,
-            );
-            if let Some(a) = matrix.x.get(part) {
-                for (block, out) in blocks.iter().zip(out.chunks_exact_mut(outputs / 8)) {
-                    let [acc, min] = block.dot(a);
-                    out[..4].copy_from_slice(&acc.to_le_bytes());
-                    if shape.has_min {
-                        out[4..].copy_from_slice(&min.to_le_bytes());
-                    }
-                }
-                let mut r = Row { data: hints, pos: 0 };
-                for &bytes in a.x.as_chunks::<8>().0 {
-                    r.put(u64::from_le_bytes(bytes.map(|v| v as u8 ^ 128)), 64);
-                }
-                let start = x_hint_bits / 64;
-                r.data[start..start + pin_count].copy_from_slice(&coeff_words[..pin_count]);
-                r.pos += total_coeff;
-                // All channels use the same activation sums. Keep the products
-                // in wire order and accumulate each subtotal as it is written.
-                let mut sums = [0u64; 16];
-                if shape.groups != 0 {
-                    for (sum, chunk) in sums.iter_mut().zip(a.x.chunks_exact(shape.sub_len)) {
-                        *sum = chunk.iter().map(|&v| u64::from(v as u8 ^ 128)).sum();
-                    }
-                }
-                for block in blocks.iter() {
-                    if shape.groups == 0 {
-                        for (&q, &x) in block.q[..n].iter().zip(&a.x) {
-                            r.put(u64::from(q) * u64::from(x as u8 ^ 128), shape.q_bits + 8);
-                        }
-                        continue;
-                    }
-                    let mut products = [0u64; 16];
-                    let len = shape.sub_len;
-                    let chunks = block.q[..n].chunks_exact(len).zip(a.x.chunks_exact(len));
-                    for (subtotal, (qs, xs)) in products.iter_mut().zip(chunks) {
-                        for (&q, &x) in qs.iter().zip(xs) {
-                            let product = u64::from(q) * u64::from(x as u8 ^ 128);
-                            r.put(product, shape.q_bits + 8);
-                            *subtotal += product;
-                        }
-                    }
-                    for g in 0..shape.groups {
-                        let sc = u64::from(block.scales[g]);
-                        let u = products[g];
-                        r.put(u, shape.u_bits);
-                        r.put(sc * u, shape.scale_bits + shape.u_bits);
-                        if shape.r_bits > 0 {
-                            let rb = sums[g];
-                            r.put(rb, shape.r_bits);
-                            r.put(sc * rb, shape.scale_bits + shape.r_bits);
-                        }
-                    }
-                    if shape.has_min {
-                        for (&m, &s) in block.min.iter().zip(&sums) {
-                            r.put(s, 13);
-                            r.put(s * u64::from(m), 19);
-                        }
-                    }
-                }
-                debug_assert_eq!(r.pos, width);
-            }
-        };
-        let scratch = || Vec::with_capacity(group);
-        if live {
-            let start = row as usize;
-            let end = start + count;
-            let outputs = &mut values[start * (public / 8)..end * (public / 8)];
-            let hints = &mut data[start * row_words..end * row_words];
-            pins.zip_eq(outputs.par_chunks_exact_mut(public / 8))
-                .zip_eq(hints.par_chunks_exact_mut(row_words))
-                .enumerate()
-                .for_each_init(scratch, |blocks, (i, ((pins, out), hints))| {
-                    encode(blocks, i, pins, out, hints)
-                });
-        } else {
-            pins.enumerate().for_each_init(scratch, |blocks, (i, pins)| {
-                encode(blocks, i, pins, &mut [], &mut [])
-            });
+        acc.constant(i64::from(shape.scale_offset * shape.center) * shape.groups as i64);
+        acc.signed_output(endpoint);
+        acc.check(&mut spec);
+        if shape.has_min() {
+            min.signed_output(endpoint + 32);
+            min.check(&mut spec);
         }
-        row += count as u32;
     }
-    assert_eq!(row as usize, rows);
-    if !live {
+
+    let mut row = 0;
+    for m in &matrices {
+        let parts = m.inputs / n;
+        let groups = m.raw.len() / (size * parts * channels);
+        assert_eq!(m.raw.len(), groups * size * parts * channels);
+        for part in 0..parts {
+            let src = P(act.table, act.rows[&(m.source, part)], 2);
+            let first = P(table, (row + part) as u32, x_base);
+            let next = P(table, first.1 + parts as u32, x_base);
+            links.push(Copy(src, first, (8 * n) as u16));
+            crate::copy_rows(links, first, next, (8 * n) as u16, groups - 1, parts as u32);
+        }
+        row += groups * parts;
+    }
+    assert_eq!(row, rows);
+
+    let chunks = pointer(&mut spec, address, bits);
+    pin_address(links, table, address, rows, bits);
+    let rom = w.srel.shout_roms.len() as u16;
+    let cols = total_coeff / 32;
+    assert_eq!(cols * 32, total_coeff);
+    for col in 0..cols {
+        links.push(WireLink::Rom(
+            rom,
+            col as u16,
+            coeff_base + 32 * col as u32,
+            32,
+        ));
+    }
+    let (values, planes, value_cols) = trace::project(kind, &matrices, &spec, rows, bits, live);
+    w.srel.shout_roms.push(spliff_core::ShoutRomSpec {
+        name: format!("ud_{kind:?}_weights"),
+        log_entries: bits,
+        value_cols,
+        reader_table: table,
+        addr_chunks: chunks,
+        virtual_out_id: rom,
+    });
+    if live {
+        let stream = Packed::new(rows, &spec, move |out| {
+            out.copy_groups(width as usize, &planes)
+        });
+        w.with_outputs(spec, stream, Some(values), 1);
+    } else {
         key_table(w, spec, rows);
-        return;
     }
-    w.prepacked_table(spec, rows, values, data);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::blocks::{Activation, Block};
     use super::*;
 
     fn word(row: &[bool], start: u32, len: u8) -> u64 {
@@ -918,73 +692,184 @@ mod tests {
         );
     }
 
+    fn matches_link(row: &[bool], link: WireLink, rom: &spliff_core::ShoutRomSpec) -> bool {
+        match link {
+            Product {
+                table: 1,
+                a,
+                b,
+                out,
+                a_bits,
+                b_bits,
+            } => word(row, a, a_bits) * word(row, b, b_bits) == word(row, out, a_bits + b_bits),
+            WireLink::Rom(0, col, start, len) => {
+                let mut address = 0;
+                let mut shift = 0;
+                for chunk in &rom.addr_chunks {
+                    let mask = word(row, chunk.base_wire, 1 << chunk.log_width);
+                    if !mask.is_power_of_two() {
+                        return false;
+                    }
+                    address |= (mask.trailing_zeros() as usize) << shift;
+                    shift += chunk.log_width;
+                }
+                word(row, start, len) == rom.value_cols[col as usize][address] as u64
+            }
+            Pin(P(1, _, start), len, v) => word(row, start, len) == v,
+            other => panic!("unexpected link {other:?}"),
+        }
+    }
+
     #[test]
     fn exact_products_pins_and_signed_endpoints() {
-        for (kind, expected_pins) in [
-            (Kind::Q4, 72usize),
-            (Kind::Q5, 88),
-            (Kind::Q6, 106),
-            (Kind::Iq4Xs, 133),
-            (Kind::Q8, 128),
+        for (kind, expected_products) in [
+            (Kind::Q4, 1088),
+            (Kind::Q5, 1088),
+            (Kind::Q6, 1088),
+            (Kind::Iq4Xs, 1056),
+            (Kind::Q8, 1024),
         ] {
             let (n, bytes) = kind.layout();
-            let raw = (0..1024 / n * bytes)
-                .map(|i| (i * 67 + 141) as u8)
+            let channels = 1024 / n;
+            let rows = if kind == Kind::Q4 { 2 } else { 67 };
+            let mut raw: Vec<_> = (0..rows * channels * bytes)
+                .map(|i| (i * 67 + i / 127 + 141) as u8)
                 .collect();
-            let a = Activation {
-                x: (0..n).map(|i| (i * 127 + 128) as i8).collect(),
-                d: 1.,
-            };
-            let m = Matrix {
-                raw,
-                x: Arc::from([a]),
-                source: 0,
-                inputs: n,
-            };
-            let mut w = Witness::new("integer", &[]);
-            let mut links = Vec::new();
-            let act = activation_table(&mut w, n, &[&m], true);
-            projections(&mut w, &mut links, kind, vec![m], &act, true);
-            let act_row = crate::tests::check_row(&w, 0, 0);
-            let row = crate::tests::check_row(&w, 1, 0);
-            let mut pin_count = 0usize;
-            for link in links {
-                match link {
-                    Pin(P(1, 0, i), len, v) => {
-                        assert_eq!(word(&row, i, len), v);
-                        pin_count += 1;
-                    }
-                    Copy(P(0, 0, src), P(1, 0, dst), len) => {
-                        assert_eq!(
-                            &act_row[src as usize..src as usize + len as usize],
-                            &row[dst as usize..dst as usize + len as usize]
-                        );
-                    }
-                    Product {
-                        table: 1,
-                        a,
-                        b,
-                        out,
-                        a_bits,
-                        b_bits,
-                    } => assert_eq!(
-                        word(&row, a, a_bits) * word(&row, b, b_bits),
-                        word(&row, out, a_bits + b_bits)
-                    ),
-                    other => panic!("unexpected link {other:?}"),
-                }
-            }
-            assert_eq!(pin_count, expected_pins);
-            let t = &w.srel.tables[1];
-            let (public, hints) = row[2..].split_at(t.public_ties as usize);
-            for off in if matches!(kind, Kind::Q4 | Kind::Q5) {
-                0..2
+            raw[..bytes].fill(if matches!(kind, Kind::Q4 | Kind::Q5) {
+                255
             } else {
-                0..1
-            } {
-                let mut wrong = public.to_vec();
-                wrong[32 * off] ^= true;
-                assert!(t.checked_row(&wrong, hints).is_none());
+                0
+            });
+            if kind == Kind::Q6 {
+                raw[192..208].fill(128);
+            }
+            let x: Arc<[Activation]> = (0..rows)
+                .map(|r| {
+                    Activation::new(n, 1., |i| match r {
+                        0 => -128,
+                        1 => 127,
+                        _ => (i * 127 + 37 * r) as i8,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let build_case = |live| {
+                let m = Matrix {
+                    raw: raw.clone(),
+                    x: if live { x.clone() } else { Arc::default() },
+                    source: 0,
+                    inputs: n * rows,
+                };
+                let mut w = Witness::new("integer", &[]);
+                let mut links = Vec::new();
+                let act = activation_table(&mut w, n, &[&m], live);
+                projections(&mut w, &mut links, kind, vec![m], &act, live);
+                let mut hw = HotwireLinkSpec {
+                    regions: vec![],
+                    bindings: links,
+                    virtual_reads: vec![],
+                };
+                hw.coalesce_bindings();
+                w.srel.hotwire = Some(hw);
+                w
+            };
+            let w = build_case(true);
+            let key = build_case(false);
+            assert_eq!(w.srel, key.srel);
+            assert_eq!(key.statement, w.statement[w.public_bits / 8..]);
+            let t = &w.srel.tables[1];
+            let rom = &w.srel.shout_roms[0];
+            let links = &w.srel.hotwire.as_ref().unwrap().bindings;
+            assert!(t
+                .constraints
+                .iter()
+                .all(|c| c.is_linear() && c.folded_headroom_ok(1024)));
+            assert_eq!(
+                links.iter().filter(|l| matches!(l, Product { .. })).count(),
+                expected_products
+            );
+            assert!(spliff_verify::links::fold::Layout::new(
+                &w.srel,
+                vec![rows, rows],
+                &w.statement
+            )
+            .is_some());
+            let count = rows - 1;
+            let pitch = count.div_ceil(32);
+            let mut planes = vec![!0; pitch * t.num_hints as usize];
+            let public_words = t.public_ties as usize / 32;
+            let mut outputs = vec![!0; count * public_words];
+            w.streams[1].fill_batch(1, count, &mut outputs, &mut planes);
+            let tail = u32::MAX >> ((32 - count % 32) % 32);
+            assert!(planes
+                .chunks_exact(pitch)
+                .all(|p| p[pitch - 1] & !tail == 0));
+            for r in [0, 1, 31, 32, 63, 64, 66].into_iter().filter(|&r| r < rows) {
+                let row = crate::tests::check_row(&w, 1, r as u64);
+                let (public, hints) = row[2..].split_at(t.public_ties as usize);
+                if r > 0 {
+                    for (i, &bit) in hints.iter().enumerate() {
+                        let mask = planes[i * pitch + (r - 1) / 32];
+                        assert_eq!(mask >> ((r - 1) % 32) & 1, u32::from(bit));
+                    }
+                }
+                for j in 0..channels {
+                    let at = (j * rows + r) * bytes;
+                    let expected = Block::decode(kind, &raw[at..at + bytes]).dot(&x[r]);
+                    let len = public_words / channels;
+                    for (k, &v) in expected[..len].iter().enumerate() {
+                        let i = j * len + k;
+                        assert_eq!(word(&row, (2 + i * 32) as u32, 32), v as u32 as u64);
+                        if r > 0 {
+                            assert_eq!(outputs[(r - 1) * public_words + i], v as u32);
+                        }
+                    }
+                }
+                let mut bound = 0;
+                for &link in links {
+                    for k in 0..link.repetitions() {
+                        let instance = link.instance(k).unwrap();
+                        match instance {
+                            Copy(P(0, src, a), P(1, dst, b), len) if dst == r as u32 => {
+                                let act = crate::tests::check_row(&w, 0, src.into());
+                                assert_eq!(
+                                    &act[a as usize..][..len as usize],
+                                    &row[b as usize..][..len as usize]
+                                );
+                            }
+                            Copy(..) => {}
+                            Pin(P(1, dst, _), _, _) if dst != r as u32 => {}
+                            _ => {
+                                assert!(matches_link(&row, instance, rom));
+                                if let Pin(P(1, _, wire), len, _) = instance {
+                                    bound += len;
+                                    let mut wrong = row.clone();
+                                    wrong[wire as usize] ^= true;
+                                    assert!(!matches_link(&wrong, instance, rom));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(bound, 2 * rom.log_entries);
+                if r == 0 {
+                    for i in 0..public_words / channels {
+                        let mut wrong = public.to_vec();
+                        wrong[32 * i] ^= true;
+                        assert!(t.checked_row(&wrong, hints).is_none());
+                    }
+                    let mut wrong = row.clone();
+                    for &link in links {
+                        let wire = match link {
+                            WireLink::Rom(_, _, w, _) => w,
+                            Product { out, .. } => out,
+                            _ => continue,
+                        };
+                        wrong[wire as usize] ^= true;
+                        assert!(!matches_link(&wrong, link, rom));
+                        wrong[wire as usize] ^= true;
+                    }
+                }
             }
         }
     }
@@ -1003,11 +888,10 @@ mod tests {
                     .collect();
                 let x = if live {
                     (0..parts)
-                        .map(|p| Activation {
-                            x: (0..n)
-                                .map(|i| ((i * 31 + source * 19 + p * 7) & 255) as i8)
-                                .collect(),
-                            d: 0.25 * (source + p + 1) as f32,
+                        .map(|p| {
+                            Activation::new(n, 0.25 * (source + p + 1) as f32, |i| {
+                                (i * 31 + source * 19 + p * 7) as i8
+                            })
                         })
                         .collect()
                 } else {
@@ -1045,7 +929,9 @@ mod tests {
         // + 3 matrices * 4 groups * 2 parts = 24 projection rows (24 * 16 B = 384 B)
         // instead of 24 * 276 B = 6,624 B.
         assert_eq!(live_w.public_bits / 8, 4 * 260 + 24 * 16);
-        let act_rows: Vec<_> = (0..4).map(|r| crate::tests::check_row(&live_w, 0, r)).collect();
+        let act_rows: Vec<_> = (0..4)
+            .map(|r| crate::tests::check_row(&live_w, 0, r))
+            .collect();
         let proj_rows: Vec<_> = (0..24)
             .map(|r| crate::tests::check_row(&live_w, 1, r))
             .collect();
@@ -1073,19 +959,9 @@ mod tests {
                     Pin(P(1, r, w0), len, v) => {
                         assert_eq!(word(&proj_rows[r as usize], w0, len), v);
                     }
-                    Product {
-                        table: 1,
-                        a,
-                        b,
-                        out,
-                        a_bits,
-                        b_bits,
-                    } => {
+                    link @ (Product { .. } | WireLink::Rom(..)) => {
                         for r in &proj_rows {
-                            assert_eq!(
-                                word(r, a, a_bits) * word(r, b, b_bits),
-                                word(r, out, a_bits + b_bits)
-                            );
+                            assert!(matches_link(r, link, &live_w.srel.shout_roms[0]));
                         }
                     }
                     other => panic!("unexpected link {other:?}"),
@@ -1099,7 +975,10 @@ mod tests {
     fn tied_scores_choose_lowest_ids() {
         let mut w = Witness::new("router", &[]);
         let ids = [0, 1, 2, 3, 4, 5, 6, 7];
-        let capture = [Route { ids, scores: [0; EXPERTS] }];
+        let capture = [Route {
+            ids,
+            scores: [0; EXPERTS],
+        }];
         let mut live_links = vec![];
         router(&mut w, &[ids], &mut live_links, Some(&capture));
         let mut key = Witness::new("router", &[]);
@@ -1114,8 +993,11 @@ mod tests {
             let row = crate::tests::check_row(&w, 0, i);
             if i == 8 {
                 let mut public = row[2..98].to_vec();
-                public[32] = true; // candidate 8 beats pivot 7
-                assert!(t.checked_row(&public, &row[98..]).is_none());
+                for bit in [32, 62, 63] {
+                    public[bit] = true;
+                    assert!(t.checked_row(&public, &row[98..]).is_none());
+                    public[bit] = false;
+                }
             }
         }
     }

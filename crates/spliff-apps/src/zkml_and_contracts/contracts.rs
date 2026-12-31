@@ -18,8 +18,8 @@ pub struct Transfer {
 
 /// Independent debit and credit balances. The caller identifies the accounts
 /// and checks that they are distinct. All five balance words are public,
-/// and the two byte-carry vectors are private. An
-/// overflow cannot be certified as conservation, even for a wrapping ERC20.
+/// and the carries between 32-bit limbs are private. An overflow cannot
+/// be certified as conservation, even for a wrapping ERC20.
 pub fn transfers(asset: Asset, rows: Vec<Transfer>) -> Result<Witness> {
     if rows.is_empty() {
         return Err("empty transfer batch".into());
@@ -35,24 +35,32 @@ fn transfer_table(w: &mut Witness, asset: Asset, rows: Vec<Transfer>) -> Result<
         Asset::Spl => ("spl_transfer_checked", 8),
     };
     let width = 8 * n;
-    let mut t = public_table(name, 5 * width, 2 * n);
-    byte_add(
-        &mut t,
-        [2, 2 + width, 2 + 2 * width],
-        2 + 5 * width,
-        n,
-        false,
-    );
-    byte_add(
-        &mut t,
-        [2 + 3 * width, 2 + width, 2 + 4 * width],
-        2 + 5 * width + n,
-        n,
-        false,
-    );
-    let bits = rows.len().checked_mul(5 * width as usize).ok_or("transfer batch size")?;
+    let limbs = width / 32;
+    let mut t = public_table(name, 5 * width, 2 * (limbs - 1));
+    // Group four bytes per V8 equation. The top limb has no outgoing
+    // carry, so equality holds over the integers at both endpoints.
+    for (side, x, z) in [(0, 0, 2), (1, 3, 4)] {
+        let carry = 2 + 5 * width + side * (limbs - 1);
+        for i in 0..limbs {
+            let mut eq = Port::default();
+            for (word, sign) in [(x, 1), (1, 1), (z, -1)] {
+                eq.word(2 + word * width + 32 * i, 32, sign);
+            }
+            if i > 0 {
+                eq.add(carry + i - 1, 1);
+            }
+            if i + 1 < limbs {
+                eq.add(carry + i, -(1i64 << 32));
+            }
+            eq.check(&mut t);
+        }
+    }
+    let bits = rows
+        .len()
+        .checked_mul(5 * width as usize)
+        .ok_or("transfer batch size")?;
     let mut public = vec![0; bits / 8];
-    // Both byte-carry vectors fit in one word. Compute them from the
+    // Both carry vectors fit in one word. Compute them from the
     // checked public operands and keep only that word for later batches.
     let mut carries = Zeroizing::new(vec![0u64; rows.len()]);
     let bytes = n as usize;
@@ -61,7 +69,11 @@ fn transfer_table(w: &mut Witness, asset: Asset, rows: Vec<Transfer>) -> Result<
         .zip_eq(carries.par_iter_mut())
         .with_min_len(256)
         .try_for_each(|((&record, out), carry)| -> Result<()> {
-            let Transfer { debit, credit, amount } = record;
+            let Transfer {
+                debit,
+                credit,
+                amount,
+            } = record;
             let after = debit.checked_sub(amount).ok_or("insufficient funds")?;
             let received = credit.checked_add(amount).ok_or("credit overflow")?;
             let values = [after, amount, debit, credit, received];
@@ -71,10 +83,17 @@ fn transfer_table(w: &mut Witness, asset: Asset, rows: Vec<Transfer>) -> Result<
                 }
                 dest.copy_from_slice(&v.to_le_bytes::<32>()[..bytes]);
             }
-            let mut r = Row { data: std::slice::from_mut(carry), pos: 0 };
             let amount = &out[bytes..2 * bytes];
-            byte_carries(&mut r, &out[..bytes], amount);
-            byte_carries(&mut r, &out[3 * bytes..4 * bytes], amount);
+            for (side, offset) in [0, 3 * bytes].into_iter().enumerate() {
+                let mut c = 0u64;
+                for i in 0..limbs as usize - 1 {
+                    let limb = |buf: &[u8]| {
+                        u64::from(u32::from_le_bytes(buf[4 * i..][..4].try_into().unwrap()))
+                    };
+                    c = (limb(&out[offset..]) + limb(amount) + c) >> 32;
+                    *carry |= c << (side * (limbs as usize - 1) + i);
+                }
+            }
             Ok(())
         })?;
     w.prepacked_table(t, rows.len(), public, carries);
@@ -103,7 +122,6 @@ fn transfer_fixture(n: usize, asset: Asset) -> Vec<Transfer> {
 const FIELD_BITS: usize = 60;
 const LIMB: i64 = 1 << 30;
 const SLACK: usize = 15;
-const AUX: usize = 8 + 9;
 const _: () = assert!(P60 == (1 << FIELD_BITS) - 399);
 
 // A 60-bit word is >= P60 exactly when the top 51 bits are all ones
@@ -125,22 +143,37 @@ fn slack(v: u64) -> u64 {
     512 * (51 - u64::from((v >> 9).count_ones())) + 112 - (v & 511)
 }
 
-// Stage forward differences in batches of at most eight. The positive
-// and negative coefficient sums of (X-1)^d are each <= 128. Subtracting
-// a canonical output therefore leaves -129p < sum < 128p. The exact
-// quotient fits signed 8 bits and the low-limb carry fits signed 9 bits.
-// Both integer residuals are bounded by 2^40, well below P60.
+// Each sign of (X-1)^d has weight D = 2^(d-1), d <= 8. Including
+// the optional canonical output gives -D <= quotient < D. The carry
+// can range from -D-1 to D because of the 399*quotient correction.
+// For sums of two or three residues the quotient is in 0..arity and
+// the carry in 0..=arity. Both limb residuals stay below 2^40.
 struct FieldEquation {
     terms: Vec<(usize, i64)>,
     output: Option<usize>,
+    order: usize,
 }
 
 impl FieldEquation {
-    fn add(a: usize, b: usize, out: usize) -> Self {
+    fn add(inputs: &[usize], out: usize) -> Self {
+        assert!(matches!(inputs.len(), 2 | 3));
         Self {
-            terms: vec![(a, 1), (b, 1)],
+            terms: inputs.iter().map(|&i| (i, 1)).collect(),
             output: Some(out),
+            order: 0,
         }
+    }
+
+    fn widths(&self) -> [usize; 2] {
+        if self.order == 0 {
+            [self.terms.len() - 1, 2]
+        } else {
+            [self.order, self.order + 1]
+        }
+    }
+
+    fn aux(&self) -> usize {
+        self.widths().into_iter().sum()
     }
 
     fn constrain(&self, t: &mut TableSpec, q: u32) {
@@ -156,13 +189,19 @@ impl FieldEquation {
             lo.word(base, 30, c);
             hi.word(base + 30, 30, c);
         }
-        for (wire, k) in signed_delta(q, 8) {
-            lo.add(wire, 399 * k);
-            hi.add(wire, -LIMB * k);
-        }
-        for (wire, k) in signed_delta(q + 8, 9) {
-            lo.add(wire, -LIMB * k);
-            hi.add(wire, k);
+        let [quotient, carry] = self.widths();
+        let mut wire = q;
+        for (bits, low, high) in [(quotient, 399, -LIMB), (carry, -LIMB, 1)] {
+            for j in 0..bits {
+                let sign = if self.order != 0 && j + 1 == bits {
+                    -1
+                } else {
+                    1
+                };
+                lo.add(wire, (sign * low) << j);
+                hi.add(wire, (sign * high) << j);
+                wire += 1;
+            }
         }
         lo.check(t);
         hi.check(t);
@@ -187,9 +226,11 @@ impl FieldEquation {
             .map(|&(i, c)| c * low(words[i]))
             .sum::<i64>();
         let carry = (sum - low(out) + 399 * q) / LIMB;
-        debug_assert!((-128..128).contains(&q) && (-256..256).contains(&carry));
-        r.put(q as u64 & 255, 8);
-        r.put(carry as u64 & 511, 9);
+        for (value, bits) in [q, carry].into_iter().zip(self.widths()) {
+            let bias = if self.order == 0 { 0 } else { 1 << (bits - 1) };
+            debug_assert!((0..1 << bits).contains(&(value + bias)));
+            r.put(value as u64 & ((1 << bits) - 1), bits);
+        }
     }
 }
 
@@ -201,17 +242,17 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         return Err("contract batch must have 1..=65536 instances".into());
     }
     let (t, n) = (threshold.required(), threshold.custodians());
-    if n > 524288 / (6 * (FIELD_BITS + SLACK)) {
+    if n > 524288 / (5 * (FIELD_BITS + SLACK)) {
         return Err("committee exceeds single-row SREL layout".into());
     }
-    // Public x(0), y(0), z(0), then (C_i, Y_i). Private x,y,z,m on
+    // Public x(0), y(0), z(0), then (C_i, Y_i). Private x,y,m on
     // points 1..N, m(0), intermediate differences, slacks and carries.
     let public = 3 + 2 * n;
-    let initial = public + 4 * n + 1;
+    let initial = public + 3 * n + 1;
     let word = move |line: usize, point: usize| {
         if point > 0 {
-            public + 4 * (point - 1) + line
-        } else if line == 3 {
+            public + 3 * (point - 1) + line
+        } else if line == 2 {
             initial - 1
         } else {
             line
@@ -219,7 +260,7 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
     };
     let mut count = initial;
     let mut equations = vec![];
-    for line in [0, 1, 3] {
+    for line in 0..3 {
         let mut points: Vec<_> = (0..=n).map(|k| word(line, k)).collect();
         for start in (0..t).step_by(8) {
             let order = (t - start).min(8);
@@ -239,7 +280,11 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
                     count - 1
                 });
                 let terms = window.iter().copied().zip(coeffs.iter().copied()).collect();
-                equations.push(FieldEquation { terms, output });
+                equations.push(FieldEquation {
+                    terms,
+                    output,
+                    order,
+                });
             }
             if count * (FIELD_BITS + SLACK) > 524288 {
                 return Err("differences exceed single-row SREL layout".into());
@@ -247,16 +292,17 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
             points = next;
         }
     }
-    for k in 0..=n {
-        let [x, y, z, m] = std::array::from_fn(|line| word(line, k));
-        equations.push(FieldEquation::add(x, y, z));
-        if k > 0 {
-            let c = 3 + 2 * (k - 1);
-            equations.push(FieldEquation::add(z, m, c));
-            equations.push(FieldEquation::add(y, c + 1, x));
-        }
+    equations.push(FieldEquation::add(&[0, 1], 2));
+    for k in 1..=n {
+        // Substitute z_i = x_i + y_i mod p directly into the commitment.
+        let [x, y, m] = std::array::from_fn(|line| word(line, k));
+        let c = 3 + 2 * (k - 1);
+        equations.push(FieldEquation::add(&[x, y, m], c));
+        equations.push(FieldEquation::add(&[y, c + 1], x));
     }
-    let hints = (count - public) * FIELD_BITS + count * SLACK + equations.len() * AUX;
+    let hints = (count - public) * FIELD_BITS
+        + count * SLACK
+        + equations.iter().map(FieldEquation::aux).sum::<usize>();
     let ties = (public * FIELD_BITS) as u32;
     spliff_core::b4::layout(2 + ties as usize + hints)
         .ok_or("committee exceeds B4 row capacity")?;
@@ -268,7 +314,7 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
     }
     for equation in &equations {
         equation.constrain(&mut spec, aux);
-        aux += AUX as u32;
+        aux += equation.aux() as u32;
     }
     debug_assert_eq!(aux, spec.num_wires);
     // Every nonconstant coefficient is (29 + 17*line + idx) + 11*a.
@@ -288,21 +334,35 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         let (i, hop) = ((idx / 16) as u64, (idx % 16) as u64);
         let x = i + hop * (i + 1) + 13 * hop * (hop.saturating_sub(1)) / 2;
         let y = i + 1 + 13 * hop;
-        for (line, constant) in [(0, x), (1, y), (3, idx as u64 + 41)] {
+        words[2] = add60(x, y);
+        for (line, constant, offset) in [(0, x, 29), (1, y, 46), (2, idx as u64 + 41, 80)] {
             words[word(line, 0)] = constant;
-            let base = 29 + 17 * line as u64 + idx as u64;
+            let base = offset + idx as u64;
             for (j, &(sum, weighted)) in factors.iter().enumerate() {
                 words[word(line, j + 1)] = add60(add60(mul60(sum, base), weighted), constant);
             }
         }
-        for k in 0..=n {
-            let [x, y, z, m] = std::array::from_fn(|line| word(line, k));
-            words[z] = add60(words[x], words[y]);
-            if k > 0 {
-                let c = 3 + 2 * (k - 1);
-                words[c] = add60(words[z], words[m]);
-                words[c + 1] = sub60(words[x], words[y]);
+        for k in 1..=n {
+            let [x, y, m] = std::array::from_fn(|line| word(line, k));
+            let c = 3 + 2 * (k - 1);
+            words[c] = add60(add60(words[x], words[y]), words[m]);
+            words[c + 1] = sub60(words[x], words[y]);
+        }
+    };
+    let emit = move |words: &mut [u64], r: &mut Row| {
+        for eq in &equations {
+            if let Some(i) = eq.output.filter(|&i| i >= initial) {
+                words[i] = signed60(eq.sum(&words[..i]));
             }
+        }
+        for &v in &words[public..] {
+            r.put(v, FIELD_BITS);
+        }
+        for &v in words.iter() {
+            r.put(slack(v), SLACK);
+        }
+        for eq in &equations {
+            eq.write(words, r);
         }
     };
     let mut domain = Vec::with_capacity(24 + 32 * instances);
@@ -310,17 +370,28 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         domain.extend((x as u64).to_le_bytes());
     }
     let stride = ties.div_ceil(32) as usize * 4;
-    (instances * 16).checked_mul(ties as usize).ok_or("delegation public bit count")?;
+    (instances * 16)
+        .checked_mul(ties as usize)
+        .ok_or("delegation public bit count")?;
     let bytes = (instances * 16)
         .checked_mul(stride)
         .ok_or("delegation batch size overflow")?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(bytes)?;
     rows.resize(bytes, 0u8);
-    let chain_root = |words: &mut Vec<u64>, (i, chain): (usize, &mut [u8])| {
+    // Reuse the shares already evaluated for the public chain. Bound
+    // retained memory for large committees and stream those by tile.
+    let pitch = hints.div_ceil(64);
+    let chain_root = |words: &mut Vec<u64>, i: usize, chain: &mut [u8], private: &mut [u64]| {
         let mut root = blake3::derive_key("spliff/delegation/pm60/v3", &(i as u64).to_le_bytes());
         for (hop, row) in chain.chunks_exact_mut(stride).enumerate() {
             fields(16 * i + hop, words);
+            if !private.is_empty() {
+                let data = &mut private[hop * pitch..][..pitch];
+                let mut r = Row { data, pos: 0 };
+                emit(words, &mut r);
+                assert_eq!(r.pos, hints);
+            }
             // Two 60-bit words occupy 15 bytes. The public count is odd.
             let (pairs, tail) = words[..public].as_chunks::<2>();
             for (dst, &[a, b]) in row.chunks_exact_mut(15).zip(pairs) {
@@ -337,37 +408,44 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         }
         root
     };
-    let roots: Vec<_> = rows.par_chunks_exact_mut(16 * stride)
-        .enumerate()
-        .map_init(|| vec![0; initial], chain_root)
-        .collect();
+    let chains = rows.par_chunks_exact_mut(16 * stride).enumerate();
+    let cache = (instances * 16)
+        .checked_mul(pitch)
+        .filter(|&n| n <= (64 << 20) / 8);
+    let mut saved = cache.map(|len| Zeroizing::new(vec![0u64; len]));
+    let roots: Vec<_> = if let Some(data) = &mut saved {
+        chains
+            .zip_eq(data.par_chunks_exact_mut(16 * pitch))
+            .map_init(
+                || vec![0; count],
+                |words, ((i, chain), dst)| chain_root(words, i, chain, dst),
+            )
+            .collect()
+    } else {
+        chains
+            .map_init(
+                || vec![0; initial],
+                |words, (i, chain)| chain_root(words, i, chain, &mut []),
+            )
+            .collect()
+    };
     domain.extend_from_slice(roots.as_flattened());
     let mut w = Witness::new("homomorphic-delegation", &domain);
-    w.output_table(spec, instances * 16, Some(rows), 1, move |idx, r| {
-        let mut stack = [0; 128];
-        let mut heap;
-        let words = if count <= stack.len() {
-            &mut stack[..count]
-        } else {
-            heap = vec![0; count];
-            &mut heap[..]
-        };
-        fields(idx, words);
-        for eq in &equations {
-            if let Some(i) = eq.output.filter(|&i| i >= initial) {
-                words[i] = signed60(eq.sum(&words[..i]));
-            }
-        }
-        for &v in &words[public..] {
-            r.put(v, FIELD_BITS);
-        }
-        for &v in words.iter() {
-            r.put(slack(v), SLACK);
-        }
-        for eq in &equations {
-            eq.write(words, r);
-        }
-    });
+    if let Some(data) = saved {
+        w.prepacked_table(spec, instances * 16, rows, data);
+    } else {
+        let source = Packed::new(instances * 16, &spec, move |out| {
+            out.row_tiles(
+                hints,
+                || vec![0; count],
+                |words, idx, r| {
+                    fields(idx, words);
+                    emit(words, r);
+                },
+            );
+        });
+        w.with_outputs(spec, source, Some(rows), 1);
+    }
     Ok(w)
 }
 
@@ -430,14 +508,15 @@ mod tests {
             assert!(!range.check_forward_satisfies_matrix(&[], &h));
         }
 
-        let mut t = table("add", (3 * FIELD_BITS + AUX) as u32);
-        FieldEquation::add(0, 1, 2).constrain(&mut t, 182);
+        let add = FieldEquation::add(&[0, 1], 2);
+        let mut t = table("add", (3 * FIELD_BITS + add.aux()) as u32);
+        add.constrain(&mut t, 182);
         let x = (1 << 59) + (1 << 30) - 1;
         let mut h: Vec<_> = [x, x, 2 * x - P60]
             .into_iter()
             .flat_map(|v| bits(v, FIELD_BITS))
-            .chain(bits(1, 8))
-            .chain(bits(2, 9))
+            .chain(bits(1, 1))
+            .chain(bits(2, 2))
             .collect();
         assert!(t.check_forward_satisfies_matrix(&[], &h));
         for i in 0..h.len() {
@@ -480,8 +559,36 @@ mod tests {
         }
         Ok(())
     }
+
+    fn products_hold(w: &Witness, id: usize, row: &[bool]) -> bool {
+        use spliff_core::srel::WireLink;
+        let read = |base: u32, len: u8| -> u64 {
+            (0..len)
+                .map(|j| u64::from(row[base as usize + j as usize]) << j)
+                .sum()
+        };
+        w.srel
+            .hotwire
+            .iter()
+            .flat_map(|hw| &hw.bindings)
+            .all(|link| match *link {
+                WireLink::Product {
+                    table,
+                    a,
+                    b,
+                    a_bits,
+                    b_bits,
+                    out,
+                } if table as usize == id => {
+                    read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits)
+                }
+                _ => true,
+            })
+    }
+
     #[test]
-    fn contracts() -> Result<()> {
+    fn contract_rows_bind_public_inputs_and_links() -> Result<()> {
+        use spliff_core::srel::WireLink;
         for (name, tables) in [
             ("semvm", 2),
             ("certified-opt", 2),
@@ -490,39 +597,53 @@ mod tests {
         ] {
             let w = contract(name, 3)?;
             assert_eq!(w.srel.tables.len(), tables);
-            for (t, s) in w.srel.tables.iter().zip(w.streams()) {
+            for (id, (t, s)) in w.srel.tables.iter().zip(w.streams()).enumerate() {
                 if name == "homomorphic-delegation" {
                     assert_eq!(s.total_rows(), 48);
                 }
                 for i in 0..s.total_rows() {
-                    let mut h = vec![0; t.num_hints as usize];
-                    let mut p = vec![0; t.public_ties.div_ceil(32) as usize];
-                    s.fill_batch(i, 1, &mut p, &mut h);
-                    let mut public: Vec<_> = (0..t.public_ties as usize)
-                        .map(|j| p[j / 32] >> (j % 32) & 1 != 0)
-                        .collect();
-                    let hints: Vec<_> = h.iter().map(|&x| x != 0).collect();
-                    assert!(
-                        t.check_forward_satisfies_matrix(&public, &hints),
-                        "{} {i}",
-                        t.name
-                    );
+                    let mut row = crate::tests::check_row(&w, id, i);
+                    assert!(products_hold(&w, id, &row), "{} {i}", t.name);
                     // Primary inputs can legitimately select another execution.
                     // Private DAG edges are tested through the link transcript.
-                    if name == "heterogeneous-dag" && (public.is_empty() || t.name == "sbpf_alu64")
-                    {
+                    if t.public_ties == 0 || t.name == "sbpf_alu64" {
                         continue;
                     }
-                    let pos = public.len() - 1;
-                    public[pos] ^= true;
-                    assert!(
-                        !t.check_forward_satisfies_matrix(&public, &hints),
-                        "{} public mutation",
-                        t.name
-                    );
+                    row[1 + t.public_ties as usize] ^= true;
+                    assert!(!t.check_assignment(&row), "{} public mutation", t.name);
                 }
             }
         }
+        // A 65-bit total with a negative carry at the first byte boundary.
+        let note = |value, id| Note {
+            value,
+            blinding: [id; 32],
+        };
+        let transfer = ShieldedJoin {
+            inputs: [note(u64::MAX - 255, 1), note(512, 2)],
+            outputs: [note(u64::MAX, 3), note(255, 4)],
+            fee: 2,
+        };
+        let paths = [[([5; 32], false)], [([6; 32], true)]];
+        let w = shielded_joins_with_paths(vec![(transfer, paths)])?;
+        let t = &w.srel.tables[0];
+        let mut row = crate::tests::check_row(&w, 0, 0);
+        let links = &w.srel.hotwire.as_ref().unwrap().bindings;
+        assert_eq!(links.len(), 20);
+        assert!(products_hold(&w, 0, &row));
+        let fee = 2 + 6 * 256;
+        row[fee] ^= true;
+        assert!(!t.check_assignment(&row));
+        row[fee] ^= true;
+        // Reverse both selectors together, keeping their sum equal to one.
+        // Only the product checks distinguish this from an honest opening.
+        let WireLink::Product { a, .. } = links[0] else {
+            unreachable!()
+        };
+        row[a as usize] ^= true;
+        row[a as usize + 1] ^= true;
+        assert!(t.check_assignment(&row));
+        assert!(!products_hold(&w, 0, &row));
         let over = Transfer {
             debit: U256::ONE,
             amount: U256::ONE,

@@ -395,6 +395,32 @@ fn b4_all_quarter_patterns_and_lane_tails() {
 }
 
 #[test]
+fn dense_b4_extreme_factors_and_max_accumulation() {
+    // Repeat one active ring to exercise the full MAC bound without a
+    // 2048-ring key. Compute the expected sum from one scalar transform.
+    let mut key = vec![B4Ring::default(); B4_RANK];
+    let ring = &mut key[0];
+    for (values, p) in [&mut ring.p1, &mut ring.p2].into_iter().zip(b4::P) {
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = [0, 1, p / 2, p - 2, p - 1][i % 5];
+        }
+    }
+    let plan = b4::Plan::for_rank(&key, 1);
+    let words = [u32::MAX, 0, 0x5555_aaaa, 1, 3, 7, 0x8000_0000, u32::MAX];
+    let active = [0; panel::MAX_WIDTH / spliff_core::B4_N];
+    let mut expected = plan.commit(Isa::Scalar, &words, 8, &[0]);
+    let ring = &mut expected[0];
+    for (values, p) in [&mut ring.p1, &mut ring.p2].into_iter().zip(b4::P) {
+        for v in values {
+            *v = (u64::from(*v) * active.len() as u64 % u64::from(p)) as u32;
+        }
+    }
+    for isa in isas() {
+        assert!(plan.commit(isa, &words, 8, &active) == expected, "{isa:?}");
+    }
+}
+
+#[test]
 fn every_monomial_and_padding_match_the_dense_transform() {
     let plan = b4::Plan::for_rank(&panel::key(1), 1);
     let mut w = vec![0; 257 * 8];

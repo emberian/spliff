@@ -116,6 +116,41 @@ fn resident_partial_columns() {
         .map(|i| std::array::from_fn(|t| ((i + t) % 23) as i16 - 11))
         .collect();
     let z = state.fold(&alpha).unwrap();
+    // Exercise the two-block tail and signed Z independently of the
+    // commitment and of the prover's inverse/CRT conversion.
+    let dots = state.b4_contractions(&z[0]).unwrap();
+    assert_eq!(dots.len(), 18 * 2 * spliff_core::B4_RANK);
+    for j in [0, 1, 17] {
+        for prime in 0..2 {
+            let mut want = [B4Ring::default(); 2];
+            for block in 0..2 {
+                let mut key_ring = key[block * spliff_core::B4_RANK];
+                b4::transform(&mut key_ring, true);
+                let raw = if prime == 0 { key_ring.p1 } else { key_ring.p2 };
+                let response =
+                    b4::spectrum(z[0][block * 65..][..65].iter().map(|r| i32::from(r[j])));
+                for (d, dst) in want.iter_mut().enumerate() {
+                    let split = b4::spectrum(raw.iter().map(|x| {
+                        if d == 0 {
+                            (x & 32767) as i32
+                        } else {
+                            (x >> 15) as i32
+                        }
+                    }));
+                    for (acc, x, y, p) in [
+                        (&mut dst.p1, &split.p1, &response.p1, B4_P1),
+                        (&mut dst.p2, &split.p2, &response.p2, B4_P2),
+                    ] {
+                        for i in 0..256 {
+                            acc[i] = ((u64::from(acc[i]) + u64::from(x[i]) * u64::from(y[i]))
+                                % u64::from(p)) as u32;
+                        }
+                    }
+                }
+            }
+            assert!(dots[j * 2 * spliff_core::B4_RANK + prime] == want);
+        }
+    }
     for a in [0, 1, 32, 33, 97, k - 1] {
         let expected = image(
             &key,
@@ -300,7 +335,13 @@ fn resident_pm60_receipt() {
     }
     drop(state);
     let mut sparse = engine
-        .resident_fold(&s, &fl, &[&Inputs(151)], &stmt, PrivacyMode::ZkStructuralZeroSkip)
+        .resident_fold(
+            &s,
+            &fl,
+            &[&Inputs(151)],
+            &stmt,
+            PrivacyMode::ZkStructuralZeroSkip,
+        )
         .unwrap();
     assert_eq!(sparse.images(&key).unwrap(), images);
     drop(sparse);
@@ -314,7 +355,7 @@ fn resident_pm60_receipt() {
         TerminalProfile::ZeroAbortZk,
     )
     .unwrap();
-    assert!(vk.verify(&stmt, &proof));
+    assert!(vk.verify_hiding(&stmt, &proof, TerminalProfile::ZeroAbortZk));
 }
 
 fn elem(i: usize) -> E4 {

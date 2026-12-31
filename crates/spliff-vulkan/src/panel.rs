@@ -19,7 +19,9 @@ fn affine_descriptor(terms: &[u32]) -> u32 {
     let coefficient = |t: u32| (t >> 24) as i8;
     if matches!(n, 3 | 4)
         && coefficient(terms[terms.len() - 1]) == -2
-        && terms[..terms.len() - 1].iter().all(|&t| coefficient(t) == 1)
+        && terms[..terms.len() - 1]
+            .iter()
+            .all(|&t| coefficient(t) == 1)
     {
         return n | (1 << 30);
     }
@@ -27,7 +29,7 @@ fn affine_descriptor(terms: &[u32]) -> u32 {
         .iter()
         .map(|&t| u64::from(coefficient(t).unsigned_abs()))
         .sum();
-    if norm <= 14 {
+    if norm <= 254 {
         n | (1 << 31)
     } else {
         n
@@ -39,7 +41,7 @@ pub(super) fn biased_alpha(values: [i8; 4]) -> u32 {
     u32::from_le_bytes(values.map(|x| x as u8)) ^ 0x8080_8080
 }
 
-fn shoup_pair(a: u32, b: u32) -> [u32; 4] {
+pub(super) fn shoup_pair(a: u32, b: u32) -> [u32; 4] {
     [a, b, shoup(a, B4_P1)[1], shoup(b, B4_P2)[1]]
 }
 
@@ -375,8 +377,21 @@ impl Plan {
             ],
             batch_size: batch_size as usize,
             gram: [
-                packed, packed_v, pos, neg, gram, bin, k, jrows, words, vw, mask, chunks,
-                if spans == 0 { 0 } else { nc }, selectors, 0,
+                packed,
+                packed_v,
+                pos,
+                neg,
+                gram,
+                bin,
+                k,
+                jrows,
+                words,
+                vw,
+                mask,
+                chunks,
+                if spans == 0 { 0 } else { nc },
+                selectors,
+                0,
             ],
             commit: [
                 packed, words, ntt, tw, a, images, mask, spans, powers, selectors, k, 0, rings, 0,
@@ -407,7 +422,7 @@ impl Plan {
             gpu.dispatch(
                 device::B4_GEMM_16COL,
                 &p,
-                cols.div_ceil(16),
+                cols.div_ceil(4),
                 (B4_RANK.div_ceil(2) * 256 / 64) as u32,
             );
         }
@@ -430,12 +445,7 @@ impl Plan {
         batch.fill(dst, height, self.public_words != 0, parallel)
     }
 
-    fn begin_trace(
-        &mut self,
-        gpu: &Gpu,
-        batch_rows: u32,
-        first: bool,
-    ) -> Result<u32, String> {
+    fn begin_trace(&mut self, gpu: &Gpu, batch_rows: u32, first: bool) -> Result<u32, String> {
         let k = self.trace[2];
         let count = batch_rows.div_ceil(k * self.trace[3]);
         if count == 0 || count as usize > self.batch_size {
@@ -461,7 +471,7 @@ impl Plan {
         let groups = if self.producer == device::TRACE_WINDOW {
             k / 32 * self.trace[3]
         } else {
-            // Transpose the 32 input words into the temporary plane area.
+            // Transpose input words into the temporary plane area.
             let mut inputs = self.trace;
             inputs[0] = 5;
             // Compiled writers consume public u32 words
@@ -469,7 +479,11 @@ impl Plan {
             inputs[17] = self.public_words;
             gpu.dispatch(device::TRACE_BITSLICE, &inputs, inputs[14] / 128, count);
             gpu.barrier();
-            k / 32
+            if self.producer == device::TRACE_KECCAK {
+                k
+            } else {
+                k / 32
+            }
         };
         gpu.dispatch(self.producer, &self.trace, groups, count);
         gpu.barrier();

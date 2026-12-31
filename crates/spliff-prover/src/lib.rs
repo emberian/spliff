@@ -90,6 +90,16 @@ pub trait FusedTableEngine: Send + Sync {
         false
     }
 
+    /// Optional structural-mode range reduction. Decline only before
+    /// calling bind. Return the final bound digit evaluation.
+    fn radix4_tail(
+        &self,
+        _input: &stage1::Radix4Tail<'_>,
+        _bind: &mut stage1::Radix4Bind<'_>,
+    ) -> Result<spliff_core::E4, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
     /// Optional packed implementation. Each group stacks c_pack panels
     /// down each of K columns, padding individual rows to 256 bits.
     /// Return [group, column, rank, prime, frequency] or decline before use.

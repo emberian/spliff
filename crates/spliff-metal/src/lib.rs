@@ -6,6 +6,8 @@ mod gpu;
 #[cfg(target_os = "macos")]
 mod plan;
 #[cfg(target_os = "macos")]
+mod pm60;
+#[cfg(target_os = "macos")]
 mod standalone;
 pub use spliff_core::b4::CompactHash;
 #[cfg(target_os = "macos")]
@@ -55,6 +57,8 @@ impl MetalAmxEngine {
                         include_str!("compact.metal"),
                         include_str!("../../spliff-cuda/kernels/compact.cuh"),
                         include_str!("sha.metal"),
+                        include_str!("keccak.metal"),
+                        include_str!("pm60.metal"),
                     )
                 ))?,
             })
@@ -95,7 +99,19 @@ impl FusedTableEngine for MetalAmxEngine {
         statement: &[u8],
         privacy: PrivacyMode,
     ) -> Result<Box<dyn spliff_prover::stage1::ResidentFold + 'a>, spliff_prover::ProveError> {
-        standalone::trace(self.device.job(privacy), s, fl, streams, statement)
+        standalone::trace(self.device.job(privacy), s, fl, streams, statement, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resident_fold<'a>(
+        &'a self,
+        s: &'a spliff_core::SrelBundle,
+        fl: &'a spliff_prover::stage1::FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> Result<Box<dyn spliff_prover::stage1::ResidentFold + 'a>, spliff_prover::ProveError> {
+        standalone::trace(self.device.job(privacy), s, fl, streams, statement, false)
     }
 
     fn name(&self) -> &'static str {
@@ -397,6 +413,18 @@ fn sparse_chunks_and_window_boundaries() {
         });
     }
     t.forward_schedule.extend([
+        // SkipAdd aliases its inputs. Define the two initial zero planes
+        // explicitly so the schedule also passes read-before-write checks.
+        Xor {
+            dst: 819,
+            a: 1,
+            b: 1,
+        },
+        Xor {
+            dst: 820,
+            a: 1,
+            b: 1,
+        },
         SkipAdd {
             dst_lo: 819,
             dst_hi: 820,
@@ -413,16 +441,21 @@ fn sparse_chunks_and_window_boundaries() {
         },
     ]);
     let gpu = MetalAmxEngine::new();
-    let run = |e: &dyn FusedTableEngine, mode| e.prove_table_fused(1, &t, &Rows, &[27; 32], mode);
-    let want = run(&CpuEngine::scalar(), PrivacyMode::ZkConstantTime);
-    for mode in [
-        PrivacyMode::ZkConstantTime,
-        PrivacyMode::ZkStructuralZeroSkip,
-    ] {
-        let got = run(&gpu, mode);
-        assert!(got.folded_z == want.folded_z);
-        assert!(got.folded_b4_cm == want.folded_b4_cm);
-        assert_eq!(got.panel_commitments_digest, want.panel_commitments_digest);
+    // Exercise both word packing paths with padding in the final column.
+    for width in [20272, 20480] {
+        t.num_wires = width;
+        let run =
+            |e: &dyn FusedTableEngine, mode| e.prove_table_fused(1, &t, &Rows, &[27; 32], mode);
+        let want = run(&CpuEngine::scalar(), PrivacyMode::ZkConstantTime);
+        for mode in [
+            PrivacyMode::ZkConstantTime,
+            PrivacyMode::ZkStructuralZeroSkip,
+        ] {
+            let got = run(&gpu, mode);
+            assert!(got.folded_z == want.folded_z);
+            assert!(got.folded_b4_cm == want.folded_b4_cm);
+            assert_eq!(got.panel_commitments_digest, want.panel_commitments_digest);
+        }
     }
 }
 

@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
     }
     let k = env("K", 128)?;
     let engine = CudaAmpereEngine::try_new()?;
-    println!("hash,rows,wires,k,panels,trace_ms,bmma_ms,b4_ms,fold_ms,digest_ms,wall_ms,dtoh_bytes,estimated_witness_bytes");
+    println!("hash,rows,wires,k,panels,trace_ms,bmma_ms,b4_ms,fold_ms,digest_ms,wall_ms,upload_bytes,dtoh_bytes,stream_syncs,event_syncs,estimated_witness_bytes");
     for (hash, n) in [
         (Sha256, 16384),
         (Sha256, 65536),
@@ -68,11 +68,14 @@ fn main() -> Result<(), String> {
         );
         for mut sample in samples {
             sample.sort_by(f64::total_cmp);
-            print!(",{:.4}", sample[runs / 2]);
+            print!(",{:.6}", sample[runs / 2]);
         }
         println!(
-            ",{},{}",
+            ",{},{},{},{},{}",
+            engine.last_times().upload_bytes,
             engine.last_times().download_bytes,
+            engine.last_times().stream_syncs,
+            engine.last_times().event_syncs,
             baseline.telemetry.estimated_dram_bytes_moved
         );
     }

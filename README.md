@@ -24,9 +24,9 @@ target/release/spliff verify "$demo/transfer.srel" "$demo/input.bin" "$demo/proo
 
 ## co-SPLIFF
 
-Run `target/release/spliff cospliff simon128` to evaluate all 68 rounds of SIMON128/128 under three-party replicated sharing. `cospliff shielded` evaluates the BLAKE3 transfer trace. For both, the parties privately return their shares to the input owner, who produces the folded receipt. Both accept `--srel`, `--statement` and `--out` for independent verification. Use `cospliff gram1024` for the separate public Gram opening and local fold to 18 columns.
+Run `target/release/spliff cospliff simon128` for a direct three-party tag-5 receipt covering all 68 rounds of SIMON128/128. For the wider BLAKE3 transfer trace, `cospliff shielded` returns the shares privately to the input owner for folded proving. Both accept `--srel`, `--statement` and `--out` for independent verification. The separate `cospliff gram1024` experiment keeps the Gram triangle shared and folds to 18 columns.
 
-Use synthetic inputs only. Participants learn aggregate images and the bounded uniform response lacks an end-to-end zero-knowledge guarantee. See the [experiment and scope](benchmarks/e2e/co_spliff.md).
+Use synthetic inputs only. Participants learn aggregate images. The full retry transcript lacks an end-to-end zero-knowledge guarantee. See the [experiment and scope](benchmarks/e2e/co_spliff.md).
 
 ## End-to-end measurements
 

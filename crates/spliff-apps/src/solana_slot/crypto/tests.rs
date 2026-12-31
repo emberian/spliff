@@ -7,7 +7,6 @@ fn hex<const N: usize>(s: &str) -> [u8; N] {
     std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
 }
 
-#[test]
 fn slot_leaders_and_sha512() -> Result<()> {
     use sha2::{Digest as _, Sha512};
     let a = ed::leader(482653434)?;
@@ -22,7 +21,15 @@ fn slot_leaders_and_sha512() -> Result<()> {
     );
     let l = (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128);
     let t = sha::leader(&a, &l);
-    assert_eq!((t.num_wires, t.constraints.len()), (76_231, 34_690));
+    assert_eq!((t.num_wires, t.constraints.len()), (50_905, 34_514));
+    assert!(t
+        .constraints
+        .iter()
+        .all(|r| r.mul_pair.is_none() && r.folded_headroom_ok(1024)));
+    assert!(t
+        .forward_schedule
+        .iter()
+        .all(|op| !matches!(op, BitSliceOp::And { .. })));
     let input = [0x42u8; 32];
     let expected = Sha512::new()
         .chain_update(input)
@@ -38,10 +45,14 @@ fn slot_leaders_and_sha512() -> Result<()> {
     let mut row = t.checked_row(&bits(&data), &[]).unwrap();
     let last = row.len() - 512;
     assert_eq!(row[last..], bits(&expected));
-    let overflow = t.forward_schedule.iter().find_map(|op| match op {
-        BitSliceOp::PopCount { dst, .. } => Some(*dst as usize),
-        _ => None,
-    }).unwrap();
+    let overflow = t
+        .forward_schedule
+        .iter()
+        .find_map(|op| match op {
+            BitSliceOp::PopCount { dst, .. } => Some(*dst as usize),
+            _ => None,
+        })
+        .unwrap();
     for bit in [last, overflow, overflow + 3] {
         row[bit] ^= true;
         assert!(!t.check_assignment(&row));
@@ -76,77 +87,242 @@ fn products_hold(row: &[bool], links: &[WireLink]) -> bool {
     })
 }
 
+fn product_links(c: &Circuit, id: u16) -> Vec<WireLink> {
+    c.edges
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|e| matches!(e, WireLink::Product {table, ..} if *table == id))
+        .collect()
+}
+
+fn checked_arithmetic(batch: &Batch, index: usize, links: &[WireLink]) -> Vec<bool> {
+    let t = &batch.spec;
+    let src = &batch.rows[index * t.num_hints.div_ceil(64) as usize..];
+    let hints: Vec<_> = (0..t.num_hints as usize)
+        .map(|i| src[i / 64] >> (i % 64) & 1 != 0)
+        .collect();
+    let row = t
+        .checked_row(&[], &hints)
+        .unwrap_or_else(|| panic!("{} row {index}", t.name));
+    assert!(products_hold(&row, links));
+    row
+}
+
 #[test]
-fn modular_products_reject_bad_carries() {
-    let c = Circuit::new(&Witness::new("arithmetic", &[]));
+fn slot_primitive_rows_reject_tampering() -> Result<()> {
     use ark_ff::{BigInteger, PrimeField};
     let bls = Nat::from_bytes_le(&ark_bls12_381::Fq::MODULUS.to_bytes_le());
     for (p, n) in [((Nat::from(1u8) << 255usize) - 19u8, 32), (bls, 48)] {
+        let mut w = Witness::new("arithmetic", &[]);
+        let c = Circuit::new(&w);
         let f = Field::new(&c, if n == 32 { "ed" } else { "bls" }, p, n);
+        let width = n * 8;
         let x = f.var(&f.p - 1u8);
         let y = x.sq();
         assert_eq!(y.val(), Nat::from(1u8));
         let z = x * f.k(1);
         assert_eq!(z.val(), x.val());
         assert_eq!(z.port.1, 1);
-        let links: Vec<_> = c
-            .edges
-            .borrow()
-            .iter()
-            .copied()
-            .filter(|e| matches!(e, WireLink::Product {table, ..} if *table == y.port.0))
-            .collect();
-        assert_eq!(links.len(), if n == 32 { 76 } else { 108 });
-        let batches = c.batches.borrow();
-        let batch = &batches[y.port.0 as usize];
-        let t = &batch.spec;
-        assert!(t.num_wires <= if n == 32 { 6600 } else { 10000 });
-        assert!(t
-            .forward_schedule
-            .iter()
-            .all(|op| matches!(op, BitSliceOp::Hint { .. })));
-        assert!(t
-            .constraints
-            .iter()
-            .all(|r| r.is_linear() && r.folded_headroom_ok(1024)));
-        let mut rows = batch
-            .rows
-            .chunks_exact(t.num_hints.div_ceil(8) as usize)
-            .map(|bytes| {
-                let hints: Vec<_> = (0..t.num_hints as usize)
-                    .map(|i| bytes[i / 8] >> (i % 8) & 1 != 0)
-                    .collect();
-                let row = t.checked_row(&[], &hints).unwrap();
-                assert!(products_hold(&row, &links));
-                row
-            });
-        let mut row = rows.next().unwrap();
-        let h = &mut row[2..];
-        let carries = h.len() - 24 * (n - 1);
-        for j in [0, 8 * n, 16 * n, 24 * n, 32 * n, carries, h.len() - 1] {
-            h[j] ^= true;
-            assert!(!t.check_forward_satisfies_matrix(&[], &h));
-            h[j] ^= true;
+        let mul = y.port.0;
+        let links = product_links(&c, mul);
+        assert_eq!(links.len(), if n == 32 { 43 } else { 77 });
+        let [real, cross] = F::pair([f.k(2), x], [f.k(3), x], n == 48);
+        assert_eq!(real.val(), Nat::from(if n == 48 { 5u8 } else { 7u8 }));
+        assert_eq!(cross.val(), &f.p - 5u8);
+        let pair = real.port.0;
+        let pair_links = product_links(&c, pair);
+        assert_eq!(pair_links.len(), links.len() * 3);
+        let [a, b] = F::pair([x, x], [x, x], n == 48);
+        assert_eq!(a.val(), Nat::from(if n == 48 { 0u8 } else { 2u8 }));
+        assert_eq!(b.val(), Nat::from(2u8));
+        let doubled = x.twice();
+        assert_eq!(doubled.val(), &f.p - 2u8);
+        (doubled - x).eq(x);
+        let (wide, residue) = f.reduce(&[255; 64]);
+        assert_eq!(residue.val(), Nat::from_bytes_le(&[255; 64]) % &f.p);
+        {
+            let batches = c.batches.borrow();
+            for (id, links) in [(mul, &links), (pair, &pair_links)] {
+                let batch = &batches[id as usize];
+                let t = &batch.spec;
+                eprintln!(
+                    "{}: {} wires, {} products",
+                    t.name,
+                    t.num_wires,
+                    links.len()
+                );
+                let limit = match (n, id == pair) {
+                    (32, false) => 5_700,
+                    (32, true) => 16_000,
+                    (48, false) => 10_000,
+                    _ => 28_300,
+                };
+                assert!(t.num_wires <= limit);
+                assert!(t
+                    .constraints
+                    .iter()
+                    .all(|r| r.is_linear() && r.folded_headroom_ok(1024)));
+                let mut row = checked_arithmetic(batch, 0, links);
+                let fields = if id == pair { 10 } else { 4 };
+                for j in (0..=fields).map(|i| 2 + i * width).chain([row.len() - 1]) {
+                    row[j] ^= true;
+                    assert!(!t.check_assignment(&row) || !products_hold(&row, links));
+                    row[j] ^= true;
+                }
+                let mut row = checked_arithmetic(batch, 1, links);
+                if id == mul {
+                    // All-zero products, quotient, residue and carries
+                    // preserve the matrix for x * 1. Only the links reject.
+                    row[2 + 2 * width..2 + 3 * width].fill(false);
+                    let mut last = 0;
+                    for &link in links {
+                        let WireLink::Product {
+                            out,
+                            a_bits,
+                            b_bits,
+                            ..
+                        } = link
+                        else {
+                            unreachable!()
+                        };
+                        let end = out as usize + usize::from(a_bits + b_bits);
+                        row[out as usize..end].fill(false);
+                        last = last.max(end);
+                    }
+                    row[last..].fill(false);
+                    assert!(t.check_assignment(&row));
+                    assert!(!products_hold(&row, links));
+                }
+            }
+            for id in [wide.0, doubled.port.0, x.port.0] {
+                let batch = &batches[id as usize];
+                for i in 0..batch.len() {
+                    checked_arithmetic(batch, i, &[]);
+                }
+            }
         }
-
-        // Swapping a0*b1 with a1*b0 in a two-digit leaf leaves the entire
-        // column sum unchanged. Only the Product bindings reject this row.
-        let mut row = rows.next().unwrap();
-        let output = |i: usize| match links[i] {
-            WireLink::Product {
-                out,
-                a_bits: 24,
-                b_bits: 24,
-                ..
-            } => out as usize,
-            _ => unreachable!(),
+        for i in 2..129 {
+            let _ = x * f.k(i);
+        }
+        drop(f);
+        let batch = c.batches.borrow_mut().swap_remove(mul as usize);
+        let data: Vec<_> = batch.rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bits = batch.spec.num_hints as usize;
+        let stride = bits.div_ceil(64) * 8;
+        let reference = Inputs {
+            rows: 129,
+            width: bits,
+            write: |i: usize, row: &mut Row<'_>| {
+                let src = &data[i * stride..];
+                row.bytes(&src[..bits / 8]);
+                row.put(u64::from(src[bits / 8]), bits % 8);
+            },
         };
-        for bit in 0..48 {
-            row.swap(output(1) + bit, output(2) + bit);
+        assert_eq!(c.error.get(), None);
+        // Replay the same hints through the row writer and the sliced stream.
+        let mut actual = vec![!0; bits * 4];
+        let mut expected = vec![0; actual.len()];
+        batch.emit(&mut w);
+        for (start, count) in [(0, 128), (47, 65), (63, 33), (128, 1)] {
+            let measure = |source: &dyn TableInputStream, dst: &mut [u32]| {
+                let mut times = [std::time::Duration::ZERO; 5];
+                for elapsed in &mut times {
+                    let begin = std::time::Instant::now();
+                    source.fill_batch(start, count, &mut [], dst);
+                    *elapsed = begin.elapsed();
+                }
+                times.sort_unstable();
+                times[2]
+            };
+            let scalar = measure(&reference, &mut expected);
+            let packed = measure(w.streams[0].as_ref(), &mut actual);
+            assert!(actual == expected);
+            if start == 0 {
+                eprintln!("{width} bits, 128 rows: {scalar:?} row writer, {packed:?} sliced");
+            }
         }
-        assert!(t.check_assignment(&row));
-        assert!(!products_hold(&row, &links));
     }
+    slot_leaders_and_sha512()?;
+    let c = Circuit::new(&Witness::new("leader", &[]));
+    ed::prove(&c, 482658242, &[fixture_leader()])?;
+    assert_eq!(c.error.get(), None);
+    assert!(field_edges(&c, "ed25519_", 256));
+    let batches = c.batches.borrow();
+    let wires: usize = batches
+        .iter()
+        .map(|b| b.len() * b.spec.num_wires as usize)
+        .sum();
+    eprintln!(
+        "Ed25519 leader: {wires} wires, {} bindings",
+        c.edges.borrow().len()
+    );
+    let lookup = c.table_id("ed25519_straus");
+    let rom: Vec<_> = c
+        .edges
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|e| matches!(e, WireLink::Rom(..)))
+        .collect();
+    for i in 0..64 {
+        let mut row = checked_arithmetic(&batches[lookup as usize], i, &[]);
+        assert!(roms_hold(&row, &c.roms.borrow(), &rom));
+        row[514] ^= true;
+        assert!(!roms_hold(&row, &c.roms.borrow(), &rom));
+    }
+    journal_links()
+}
+
+fn journal_links() -> Result<()> {
+    let mut w = Witness::new("lattice", &[]);
+    let initial = std::array::from_fn(|i| if i % 2 == 0 { 0 } else { u16::MAX });
+    let mut j = journal::Journal::new(&w, initial);
+    let mut blocks = vec![];
+    let key = [0x31; 32];
+    let neg = xof(&key, &mut blocks);
+    let pos = xof(&[&[1u8][..], &key].concat(), &mut blocks);
+    j.record(&blocks, 0..32, 32..64, &key, &neg, &pos)?;
+    j.emit(&mut w, blocks)?;
+    let id = 1;
+    let t = &w.srel.tables[id];
+    assert_eq!(t.num_wires, 2114);
+    assert!(t.constraints.iter().all(|r| r.is_linear()));
+    let mut rows: Rows = w
+        .streams
+        .iter()
+        .enumerate()
+        .map(|(id, stream)| {
+            (0..stream.total_rows())
+                .map(|i| crate::tests::check_row(&w, id, i))
+                .collect()
+        })
+        .collect();
+    let links: Vec<_> = w
+        .srel
+        .hotwire
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .copied()
+        .flat_map(instances)
+        .collect();
+    assert!(links.iter().all(|&e| holds(&rows, e)));
+    let row = &mut rows[id][32];
+    row[2050] ^= true;
+    assert!(!t.check_assignment(row));
+    row[2050] ^= true;
+    let bit = (0..512).find(|&i| !row[2 + i] && !row[1538 + i]).unwrap();
+    row[2 + bit] = true;
+    row[1538 + bit] = true;
+    assert!(t.check_assignment(row));
+    assert!(links.iter().any(|&e| !holds(&rows, e)));
+    Ok(())
+}
+
+fn instances(edge: WireLink) -> impl Iterator<Item = WireLink> {
+    (0..edge.repetitions()).map(move |i| edge.instance(i).unwrap())
 }
 
 // Keep only the prefixes addressed by fixed edges after checking each
@@ -214,7 +390,16 @@ fn check_crypto(w: &Witness, slot: u64) {
     let mut edges = vec![];
     let mut products = vec![vec![]; counts.len()];
     let mut roms = vec![vec![]; counts.len()];
-    for &edge in &w.srel.hotwire.as_ref().unwrap().bindings {
+    for edge in w
+        .srel
+        .hotwire
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .copied()
+        .flat_map(instances)
+    {
         let mut ours = false;
         edge.visit(&w.srel, |Port(t, _, _), _| {
             let name = &w.srel.tables[t as usize].name;
@@ -376,10 +561,10 @@ fn field_edges(c: &Circuit, prefix: &str, bits: u16) -> bool {
         if !b.spec.name.starts_with(prefix) {
             return None;
         }
-        let stride = b.spec.num_hints.div_ceil(8) as usize;
-        assert_eq!((w - 2) % 8, 0);
-        let start = r as usize * stride + (w - 2) as usize / 8;
-        Some(&b.rows[start..start + bits as usize / 8])
+        let stride = b.spec.num_hints.div_ceil(64) as usize;
+        assert_eq!((w - 2) % 64, 0);
+        let start = r as usize * stride + (w - 2) as usize / 64;
+        Some(&b.rows[start..start + bits as usize / 64])
     };
     let mut seen = 0;
     for &e in c.edges.borrow().iter() {

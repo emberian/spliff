@@ -5,6 +5,7 @@
 use super::*;
 use crate::hashes::blake3_keyed_block;
 use rayon::prelude::*;
+use spliff_core::srel::WireLink;
 use std::sync::LazyLock;
 
 static NOTE: LazyLock<[u8; 32]> =
@@ -14,22 +15,33 @@ static NF: LazyLock<[u8; 32]> =
 static NODE: LazyLock<[u8; 32]> =
     LazyLock::new(|| blake3::derive_key("spliff/note/parent/v2", &[]));
 const DIGEST: u32 = 256;
-const PUBLIC: u32 = 4 * DIGEST;
 const WIDTH: u32 = DIGEST + 64;
-const NOTES: u32 = 2 + PUBLIC;
-const CARRY: u32 = NOTES + 3 * WIDTH;
-const LEVEL: u32 = 2 * DIGEST + 1;
+const LIMB: u32 = 56;
+const MASKED: u32 = DIGEST + DIGEST.div_ceil(LIMB);
+const LEVEL: u32 = 2 * (DIGEST + MASKED + 1);
+type Path<const D: usize> = [([u8; 32], bool); D];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Zeroize)]
 pub struct Note {
     pub value: u64,
     pub blinding: [u8; 32],
 }
 
+#[derive(Zeroize)]
+#[zeroize(drop)]
 pub struct ShieldedTransfer {
     pub spent: Note,
     pub payment: Note,
     pub change: Note,
+}
+
+/// Spend two independently authenticated notes with a public fee.
+#[derive(Zeroize)]
+#[zeroize(drop)]
+pub struct ShieldedJoin {
+    pub inputs: [Note; 2],
+    pub outputs: [Note; 2],
+    pub fee: u64,
 }
 
 fn image(key: &[u8; 32], block: &[u8; 64]) -> [u8; 32] {
@@ -53,147 +65,238 @@ impl Note {
     }
 }
 
-impl ShieldedTransfer {
-    fn notes(&self) -> [&Note; 3] {
-        [&self.spent, &self.payment, &self.change]
-    }
-}
+fn relation(inputs: u32, depth: u32, links: &mut Vec<WireLink>) -> TableSpec {
+    let join = inputs == 2;
+    let fee = 2 + (2 * inputs + 2) * DIGEST;
+    let notes = fee + if join { 64 } else { 0 };
+    let carry = notes + (inputs + 2) * WIDTH;
+    let paths = carry + if join { 14 } else { 1 };
+    let mut t = contracts::public_table(
+        if join {
+            "blake3_note_join"
+        } else {
+            "blake3_note_split"
+        },
+        notes - 2,
+        paths - notes + inputs * depth * LEVEL,
+    );
 
-impl Drop for ShieldedTransfer {
-    fn drop(&mut self) {
-        for note in [&mut self.spent, &mut self.payment, &mut self.change] {
-            note.blinding.zeroize();
-            note.value.zeroize();
-        }
-    }
-}
-
-fn relation(depth: u32) -> TableSpec {
-    let mut t = contracts::public_table("blake3_note_split", PUBLIC, 3 * WIDTH + 1 + depth * LEVEL);
-    // payment + change = spent. The only carry goes from low to high.
-    for limb in 0..2 {
+    // With two inputs and three debits the carry lies in [-2,1].
+    // A split needs just one nonnegative carry across the 32-bit boundary.
+    // No outgoing carry is allowed on the final limb in either case.
+    let bits = if join { 8 } else { 32 };
+    for i in 0..64 / bits {
         let mut eq = Port::default();
-        for i in 0..3 {
+        for j in 0..inputs + 2 {
             eq.word(
-                NOTES + WIDTH * i + DIGEST + 32 * limb,
-                32,
-                if i == 0 { -1 } else { 1 },
+                notes + WIDTH * j + DIGEST + bits * i,
+                bits,
+                if j < inputs { -1 } else { 1 },
             );
         }
-        eq.add(CARRY, if limb == 0 { -(1i64 << 32) } else { 1 });
+        if join {
+            eq.word(fee + bits * i, bits, 1);
+            if i > 0 {
+                eq.add(carry + 2 * i - 2, -1);
+                eq.add(carry + 2 * i - 1, 2);
+            }
+            if i < 7 {
+                eq.add(carry + 2 * i, 256);
+                eq.add(carry + 2 * i + 1, -512);
+            }
+        } else {
+            eq.add(carry, if i == 0 { -(1i64 << 32) } else { 1 });
+        }
         eq.check(&mut t);
     }
 
-    // The spent commitment and nullifier read the very same 320 wires.
-    let mut child = 2;
-    for i in 0..4 {
-        let base = NOTES + if i == 3 { 0 } else { WIDTH * i };
-        let words = std::array::from_fn(|j| if j < 10 { base + 32 * j as u32 } else { 0 });
-        let key = if i == 3 { &NF } else { &NOTE };
-        let out = if depth != 0 && i == 0 {
-            child = t.num_wires;
-            t.num_wires += DIGEST;
-            child
-        } else {
-            2 + i * DIGEST
-        };
-        t = blake3_keyed_block(t, key, words, out);
-    }
-
-    for level in 0..depth {
-        let left = CARRY + 1 + level * LEVEL;
-        let right = left + DIGEST;
-        let dir = right + DIGEST;
-        // child = left + dir * (right - left). The other input is the sibling.
-        for j in 0..DIGEST {
-            let dl = t.num_wires;
-            t.num_wires += 1;
-            t.forward_schedule.push(BitSliceOp::And {
-                dst: dl,
-                a: dir,
-                b: left + j,
-            });
-            t.constraints
-                .push(SparseRow::product(vec![(dl, 1)], dir, left + j));
-            t.constraints.push(SparseRow::product(
-                vec![(child + j, 1), (left + j, -1), (dl, 1)],
-                dir,
-                right + j,
-            ));
+    let public = |i: u32| std::array::from_fn(|j| [2 + i * DIGEST + j as u32, 0]);
+    let mut blocks = Vec::new();
+    for i in 0..inputs + 2 {
+        let base = notes + i * WIDTH;
+        let mut words = std::array::from_fn(|j| if j < 10 { base + 32 * j as u32 } else { 0 });
+        if i < inputs {
+            blocks.push((*NF, words, public(inputs + 2 + i)));
         }
-        child = if level + 1 == depth {
-            2
-        } else {
-            let out = t.num_wires;
-            t.num_wires += DIGEST;
-            out
-        };
-        let words = std::array::from_fn(|j| left + 32 * j as u32);
-        t = blake3_keyed_block(t, &NODE, words, child);
+        let mut key = *NOTE;
+        if i < inputs {
+            for level in 0..depth {
+                let left = paths + (i * depth + level) * LEVEL;
+                let right = left + DIGEST;
+                let masked = right + DIGEST;
+                let dir = left + LEVEL - 2;
+                linear(&mut t, [(dir, 1), (dir + 1, 1), (1, -1)]);
+                // Exactly one product bank is active. Each limb has one
+                // extra output bit, forced to zero by its unsigned product.
+                for side in 0..2 {
+                    for j in (0..DIGEST).step_by(LIMB as usize) {
+                        links.push(WireLink::Product {
+                            table: 0,
+                            a: dir + side,
+                            a_bits: 1,
+                            b: left + side * DIGEST + j,
+                            b_bits: (DIGEST - j).min(LIMB) as u8,
+                            out: masked + side * MASKED + j + j / LIMB,
+                        });
+                    }
+                }
+                let child = std::array::from_fn(|j| {
+                    let bit = masked + j as u32 + j as u32 / LIMB;
+                    [bit, bit + MASKED]
+                });
+                blocks.push((key, words, child));
+                key = *NODE;
+                words = std::array::from_fn(|j| left + 32 * j as u32);
+            }
+        }
+        blocks.push((key, words, public(i)));
     }
-    t
+    blake3_keyed_block(t, blocks)
 }
 
 /// Public row order is spent, payment, change, nullifier (32 bytes each).
 pub fn shielded_transfers(rows: Vec<ShieldedTransfer>) -> Result<Witness> {
-    shielded_transfers_with_paths(rows.into_iter().map(|row| (row, [])).collect())
+    batch::<1, 0, _>(&rows, |r| ([&r.spent], [&r.payment, &r.change], 0, [&[]]))
 }
 
 /// Replace the first public digest with the tree root. Paths run from
 /// leaf to root as (sibling, child_is_right). Depth zero exposes the leaf.
 /// Check the returned root against an independently trusted ledger root.
 pub fn shielded_transfers_with_paths<const D: usize>(
-    rows: Vec<(ShieldedTransfer, [([u8; 32], bool); D])>,
+    rows: Vec<(ShieldedTransfer, Path<D>)>,
+) -> Result<Witness> {
+    batch(&rows, |(r, p)| {
+        ([&r.spent], [&r.payment, &r.change], 0, [p])
+    })
+}
+
+/// Public rows contain the two spent commitments, two output commitments,
+/// two nullifiers, and the little-endian u64 fee, in that order.
+pub fn shielded_joins(rows: Vec<ShieldedJoin>) -> Result<Witness> {
+    batch::<2, 0, _>(&rows, |r| {
+        (r.inputs.each_ref(), r.outputs.each_ref(), r.fee, [&[], &[]])
+    })
+}
+
+/// Each input has its own leaf-to-root path. Authenticate both public
+/// anchors and reject duplicate or previously spent public nullifiers.
+pub fn shielded_joins_with_paths<const D: usize>(
+    rows: Vec<(ShieldedJoin, [Path<D>; 2])>,
+) -> Result<Witness> {
+    batch(&rows, |(r, p)| {
+        (
+            r.inputs.each_ref(),
+            r.outputs.each_ref(),
+            r.fee,
+            p.each_ref(),
+        )
+    })
+}
+
+fn batch<const I: usize, const D: usize, T: Sync>(
+    rows: &[T],
+    parts: impl Fn(&T) -> ([&Note; I], [&Note; 2], u64, [&Path<D>; I]) + Sync,
 ) -> Result<Witness> {
     if !(1..=65536).contains(&rows.len()) || D > 8 {
         return Err("expected 1..=65536 shielded transfers and depth 0..=8".into());
     }
-    let mut public = vec![0; rows.len() * 128];
-    let width = (3 * WIDTH + 1 + D as u32 * LEVEL) as usize;
+    let mut links = vec![];
+    let spec = relation(I as u32, D as u32, &mut links);
+    let stride = spec.public_ties as usize / 8;
+    let width = spec.num_hints as usize;
     let words = width.div_ceil(64);
+    let mut public = vec![0; rows.len() * stride];
     let mut openings = Zeroizing::new(vec![0; rows.len() * words]);
+    let nf = 32 * (I + 2);
     rows.par_iter()
         .zip_eq(openings.par_chunks_exact_mut(words))
-        .zip_eq(public.par_chunks_exact_mut(128))
+        .zip_eq(public.par_chunks_exact_mut(stride))
         .with_min_len(32)
-        .try_for_each(|(((transfer, path), data), out)| -> Result<()> {
-            let total = transfer.payment.value.checked_add(transfer.change.value);
-            if total != Some(transfer.spent.value) {
-                return Err("expected a balanced u64 note split".into());
+        .try_for_each(|((transfer, data), out)| -> Result<()> {
+            let (inputs, outputs, fee, paths) = parts(transfer);
+            let total = |notes: &[&Note]| notes.iter().map(|n| u128::from(n.value)).sum::<u128>();
+            if total(&inputs) != total(&outputs) + u128::from(fee) {
+                return Err("unbalanced note transfer".into());
             }
-            let spent = transfer.spent.block();
-            let mut anchor = image(&NOTE, &spent);
             let mut r = Row { data, pos: 0 };
-            for note in transfer.notes() {
+            for note in inputs.into_iter().chain(outputs) {
                 r.bytes(&note.blinding);
                 r.put(note.value, 64);
             }
-            r.put(u64::from((transfer.spent.value as u32) < transfer.payment.value as u32), 1);
-            for &(sibling, right) in path {
-                let mut pair = Zeroizing::new([anchor, sibling]);
-                let mask = 0u8.wrapping_sub(u8::from(right));
-                for i in 0..32 {
-                    let diff = (anchor[i] ^ sibling[i]) & mask;
-                    pair[0][i] ^= diff;
-                    pair[1][i] ^= diff;
+            if I == 2 {
+                out[nf + 64..].copy_from_slice(&fee.to_le_bytes());
+                let mut carry = 0;
+                for i in 0..7 {
+                    let byte = |v: u64| (v >> (8 * i)) as u8 as i32;
+                    carry += byte(inputs[0].value) + byte(inputs[1].value)
+                        - byte(outputs[0].value)
+                        - byte(outputs[1].value)
+                        - byte(fee);
+                    carry >>= 8;
+                    r.put((carry & 3) as u64, 2);
                 }
-                r.bytes(pair.as_flattened());
-                r.put(u64::from(right), 1);
-                anchor = image(&NODE, pair.as_flattened().try_into().unwrap());
+            } else {
+                r.put(
+                    u64::from((inputs[0].value as u32) < outputs[0].value as u32),
+                    1,
+                );
+            }
+            for (i, note) in inputs.into_iter().enumerate() {
+                let spent = note.block();
+                out[nf + i * 32..][..32].copy_from_slice(&image(&NF, &spent));
+                let mut anchor = image(&NOTE, &spent);
+                for &(sibling, right) in paths[i] {
+                    let mut pair = Zeroizing::new([anchor, sibling]);
+                    let mask = 0u8.wrapping_sub(u8::from(right));
+                    for j in 0..32 {
+                        let diff = (anchor[j] ^ sibling[j]) & mask;
+                        pair[0][j] ^= diff;
+                        pair[1][j] ^= diff;
+                    }
+                    r.bytes(pair.as_flattened());
+                    for active in [!right, right] {
+                        let mask = 0u64.wrapping_sub(u64::from(active));
+                        for limb in anchor.chunks(LIMB as usize / 8) {
+                            let mut bytes = [0; 8];
+                            bytes[..limb.len()].copy_from_slice(limb);
+                            r.put(u64::from_le_bytes(bytes) & mask, 8 * limb.len() + 1);
+                        }
+                    }
+                    r.put(1 << u8::from(right), 2);
+                    anchor = image(&NODE, pair.as_flattened().try_into().unwrap());
+                }
+                out[i * 32..][..32].copy_from_slice(&anchor);
+            }
+            for (dst, note) in out[I * 32..nf].chunks_exact_mut(32).zip(outputs) {
+                dst.copy_from_slice(&note.commitment());
             }
             assert_eq!(r.pos, width);
-            out[..32].copy_from_slice(&anchor);
-            out[32..64].copy_from_slice(&transfer.payment.commitment());
-            out[64..96].copy_from_slice(&transfer.change.commitment());
-            out[96..].copy_from_slice(&image(&NF, &spent));
             Ok(())
         })?;
-    let mut seen = std::collections::HashSet::with_capacity(rows.len());
-    if public.chunks_exact(128).any(|row| !seen.insert(&row[96..])) {
-        return Err("repeated spent-note nullifier".into());
+    let mut seen = std::collections::HashSet::with_capacity(I * rows.len());
+    for row in public.chunks_exact(stride) {
+        for digest in row[nf..nf + 32 * I].chunks_exact(32) {
+            if !seen.insert(digest) {
+                return Err("repeated spent-note nullifier".into());
+            }
+        }
     }
-    let mut w = Witness::new("shielded-transfer", &[]);
-    w.prepacked_table(relation(D as u32), rows.len(), public, openings);
+    let mut w = Witness::new(
+        if I == 1 {
+            "shielded-transfer"
+        } else {
+            "shielded-join"
+        },
+        &[],
+    );
+    if !links.is_empty() {
+        w.srel.hotwire = Some(HotwireLinkSpec {
+            regions: vec![],
+            virtual_reads: vec![],
+            bindings: links,
+        });
+    }
+    w.prepacked_table(spec, rows.len(), public, openings);
     Ok(w)
 }
 
@@ -222,6 +325,10 @@ pub(super) fn fixture(n: usize) -> Result<Witness> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PUBLIC: u32 = 4 * DIGEST;
+    const NOTES: u32 = 2 + PUBLIC;
+    const CARRY: u32 = NOTES + 3 * WIDTH;
 
     fn split(spent: u64, payment: u64, change: u64) -> ShieldedTransfer {
         let note = |value, id| Note {
@@ -277,7 +384,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut hints = vec![];
-        for note in bad.notes() {
+        for note in [bad.spent, bad.payment, bad.change] {
             hints.extend(bits(&note.block()[..40]));
         }
         hints.push(true);

@@ -62,10 +62,10 @@ or aliases. Live arithmetic uses 32-bit integer equations with carry,
 Boolean gates and wiring for shifts, loads and stores. Dead high halves
 can be discarded when no later instruction observes them. The matrix
 requires a successful halt and constrains the public output bytes.
-The low height bits index the Shout cap ROM. Twist starts at zero,
-initializes both balances from the first transition and binds later
-before-reads to the guest's input balances. Fixed height pins enforce
-physical order. Hotwire enforces coverage and root continuity.
+The low height bits index the Shout cap ROM. Fixed height pins enforce
+physical order. Hotwire binds each output root and both balances to the
+next block's inputs. Single-use chains of three addends share a weighted
+sum equation when neither intermediate overflow is observed.
 
 A chain shares one folded proof with recursive PCS openings. This is
 flat continuation. Extending a chain requires the witness for its prefix.
@@ -89,11 +89,11 @@ cmp state_rollup.check ../state_rollup.bin
 ## Width and throughput
 
 The other five guests take a retirement count through `--rows`. For
-Fibonacci, after four setup instructions each row covers up to five
-instructions. Two operands and a clock are hints. Two carries and a
-64-bit sum complete the row. Hotwire links the pairs and the final row
-binds the public registers, PC, image and output words. At 2²⁴
-retirements the loop costs 240 wires per five instructions, plus a
+Fibonacci, each row covers up to sixteen five-instruction iterations after
+the four setup instructions. Two operands and a clock are hints. Every
+addition contributes a 64-bit sum and two carries. Hotwire links consecutive
+pairs. The public exit reads the exact prefix of the last row. At 2²⁴
+retirements the loop costs 1,222 wires per 80 instructions, plus a
 single 2,626-wire exit row.
 
 This is a circuit for `fibonacci.bin` alone, not the retirement relation
@@ -133,7 +133,7 @@ Hotwire joins successive PCs from the entry point to the public exit PC.
 A constant-address Twist counter ties the clock to physical order.
 The program ROM supplies a legal opcode tag, register indices and the
 32-bit immediate, which the kernel sign extends. Each instruction reads
-both operands before updating its destination. Register zero discards
+only the registers it uses before updating its destination. Register zero discards
 writes. The two 32-bit Twist lanes of each register and RAM cell accumulate
 exact differences. Final reads expose the registers and output words.
 
@@ -141,39 +141,36 @@ The ordinary RAM map covers 4 MiB and starts with the image data.
 Pointer chase uses a separate map with a 13-bit node and two word lanes.
 Its address equation reconstructs the full sparse address. Both the
 image and the output window are disjoint from that map, so the output
-words stay zero. Loads and stores require natural alignment. The image
-is read-only: instructions are fetched from the decoded image and never
-from RAM, so the interpreter refuses a store into the loaded image with
-`write to ROM`.
+words stay zero. Loads and stores require natural alignment. The interpreter
+rejects a store into the image with `write to ROM`. Each ordinary store
+kernel also proves that its address falls below or above the image,
+accounting for the fixed byte lane in the final word.
 
-AND, OR and XOR are checked bit by bit on the operand and result wires
-of the kernel row: one product row per bit, and for XOR one product wire
-per bit. A shift by an immediate has one kernel per amount. It checks
-the amount against the immediate from the ROM and equates the result
-with a fixed rewiring of the operand, without further wires. Only a
-shift by a register amount uses the byte table. Each group of eight byte
-rows shares a striped binary cycle number, two Shout columns pack the
-three shifted bytes and the spill bits, and the kernel combines adjacent
-bytes and applies the whole-byte portion of the count. No built-in guest
-shifts by a register.
+AND and OR use one product row per bit. XOR uses one binary carry per
+bit. Immediate shifts check their amounts against the ROM and rewire
+the operand. Register shifts multiply operand slices by a one-hot power
+of two derived from the low five or six count bits. Arithmetic right
+shifts extend the sign using the same power.
 
-Each M instruction proves a full unsigned 64 × 64 → 128 product on its
-own row. Two 32-bit limbs of one operand multiply three limbs of the
-other (24, 24 and 16 bits). Six [product links](../../spliff-verify/LINKS.md)
+A full 64 × 64 → 128 product splits one operand into two 32-bit limbs
+and the other into 24, 24 and 16 bits. Six [product links](../../spliff-verify/LINKS.md)
 check the 320 partial-product bits. Four 32-bit integer equations bind
 both halves with three 3-bit carries and no overflow at bit 128.
-MUL reuses the register fields and adds 457 wires. Division also supplies
-the quotient, divisor magnitude and remainder. It checks a non-overflowing
-remainder addition and a strict remainder bound for a nonzero divisor.
-The sign and zero cases are applied before word-result sign extension.
+MUL and MULHU reuse the result port for one half and add 393 wires.
+MULW needs two products and one carry. Division adds the remainder into
+the product windows and requires the high half to vanish. A nonzero
+divisor requires a strictly smaller remainder. For a zero divisor the
+quotient bit count must reach 64. Sign correction precedes word-result
+sign extension.
 
-Use a verifier that understands Hotwire binding tag 4. Every key of the
-retirement relation depends on the row layout and must be rebuilt when
-it changes.
+Rebuild verification keys when the layout changes. The verifier must
+support product bindings and strided copies.
 
 ### Width measurements
 
-The following comparison counts active rows times table width across
+The following historical comparison predates the strided register and
+kernel routes and the sixteen-iteration Fibonacci layout. It counts
+active rows times table width across
 all tables, divided by the number of retired instructions. It includes
 the Fibonacci exit row. The first two columns of measurements show the
 original and compact layouts. The last column uses the checked

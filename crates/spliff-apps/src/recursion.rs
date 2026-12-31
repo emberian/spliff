@@ -17,7 +17,7 @@
 //! can pass the native verifier but cannot be used in this circuit.
 //! No acceptance flag, transcript challenge or projection is a public input.
 use super::*;
-use crate::hashes::{Block, Hash, IV};
+use crate::hashes::{Block, IV};
 use spliff_core::{
     codec::{self, DROP_T},
     field::*,
@@ -103,40 +103,22 @@ impl Graph {
         if !self.record {
             return 0;
         }
-        let mut k = Kernel::new(name);
-        for _ in 0..lanes {
-            build(&mut k);
-        }
-        // Even at 1024 columns, L1 * K * 127 is strictly below P60/2.
-        // Check the actual emitted coefficients, including all carry bits.
-        const L1: u64 = 1 << 42;
-        const _: () = assert!(L1 * 1024 * 127 < P60 / 2);
-        assert!(
-            k.spec
-                .constraints
-                .iter()
-                .all(|r| { r.coefficients().map(|(_, c)| c.unsigned_abs()).sum::<u64>() <= L1 }),
-            "{name} exceeds the folded row bound"
-        );
-        self.stages.push(Stage {
-            k,
-            lanes,
-            calls: vec![],
-        });
+        self.stages.push(Stage::new(name, lanes, build));
         self.stages.len() - 1
     }
-    fn call(&mut self, id: usize, args: Bits) {
+    fn call(&mut self, id: usize, args: impl IntoIterator<Item = u32>) {
         if !self.record {
             return;
         }
         let stage = &mut self.stages[id];
+        let start = stage.calls.len();
+        stage.calls.extend(args);
         assert_eq!(
-            args.len(),
+            stage.calls.len() - start,
             stage.k.inputs.len() / stage.lanes,
             "{}",
             stage.k.spec.name
         );
-        stage.calls.push(args);
     }
 }
 
@@ -156,11 +138,13 @@ struct LimbProduct {
 // Internal witnesses are derived by this plan. Only the accompanying
 // SparseRows and the cross-table links constrain the assignment.
 enum Eval {
+    Not(u32, u32),
+    Count(u32, usize, u32, u8),
     Rem(u32, usize, Form, i128),
-    Product(u32, u32, u32),
     Mul(u32, u32, u32, u8, u8),
     Quotient(u32, usize, Vec<(u32, u32)>),
     Divide(u32, usize, Form, i128),
+    Carry(u32, usize, Vec<(u32, i32)>),
 }
 struct Kernel {
     spec: TableSpec,
@@ -168,6 +152,8 @@ struct Kernel {
     eval: Vec<Eval>,
     products: Vec<LimbProduct>,
 }
+const RADIX_BITS: usize = 23;
+
 impl Kernel {
     fn new(name: &str) -> Self {
         Self {
@@ -203,24 +189,6 @@ impl Kernel {
         self.eval.push(Eval::Divide(w[0], n, e, d));
         w
     }
-    fn and(&mut self, a: u32, b: u32) -> u32 {
-        match (a, b) {
-            (0, _) | (_, 0) => return 0,
-            (1, w) | (w, 1) => return w,
-            _ if a == b => return a,
-            _ => {}
-        }
-        let dst = self.spec.num_wires;
-        self.spec.num_wires += 1;
-        self.eval.push(Eval::Product(dst, a, b));
-        self.spec
-            .forward_schedule
-            .push(BitSliceOp::And { dst, a, b });
-        self.spec
-            .constraints
-            .push(SparseRow::product(vec![(dst, 1)], a, b));
-        dst
-    }
     fn mul_unsigned(&mut self, a: &[u32], b: &[u32]) -> Bits {
         assert!(is_contiguous(a) && is_contiguous(b));
         assert!(a.len() + b.len() <= 59);
@@ -237,118 +205,53 @@ impl Kernel {
         });
         out
     }
-    fn shift_signed(&mut self, v: &[u32]) -> Bits {
-        let k = v.len();
-        assert!(k >= 1);
-        let mut f = vec![(1, 1i128 << (k - 1))];
-        signed(&mut f, v, 1);
-        let u = self.divide(f.clone(), 1, k);
-        unsigned(&mut f, &u, -1);
-        self.zero(f);
-        u
+    // Reserve the biased sign in place, so the unsigned high limb
+    // is contiguous. Only the original sign comes from the opening.
+    fn signed_input32(&mut self) -> (Bits, Bits) {
+        let mut x = self.input(31);
+        let mut biased = x.clone();
+        let dst = self.allocate(1)[0];
+        let sign = self.input(1)[0];
+        self.spec
+            .forward_schedule
+            .push(BitSliceOp::Not { dst, a: sign });
+        linear(&mut self.spec, [(dst, 1), (sign, 1), (1, -1)]);
+        self.eval.push(Eval::Not(dst, sign));
+        biased.push(dst);
+        x.push(sign);
+        (x, biased)
     }
-    // Exact 60 x 60 unsigned product via 3 x 20-bit limbs and 6 Karatsuba
-    // WireLink::Product links (3 of 20x20->40 and 3 of 21x21->42, 0 AND gates).
-    fn mul60_karatsuba(&mut self, e: &mut Form, a: &[u32], b: &[u32], weight: i128) {
-        assert_eq!(a.len(), 60);
-        assert_eq!(b.len(), 60);
-        let (a0, a1, a2) = (&a[0..20], &a[20..40], &a[40..60]);
-        let (b0, b1, b2) = (&b[0..20], &b[20..40], &b[40..60]);
-        let s01 = self.add_unsigned(a0, a1);
-        let s02 = self.add_unsigned(a0, a2);
-        let s12 = self.add_unsigned(a1, a2);
-        let t01 = self.add_unsigned(b0, b1);
-        let t02 = self.add_unsigned(b0, b2);
-        let t12 = self.add_unsigned(b1, b2);
-        let d0 = self.mul_unsigned(a0, b0);
-        let d1 = self.mul_unsigned(a1, b1);
-        let d2 = self.mul_unsigned(a2, b2);
-        let m01 = self.mul_unsigned(&s01, &t01);
-        let m02 = self.mul_unsigned(&s02, &t02);
-        let m12 = self.mul_unsigned(&s12, &t12);
-        unsigned(e, &d0, weight);
-        unsigned(e, &d0, -(weight << 20));
-        unsigned(e, &d0, -(weight << 40));
-        unsigned(e, &d1, -(weight << 20));
-        unsigned(e, &d1, weight << 40);
-        unsigned(e, &d1, -(weight << 60));
-        unsigned(e, &d2, -(weight << 40));
-        unsigned(e, &d2, -(weight << 60));
-        unsigned(e, &d2, weight << 80);
-        unsigned(e, &m01, weight << 20);
-        unsigned(e, &m02, weight << 40);
-        unsigned(e, &m12, weight << 60);
+    fn popcount(&mut self, x: &[u32]) -> Bits {
+        assert!(is_contiguous(x));
+        let out: Bits = Builder::new(&mut self.spec).popcount(x).collect();
+        self.eval
+            .push(Eval::Count(out[0], out.len(), x[0], x.len() as u8));
+        out
     }
-    fn product(&mut self, e: &mut Form, a: &[u32], b: &[u32], weight: i128, sa: bool, sb: bool) {
-        if a.is_empty() || b.is_empty() {
-            return;
-        }
-        if (a.len() > 4 || b.len() > 4) && is_contiguous(a) && is_contiguous(b) {
-            if sa {
-                let ua = self.shift_signed(a);
-                let shift_a = weight << (a.len() - 1);
-                if sb {
-                    signed(e, b, -shift_a);
-                } else {
-                    unsigned(e, b, -shift_a);
-                }
-                self.product(e, &ua, b, weight, false, sb);
-                return;
-            }
-            if sb {
-                let ub = self.shift_signed(b);
-                unsigned(e, a, -(weight << (b.len() - 1)));
-                self.product(e, a, &ub, weight, false, false);
-                return;
-            }
-            if a.len() + b.len() <= 59 {
-                let p = self.mul_unsigned(a, b);
-                unsigned(e, &p, weight);
-                return;
-            }
-            if a.len() == 60 && b.len() == 60 {
-                self.mul60_karatsuba(e, a, b, weight);
-                return;
-            }
-            for (ia, ca) in a.chunks(29).enumerate() {
-                for (ib, cb) in b.chunks(29).enumerate() {
-                    let p = self.mul_unsigned(ca, cb);
-                    unsigned(e, &p, weight << (29 * (ia + ib)));
-                }
-            }
-            return;
-        }
-        for (i, &u) in a.iter().enumerate() {
-            for (j, &v) in b.iter().enumerate() {
-                let negative = (sa && i + 1 == a.len()) ^ (sb && j + 1 == b.len());
-                let x = weight << (i + j);
-                e.push((self.and(u, v), if negative { -x } else { x }));
+    // Split at 30 bits on the left and at 29 and 58 bits on the right.
+    // Four 59-bit and two 32-bit products cover the entire rectangle.
+    // The two high bits multiply both halves, including bits 57..59.
+    fn mul60_limbs(&mut self, e: &mut Form, a: &[u32], b: &[u32]) {
+        assert_eq!((a.len(), b.len()), (60, 60));
+        for (i, x) in a.chunks_exact(30).enumerate() {
+            for (j, z) in b.chunks(29).enumerate() {
+                let p = self.mul_unsigned(x, z);
+                unsigned(e, &p, 1 << (30 * i + 29 * j));
             }
         }
     }
-    fn add_unsigned(&mut self, a: &[u32], b: &[u32]) -> Bits {
-        let len = a.len().max(b.len()) + 1;
-        let mut e = Vec::with_capacity(a.len() + b.len() + len);
-        unsigned(&mut e, a, 1);
-        unsigned(&mut e, b, 1);
-        let sum = self.divide(e.clone(), 1, len);
-        unsigned(&mut e, &sum, -1);
-        self.zero(e);
-        sum
-    }
-    // Prove sum(a_i b_i) = P60*q + y directly over Z via 3x20-bit Karatsuba
-    // WireLink::Product limbs and one radix-2^23 carry chain (0 AND gates).
+
+    // One exact equation and one quotient for the entire dot product.
     fn dot60(&mut self, a: &[Bits], b: &[Bits], y: &[u32]) {
-        assert!(matches!(a.len(), 1 | 4 | 8) && a.len() == b.len() && y.len() == 60);
+        assert!(matches!(a.len(), 1 | 2 | 4 | 8) && a.len() == b.len() && y.len() == 60);
         assert!(a.iter().chain(b).all(|v| v.len() == 60 && is_contiguous(v)));
         let n = 61 + a.len().ilog2() as usize;
         let q = self.hint(n);
         let terms = a.iter().zip(b).map(|(x, z)| (x[0], z[0])).collect();
         self.eval.push(Eval::Quotient(q[0], n, terms));
-        // Nine diagonal and three cross terms per pair, plus q and y.
-        let mut e = Vec::with_capacity((9 * 40 + 3 * 42) * a.len() + 2 * n + 60);
+        let mut e = Vec::with_capacity((4 * 59 + 2 * 32) * a.len() + 2 * n + 60);
         for (x, z) in a.iter().zip(b) {
-            self.mul60_karatsuba(&mut e, x, z, 1);
+            self.mul60_limbs(&mut e, x, z);
         }
         unsigned(&mut e, &q, 399);
         unsigned(&mut e, &q, -(1 << 60));
@@ -359,9 +262,10 @@ impl Kernel {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.chunks(32).zip(b.chunks(32)) {
             self.spec.constraints.push(SparseRow::weighted(
-                x.iter().zip(y).enumerate().flat_map(|(i, (&u, &v))| {
-                    [(u, 1, i as u8), (v, -1, i as u8)]
-                }),
+                x.iter()
+                    .zip(y)
+                    .enumerate()
+                    .flat_map(|(i, (&u, &v))| [(u, 1, i as u8), (v, -1, i as u8)]),
             ));
         }
     }
@@ -387,7 +291,7 @@ impl Kernel {
     // enough signed bits for even an all-ones selection of either sign.
     // Byte digits keep every coefficient within the weighted-row format.
     fn zero(&mut self, e: Form) {
-        const B: usize = 23;
+        const B: usize = RADIX_BITS;
         let mut digits: [Form; 128usize.div_ceil(B)] = from_fn(|_| Vec::new());
         for (w, k) in e {
             let sign = k.signum();
@@ -414,9 +318,9 @@ impl Kernel {
                     let sum = self.divide(part.to_vec(), 1, 40);
                     let mut check = Vec::with_capacity(sum.len());
                     signed(&mut check, &sum, -1);
-                    self.spec.constraints.push(Self::weighted_form(
-                        part.iter().copied().chain(check),
-                    ));
+                    self.spec
+                        .constraints
+                        .push(Self::weighted_form(part.iter().copied().chain(check)));
                     signed(&mut parts, &sum, 1);
                 }
                 f = parts;
@@ -424,7 +328,25 @@ impl Kernel {
             if i + 1 < count {
                 let max = f.iter().map(|p| p.1.unsigned_abs()).sum::<u128>() >> B;
                 let n = (128 - max.leading_zeros() + 1) as usize;
-                last = self.divide(f.clone(), 1 << B, n);
+                // Combine the byte pieces of each digit for evaluation.
+                // The constrained form still uses the individual pieces.
+                last = self.hint(n);
+                let mut terms = Vec::new();
+                for run in f.chunk_by(|a, b| a.0 == b.0) {
+                    let k = run.iter().map(|t| t.1).sum::<i128>();
+                    if let Ok(k) = i32::try_from(k) {
+                        terms.push((run[0].0, k));
+                    } else {
+                        // Partial sums on very wide rows can have 40 bits.
+                        terms.clear();
+                        break;
+                    }
+                }
+                self.eval.push(if terms.is_empty() {
+                    Eval::Divide(last[0], n, f.clone(), 1 << B)
+                } else {
+                    Eval::Carry(last[0], n, terms)
+                });
                 signed(&mut f, &last, -(1 << B));
             }
             assert!(f.len() <= u16::MAX as usize);
@@ -459,16 +381,18 @@ impl Kernel {
 struct Stage {
     k: Kernel,
     lanes: usize,
-    calls: Vec<Bits>,
+    calls: Bits,
 }
 
 struct EmittedStage {
     id: u16,
     count: usize,
+    #[cfg(test)]
     lanes: usize,
-    arity: usize,
+    #[cfg(test)]
+    num_calls: usize,
     inputs: Bits,
-    calls: Vec<Bits>,
+    calls: Bits,
     const_in_stage: Vec<bool>,
     products: Vec<LimbProduct>,
 }
@@ -562,7 +486,136 @@ impl Assignments {
     }
 }
 
+impl Kernel {
+    fn evaluate(&self, bits: &mut [u8]) {
+        for op in &self.eval {
+            match op {
+                Eval::Not(w, sign) => bits[*w as usize] = bits[*sign as usize] ^ 1,
+                Eval::Count(w, n, start, len) => {
+                    let count = read_bits(bits, *start, *len).count_ones();
+                    write_bits(bits, *w, *n, i128::from(count));
+                }
+                Eval::Rem(w, n, f, m) => {
+                    let sum = f
+                        .iter()
+                        .fold(0i128, |s, &(v, k)| s + bits[v as usize] as i128 * k);
+                    write_bits(bits, *w, *n, sum.rem_euclid(*m));
+                }
+                Eval::Quotient(w, n, operands) => {
+                    let word = |start| i128::from(read_bits(bits, start, 60));
+                    let total: i128 = operands.iter().map(|&(a, b)| word(a) * word(b)).sum();
+                    write_bits(bits, *w, *n, total / i128::from(P60));
+                }
+                Eval::Mul(out, a, b, a_bits, b_bits) => {
+                    let prod = read_bits(bits, *a, *a_bits) * read_bits(bits, *b, *b_bits);
+                    write_bits(
+                        bits,
+                        *out,
+                        usize::from(*a_bits) + usize::from(*b_bits),
+                        i128::from(prod),
+                    );
+                }
+                Eval::Carry(w, n, f) => {
+                    let sum = f.iter().fold(0i64, |s, &(v, k)| {
+                        s + i64::from(bits[v as usize]) * i64::from(k)
+                    });
+                    write_bits(bits, *w, *n, i128::from(sum >> RADIX_BITS));
+                }
+                Eval::Divide(w, n, f, d) => {
+                    let sum = f
+                        .iter()
+                        .fold(0i128, |s, &(v, k)| s + bits[v as usize] as i128 * k);
+                    write_bits(bits, *w, *n, sum / d);
+                }
+            }
+        }
+    }
+
+    // Only hints enter the stream. The hash tables compute their outputs
+    // in the forward schedule and need no scratch for those operations.
+    fn pack(&self, calls: &[u32], count: usize, values: &[Zeroizing<Vec<u8>>]) -> Hints {
+        let rows = values.len().checked_mul(count).expect("stage row count");
+        let pitch = rows.div_ceil(32);
+        let hints = self.spec.num_hints as usize;
+        let mut words = Zeroizing::new(vec![0; pitch.checked_mul(hints).expect("stage hint size")]);
+        let mut sources = vec![0; hints];
+        for op in &self.spec.forward_schedule {
+            if let BitSliceOp::Hint { dst, hint_idx } = *op {
+                sources[hint_idx as usize] = dst;
+            }
+        }
+        let width = self.inputs.len();
+        let stride = (self
+            .inputs
+            .iter()
+            .chain(&sources)
+            .max()
+            .copied()
+            .unwrap_or(1)
+            + 1) as usize;
+        let mut scratch = Zeroizing::new(vec![0; rows.min(32) * stride]);
+        for group in 0..pitch {
+            let first = group * 32;
+            let active = (rows - first).min(32);
+            let tile = &mut scratch[..active * stride];
+            for (r, bits) in (first..).zip(tile.chunks_exact_mut(stride)) {
+                let data = &values[r / count];
+                let args = &calls[(r % count) * width..][..width];
+                bits[1] = 1;
+                for (&dst, &src) in self.inputs.iter().zip(args) {
+                    bits[dst as usize] = data[src as usize];
+                }
+                self.evaluate(bits);
+            }
+            // Each transpose writes complete planes once. Inactive lanes
+            // stay zero, including when a tile crosses child boundaries.
+            for (block, src) in sources.chunks(32).enumerate() {
+                let mut lanes = [0; 32];
+                if is_contiguous(src) {
+                    for (word, bits) in lanes.iter_mut().zip(tile.chunks_exact(stride)) {
+                        *word = read_bits(bits, src[0], src.len() as u8) as u32;
+                    }
+                } else {
+                    for (word, bits) in lanes.iter_mut().zip(tile.chunks_exact(stride)) {
+                        for (j, &v) in src.iter().enumerate() {
+                            *word |= u32::from(bits[v as usize]) << j;
+                        }
+                    }
+                }
+                spliff_core::srel::transpose32(&mut lanes);
+                for (j, &plane) in lanes[..src.len()].iter().enumerate() {
+                    words[(32 * block + j) * pitch + group] = plane;
+                }
+            }
+        }
+        Hints { rows, words }
+    }
+}
+
 impl Stage {
+    fn new(name: &'static str, lanes: usize, build: impl Fn(&mut Kernel)) -> Self {
+        let mut k = Kernel::new(name);
+        for _ in 0..lanes {
+            build(&mut k);
+        }
+        // Even at 1024 columns, L1 * K * 127 is strictly below P60/2.
+        // Check the actual emitted coefficients, including all carry bits.
+        const L1: u64 = 1 << 42;
+        const _: () = assert!(L1 * 1024 * 127 < P60 / 2);
+        assert!(
+            k.spec
+                .constraints
+                .iter()
+                .all(|r| { r.coefficients().map(|(_, c)| c.unsigned_abs()).sum::<u64>() <= L1 }),
+            "{name} exceeds the folded row bound"
+        );
+        Self {
+            k,
+            lanes,
+            calls: vec![],
+        }
+    }
+
     #[cfg(test)]
     fn emit(self, w: &mut Witness, assignments: &Assignments) {
         let id = w.srel.tables.len() as u16;
@@ -588,21 +641,24 @@ impl Stage {
     }
 
     fn build(mut self, id: u16, assignments: &Assignments) -> (TableSpec, Hints, EmittedStage) {
-        let count = self.calls.len().div_ceil(self.lanes);
-        let arity = self.k.inputs.len() / self.lanes;
-        let mut const_in_stage = vec![false; self.k.inputs.len()];
-        for i in 0..self.k.inputs.len() {
-            let first = {
-                let ix = (i / arity).min(self.calls.len() - 1);
-                self.calls[ix][i % arity]
-            };
+        let width = self.k.inputs.len();
+        let arity = width / self.lanes;
+        let num_calls = self.calls.len() / arity;
+        let count = num_calls.div_ceil(self.lanes);
+        // Pack lanes once, including the replicated last call in a partial row.
+        for _ in num_calls..count * self.lanes {
+            self.calls.extend_from_within(self.calls.len() - arity..);
+        }
+        let mut const_in_stage = vec![false; width];
+        for (i, &inp) in self.k.inputs.iter().enumerate() {
+            let first = self.calls[i];
             if first < 2
-                && (1..count).all(|j| {
-                    let ix = (j * self.lanes + i / arity).min(self.calls.len() - 1);
-                    self.calls[ix][i % arity] == first
-                })
+                && self
+                    .calls
+                    .chunks_exact(width)
+                    .skip(1)
+                    .all(|row| row[i] == first)
             {
-                let inp = self.k.inputs[i];
                 if first == 0 {
                     linear(&mut self.k.spec, [(inp, 1)]);
                 } else {
@@ -611,85 +667,25 @@ impl Stage {
                 const_in_stage[i] = true;
             }
         }
-        let values = match assignments {
-            Assignments::KeyOnly(_) => &[][..],
-            Assignments::Private(values) => values.as_slice(),
+        let hints = match assignments {
+            Assignments::KeyOnly(_) => Hints {
+                rows: 0,
+                words: Zeroizing::new(vec![]),
+            },
+            Assignments::Private(values) => self.k.pack(&self.calls, count, values),
         };
-        let rows = values.len().checked_mul(count).expect("stage row count");
-        let pitch = rows.div_ceil(32);
-        let len = pitch.checked_mul(self.k.spec.num_hints as usize).expect("stage hint size");
-        let mut words = Zeroizing::new(vec![0u32; len]);
-        let mut bits = Zeroizing::new(Vec::<u8>::new());
-        // A compression schedule can have thousands of non-hint operations.
-        // Only the mapping from hint slots to computed bits is needed here.
-        let mut sources = Vec::new();
-        if rows != 0 {
-            bits.resize(self.k.spec.num_wires as usize, 0u8);
-            sources.resize(self.k.spec.num_hints as usize, 0);
-            for op in &self.k.spec.forward_schedule {
-                if let BitSliceOp::Hint { dst, hint_idx } = *op {
-                    sources[hint_idx as usize] = dst;
-                }
-            }
-        }
-        for r in 0..rows {
-            let child = r / count;
-            let j = r % count;
-            bits.fill(0);
-            bits[1] = 1;
-            for (lane, inputs) in self.k.inputs.chunks_exact(arity.max(1)).enumerate() {
-                let ix = (j * self.lanes + lane).min(self.calls.len() - 1);
-                for (&inp, &src) in inputs.iter().zip(&self.calls[ix]) {
-                    bits[inp as usize] = values[child][src as usize];
-                }
-            }
-            for op in &self.k.eval {
-                match op {
-                    Eval::Rem(w, n, f, m) => {
-                        let sum = f
-                            .iter()
-                            .fold(0i128, |s, &(v, k)| s + bits[v as usize] as i128 * k);
-                        write_bits(&mut bits, *w, *n, sum.rem_euclid(*m));
-                    }
-                    Eval::Quotient(w, n, operands) => {
-                        let word = |start| i128::from(read_bits(&bits, start, 60));
-                        let total: i128 = operands.iter().map(|&(a, b)| word(a) * word(b)).sum();
-                        write_bits(&mut bits, *w, *n, total / i128::from(P60));
-                    }
-                    Eval::Product(w, a, b) => {
-                        bits[*w as usize] = bits[*a as usize] & bits[*b as usize]
-                    }
-                    Eval::Mul(out, a, b, a_bits, b_bits) => {
-                        let prod = read_bits(&bits, *a, *a_bits) * read_bits(&bits, *b, *b_bits);
-                        write_bits(
-                            &mut bits,
-                            *out,
-                            usize::from(*a_bits) + usize::from(*b_bits),
-                            i128::from(prod),
-                        );
-                    }
-                    Eval::Divide(w, n, f, d) => {
-                        let sum = f
-                            .iter()
-                            .fold(0i128, |s, &(v, k)| s + bits[v as usize] as i128 * k);
-                        write_bits(&mut bits, *w, *n, sum / d);
-                    }
-                }
-            }
-            for (plane, &src) in words.chunks_exact_mut(pitch).zip(&sources) {
-                plane[r / 32] |= u32::from(bits[src as usize]) << (r % 32);
-            }
-        }
         let inputs = self.k.inputs;
         let products = self.k.products;
         (
             self.k.spec,
-            Hints { rows, words },
+            hints,
             EmittedStage {
                 id,
                 count,
+                #[cfg(test)]
                 lanes: self.lanes,
-                arity,
+                #[cfg(test)]
+                num_calls,
                 inputs,
                 calls: self.calls,
                 const_in_stage,
@@ -717,13 +713,12 @@ fn emit_pins(
             val |= u64::from(pins[i + len].1) << len;
             len += 1;
         }
-        for c in 0..num_children {
-            bindings.push(WireLink::Pin(
-                Port(table, (c * count + j) as u32, start_w),
-                len as u8,
-                val,
-            ));
-        }
+        let port = Port(table, j as u32, start_w);
+        bindings.push(if num_children == 1 {
+            WireLink::Pin(port, len as u8, val)
+        } else {
+            WireLink::PinStride(port, len as u8, val, num_children as u16, count as u32)
+        });
         i += len;
     }
 }
@@ -751,14 +746,20 @@ fn emit_copies(
                 break;
             }
         }
-        let count0 = stage_counts[t0 as usize];
-        for c in 0..num_children {
-            bindings.push(WireLink::Copy(
-                Port(t0, (c * count0 + j0) as u32, w0_start),
-                Port(t_dst, (c * count_dst + j_dst) as u32, w_dst_start),
+        let a = Port(t0, j0 as u32, w0_start);
+        let b = Port(t_dst, j_dst as u32, w_dst_start);
+        bindings.push(if num_children == 1 {
+            WireLink::Copy(a, b, len as u16)
+        } else {
+            WireLink::CopyStride(
+                a,
+                b,
                 len as u16,
-            ));
-        }
+                num_children as u16,
+                stage_counts[t0 as usize] as u32,
+                count_dst as u32,
+            )
+        });
         i += len;
     }
 }
@@ -857,7 +858,6 @@ fn lower(
         emitted
             .iter()
             .flat_map(|s| &s.calls)
-            .flatten()
             .copied()
             .max()
             .unwrap_or(1) as usize
@@ -876,12 +876,11 @@ fn lower(
         }
         let mut pins = Vec::new();
         let mut copies = Vec::new();
-        for j in 0..s.count {
+        for (j, args) in s.calls.chunks_exact(s.inputs.len()).enumerate() {
             pins.clear();
             copies.clear();
             for (i, &wire) in s.inputs.iter().enumerate() {
-                let ix = (j * s.lanes + i / s.arity).min(s.calls.len() - 1);
-                let id = s.calls[ix][i % s.arity];
+                let id = args[i];
                 if id < 2 {
                     if !s.const_in_stage[i] {
                         pins.push((wire, id as u8));
@@ -987,95 +986,36 @@ fn lower(
     Ok(w)
 }
 
-// Reuse the variable-counter compact schedule. The second half of an
-// XOF block is v[8..16] XOR the input chaining value. In the final
-// feed-forward equation the C lanes are physical sums. Each D lane
-// starts at a parameter bit and adds 28 (sum - 2*product) pairs.
-fn blake_kernel(k: &mut Kernel, t: &TableSpec, xof: bool) {
-    use BitSliceOp::*;
-    assert_eq!(t.num_hints, 896);
-    let off = k.spec.num_wires - 2;
-    let remap = |x: u32| if x < 2 { x } else { x + off };
-    k.spec.num_wires += t.num_wires - 2;
-    for op in &t.forward_schedule {
-        k.spec.forward_schedule.push(match *op {
-            Hint { dst, hint_idx } => {
-                k.inputs.push(remap(dst));
-                Hint {
-                    dst: remap(dst),
-                    hint_idx: k.spec.num_hints + hint_idx,
-                }
-            }
-            Xor { dst, a, b } => Xor {
-                dst: remap(dst),
-                a: remap(a),
-                b: remap(b),
-            },
-            And { dst, a, b } => And {
-                dst: remap(dst),
-                a: remap(a),
-                b: remap(b),
-            },
-            SkipAdd {
-                dst_lo,
-                dst_hi,
-                inputs,
-            } => SkipAdd {
-                dst_lo: remap(dst_lo),
-                dst_hi: remap(dst_hi),
-                inputs: inputs.map(remap),
-            },
-            _ => unreachable!(),
-        });
-    }
-    k.spec.num_hints += t.num_hints;
-    k.spec
-        .constraints
-        .extend(t.constraints.iter().map(|r| r.map_wires(remap)));
-    // Export the compact schedule's feed-forward wires directly. Only
-    // the extra half of an XOF block needs a separate set of hints.
-    k.inputs.extend((2..258).map(remap));
-    if xof {
-        let out = k.input(256);
-        let end = t.constraints.len() - 136;
-        for i in 0..256 {
-            let row = &t.constraints[end - 512 + 2 * (i ^ 128) + 1];
-            let lane = if i < 128 { 1 } else { 57 };
-            let terms = row
-                .linear_terms()
-                .expect("linear BLAKE3 feed-forward equation");
-            assert_eq!(terms.len(), 2 * lane + 2);
-            assert_eq!(terms.last(), Some(&(2 + i as u32, -1)));
-            let mut f: Vec<_> = terms[lane..2 * lane]
-                .iter()
-                .map(|&(x, c)| (remap(x), c))
-                .collect();
-            let cv = remap(258 + i as u32);
-            let z = out[i];
-            // v[8+i] = cv XOR z
-            let p = k.and(cv, z);
-            f.extend([(cv, -1), (z, -1), (p, 2)]);
-            linear(&mut k.spec, f);
+// Use the same weighted addition and affine XOR schedules for the
+// transcript and the XOF. Both export their computed feed-forward wires.
+fn blake_kernel(k: &mut Kernel, xof: bool) {
+    let mut spec = if xof {
+        hashes::xof_block()
+    } else {
+        hashes::blake3_tree_spec()
+    };
+    let end = if xof { 514 } else { 258 };
+    assert_eq!(spec.num_hints, 896);
+    for op in &spec.forward_schedule {
+        if let BitSliceOp::Hint { dst, hint_idx } = *op {
+            assert_eq!(dst, end + hint_idx);
+            k.inputs.push(dst);
         }
     }
+    k.inputs.extend(2..end);
+    spec.name = std::mem::take(&mut k.spec.name);
+    k.spec = spec;
 }
 
 struct Hashes {
     full: usize,
     xof: usize,
 }
-fn hash_table() -> Result<TableSpec> {
-    let mut w = Witness::new("compression", &[]);
-    let mut block = Block::new(IV, &[], 0);
-    block.counter = 1;
-    hashes::compressions(&mut w, Hash::Blake3, vec![block])?;
-    Ok(w.srel.tables.remove(0))
-}
 impl Hashes {
-    fn new(g: &mut Graph, t: &TableSpec) -> Self {
+    fn new(g: &mut Graph) -> Self {
         Self {
-            full: g.stage("blake3", 1, |k| blake_kernel(k, t, false)),
-            xof: g.stage("blake3-xof", 1, |k| blake_kernel(k, t, true)),
+            full: g.stage("blake3", 1, |k| blake_kernel(k, false)),
+            xof: g.stage("blake3-xof", 1, |k| blake_kernel(k, true)),
         }
     }
     fn compress(
@@ -1096,18 +1036,31 @@ impl Hashes {
             flags,
             counter: counter as u64,
         };
-        let mut args = cv.to_vec();
-        args.extend(buf);
-        args.resize(768, 0);
-        args.extend(constant(b.len.into(), 32));
-        args.extend(constant(flags.into(), 32));
-        args.extend(constant(b.counter, 64));
-        let result: Bits = b.blake16()[..if xof { 16 } else { 8 }]
+        let words = b.blake16();
+        let output = &words[..if xof { 16 } else { 8 }];
+        let bits = output
             .iter()
-            .flat_map(|&v| g.bits(v.into(), 32))
-            .collect();
-        args.extend(&result);
-        g.call(if xof { self.xof } else { self.full }, args);
+            .flat_map(|&v| (0..32).map(move |j| ((v >> j) & 1) as u8));
+        // Only logical constants qualify. A private zero is still a wire.
+        if cv.iter().chain(buf).all(|&w| w < 2) {
+            return bits.map(u32::from).collect();
+        }
+        let result = g.append(bits);
+        if g.record {
+            let params = [b.len, flags, b.counter as u32, (b.counter >> 32) as u32];
+            let args = cv
+                .iter()
+                .chain(buf)
+                .copied()
+                .chain(std::iter::repeat_n(0, 512 - buf.len()))
+                .chain(
+                    params
+                        .into_iter()
+                        .flat_map(|x| (0..32).map(move |i| (x >> i) & 1)),
+                )
+                .chain(result.iter().copied());
+            g.call(if xof { self.xof } else { self.full }, args);
+        }
         result
     }
     fn short_hash(&self, g: &mut Graph, input: &[u32]) -> Bits {
@@ -1209,6 +1162,12 @@ type Ext = [Bits; 8];
 fn fixed(x: u64) -> Bits {
     constant(x, 60)
 }
+fn is_one(x: &Ext) -> bool {
+    x.iter()
+        .flatten()
+        .enumerate()
+        .all(|(i, &w)| w == u32::from(i == 0))
+}
 fn scalar(x: u64) -> Ext {
     from_fn(|i| fixed(if i == 0 { x } else { 0 }))
 }
@@ -1232,18 +1191,18 @@ impl Kernel {
             let mut lo = vec![];
             let mut hi = vec![];
             for j in 0..8 {
-                self.product(
+                self.mul60_limbs(
                     if j <= i { &mut lo } else { &mut hi },
                     &a[j],
                     &b[(8 + i - j) % 8],
-                    1,
-                    false,
-                    false,
                 );
             }
-            if !hi.is_empty() {
-                unsigned(&mut lo, &self.reduced(hi), ZETA16.into());
-            }
+            // Fold the twist into each fixed coefficient before
+            // multiplying it by a bit. This leaves one residue per output.
+            lo.extend(
+                hi.into_iter()
+                    .map(|(w, c)| (w, i128::from(codec::centered(mul60(signed60(c), ZETA16))))),
+            );
             unsigned(&mut lo, &y[i], -1);
             self.residue(lo);
         }
@@ -1252,20 +1211,25 @@ impl Kernel {
     // Evaluate zero-padded inputs at all 16 roots. The degree-14 product
     // must be interpolated *before* reduction by X^8 - twist. Evaluating
     // the already reduced y at the cyclic roots would lose the wrap term.
-    fn spectrum(&mut self) {
-        let a = self.ext();
-        let b = self.ext();
+    fn spectrum<const N: usize>(&mut self) {
+        let pairs: [_; N] = from_fn(|_| (self.ext(), self.ext()));
         let roots: [u64; 16] = from_fn(|j| pow60(ZETA16, j as u64));
-        let product: [Bits; 16] = from_fn(|_| self.input(60));
-        for (k, y) in product.iter().enumerate() {
-            let [u, v] = [&a, &b].map(|input| {
-                let mut e = vec![];
+        let products: [Bits; 16] = from_fn(|_| self.input(60));
+        for (k, y) in products.iter().enumerate() {
+            // For a tie image, evaluate z0*data - c*ties at this root.
+            // Negate the challenge in the linear transform so both terms
+            // use the same unsigned dot product and quotient.
+            let mut eval = |input: &Ext, sign: i128| {
+                let mut e = Vec::with_capacity(8 * 60);
                 for (j, x) in input.iter().enumerate() {
-                    unsigned(&mut e, x, codec::centered(roots[k * j % 16]).into());
+                    let c = codec::centered(roots[k * j % 16]);
+                    unsigned(&mut e, x, sign * i128::from(c));
                 }
                 self.reduced(e)
-            });
-            self.dot60(&[u], &[v], y);
+            };
+            let a: [_; N] = from_fn(|i| eval(&pairs[i].0, if i == 0 { 1 } else { -1 }));
+            let b: [_; N] = from_fn(|i| eval(&pairs[i].1, 1));
+            self.dot60(&a, &b, y);
         }
     }
 
@@ -1291,6 +1255,17 @@ impl Kernel {
         }
     }
 }
+// Eight 120-bit products fit together without intermediate reductions.
+fn dot_value(g: &Graph, a: &[Bits], b: &[Bits]) -> u64 {
+    assert!(a.len() == b.len() && a.len() <= 8);
+    let total: u128 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| u128::from(g.value(x)) * u128::from(g.value(y)))
+        .sum();
+    (total % u128::from(P60)) as u64
+}
+
 struct Arithmetic {
     schoolbook: Option<usize>,
     mul_twisted: SlotStages,
@@ -1341,42 +1316,35 @@ impl Arithmetic {
     }
     fn field(&self, g: &mut Graph, x: u64) -> Bits {
         let b = g.bits(x, 60);
-        g.call(self.canon, b.clone());
+        g.call(self.canon, b.iter().copied());
         b
     }
     fn mul(&self, g: &mut Graph, a: &Ext, b: &Ext) -> Ext {
-        if a == &scalar(1) {
+        if is_one(a) {
             return b.clone();
         }
-        if b == &scalar(1) {
+        if is_one(b) {
             return a.clone();
         }
         if let Some(stage) = self.schoolbook {
             let v = Self::value(g, a).mul(Self::value(g, b));
             let out = v.0.map(|x| g.bits(x, 60));
-            g.call(stage, [a.concat(), b.concat(), out.concat()].concat());
+            g.call(stage, a.iter().chain(b).chain(&out).flatten().copied());
             out
         } else {
-            call_slot_mul(g, &self.mul_twisted, 0, a, b)
+            call_slot_mul(g, &self.mul_twisted, 0, [(a, b)])
         }
     }
     fn dot(&self, g: &mut Graph, a: &Ext, b: &Ext) -> Bits {
-        let v = Self::value(g, a)
-            .0
-            .into_iter()
-            .zip(Self::value(g, b).0)
-            .fold(0, |s, (x, y)| add60(s, mul60(x, y)));
+        let v = dot_value(g, a, b);
         let out = g.bits(v, 60);
-        g.call(self.dot, [a.concat(), b.concat(), out.clone()].concat());
+        g.call(self.dot, a.iter().chain(b).flatten().chain(&out).copied());
         out
     }
     fn plus(&self, g: &mut Graph, a: &Bits, b: &Bits, c: &Bits) -> Bits {
         let v = sub60(add60(g.value(a), g.value(b)), g.value(c));
         let out = g.bits(v, 60);
-        g.call(
-            self.add,
-            [a, b, c, &out].into_iter().flatten().copied().collect(),
-        );
+        g.call(self.add, [a, b, c, &out].into_iter().flatten().copied());
         out
     }
     fn sum(&self, g: &mut Graph, a: &Ext, b: &Ext, c: &Ext) -> Ext {
@@ -1386,7 +1354,7 @@ impl Arithmetic {
         from_fn(|i| {
             let v = mul60(g.value(&a[i]), P60.div_ceil(2));
             let out = g.bits(v, 60);
-            g.call(self.half, [a[i].clone(), out.clone()].concat());
+            g.call(self.half, a[i].iter().chain(&out).copied());
             out
         })
     }
@@ -1400,7 +1368,7 @@ impl Arithmetic {
             if g.value(v) >= P60 {
                 return Err("Slot8 requires another XOF block".into());
             }
-            g.call(self.canon, v.clone());
+            g.call(self.canon, v.iter().copied());
         }
         Ok(x)
     }
@@ -1484,10 +1452,12 @@ fn linear_rows(
     let mut pow = one.clone();
     let weighted: Vec<_> = eq[..6]
         .iter()
-        .map(|v| {
-            let y = f.mul(g, v, &pow);
-            pow = f.mul(g, &pow, &gamma);
-            y
+        .enumerate()
+        .map(|(i, v)| {
+            if i != 0 {
+                pow = f.mul(g, &pow, &gamma);
+            }
+            f.mul(g, v, &pow)
         })
         .collect();
     let mut result = vec![];
@@ -1536,79 +1506,20 @@ fn linear_rows(
 }
 
 impl Kernel {
-    // Square an unsigned or two's complement word over Z via WireLink::Product
-    // limbs (1 product for <= 29 bits, 3 products for <= 58 bits, 0 AND gates).
-    fn square(&mut self, e: &mut Form, x: &[u32], weight: i128, twos: bool) {
-        let w = x.len();
-        if w == 0 {
-            return;
-        }
-        if w == 1 {
-            e.push((x[0], weight));
-            return;
-        }
-        if is_contiguous(x) && w <= 29 {
-            if twos {
-                let y = self.shift_signed(x);
-                let yy = self.mul_unsigned(&y, &y);
-                unsigned(e, &yy, weight);
-                signed(e, x, -(weight << w));
-                e.push((1, -(weight << (2 * w - 2))));
-            } else {
-                let xx = self.mul_unsigned(x, x);
-                unsigned(e, &xx, weight);
-            }
-            return;
-        }
-        if is_contiguous(x) && w <= 58 {
-            let m = w / 2;
-            let (l, h) = x.split_at(m);
-            if twos {
-                let hs = self.shift_signed(h);
-                let ll = self.mul_unsigned(l, l);
-                let lh = self.mul_unsigned(l, &hs);
-                let hh = self.mul_unsigned(&hs, &hs);
-                unsigned(e, &ll, weight);
-                unsigned(e, &lh, weight << (m + 1));
-                unsigned(e, &hh, weight << (2 * m));
-                signed(e, x, -(weight << w));
-                e.push((1, -(weight << (2 * w - 2))));
-            } else {
-                let ll = self.mul_unsigned(l, l);
-                let lh = self.mul_unsigned(l, h);
-                let hh = self.mul_unsigned(h, h);
-                unsigned(e, &ll, weight);
-                unsigned(e, &lh, weight << (m + 1));
-                unsigned(e, &hh, weight << (2 * m));
-            }
-            return;
-        }
-        if w <= 9 {
-            for (j, &b) in x.iter().enumerate() {
-                e.push((b, weight << (2 * j)));
-                let sign = if twos && j + 1 == w { -1 } else { 1 };
-                for (i, &a) in x[..j].iter().enumerate() {
-                    e.push((self.and(a, b), (weight * sign) << (1 + i + j)));
-                }
-            }
-            return;
-        }
+    // For a biased word u = x + 2^(w-1), expand x² as
+    // u² - 2^w u + 2^(2w-2). The 32-, 38- and 43-bit inputs each
+    // need just three exact limb products.
+    fn square(&mut self, e: &mut Form, u: &[u32], weight: i128, biased: bool) {
+        let w = u.len();
         let m = w / 2;
-        let (l, h) = x.split_at(m);
-        let sum = if twos {
-            let mut f = vec![];
-            unsigned(&mut f, l, 1);
-            signed(&mut f, h, 1);
-            let v = self.divide(f.clone(), 1, h.len() + 2);
-            signed(&mut f, &v, -1);
-            self.zero(f);
-            v
-        } else {
-            self.add_unsigned(l, h)
-        };
-        self.square(e, l, weight - (weight << m), false);
-        self.square(e, h, (weight << (2 * m)) - (weight << m), twos);
-        self.square(e, &sum, weight << m, twos);
+        let (lo, hi) = u.split_at(m);
+        if biased {
+            unsigned(e, u, -(weight << w));
+            e.push((1, weight << (2 * w - 2)));
+        }
+        unsigned(e, &self.mul_unsigned(lo, lo), weight);
+        unsigned(e, &self.mul_unsigned(lo, hi), weight << (m + 1));
+        unsigned(e, &self.mul_unsigned(hi, hi), weight << (2 * m));
     }
 }
 // In addition to the Rice bound, restrict z2 to 14 bins. This
@@ -1619,8 +1530,8 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
         let mut e = vec![];
         unsigned(&mut e, &t.input(72), 1);
         let bound = t.input(6);
-        for _ in 0..BLOCK {
-            let x = t.input(32);
+        let words: [_; BLOCK] = from_fn(|_| t.signed_input32());
+        for (x, biased) in words {
             // x = hi * 2^k + lo. Both bounds are multiples of 2^k.
             // 32*hi + popcount(lo) <= 32*B enforces the inclusive
             // upper endpoint since the low part has fewer than 32 bits.
@@ -1632,9 +1543,9 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
             let mut upper = vec![];
             unsigned(&mut upper, &bound, 32);
             signed(&mut upper, hi, -32);
-            upper.extend(lo.iter().map(|&w| (w, -1)));
+            unsigned(&mut upper, &t.popcount(lo), -1);
             t.nonnegative(upper, 12);
-            t.square(&mut e, &x, 1, true);
+            t.square(&mut e, &biased, 1, true);
         }
         unsigned(&mut e, &t.input(72), -1);
         t.zero(e);
@@ -1642,19 +1553,21 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
     let cap = (2 * ((z.len() + err.len()) as u128)) << (2 * k);
     let mut sum = 0u128;
     let mut prev = vec![0; 72];
-    for (v, bound) in [(z, 12), (err, 56)] {
+    for (v, bound) in [(z, 12u32), (err, 56)] {
         assert!(v.len().is_multiple_of(BLOCK));
         for block in v.chunks_exact(BLOCK) {
-            let mut args = prev;
-            args.extend(constant(bound, 6));
             for x in block {
                 let v = g.value(x) as i32;
                 sum += i128::from(v).pow(2) as u128;
-                args.extend(x);
             }
-            prev = [g.bits(sum as u64, 64), g.bits((sum >> 64) as u64, 8)].concat();
-            args.extend(&prev);
-            g.call(id, args);
+            let next = g.append((0..72).map(|i| ((sum >> i) & 1) as u8));
+            g.call(
+                id,
+                prev.into_iter()
+                    .chain((0..6).map(|i| (bound >> i) & 1))
+                    .chain(block.iter().flatten().chain(&next).copied()),
+            );
+            prev = next;
         }
     }
     let end = g.stage("norm-bound", 1, |t| {
@@ -1696,9 +1609,9 @@ fn operator(g: &mut Graph, c: &[Bits], profile: TerminalProfile) {
             signed(&mut pair, &neg, 1);
             k.zero(pair);
             signed(&mut e, &x, -1);
-            for (i, &w) in x.iter().enumerate() {
-                e.push((k.and(w, x[5]), if i == 5 { -64 } else { 2 << i }));
-            }
+            // -|x| = -x + 2 sign(x) (lo - 32).
+            unsigned(&mut e, &k.mul_unsigned(&x[..5], &x[5..]), 2);
+            e.push((x[5], -64));
         }
         unsigned(&mut e, &k.input(38), -1);
         k.zero(e);
@@ -1713,8 +1626,9 @@ fn operator(g: &mut Graph, c: &[Bits], profile: TerminalProfile) {
             for (i, v) in x.iter().enumerate() {
                 signed(&mut e, v, cos(i + phase));
             }
+            e.push((1, 1 << 42));
             let v = k.divide(e.clone(), 1, 43);
-            signed(&mut e, &v, -1);
+            unsigned(&mut e, &v, -1);
             k.zero(e);
             k.square(&mut slack, &v, -1, true);
         }
@@ -1740,29 +1654,10 @@ fn operator(g: &mut Graph, c: &[Bits], profile: TerminalProfile) {
             let ix = (j % 64) * 6;
             row[ix..ix + 6].copy_from_slice(if j < 64 { &c[i] } else { &neg[i] });
         }
-        g.call(id, [limit.as_slice(), &row].concat());
+        g.call(id, limit.iter().chain(&row).copied());
     }
 }
 
-// A signed, one-place rotation in R60 changes the sign on wrap.
-// These signs are fixed positions in the schedule, never witness choices.
-impl Kernel {
-    fn rotate_sign(&mut self, x: &[u32], neg: u32, twos: bool) -> Bits {
-        let mut e = vec![];
-        let y: Bits = x.iter().map(|&a| self.and(a, neg)).collect();
-        if twos {
-            signed(&mut e, x, 1);
-            signed(&mut e, &y, -2);
-        } else {
-            unsigned(&mut e, x, 1);
-            unsigned(&mut e, &y, -2);
-        }
-        let v = self.divide(e.clone(), 1, x.len() + 1);
-        signed(&mut e, &v, -1);
-        self.zero(e);
-        v
-    }
-}
 fn ring_transform_stage(
     g: &mut Graph,
     name: &'static str,
@@ -1771,8 +1666,17 @@ fn ring_transform_stage(
     shift: u32,
 ) -> usize {
     g.stage(name, 1, |k| {
-        let a: [Bits; 8] = from_fn(|_| k.input(bits));
-        let b = k.ext();
+        k.ring_transform(bits, is_signed, shift);
+    })
+}
+
+impl Kernel {
+    fn ring_transform(&mut self, bits: usize, is_signed: bool, shift: u32) {
+        let a = from_fn(|_| self.input(bits));
+        let b = self.ext();
+        self.check_transform(&a, &b, is_signed, shift);
+    }
+    fn check_transform(&mut self, a: &Ext, b: &Ext, is_signed: bool, shift: u32) {
         let scale = 1u64 << shift;
         for (v, &t) in b.iter().zip(&TWISTS) {
             let mut e = vec![];
@@ -1785,18 +1689,12 @@ fn ring_transform_stage(
                 }
             }
             unsigned(&mut e, v, -1);
-            k.residue(e);
+            self.residue(e);
         }
-    })
+    }
 }
 
-fn call_ring_transform(
-    g: &mut Graph,
-    stage: usize,
-    v: &[Bits],
-    is_signed: bool,
-    shift: u32,
-) -> Vec<Bits> {
+fn ring_slots(g: &mut Graph, v: &[Bits], is_signed: bool, shift: u32) -> Vec<Bits> {
     assert_eq!(v.len(), 64);
     let mut vals: Ring60 = from_fn(|i| {
         let raw = g.value(&v[i]);
@@ -1810,16 +1708,26 @@ fn call_ring_transform(
         coeff
     });
     transform_ring60(&mut vals, false);
-    let w: Vec<_> = vals.into_iter().map(|x| g.bits(x, 60)).collect();
+    vals.into_iter().map(|x| g.bits(x, 60)).collect()
+}
+
+fn call_ring_transform(
+    g: &mut Graph,
+    stage: usize,
+    v: &[Bits],
+    is_signed: bool,
+    shift: u32,
+) -> Vec<Bits> {
+    let w = ring_slots(g, v, is_signed, shift);
     for i in 0..8 {
-        let mut args = vec![];
-        for j in (i..64).step_by(8) {
-            args.extend(&v[j]);
-        }
-        for j in (i..64).step_by(8) {
-            args.extend(&w[j]);
-        }
-        g.call(stage, args);
+        g.call(
+            stage,
+            [v, &w]
+                .into_iter()
+                .flat_map(|row| row[i..].iter().step_by(8))
+                .flatten()
+                .copied(),
+        );
     }
     w
 }
@@ -1833,7 +1741,7 @@ struct SlotStages {
 
 fn slot_mul_stages(g: &mut Graph) -> SlotStages {
     SlotStages {
-        pointwise: g.stage("slot8-ntt16", 1, Kernel::spectrum),
+        pointwise: g.stage("slot8-ntt16", 1, Kernel::spectrum::<1>),
         fold: TWISTS.map(|t| g.stage("slot8-fold", 1, |k| k.interpolate(t))),
     }
 }
@@ -1846,16 +1754,28 @@ fn spectrum(a: Slot8, b: Slot8) -> [u64; 16] {
     })
 }
 
-fn call_slot_mul(g: &mut Graph, stages: &SlotStages, s: usize, a: &[Bits], b: &[Bits]) -> Ext {
-    let va = Slot8(from_fn(|i| g.value(&a[i])));
-    let vb = Slot8(from_fn(|i| g.value(&b[i])));
-    let out = va.mul_twisted(vb, TWISTS[s]).0.map(|x| g.bits(x, 60));
-    let points = spectrum(va, vb).map(|x| g.bits(x, 60)).concat();
-    g.call(
-        stages.pointwise,
-        [a.concat(), b.concat(), points.clone()].concat(),
-    );
-    g.call(stages.fold[s], [points, out.concat()].concat());
+fn call_slot_mul<const N: usize>(
+    g: &mut Graph,
+    stages: &SlotStages,
+    s: usize,
+    pairs: [(&[Bits], &[Bits]); N],
+) -> Ext {
+    let mut value = Slot8::ZERO;
+    let mut points = [0; 16];
+    for (i, (a, b)) in pairs.iter().enumerate() {
+        let va = Slot8(from_fn(|j| g.value(&a[j])));
+        let vb = Slot8(from_fn(|j| g.value(&b[j])));
+        let va = if i == 0 { va } else { Slot8::ZERO.sub(va) };
+        value = value.add(va.mul_twisted(vb, TWISTS[s]));
+        for (p, v) in points.iter_mut().zip(spectrum(va, vb)) {
+            *p = add60(*p, v);
+        }
+    }
+    let out = value.0.map(|x| g.bits(x, 60));
+    let points = points.map(|x| g.bits(x, 60));
+    let inputs = pairs.into_iter().flat_map(|(a, b)| a.iter().chain(b));
+    g.call(stages.pointwise, inputs.chain(&points).flatten().copied());
+    g.call(stages.fold[s], points.iter().chain(&out).flatten().copied());
     out
 }
 
@@ -1925,12 +1845,9 @@ impl PadProducts {
                 let [u, v, w] = from_fn(|r: usize| {
                     let a = &self.inputs[4 * s + j][r];
                     let b = &rhs[r];
-                    let val = a
-                        .iter()
-                        .zip(b)
-                        .fold(0, |acc, (x, y)| add60(acc, mul60(g.value(x), g.value(y))));
+                    let val = dot_value(g, a, b);
                     let out = g.bits(val, 60);
-                    g.call(self.dot, [a.concat(), b.concat(), out.clone()].concat());
+                    g.call(self.dot, a.iter().chain(b).flatten().chain(&out).copied());
                     args.extend(&out);
                     val
                 });
@@ -1952,6 +1869,7 @@ fn tie_image(
     f: &Arithmetic,
     proj: &[Projection; 3],
     z: &[Bits],
+    z0_slots: &[Bits],
     c_slots: &[Bits],
     ties: &[Bits],
 ) -> Vec<Bits> {
@@ -1964,38 +1882,43 @@ fn tie_image(
         k.residue(eq);
     });
     let tr_u60 = ring_transform_stage(g, "tie-tr-u60", 60, false, 0);
-    let tr_s32 = ring_transform_stage(g, "tie-tr-s32", 32, true, 0);
-    // Combine the four radix-2^15 responses into one ring per pad BEFORE transforming.
-    let pack = g.stage("libra-digits", 4, |k| {
-        let mut e = vec![];
-        for j in 0..4 {
-            let sign = k.input(1)[0];
-            let x = k.input(32);
-            let x = k.rotate_sign(&x, sign, true);
-            signed(&mut e, &x, 1 << (15 * j));
-        }
-        unsigned(&mut e, &k.input(60), -1);
-        k.residue(e);
-    });
-    let mut combined = vec![];
-    for ring in z[(1 + MASKS) * 64..(1 + MASKS + PADS) * 64].chunks_exact(64) {
-        for i in 0..64 {
-            let mut args = vec![];
-            let mut sum = 0;
-            for j in 0..4 {
-                let x = &ring[(i + j) % 64];
-                args.push(u32::from(i + j >= 64));
-                args.extend(x);
-                let s = g.value(x) as i32 as i128;
-                sum += (if i + j >= 64 { -s } else { s }) << (15 * j);
+    // Adjacent radix-2^15 rotations share three coefficients. Only
+    // the final window wraps in X^64 + 1, with fixed negative weights.
+    const WINDOW: usize = 8;
+    let pack = [false, true].map(|last| {
+        g.stage("libra-digits", 1, |k| {
+            let x: [Bits; WINDOW + 3] = from_fn(|_| k.input(32));
+            for i in 0..WINDOW {
+                let mut e = vec![];
+                for j in 0..4 {
+                    let sign = if last && i + j >= WINDOW { -1 } else { 1 };
+                    signed(&mut e, &x[i + j], sign << (15 * j));
+                }
+                unsigned(&mut e, &k.input(60), -1);
+                k.residue(e);
             }
-            let w = g.bits(signed60(sum), 60);
-            args.extend(&w);
-            g.call(pack, args);
-            combined.push(w);
+        })
+    });
+    let mut combined = Vec::with_capacity(PADS * 64);
+    for ring in z[(1 + MASKS) * 64..(1 + MASKS + PADS) * 64].chunks_exact(64) {
+        for start in (0..64).step_by(WINDOW) {
+            let mut args = Vec::with_capacity((WINDOW + 3) * 32 + WINDOW * 60);
+            for i in start..start + WINDOW + 3 {
+                args.extend(&ring[i % 64]);
+            }
+            for i in start..start + WINDOW {
+                let mut sum = 0i128;
+                for j in 0..4 {
+                    let x = g.value(&ring[(i + j) % 64]) as i32 as i128;
+                    sum += (if i + j >= 64 { -x } else { x }) << (15 * j);
+                }
+                let w = g.bits(signed60(sum), 60);
+                args.extend(&w);
+                combined.push(w);
+            }
+            g.call(pack[usize::from(start + WINDOW == 64)], args);
         }
     }
-    let z0_slots = call_ring_transform(g, tr_s32, &z[..64], true, 0);
     let combined_slots: Vec<Vec<Bits>> = (0..PADS)
         .map(|p| call_ring_transform(g, tr_u60, &combined[p * 64..(p + 1) * 64], false, 0))
         .collect();
@@ -2059,13 +1982,15 @@ fn tie_image(
     let combine_stage = g.stage("tie-combine", 2, |k| {
         let mut e = vec![];
         unsigned(&mut e, &k.input(60), 1); // mask
-        unsigned(&mut e, &k.input(60), 1); // z0 * data_rev
-        unsigned(&mut e, &k.input(60), -1); // - c * ties
+        unsigned(&mut e, &k.input(60), 1); // z0 * data_rev - c * ties
         unsigned(&mut e, &k.input(60), 1); // sum of pad products
         unsigned(&mut e, &k.input(60), -1); // - out
         k.residue(e);
     });
-    let mul_stages = &f.mul_twisted;
+    let mul_stages = SlotStages {
+        pointwise: g.stage("tie-ntt16", 1, Kernel::spectrum::<2>),
+        fold: f.mul_twisted.fold,
+    };
 
     let zero60 = fixed(0);
     let mut result = vec![];
@@ -2157,13 +2082,6 @@ fn tie_image(
 
         let t_pads = pads.apply(g, f, &pad_rev);
         for s in 0..8 {
-            let t_ct = call_slot_mul(
-                g,
-                mul_stages,
-                s,
-                &c_slots[8 * s..8 * s + 8],
-                &ring[8 * s..8 * s + 8],
-            );
             let data_slot: Ext = [
                 row.data[0].clone(),
                 zero60.clone(),
@@ -2174,23 +2092,24 @@ fn tie_image(
                 data_rev_hi[s][1].clone(),
                 data_rev_hi[s][2].clone(),
             ];
-            let t_zd = call_slot_mul(g, mul_stages, s, &z0_slots[8 * s..8 * s + 8], &data_slot);
-            for c_idx in 0..8 {
-                let m = &mask_slots[8 * s + c_idx];
-                let mut val = sub60(
-                    add60(g.value(m), g.value(&t_zd[c_idx])),
-                    g.value(&t_ct[c_idx]),
-                );
-                let pad = &t_pads[8 * s + c_idx];
-                val = add60(val, g.value(pad));
+            let slot = 8 * s..8 * (s + 1);
+            let delta = call_slot_mul(
+                g,
+                &mul_stages,
+                s,
+                [
+                    (&z0_slots[slot.clone()], &data_slot),
+                    (&c_slots[slot.clone()], &ring[slot.clone()]),
+                ],
+            );
+            for (j, d) in slot.zip(&delta) {
+                let (m, pad) = (&mask_slots[j], &t_pads[j]);
+                let val = add60(add60(g.value(m), g.value(d)), g.value(pad));
                 let out = f.field(g, val);
-                let mut args = Vec::with_capacity(5 * 60);
-                args.extend(m);
-                args.extend(&t_zd[c_idx]);
-                args.extend(&t_ct[c_idx]);
-                args.extend(pad);
-                args.extend(&out);
-                g.call(combine_stage, args);
+                g.call(
+                    combine_stage,
+                    [m, d, pad, &out].into_iter().flatten().copied(),
+                );
                 result.push(out);
             }
         }
@@ -2216,11 +2135,7 @@ pub fn child_relation() -> SrelBundle {
 
 /// One freshly randomized SPLF60 leaf receipt. Its statement byte is
 /// `2 * context + 1` for a seven-bit context.
-pub fn leaf(
-    engine: &dyn FusedTableEngine,
-    context: u8,
-    profile: TerminalProfile,
-) -> Result<Child> {
+pub fn leaf(engine: &dyn FusedTableEngine, context: u8, profile: TerminalProfile) -> Result<Child> {
     leaf_with_privacy(engine, context, profile, PrivacyMode::default())
 }
 
@@ -2302,14 +2217,13 @@ fn graph(
     stmt: [u8; 1],
     key: &[Ring60],
     prev: [u8; 32],
-    t: &TableSpec,
     mut step: Option<&mut split::Step>,
 ) -> Result<(Bits, Bits)> {
     let profile = p.profile;
     let rank = profile.rank();
     let cols = columns(profile);
     let k = profile.rice(1);
-    let h = Hashes::new(g, t);
+    let h = Hashes::new(g);
     let f = Arithmetic::new(g);
     let initial = g.data(&prev);
     let msg = g.data(&stmt);
@@ -2375,7 +2289,7 @@ fn graph(
         .collect();
     operator(g, &c, profile);
     norm(g, &z, &err, k);
-    let image = lattice(g, profile, key, &z, &err);
+    let (image, z0_slots) = lattice(g, profile, key, &z, &err);
     let batch = match step {
         Some(s) => {
             let joint = s.finish(g, &h, p, &z, &err);
@@ -2386,7 +2300,7 @@ fn graph(
     lattice::nonce(g, &c, &roots, &high, &image, k + 2);
     let tr_c = ring_transform_stage(g, "ring-tr-s6", 6, true, 0);
     let c_slots = call_ring_transform(g, tr_c, &c, true, 0);
-    let tie = tie_image(g, &f, &proj, &z, &c_slots, &ties);
+    let tie = tie_image(g, &f, &proj, &z, &z0_slots, &c_slots, &ties);
     let mut nonce = Framed::new(&NONCE_DOMAIN, anchor);
     nonce.rings(b"schnorr-high", &high);
     nonce.rings(b"schnorr-tie", &tie);
@@ -2427,7 +2341,7 @@ pub fn relation(n: usize, profile: TerminalProfile, product: SlotProduct) -> Res
     let shape = empty_child(profile)?;
     let key = terminal::expand(&shape.vk_digest, columns(profile));
     let mut g = Graph::new(true, product);
-    let (iv, out) = graph(&mut g, &shape, [1], &key, [0; 32], &hash_table()?, None)?;
+    let (iv, out) = graph(&mut g, &shape, [1], &key, [0; 32], None)?;
     Ok(lower(
         g.stages,
         Assignments::KeyOnly(n),
@@ -2482,7 +2396,6 @@ pub fn aggregate_proofs(
 fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -> Result<Witness> {
     let vk = child_relation().vk_digest();
     let key = terminal::expand(&vk, columns(profile));
-    let t = hash_table()?;
     let mut stages = vec![];
     let mut iv = vec![];
     let mut out = vec![];
@@ -2494,7 +2407,7 @@ fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -
             return Err("expected the direct product receipt shape".into());
         }
         let mut g = Graph::new(i == 0, product);
-        let (initial, final_digest) = graph(&mut g, &p, c.statement, &key, prev, &t, None)?;
+        let (initial, final_digest) = graph(&mut g, &p, c.statement, &key, prev, None)?;
         if i == 0 {
             iv = initial;
             out = final_digest;
@@ -2529,7 +2442,7 @@ mod tests {
         let mut size = 0;
         eprintln!("stage,calls,lanes,rows,width,wires,products,links,bytes,max_l1,forward_ands,affine_bits");
         for (i, (table, stream)) in w.srel.tables.iter().zip(w.streams()).enumerate() {
-            let (calls, lanes) = stages.get(i).map_or((1, 1), |s| (s.calls.len(), s.lanes));
+            let (calls, lanes) = stages.get(i).map_or((1, 1), |s| (s.num_calls, s.lanes));
             let rows = stream.total_rows();
             let wires = rows * u64::from(table.num_wires);
             let gates = rows
@@ -2562,6 +2475,8 @@ mod tests {
                 let (dst, len) = match b {
                     WireLink::Copy(_, p, _) => (p.0, 23),
                     WireLink::Pin(p, _, _) => (p.0, 20),
+                    WireLink::CopyStride(_, p, ..) => (p.0, 33),
+                    WireLink::PinStride(p, ..) => (p.0, 26),
                     WireLink::Product { table, .. } => (*table, 17),
                     _ => unreachable!(),
                 };
@@ -2647,8 +2562,8 @@ mod tests {
             let mut g = Graph::new(true, SlotProduct::Ntt16);
             let bits = c.map(|x| g.bits(x as u64, 6));
             operator(&mut g, &bits, TerminalProfile::CompactZk);
-            let rows = &g.stages[1].calls;
-            for (row, r) in rows.iter().zip((1..64).step_by(2)) {
+            let rows = g.stages[1].calls.chunks_exact(38 + 64 * 6);
+            for (row, r) in rows.zip((1..64).step_by(2)) {
                 for phase in [0, 32] {
                     let want: i128 = c
                         .iter()
@@ -2688,11 +2603,9 @@ mod tests {
         }
     }
 
-    fn product_links_hold(row: &[bool], table: u16, links: &[WireLink]) -> bool {
+    pub(super) fn product_links_hold(row: &[bool], table: u16, links: &[WireLink]) -> bool {
         let read = |start: u32, n: u8| {
-            (0..usize::from(n)).fold(0u64, |v, i| {
-                v | (u64::from(row[start as usize + i]) << i)
-            })
+            (0..usize::from(n)).fold(0u64, |v, i| v | (u64::from(row[start as usize + i]) << i))
         };
         links.iter().all(|&link| match link {
             WireLink::Product {
@@ -2727,7 +2640,7 @@ mod tests {
             k.dot60(&[x], &[y], &z);
         });
         let spec = &g.stages[id].k.spec;
-        assert!(spec.num_wires < 700);
+        assert!(spec.num_wires < 570);
         assert_eq!(
             spec.constraints
                 .iter()
@@ -2739,7 +2652,7 @@ mod tests {
         let max = (1 << 60) - 1;
         for (x, y) in [(0, max), (P60 - 1, P60 - 1), (max, max), (P60, 1)] {
             let z = (u128::from(x) * u128::from(y) % u128::from(P60)) as u64;
-            let args = [x, y, z].into_iter().flat_map(|w| g.bits(w, 60)).collect();
+            let args: Bits = [x, y, z].into_iter().flat_map(|w| g.bits(w, 60)).collect();
             g.call(id, args);
         }
         let mut w = Witness::new("scalar", &[]);
@@ -2781,7 +2694,7 @@ mod tests {
         for twist in TWISTS {
             let mut g = Graph::new(true, SlotProduct::Ntt16);
             let stage = g.stage("slot8-ntt16", 1, |k| {
-                k.spectrum();
+                k.spectrum::<1>();
                 let outputs = k.inputs[16 * 60..].to_vec();
                 let start = k.inputs.len();
                 k.interpolate(twist);
@@ -2814,7 +2727,7 @@ mod tests {
                     y.0[6] = add60(y.0[6], 1);
                 }
                 let points = spectrum(a, b);
-                let args =
+                let args: Bits =
                     a.0.into_iter()
                         .chain(b.0)
                         .chain(points)
@@ -2844,19 +2757,38 @@ mod tests {
 
     pub(super) fn check_witness_and_bindings(w: &Witness) -> u64 {
         let streams = w.streams();
-        let mut all_rows: Vec<Vec<Vec<bool>>> = Vec::with_capacity(w.srel.tables.len());
-        let mut wires = 0u64;
-        for (i, t) in w.srel.tables.iter().enumerate() {
-            let n = streams[i].total_rows();
-            wires += u64::from(t.num_wires) * n;
-            let mut rows = Vec::with_capacity(n as usize);
-            for j in 0..n {
-                rows.push(crate::tests::check_row(w, i, j));
-            }
-            all_rows.push(rows);
-        }
+        use rayon::prelude::*;
+        let all_rows: Vec<Vec<Vec<bool>>> = w
+            .srel
+            .tables
+            .par_iter()
+            .zip(&streams)
+            .map(|(t, stream)| {
+                let n = stream.total_rows() as usize;
+                let mut hints = vec![!0; n.div_ceil(32) * t.num_hints as usize];
+                let mut public = vec![!0; n * t.public_ties.div_ceil(32) as usize];
+                stream.fill_batch(0, n, &mut public, &mut hints);
+                let mut eval = t.row_evaluator().expect("valid schedule");
+                (0..n)
+                    .map(|j| {
+                        eval.evaluate_packed(&public, &hints, n, j)
+                            .unwrap_or_else(|| panic!("{} row {j}", t.name))
+                            .to_vec()
+                    })
+                    .collect()
+            })
+            .collect();
+        let wires = w
+            .srel
+            .tables
+            .iter()
+            .zip(&streams)
+            .map(|(t, stream)| u64::from(t.num_wires) * stream.total_rows())
+            .sum();
         let hw = w.srel.hotwire.as_ref().unwrap();
-        for &link in &hw.bindings {
+        for link in hw.bindings.iter().flat_map(|b| {
+            (0..b.repetitions()).map(|i| b.instance(i).expect("valid link repetition"))
+        }) {
             match link {
                 WireLink::Copy(Port(t1, r1, w1), Port(t2, r2, w2), n) => {
                     let a =
@@ -2887,9 +2819,8 @@ mod tests {
                     b_bits,
                 } => {
                     let read = |row: &[bool], start: u32, n: u8| {
-                        (0..usize::from(n)).fold(0u64, |v, i| {
-                            v | (u64::from(row[start as usize + i]) << i)
-                        })
+                        (0..usize::from(n))
+                            .fold(0u64, |v, i| v | (u64::from(row[start as usize + i]) << i))
                     };
                     for (r, row) in all_rows[table as usize].iter().enumerate() {
                         assert_eq!(

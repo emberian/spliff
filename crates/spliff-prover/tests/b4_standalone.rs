@@ -121,10 +121,18 @@ fn b4_standalone_ragged_and_device_dispatch() {
     }
     .unwrap();
     let mut p = SpliffProof::from_bytes(&proof).unwrap();
-    let q = SpliffProof::from_bytes(&packed).unwrap();
+    let mut q = SpliffProof::from_bytes(&packed).unwrap();
     assert_eq!(p.columns, q.columns);
+    // Fresh blinds change the stage-one root and the masked sumcheck.
+    // Compare the public schedule and verify both complete receipts below.
+    assert_eq!(p.tables.len(), q.tables.len());
+    for (a, b) in p.tables.iter().zip(&mut q.tables) {
+        assert_ne!(a.stage1_digest, b.stage1_digest);
+        b.stage1_digest = a.stage1_digest;
+    }
     assert_eq!(p.tables, q.tables);
-    assert_eq!(p.sumcheck_rounds, q.sumcheck_rounds);
+    assert_eq!(p.sumcheck_rounds.len(), q.sumcheck_rounds.len());
+    assert_ne!(p.sumcheck_rounds, q.sumcheck_rounds);
     assert_eq!(p.tables[0].num_panels, 2);
     assert_eq!(p.columns, 5);
     assert!(!p.needs_replay());

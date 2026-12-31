@@ -57,7 +57,7 @@ void main() {
         arena[w.pos++]=w.pending;
         w.pending=0;
         for(uint i=1;i<SCRATCH_WORDS;i++) arena[w.pos++]=0;
-        bits(w,0,8);
+        bits(w,0,SCRATCH_TAIL);
         render(w,h0,h1,m0,m1,m2,m3);
     }
     if(w.shift!=0) arena[w.pos++]=w.pending;

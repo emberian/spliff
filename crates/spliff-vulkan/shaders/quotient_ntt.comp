@@ -1,0 +1,96 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Arena { uint a[]; };
+layout(std430,binding=0) readonly buffer Roots { uvec4 tw[]; };
+layout(std430,binding=1) writeonly buffer Scratch { uvec2 freq[]; };
+layout(push_constant) uniform Params {
+    uint blocks,src,width,panels,pack,skip;
+} p;
+const uvec2 P=uvec2(2013265921u,2130706433u);
+shared uvec2 v[256];
+shared uint live[4];
+
+uvec2 red(uvec2 x) { return min(x,x-P); }
+uvec2 product(uvec2 x,uvec4 w) {
+    uvec2 hi,lo;
+    umulExtended(x,w.zw,hi,lo);
+    return red(x*w.xy-hi*P);
+}
+// Same butterfly order as b4::transform, leaving forward output in
+// bit-reversed order until the contraction writes the final spectra.
+void transform(bool inverse) {
+    uint t=gl_LocalInvocationID.x;
+    for(uint s=0;s<8;s++) {
+        barrier();
+        uint n=inverse ? 128u>>s : 1u<<s;
+        uint step=128u/n, group=t/step, i=t+group*step;
+        uvec4 w=tw[uint(inverse)*256+n+group];
+        uvec2 x=v[i], y=v[i+step];
+        if(!inverse) y=product(y,w);
+        uvec2 diff=x+P-y;
+        v[i]=red(x+y);
+        v[i+step]=inverse?product(diff,w):red(diff);
+    }
+    barrier();
+}
+uvec2 coefficient(uint r,uint rank,uint i) {
+    // Convert the bit-reversed index to the stacked shader's register slot.
+    uint slot=((i&1u)<<7)|(i&64u)|((i&128u)>>2)|((i>>1)&31u);
+    return tw[p.src/4+(r*B4_RANK+rank)*256+slot].xy;
+}
+uvec2 div256(uvec2 x) { return ((x+255u)>>8)+((-x)&255u)*(P>>8); }
+void writeBlock(uint dst) {
+    uint t=gl_LocalInvocationID.x;
+    freq[dst+t]=v[t];
+    freq[dst+t+128]=v[t+128];
+    barrier();
+}
+void splitKey(uint r,uint rank) {
+    uint t=gl_LocalInvocationID.x;
+    v[t]=coefficient(r,rank,t);
+    v[t+128]=coefficient(r,rank,t+128);
+    transform(true);
+    uvec2 lo=div256(v[t]), hi=div256(v[t+128]);
+    barrier();
+    for(uint d=0;d<4;d++) {
+        uint shift=(d&1u)*15u, mask=(d&1u)==0?32767u:65535u;
+        v[t]=uvec2((lo[d/2]>>shift)&mask);
+        v[t+128]=uvec2((hi[d/2]>>shift)&mask);
+        transform(false);
+        writeBlock(((rank*4+d)*p.blocks+r)*256);
+    }
+}
+uvec2 response(uint panel,uint wire,uint j) {
+    if(panel>=p.panels || wire>=p.width) return uvec2(0);
+    uint pair=a[p.src+(panel*p.width+wire)*9+j/2];
+    int x=bitfieldExtract(int(pair),int((j&1u)*16),16);
+    return uvec2(x)+(uvec2(x>>31)&P);
+}
+void main() {
+    uint r=gl_WorkGroupID.x, batch=gl_WorkGroupID.y;
+    if(p.width==0) {
+        splitKey(r,batch);
+        return;
+    }
+    uint t=gl_LocalInvocationID.x, stride=p.blocks/p.pack;
+    uint panel=(batch/18)*p.pack+r/stride, base=(r%stride)*256+t;
+    uvec2 x=response(panel,base,batch%18), y=response(panel,base+128,batch%18);
+    uint dst=((4*B4_RANK+batch)*p.blocks+r)*256;
+    if(p.skip!=0) {
+        bool nz=subgroupAny(any(notEqual(x|y,uvec2(0))));
+        if(gl_SubgroupInvocationID==0) live[gl_SubgroupID]=uint(nz);
+        barrier();
+        if((live[0]|live[1]|live[2]|live[3])==0) {
+            freq[dst+t]=freq[dst+t+128]=uvec2(0);
+            return;
+        }
+    }
+    v[t]=x;
+    v[t+128]=y;
+    transform(false);
+    writeBlock(dst);
+    v[t]=v[t+128]=uvec2(0);
+    memoryBarrierShared();
+}
