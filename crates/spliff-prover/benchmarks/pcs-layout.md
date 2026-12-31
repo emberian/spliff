@@ -1,8 +1,8 @@
 # Standalone folded receipts with 8,192-ring blocks
 
-For 65,536 SHA-256 rows, B4 dropped from 1,405,056 to **534,850 bytes**
-(522.31 KiB). The measured fold sent 174,080 bytes of images and partials,
-down from 1,166,720. The largest remaining item is Whiteout. Its response
+For 65,536 SHA-256 rows, one B4 receipt with packed leaf images took
+**531,812 bytes** (519.35 KiB). The leaf images and partials occupy
+171,008 bytes. The largest remaining item is Whiteout. Its response
 alone exceeds 90 KiB in every ordinary profile.
 
 ## B4 v4 and PM60 v6 measurements before packing the high bits
@@ -80,21 +80,25 @@ digit rings or 21 columns. See `Stepped.next_size_floor` in
 
 ## Where the bytes go
 
-The table records the earlier layout. The current encoding packs each
-52-bit index without per-image padding. A batch of 25 images now takes
-488 cascade rings (124,928 bytes), saving 3,072 bytes. With partials the
-leaf messages total 171,008 bytes. The terminal response length varies
-with the transcript, so the table retains the measured whole-receipt size.
+The current encoding packs 52-bit indices without per-image padding.
+The 25 images contain 31,200 words, rounded up once to 488 cascade rings.
+They save 3,072 bytes. The Whiteout response was 34 bytes longer in the
+new sample, so the measured receipts differ by 3,038 bytes.
 
-| B4 SHA-256 component | Calculation | Bytes |
-| --- | --- | ---: |
-| Rounded leaf images | 25 × 20 × 256 | 128,000 |
-| Masked partials | 24 × 64 × 30 | 46,080 |
-| Recursive roots | 6 × 2 × 12 × 256 | 36,864 |
-| All other sumcheck data, including padding | 693 × 120 − 46,080 | 37,080 |
-| Whiteout response | Lift, hint and Rice stream | 267,942 |
-| Remaining fields | Stage roots, terminal root, ties, digests and framing | 18,884 |
-| **Entire receipt** | | **534,850** |
+| B4 SHA-256 component | Calculation | Previous bytes | Packed bytes |
+| --- | --- | ---: | ---: |
+| Rounded leaf images | 25 × 1,248 words, padded to 64 words | 128,000 | 124,928 |
+| Masked partials | 24 × 64 × 30 | 46,080 | 46,080 |
+| Recursive roots | 6 × 2 × 12 × 256 | 36,864 | 36,864 |
+| All other sumcheck data, including padding | 693 × 120 − 46,080 | 37,080 | 37,080 |
+| Whiteout response | Lift, hint and Rice stream | 267,942 | 267,976 |
+| Remaining fields | Stage roots, terminal root, ties, digests and framing | 18,884 | 18,884 |
+| **Entire receipt** | | **534,850** | **531,812** |
+
+The packed sample used `folded_profile sha256 65536 b4 2` with eight
+prover threads. The native verifier and the zero-import Wasm
+`verify_receipt` export accepted it and rejected all 25 single-bit
+mutations at evenly spaced offsets.
 
 The [Rice decoder](../../spliff-core/src/codec.rs) needs at least
 `k + 1` bits per transmitted coefficient. At k = 26, the 1,024 data
