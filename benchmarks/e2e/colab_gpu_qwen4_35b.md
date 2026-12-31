@@ -47,7 +47,7 @@ The folded prover clock runs from the internal layout check through the terminal
 
 Links and opening layers together account for 86% of prover time. The linked implementation uses the host for matrix authentication and the public weight transpose. The fast local GPU transpose below has a different challenge schedule. Substituting its time into the linked proof would understate cost.
 
-## Independent verification
+## Independent verification of integer MoE receipts
 
 The native process was pinned to one logical CPU with one Rayon worker. The Wasm readers check for zero imports and run on one CPU. Both authenticate the active matrix openings inside the timed verification. Wasm copies the public matrices to linear memory before the timer. The native reader opens the cache file as needed inside the timer. The audit requires a valid original, `needs_replay() == false`, `masks_transcript() == true`, rejection of each single-bit flip spread from the first to last proof byte, and acceptance after restoration.
 
@@ -56,7 +56,7 @@ The native process was pinned to one logical CPU with one Rayon worker. The Wasm
 | 1 | x86-64 | 8,536.74 | 0.1171 | Median of five warm | 25/25 |
 | 1 | Node SIMD128 | 16,799.72 | 0.0595 | Median of five warm | 25/25 |
 | 64 | x86-64 | 269,365.61 | 0.2376 | Median of five warm | 25/25 |
-| 64 | Wasmtime SIMD128 memory64 | 488,439.42 | 0.1310 | First pass | |
+| 64 | Wasmtime SIMD128 memory64 | 488,439.42 | 0.1310 | First pass | 25/25 |
 
 The one-input audits used the final 844,180-byte proof from the sweep. The 64-input readers checked the same 908,720-byte proof. The native first pass took 231.70 seconds, or 0.276 inputs/s. The five subsequent passes took 260.10–293.69 seconds. The 64-input and one-input readers shared host resources during parts of these runs. The 64-input memory64 timing is one independent pass. It excludes instantiation and loading the public openings. Wasmtime was pinned to one CPU and used a 48 GiB memory reservation.
 
