@@ -2,6 +2,11 @@
 
 [Core paper (PDF)](paper/main.pdf) · [LaTeX](paper/main.tex) · [Lean proofs](lean/SpliffCore.lean) · [Rust workspace](Cargo.toml) · [All versions on Zenodo](https://doi.org/10.5281/zenodo.25770422)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.svg">
+  <img src="docs/overview-light.svg" alt="SPLIFF verifies a direct token-transfer proof of 21.1 KiB in 157 microseconds on one CPU core. On one Radeon RX 6750 XT it proves 65,536 SHA-256 compressions in 2.0 s and a 15.1-million-instruction RV64IM rollup in 0.90 s. The tables below give every number." width="100%">
+</picture>
+
 SPLIFF is a lattice-based interactive folding and opening argument for Boolean and bounded-integer arithmetic circuits. Over the integers $\mathbb{Z}$, $z(z-1)$ is nonnegative and vanishes if and only if $z\in\{0,1\}$, so a column of $N$ wires is Boolean if and only if $v^\mathsf{T}v = \mathbf{1}^\mathsf{T}v$. Packing $K$ executions side by side and committing to their integer Gram matrix $G = V^\mathsf{T}V$ before folding removes the execution index from the Gram sumcheck.
 
 * **Integer bit gates and linear ports.** On certified bits $a,b$, requiring $a+b-2z\in\{0,1\}$ determines both $z=a\land b$ and $a\oplus b$. Eight linear byte-carry equations certify 64-bit addition, and one linear equation $\sum_v e_v = 1$ certifies one-hot addressing and one-chunk public ROM reads without modular ambiguity.
@@ -28,21 +33,37 @@ Run `target/release/spliff cospliff simon128` for a direct three-party tag-5 rec
 
 Use synthetic inputs only. Participants learn aggregate images. The full retry transcript lacks an end-to-end zero-knowledge guarantee. See the [experiment and scope](benchmarks/e2e/co_spliff.md).
 
-## End-to-end measurements
+## Performance
 
-The Rust host streams [SREL tables](srel/README.md) through a [common engine](crates/spliff-prover/src/lib.rs) across [CUDA](crates/spliff-cuda/README.md), [Vulkan](crates/spliff-vulkan/README.md), [Metal](crates/spliff-metal/README.md), [CPU](crates/spliff-cpu/README.md), and the [composite scheduler](benchmarks/composite/README.md).
+Every proof below is a standalone `SPLF60` v2 receipt with a masked transcript, accepted by a verifier that needs only the relation and the public statement. [Proof coverage](lean/ProofCoverage.md) lists what is machine-checked about the argument and what is still open.
 
-| Measured end-to-end task | Result and boundary | Record |
-| --- | --- | --- |
-| Standalone direct verification, one SPL transfer on Ryzen AI 9 HX PRO 370 (`SPLF60` v2 `CompactZk`, prepared key, CPU affinity unrecorded) | 21,612 bytes (21.11 KiB), 0.157 ms native median, 0.489 ms zero-import Wasm SIMD128 median (556,419 B module) | [Verifier trials](paper/bench/verification.csv) |
-| Standalone folded 65,536 SHA-256 block compressions (`needs_replay=false`, `columns=4`, `ZeroAbortZk`, Core i9-12900 + RX 6750 XT `cpu+vulkan`, 1 run) | 65,974.1 ms total prove, 172.21 KiB receipt, 42.2 ms standalone verify | [Standalone co-execution](benchmarks/e2e/all_silicon_coexecution.csv) |
-| Unsloth Qwen4-35B-A3B UD-Q4_K_M, layer 0, one token, 16 CPU threads | 15.67 s proving, 372,724 proof bytes for stable top-eight routing and 27 integer projections. Floating-point transitions are checked separately. | [GGUF measurements and public inputs](benchmarks/e2e/unsloth_qwen4_35b_q4km.md) |
-| Replay-bound 65,536 SHA-256 block compressions (Stage 1 + PM60 opening, excluding independent replay), RTX 3080 (`cuda`, 512 panels) | 386.1 ms median, 36.36 KiB replay-bound receipt | [Composite trials](benchmarks/composite/sha64k.csv) |
-| Replay-bound 65,536 SHA-256 block compressions (171-panel compact layout, excluding independent replay) | Core i9-12900 + RX 6750 XT (`cpu+vulkan`) 472.2 ms; Ryzen AI 9 + Radeon 890M + XDNA 2 (`cpu+vulkan+xdna2`) 731.3 ms; 5-pair medians, 36.4 KiB receipts | [Compact composite trials](benchmarks/composite/sha64k-compact.csv) |
+**Proving** on one Radeon RX 6750 XT with a Core i9-12900 (six threads), at commit `8883270`. Each row is one proof and the median of three fresh processes. [Samples and conditions](benchmarks/e2e/rx6750xt_standalone.md).
 
-A SHA-256 row is one compression of a raw 64-byte block: no padding and no length, so its public output is not the SHA-256 digest of a message. The three SHA-256 rows above were measured on the table of [`srel/sha256.srel`](srel/sha256.srel), whose chaining value is a free private input. `spliff hashes sha256` now adds eight rows that fix it to the initial hash value; those rows have not been timed. [What each hash row proves](crates/spliff-apps/README.md#inputs-and-scope).
+| One proof of | Prove | Rate | Proof | Peak host memory |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 SHA-256 compressions | **2.00 s** | 32,700 /s | 351 KiB | 669 MiB |
+| 65,536 BLAKE3 hashes | **1.73 s** | 37,800 /s | 351 KiB | 648 MiB |
+| 65,536 Keccak-f[1600] permutations | **6.87 s** | 9,530 /s | 356 KiB | 1.27 GiB |
+| 256 ML-DSA-44 signatures | **2.54 s** | 101 /s | 514 KiB | 923 MiB |
+| 1,408 leanXMSS signatures (BLAKE3) | **7.82 s** | 180 /s | 404 KiB | 1.36 GiB |
+| 64 SLH-DSA-SHA2-128s signatures | **8.40 s** | 7.6 /s | 441 KiB | 1.42 GiB |
+| 256 Ed25519 signatures | **3.95 s** | 65 /s | 396 KiB | 1.14 GiB |
+| 8 secp256k1 ECDSA signatures | **1.08 s** | 7.4 /s | 412 KiB | 530 MiB |
+| 1 WebAuthn P-256 passkey assertion | **0.81 s** | | 391 KiB | 502 MiB |
+| BLS12-381 quorum certificate over a 644-key registry | **1.82 s** | | 399 KiB | 734 MiB |
+| RV64IM rollup, 1,024 blocks, 15.1 million instructions | **0.90 s** | 16.7 MHz | 359 KiB | 568 MiB |
 
-Sub-stage Stage-1 diagnostic breakdowns—including RTX 3080 kernel intervals across $K\in\{128,256,1{,}024\}$ ([CUDA profiles](crates/spliff-cuda/measurements/rtx3080-stage1.csv)), CPU table-width profiles for SLH-DSA, leanXMSS, ML-DSA-44, and RV64IM ([Application runs](paper/bench/applications.csv)), and the Sinter sBPFv3 arithmetic splice (`67,922` CU)—appear in Appendix B of the [core paper](paper/main.pdf).
+**Verifying** one direct proof of an SPL token transfer on one core of a Ryzen AI 9 HX PRO 370, median of 200 calls with a prepared key. [Trials](paper/bench/verification.csv).
+
+| Profile | Proof | Native | Wasm SIMD128, zero imports |
+| --- | ---: | ---: | ---: |
+| `CompactZk` | 21.1 KiB | **157 µs** | 0.49 ms |
+| `ZeroAbortZk` | 22.6 KiB | **159 µs** | 0.52 ms |
+| `StatisticalLhlZk` (no MLWE assumption) | 32.5 KiB | **211 µs** | 0.74 ms |
+
+What the rows prove: a SHA-256 row is one compression of a raw 64-byte block from the initial hash value, with no padding and no length, so its public output is not the digest of a message. A Keccak row is one permutation. The rollup is a block-compiled guest. The general RV64IM retirement relation, which decodes every instruction, is measured [separately](benchmarks/e2e/rv64im_ssa.md). The [applications guide](crates/spliff-apps/README.md#inputs-and-scope) gives the statement of every workload.
+
+The Rust host streams [SREL tables](srel/README.md) through a [common engine](crates/spliff-prover/src/lib.rs) across [CUDA](crates/spliff-cuda/README.md), [Vulkan](crates/spliff-vulkan/README.md), [Metal](crates/spliff-metal/README.md), [CPU](crates/spliff-cpu/README.md), and the [composite scheduler](benchmarks/composite/README.md). Further records: [RTX 3080 stage timings](benchmarks/e2e/rtx3080_stage2.md), [full Qwen4-35B-A3B greedy generation](benchmarks/e2e/qwen4_35b_full_graph.md), [Solana slot proofs](benchmarks/e2e/solana_fullstack_v03.md), [direct recursion](benchmarks/e2e/recursion_v03.md), and the [benchmark index](benchmarks/e2e/README.md). Section 8 of the [core paper](paper/main.pdf) sets these beside the published results of other systems, and Appendix B has the Sinter sBPFv3 arithmetic splice (`67,922` CU).
 
 ## Machine-checked proofs and reproduction
 

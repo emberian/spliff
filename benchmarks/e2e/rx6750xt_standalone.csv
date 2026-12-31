@@ -1,0 +1,46 @@
+workload,trial,engine,threads,profile,columns,table_rows,prove_ms,verify_ms,proof_bytes,peak_rss_kib,load1,command
+sha256-65536,1,spliff-vulkan-rdna,6,zero-abort,5,65536,1971.775,75.78,359455,719608,0.99,spliff hashes sha256 --rows 65536 --engine vulkan
+blake3-65536,1,spliff-vulkan-rdna,6,zero-abort,5,65536,1788.133,60.58,359378,667160,0.91,spliff hashes blake3 --rows 65536 --engine vulkan
+simon128-65536,1,spliff-vulkan-rdna,6,zero-abort,5,65536,1457.458,41.697,359221,636360,0.91,spliff hashes simon128 --rows 65536 --engine vulkan
+keccak-65536,1,spliff-vulkan-rdna,6,zero-abort,5,65536,6752.782,97.452,364816,1335748,0.91,spliff hashes keccak --rows 65536 --engine vulkan
+rv64im-rollup-1024,1,spliff-vulkan-rdna,6,ZeroAbortZk,5,1024,860.265,,368143,609224,0.84,linked_folds state_rollup 1024 vulkan auto
+ml-dsa-44-256,1,spliff-vulkan-rdna,6,ZeroAbortZk,5,2048+4096+256+1792+2304+256+256+256,2539.762,,526590,945040,0.86,linked_folds ml-dsa-44 256 vulkan auto
+leanxmss-blake3-1408,1,spliff-vulkan-rdna,6,ZeroAbortZk,5,46464+1408+22528+163328+191488+163328,7769.795,,413800,1514872,0.86,linked_folds leanxmss-blake3 1408 vulkan auto
+slh-dsa-sha2-128s-64,1,spliff-vulkan-rdna,6,ZeroAbortZk,5,5952+64+4928+78400,8361.596,,451970,1486312,1.02,linked_folds slh-dsa-64 64 vulkan auto
+ed25519-256,1,spliff-vulkan-rdna,6,zero-abort,5,34563+256+256+256+69632+35840+16384+16128,3948.3,458.873,405267,1202220,1.53,spliff pq ed25519 --count 256 --engine vulkan
+bls12-381-quorum-644,1,spliff-vulkan-rdna,6,zero-abort,5,1+19+822+161+28836+3978+3389+1+4+7,1814.089,256.852,408389,751512,2.05,spliff pq bls12-381-quorum --engine vulkan
+p256-passkey-1,1,spliff-vulkan-rdna,6,zero-abort,5,7+1+2+7+1+472+470+5+128+106+94+32,820.143,39.095,400514,514480,2.05,spliff ecdsa p256-passkey --count 1 --engine vulkan
+secp256k1-8,1,spliff-vulkan-rdna,6,zero-abort,5,8+8+34+8+3776+3760+40+1024+848+752+256,1076.283,56.288,421921,541760,2.05,spliff ecdsa secp256k1 --count 8 --engine vulkan
+rv64im-sha2-chain-1173,1,spliff-vulkan-rdna,6,zero-abort,5,1173+1,779.332,42.279,357367,494688,1.97,spliff rv64im sha2-chain --iters 1173 --engine vulkan
+rv64im-sha3-chain-256,1,spliff-vulkan-rdna,6,zero-abort,5,256+1,790.178,67.839,357001,586192,1.97,spliff rv64im sha3-chain --iters 256 --engine vulkan
+rv64im-btreemap-512,1,spliff-vulkan-rdna,6,zero-abort,5,50672+42372+137+1,2130.778,567.398,1465546,1328940,1.97,spliff rv64im btreemap --ops 512 --engine vulkan
+sha256-65536,2,spliff-vulkan-rdna,6,zero-abort,5,65536,2051.12,66.485,359461,684680,1.89,spliff hashes sha256 --rows 65536 --engine vulkan
+blake3-65536,2,spliff-vulkan-rdna,6,zero-abort,5,65536,1678.733,58.509,359380,663108,1.82,spliff hashes blake3 --rows 65536 --engine vulkan
+simon128-65536,2,spliff-vulkan-rdna,6,zero-abort,5,65536,1470.836,59.708,359235,631380,1.82,spliff hashes simon128 --rows 65536 --engine vulkan
+keccak-65536,2,spliff-vulkan-rdna,6,zero-abort,5,65536,6885.575,170.503,364857,1332252,1.82,spliff hashes keccak --rows 65536 --engine vulkan
+rv64im-rollup-1024,2,spliff-vulkan-rdna,6,ZeroAbortZk,5,1024,908.926,,368059,578608,1.77,linked_folds state_rollup 1024 vulkan auto
+ml-dsa-44-256,2,spliff-vulkan-rdna,6,ZeroAbortZk,5,2048+4096+256+1792+2304+256+256+256,2566.089,,526636,868128,1.77,linked_folds ml-dsa-44 256 vulkan auto
+leanxmss-blake3-1408,2,spliff-vulkan-rdna,6,ZeroAbortZk,5,46464+1408+22528+163328+191488+163328,7816.39,,413828,1430604,2.11,linked_folds leanxmss-blake3 1408 vulkan auto
+slh-dsa-sha2-128s-64,2,spliff-vulkan-rdna,6,ZeroAbortZk,5,5952+64+4928+78400,8404.025,,451961,1489708,2.75,linked_folds slh-dsa-64 64 vulkan auto
+ed25519-256,2,spliff-vulkan-rdna,6,zero-abort,5,34563+256+256+256+69632+35840+16384+16128,3897.671,466.356,405216,1195256,2.7,spliff pq ed25519 --count 256 --engine vulkan
+bls12-381-quorum-644,2,spliff-vulkan-rdna,6,zero-abort,5,1+19+822+161+28836+3978+3389+1+4+7,1946.984,259.703,408369,755112,2.81,spliff pq bls12-381-quorum --engine vulkan
+p256-passkey-1,2,spliff-vulkan-rdna,6,zero-abort,5,7+1+2+7+1+472+470+5+128+106+94+32,742.29,37.607,400520,514964,2.81,spliff ecdsa p256-passkey --count 1 --engine vulkan
+secp256k1-8,2,spliff-vulkan-rdna,6,zero-abort,5,8+8+34+8+3776+3760+40+1024+848+752+256,1036.056,53.821,421961,560764,3.3,spliff ecdsa secp256k1 --count 8 --engine vulkan
+rv64im-sha2-chain-1173,2,spliff-vulkan-rdna,6,zero-abort,5,1173+1,773.751,66.216,357348,500020,3.3,spliff rv64im sha2-chain --iters 1173 --engine vulkan
+rv64im-sha3-chain-256,2,spliff-vulkan-rdna,6,zero-abort,5,256+1,734.953,64.225,356976,590900,3.3,spliff rv64im sha3-chain --iters 256 --engine vulkan
+rv64im-btreemap-512,2,spliff-vulkan-rdna,6,zero-abort,5,50672+42372+137+1,2292.713,600.694,1465533,1330196,3.3,spliff rv64im btreemap --ops 512 --engine vulkan
+sha256-65536,3,spliff-vulkan-rdna,6,zero-abort,5,65536,2001.716,78.53,359473,684264,3.12,spliff hashes sha256 --rows 65536 --engine vulkan
+blake3-65536,3,spliff-vulkan-rdna,6,zero-abort,5,65536,1732.283,93.623,359336,662928,3.35,spliff hashes blake3 --rows 65536 --engine vulkan
+simon128-65536,3,spliff-vulkan-rdna,6,zero-abort,5,65536,1536.252,39.733,359263,635444,3.35,spliff hashes simon128 --rows 65536 --engine vulkan
+keccak-65536,3,spliff-vulkan-rdna,6,zero-abort,5,65536,6873.949,95.369,364894,1333368,3.16,spliff hashes keccak --rows 65536 --engine vulkan
+rv64im-rollup-1024,3,spliff-vulkan-rdna,6,ZeroAbortZk,5,1024,904.205,,368081,581784,2.91,linked_folds state_rollup 1024 vulkan auto
+ml-dsa-44-256,3,spliff-vulkan-rdna,6,ZeroAbortZk,5,2048+4096+256+1792+2304+256+256+256,2393.513,,526600,977536,2.91,linked_folds ml-dsa-44 256 vulkan auto
+leanxmss-blake3-1408,3,spliff-vulkan-rdna,6,ZeroAbortZk,5,46464+1408+22528+163328+191488+163328,7865.643,,413794,1399876,2.67,linked_folds leanxmss-blake3 1408 vulkan auto
+slh-dsa-sha2-128s-64,3,spliff-vulkan-rdna,6,ZeroAbortZk,5,5952+64+4928+78400,8479.434,,451976,1486484,2.3,linked_folds slh-dsa-64 64 vulkan auto
+ed25519-256,3,spliff-vulkan-rdna,6,zero-abort,5,34563+256+256+256+69632+35840+16384+16128,3993.116,504.446,405268,1194144,2.03,spliff pq ed25519 --count 256 --engine vulkan
+bls12-381-quorum-644,3,spliff-vulkan-rdna,6,zero-abort,5,1+19+822+161+28836+3978+3389+1+4+7,1821.721,259.709,408366,751188,1.94,spliff pq bls12-381-quorum --engine vulkan
+p256-passkey-1,3,spliff-vulkan-rdna,6,zero-abort,5,7+1+2+7+1+472+470+5+128+106+94+32,807.194,38.009,400480,502148,2.03,spliff ecdsa p256-passkey --count 1 --engine vulkan
+secp256k1-8,3,spliff-vulkan-rdna,6,zero-abort,5,8+8+34+8+3776+3760+40+1024+848+752+256,1150.504,60.439,421932,542220,2.03,spliff ecdsa secp256k1 --count 8 --engine vulkan
+rv64im-sha2-chain-1173,3,spliff-vulkan-rdna,6,zero-abort,5,1173+1,703.764,39.468,357319,503164,2.03,spliff rv64im sha2-chain --iters 1173 --engine vulkan
+rv64im-sha3-chain-256,3,spliff-vulkan-rdna,6,zero-abort,5,256+1,740.292,45.451,356968,577908,2.03,spliff rv64im sha3-chain --iters 256 --engine vulkan
+rv64im-btreemap-512,3,spliff-vulkan-rdna,6,zero-abort,5,50672+42372+137+1,2243.411,574.812,1465553,1367844,2.03,spliff rv64im btreemap --ops 512 --engine vulkan

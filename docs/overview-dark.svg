@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 731" width="1000" height="731" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="SPLIFF verification and proving measurements. The same numbers are in the README tables.">
+<rect x="0.5" y="0.5" width="999" height="730" rx="12" fill="#191919" stroke="#3a3a3a"/>
+<text x="36" y="58" font-size="26" font-weight="700" fill="#efefef">SPLIFF</text>
+<text x="142" y="58" font-size="17" fill="#9c9c9c">post-quantum zero-knowledge proofs for Boolean and integer circuits</text>
+<rect x="36.0" y="80" width="221.5" height="118" rx="8" fill="#232629"/>
+<text x="52.0" y="130" font-size="38" font-weight="650" fill="#efefef">157 µs</text>
+<text x="52.0" y="158" font-size="15.5" font-weight="600" fill="#efefef">to verify a token transfer</text>
+<text x="52.0" y="180" font-size="13.5" fill="#9c9c9c">1 core · 0.49 ms in Wasm</text>
+<rect x="271.5" y="80" width="221.5" height="118" rx="8" fill="#232629"/>
+<text x="287.5" y="130" font-size="38" font-weight="650" fill="#efefef">21.1 KiB</text>
+<text x="287.5" y="158" font-size="15.5" font-weight="600" fill="#efefef">is that whole proof</text>
+<text x="287.5" y="180" font-size="13.5" fill="#9c9c9c">post-quantum, zero-knowledge</text>
+<rect x="507.0" y="80" width="221.5" height="118" rx="8" fill="#232629"/>
+<text x="523.0" y="130" font-size="38" font-weight="650" fill="#efefef">16.7 MHz</text>
+<text x="523.0" y="158" font-size="15.5" font-weight="600" fill="#efefef">proving an RV64IM rollup</text>
+<text x="523.0" y="180" font-size="13.5" fill="#9c9c9c">15.1M instructions in 0.90 s</text>
+<rect x="742.5" y="80" width="221.5" height="118" rx="8" fill="#232629"/>
+<text x="758.5" y="130" font-size="38" font-weight="650" fill="#efefef">2.0 s</text>
+<text x="758.5" y="158" font-size="15.5" font-weight="600" fill="#efefef">to prove 65,536 SHA-256</text>
+<text x="758.5" y="180" font-size="13.5" fill="#9c9c9c">one 351 KiB proof</text>
+<text x="36" y="240" font-size="17" font-weight="650" fill="#efefef">Seconds to prove on one Radeon RX 6750 XT</text>
+<text x="964" y="240" font-size="13.5" text-anchor="end" fill="#9c9c9c">each bar is one zero-knowledge proof</text>
+<line x1="354.0" y1="256" x2="354.0" y2="657" stroke="#474747"/>
+<text x="354.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">0</text>
+<line x1="462.0" y1="256" x2="462.0" y2="657" stroke="#303030"/>
+<text x="462.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">2</text>
+<line x1="570.0" y1="256" x2="570.0" y2="657" stroke="#303030"/>
+<text x="570.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">4</text>
+<line x1="678.0" y1="256" x2="678.0" y2="657" stroke="#303030"/>
+<text x="678.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">6</text>
+<line x1="786.0" y1="256" x2="786.0" y2="657" stroke="#303030"/>
+<text x="786.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">8</text>
+<line x1="894.0" y1="256" x2="894.0" y2="657" stroke="#303030"/>
+<text x="894.0" y="675" font-size="13" text-anchor="middle" fill="#9c9c9c">10</text>
+<text x="36" y="276" font-size="12.5" font-weight="650" letter-spacing=".06em" fill="#9c9c9c">HASHES</text>
+<text x="36" y="301.5" font-size="14.5" fill="#efefef">65,536 SHA-256 compressions</text>
+<path d="M354,289.5 h104.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-104.1 z" fill="#338ced"/>
+<text x="470.1" y="301.5" font-size="14" font-weight="600" fill="#efefef">2.00</text>
+<text x="36" y="330.5" font-size="14.5" fill="#efefef">65,536 BLAKE3 hashes</text>
+<path d="M354,318.5 h89.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-89.5 z" fill="#338ced"/>
+<text x="455.5" y="330.5" font-size="14" font-weight="600" fill="#efefef">1.73</text>
+<text x="36" y="359.5" font-size="14.5" fill="#efefef">65,536 Keccak-f[1600] permutations</text>
+<path d="M354,347.5 h367.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-367.2 z" fill="#338ced"/>
+<text x="733.2" y="359.5" font-size="14" font-weight="600" fill="#efefef">6.87</text>
+<text x="36" y="389" font-size="12.5" font-weight="650" letter-spacing=".06em" fill="#9c9c9c">SIGNATURES</text>
+<text x="36" y="414.5" font-size="14.5" fill="#efefef">256 ML-DSA-44 signatures</text>
+<path d="M354,402.5 h133.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-133.1 z" fill="#338ced"/>
+<text x="499.1" y="414.5" font-size="14" font-weight="600" fill="#efefef">2.54</text>
+<text x="36" y="443.5" font-size="14.5" fill="#efefef">1,408 leanXMSS signatures</text>
+<path d="M354,431.5 h418.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-418.1 z" fill="#338ced"/>
+<text x="784.1" y="443.5" font-size="14" font-weight="600" fill="#efefef">7.82</text>
+<text x="36" y="472.5" font-size="14.5" fill="#efefef">64 SLH-DSA-SHA2-128s signatures</text>
+<path d="M354,460.5 h449.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-449.8 z" fill="#338ced"/>
+<text x="815.8" y="472.5" font-size="14" font-weight="600" fill="#efefef">8.40</text>
+<text x="36" y="501.5" font-size="14.5" fill="#efefef">256 Ed25519 signatures</text>
+<path d="M354,489.5 h209.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-209.2 z" fill="#338ced"/>
+<text x="575.2" y="501.5" font-size="14" font-weight="600" fill="#efefef">3.95</text>
+<text x="36" y="530.5" font-size="14.5" fill="#efefef">8 secp256k1 ECDSA signatures</text>
+<path d="M354,518.5 h54.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-54.1 z" fill="#338ced"/>
+<text x="420.1" y="530.5" font-size="14" font-weight="600" fill="#efefef">1.08</text>
+<text x="36" y="559.5" font-size="14.5" fill="#efefef">1 WebAuthn P-256 passkey assertion</text>
+<path d="M354,547.5 h39.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-39.6 z" fill="#338ced"/>
+<text x="405.6" y="559.5" font-size="14" font-weight="600" fill="#efefef">0.81</text>
+<text x="36" y="588.5" font-size="14.5" fill="#efefef">BLS12-381 quorum certificate</text>
+<path d="M354,576.5 h94.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-94.4 z" fill="#338ced"/>
+<text x="460.4" y="588.5" font-size="14" font-weight="600" fill="#efefef">1.82</text>
+<text x="36" y="618" font-size="12.5" font-weight="650" letter-spacing=".06em" fill="#9c9c9c">RISC-V</text>
+<text x="36" y="643.5" font-size="14.5" fill="#efefef">RV64IM rollup, 15.1M instructions</text>
+<path d="M354,631.5 h44.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-44.8 z" fill="#338ced"/>
+<text x="410.8" y="643.5" font-size="14" font-weight="600" fill="#efefef">0.90</text>
+<text x="36" y="705" font-size="12.5" fill="#9c9c9c">Median of 3 runs at commit 8883270 · Core i9-12900, 6 threads, with the Radeon · verification on a Ryzen AI 9 HX PRO 370</text>
+</svg>
