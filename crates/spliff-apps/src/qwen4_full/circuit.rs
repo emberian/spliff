@@ -9,17 +9,27 @@ use crate::Result;
 use spliff_core::{
     field::{signed60, P60},
     srel::{SparseRow, WireLink},
-    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, SrelBundle, TableSpec, Transcript, E4,
+    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, ShoutRomSpec, SrelBundle, TableSpec, Transcript,
+    E4,
 };
 use spliff_prover::TableInputStream;
 use spliff_verify::{
     links::protocol::{Projection, SignedColumn},
     VerifierKey,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
 const N: usize = 4096;
+const RELATION: &str = "spliff/qwen4/full/v1";
+
+/// Bind the segment context and its fixed row count in the linked statement.
+pub(super) fn segment_statement(context: &[u8]) -> Vec<u8> {
+    let mut statement = crate::Witness::new(RELATION, context).statement;
+    statement.extend_from_slice(&(N as u64).to_le_bytes());
+    statement
+}
+
 const CONST: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -37,10 +47,12 @@ enum Kind {
     Word(u8, bool),
     Rounded(u8),
     Product(u8, u8),
+    Norm,
     Rom(u8),
 }
 
 struct Slab {
+    kind: Kind,
     base: usize,
     next: usize,
     // A dense prefix of each field, plus implicit zero rows.
@@ -48,10 +60,20 @@ struct Slab {
     indicator: Option<(usize, usize)>,
 }
 
+// Only public gate layouts live here. The sequence includes every width,
+// sign convention and ROM identity, including the embedding and PLE
+// exceptions. Routes, equations, images and rows belong to one segment.
+#[derive(Default)]
+pub(super) struct Templates {
+    keys: BTreeMap<Vec<Kind>, Arc<VerifierKey>>,
+    boundary: Option<Arc<Vec<[Ring60; PM60_RANK]>>>,
+}
+
 struct Builder {
     proving: bool,
     spec: TableSpec,
     links: Vec<WireLink>,
+    roms: Vec<(usize, Lut)>,
     slabs: Vec<Slab>,
     cursors: BTreeMap<Kind, usize>,
     narrowed: BTreeMap<u32, V>,
@@ -75,6 +97,7 @@ impl Builder {
                 forward_schedule: vec![],
             },
             links: vec![],
+            roms: vec![],
             slabs: vec![],
             cursors: BTreeMap::new(),
             narrowed: BTreeMap::new(),
@@ -100,6 +123,7 @@ impl Builder {
         let i = self.slabs.len();
         self.cursors.insert(kind, i);
         let mut s = Slab {
+            kind,
             base: self.ports.len(),
             next: 0,
             fields: vec![],
@@ -271,29 +295,55 @@ impl Builder {
         self.linear(&terms, offset, a + b, false)
     }
 
-    fn finish(mut self) -> Result<Compiled> {
+    #[cfg(test)]
+    fn finish(self) -> Result<Compiled> {
+        self.finish_with(&mut Templates::default())
+    }
+
+    fn finish_with(mut self, templates: &mut Templates) -> Result<Compiled> {
         if let Some(e) = self.error {
             return Err(e.into());
         }
         let w = self.spec.num_wires;
-        self.spec.num_hints = w - 2;
-        self.spec.forward_schedule = (2..w)
-            .map(|dst| BitSliceOp::Hint {
-                dst,
-                hint_idx: dst - 2,
-            })
-            .collect();
-        let vk = VerifierKey::from_srel(SrelBundle {
-            name: "spliff/qwen4/full/v1".into(),
-            tables: vec![self.spec],
-            shout_roms: vec![],
-            twist_memories: vec![],
-            hotwire: Some(HotwireLinkSpec {
-                bindings: self.links,
-                regions: vec![],
-                virtual_reads: vec![],
-            }),
-        });
+        let shape: Vec<_> = self.slabs.iter().map(|s| s.kind).collect();
+        let vk = if let Some(key) = templates.keys.get(&shape) {
+            Arc::clone(key)
+        } else {
+            let mut shout_roms = Vec::with_capacity(self.roms.len());
+            for (i, kind) in std::mem::take(&mut self.roms) {
+                let id = u16::try_from(shout_roms.len())?;
+                shout_roms.push(self.emit_rom(i, kind, id));
+            }
+            self.spec.num_hints = w - 2;
+            self.spec.forward_schedule = (2..w)
+                .map(|dst| BitSliceOp::Hint {
+                    dst,
+                    hint_idx: dst - 2,
+                })
+                .collect();
+            let vk = VerifierKey::from_srel(SrelBundle {
+                name: RELATION.into(),
+                tables: vec![self.spec],
+                shout_roms,
+                twist_memories: vec![],
+                hotwire: Some(HotwireLinkSpec {
+                    bindings: self.links,
+                    regions: vec![],
+                    virtual_reads: vec![],
+                }),
+            });
+            let vk = Arc::new(vk);
+            // Bound retained spectra even for heterogeneous long prompts.
+            if templates.keys.len() >= 6 {
+                templates.keys.clear();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if std::env::var_os("SPLIFF_QWEN_LOG").is_some() {
+                eprintln!("Qwen4 compiled template: {} slabs, {w} wires", shape.len());
+            }
+            templates.keys.insert(shape, Arc::clone(&vk));
+            vk
+        };
         let mut rows = Packed {
             pitch: (w as usize - 2).div_ceil(64),
             data: Zeroizing::new(Vec::new()),
@@ -309,12 +359,9 @@ impl Builder {
                 if let Some((wire, _)) = s.indicator {
                     // Padding reads use entry zero and its actual ROM outputs.
                     for r in 0..N {
-                        rows.put(
-                            r,
-                            wire - 2 + s.fields[0].2.get(r).copied().unwrap_or(0) as usize,
-                            1,
-                            1,
-                        );
+                        let a = s.fields[0].2.get(r).copied().unwrap_or(0) as usize;
+                        rows.put(r, wire - 2 + (a & 31), 1, 1);
+                        rows.put(r, wire - 2 + 32 + (a >> 5), 1, 1);
                     }
                 }
             }
@@ -367,11 +414,34 @@ impl TableInputStream for Packed {
 }
 
 struct Compiled {
-    vk: VerifierKey,
+    vk: Arc<VerifierKey>,
     rows: Packed,
     ports: Vec<(usize, usize)>,
     terms: Vec<(u32, i64)>,
     ends: Vec<(usize, i64)>,
+}
+
+// The entire batch is fixed when drawing starts. As for fixed Hotwire ties,
+// bind the domain and count, then rejection-sample from a single XOF.
+// There is no intervening prover message between these coordinates.
+fn coins(tr: &mut Transcript, label: &[u8], n: usize) -> impl Iterator<Item = E4> {
+    tr.absorb_u64(n as u64);
+    let mut reader = blake3::Hasher::new_keyed(&tr.squeeze_digest(label)).finalize_xof();
+    let mut buf = [0u8; 4096];
+    let mut pos = buf.len();
+    (0..n).map(move |_| {
+        E4(std::array::from_fn(|_| loop {
+            if pos == buf.len() {
+                reader.fill(&mut buf);
+                pos = 0;
+            }
+            let value = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) & ((1 << 60) - 1);
+            pos += 8;
+            if value < P60 {
+                break value;
+            }
+        }))
+    })
 }
 
 struct Fold {
@@ -408,11 +478,18 @@ impl Compiled {
             rhs: E4::ZERO,
         };
         let mut start = 0;
-        for &(end, rhs) in &self.ends {
-            let k = tr.draw_e4(b"qwen4/wiring");
-            f.rhs = f.rhs.add(k.scale(rhs as u64));
+        let batch = coins(tr, b"qwen4/wiring/xof/v1", self.ends.len());
+        for (&(end, rhs), k) in self.ends.iter().zip(batch) {
+            if rhs != 0 {
+                f.rhs = f.rhs.add(k.scale(rhs as u64));
+            }
             for &(id, c) in &self.terms[start..end] {
-                f.add_id(id, k.scale(signed60(c.into())));
+                let weight = match c {
+                    1 => k,
+                    -1 => E4::ZERO.sub(k),
+                    _ => k.scale(signed60(c.into())),
+                };
+                f.add_id(id, weight);
             }
             start = end;
         }
@@ -453,6 +530,11 @@ impl Builder {
         let d = 1i64 << shift;
         let y = (raw + d / 2 - i64::from(raw < 0)) >> shift;
         let r = raw - y * d - i64::from(y < 0);
+        self.rounded_parts(y, r, shift)
+    }
+
+    fn rounded_parts(&mut self, y: i64, r: i64, shift: u8) -> Rounded {
+        let d = 1i64 << shift;
         let (i, new) = self.slab(Kind::Rounded(shift), &[(32, false), (shift, false)], 0);
         if new {
             // popcount(y) + popcount(low bits of r) - msb(r) is in 0..=59
@@ -481,6 +563,19 @@ impl Builder {
             y,
             r,
             sign: self.sign(y),
+        }
+    }
+
+    // The reader learns the scale when contracting the authenticated page.
+    // Bias the remainder into a fixed signed port so the gate layout does
+    // not depend on the scale. The forbidden endpoint is still -2^23.
+    fn matrix_round(&mut self, raw: i64, shift: u8) -> MatrixRound {
+        let d = 1i64 << shift;
+        let y = (raw + d / 2 - i64::from(raw < 0)) >> shift;
+        let rem = raw - y * d - i64::from(y < 0) + d / 2;
+        MatrixRound {
+            value: self.rounded_parts(y, rem - HALF, 24),
+            upper: self.word(d - 1 - rem - HALF, 24, false),
         }
     }
 
@@ -611,31 +706,28 @@ impl Builder {
             n: x.n >> shift,
         }
     }
-    fn sum_parts(&mut self, products: &[V], offset: i64) -> (V, V) {
+    // With B = 2^28 and biased inputs u,v, the low limb of the signed
+    // product is exactly the low limb of p = u*v. Apply the correction
+    // B-u-v only in the high sum. Each low difference uses the very same
+    // bits of p, so even 8192 low limbs plus the RMS offset fit below 2^42.
+    fn sum_parts(&mut self, products: &[[V; 3]], offset: i64) -> (V, V) {
+        const B: i64 = 1 << 28;
         assert!(products.len() <= 8192);
-        let high: Vec<_> = products.iter().map(|&p| self.high(p, 30)).collect();
-        let low = products.iter().map(|p| p.n & ((1 << 30) - 1)).sum::<i64>() + offset;
-        let carry = self.word(low >> 30, 15, true);
-        let rem = self.word(low & ((1 << 30) - 1), 30, true);
-        self.eq(
-            products
-                .iter()
-                .map(|&x| (x, 1))
-                .chain(high.iter().map(|&x| (x, -(1 << 30))))
-                .chain([(rem, -1), (carry, -(1 << 30))]),
-            -offset,
-        );
-        let top = self.linear(
-            &high
-                .into_iter()
-                .chain([carry])
-                .map(|x| (x, 1))
-                .collect::<Vec<_>>(),
-            0,
-            44,
-            false,
-        );
-        (rem, top)
+        let mut low = offset;
+        let mut bottom = Vec::with_capacity(2 * products.len() + 2);
+        let mut top = Vec::with_capacity(3 * products.len() + 1);
+        for &[u, v, p] in products {
+            let h = self.high(p, 28);
+            low += p.n & (B - 1);
+            bottom.extend([(p, 1), (h, -B)]);
+            top.extend([(h, 1), (u, -1), (v, -1)]);
+        }
+        let carry = self.word(low >> 28, 15, true);
+        let rem = self.word(low & (B - 1), 28, true);
+        bottom.extend([(rem, -1), (carry, -B)]);
+        self.eq(bottom, -offset);
+        top.push((carry, 1));
+        (rem, self.linear(&top, B * products.len() as i64, 44, false))
     }
 
     fn dot(&mut self, a: &[V], b: &[V]) -> V {
@@ -657,11 +749,16 @@ impl Builder {
         let p: Vec<_> = a
             .iter()
             .zip(b)
-            .map(|(&x, &y)| self.product(x, y, 29, 29))
+            .map(|(&x, &y)| {
+                let row = self.product_row(x.n + (1 << 28), y.n + (1 << 28), 29, 29);
+                self.eq([(row[0], 1), (x, -1)], 1 << 28);
+                self.eq([(row[1], 1), (y, -1)], 1 << 28);
+                row
+            })
             .collect();
         let (lo, hi) = self.sum_parts(&p, 0);
-        let hi = self.linear(&[(hi, 1)], 0, 27, false);
-        let sum = self.linear(&[(lo, 1), (hi, 1 << 30)], 0, 58, false);
+        let hi = self.linear(&[(hi, 1)], 0, 29, false);
+        let sum = self.linear(&[(lo, 1), (hi, 1 << 28)], 0, 58, false);
         if a.len() < 128 {
             return self.round(sum, Q);
         }
@@ -704,7 +801,10 @@ impl Builder {
             let mut terms = vec![(carry, 1)];
             for (i, &a) in x.iter().enumerate().take(k + 1) {
                 if let Some(&b) = y.get(k - i) {
-                    terms.push((self.product(a, b, 23, 23), 1));
+                    let [u, v, p] = self.product_row(a.n, b.n, 22, 22);
+                    self.eq([(u, 1), (a, -1)], 0);
+                    self.eq([(v, 1), (b, -1)], 0);
+                    terms.push((p, 1));
                 }
             }
             let total = terms.iter().map(|(x, _)| x.n).sum::<i64>();
@@ -731,16 +831,6 @@ impl Builder {
     }
     fn norm(&mut self, x: &[V], l2: bool) -> Vec<V> {
         let n = if l2 { 1 } else { x.len() };
-        let squares: Vec<_> = x.iter().map(|&v| self.product(v, v, 29, 29)).collect();
-        let (lo, hi) = self.sum_parts(&squares, n as i64 * fixed::EPS as i64);
-        let mut d = self.digits(lo, 2);
-        // Move the top 8 bits of lo in front of the high limb.
-        let rest = self.linear(&[(d[1], 1), (hi, 256)], 0, 52, true);
-        let high = self.word(rest.n >> 22, 30, true);
-        let low = self.word(rest.n & ((1 << 22) - 1), 22, true);
-        self.eq([(rest, 1), (low, -1), (high, -(1 << 22))], 0);
-        d[1] = low;
-        d.extend(self.digits(high, 2));
         let scale = if self.proving {
             fixed::inverse(&x.iter().map(|v| v.n as i32).collect::<Vec<_>>(), l2) as i64
         } else {
@@ -753,6 +843,56 @@ impl Builder {
         let next = self.linear(&[(s, 1)], 1, 40, true);
         let target = [lit(0), lit(0), lit(0), lit(0), lit((n as i64) << 8)];
         let a = self.digits(s, 2);
+        // One biased input serves the square and both inverse-scale
+        // products. All three links point at the same 29 bits on this row.
+        let mut squares = Vec::with_capacity(x.len());
+        let mut scaled = Vec::with_capacity(x.len());
+        for &v in x {
+            let (i, new) = self.slab(
+                Kind::Norm,
+                &[
+                    (29, true),
+                    (58, true),
+                    (22, true),
+                    (51, true),
+                    (22, true),
+                    (51, true),
+                ],
+                0,
+            );
+            if new {
+                let w = |j: usize| self.slabs[i].fields[j].0 as u32;
+                for (b, out, b_bits) in [(0, 1, 29), (2, 3, 22), (4, 5, 22)] {
+                    self.links.push(WireLink::Product {
+                        table: 0,
+                        a: w(0),
+                        b: w(b),
+                        out: w(out),
+                        a_bits: 29,
+                        b_bits,
+                    });
+                }
+            }
+            let u = v.n + (1 << 28);
+            let [u, square, lo, p, upper, q] = self.append(
+                i,
+                [u, u.wrapping_mul(u), a[0].n, u * a[0].n, a[1].n, u * a[1].n],
+            );
+            self.eq([(u, 1), (v, -1)], 1 << 28);
+            self.eq([(lo, 1), (a[0], -1)], 0);
+            self.eq([(upper, 1), (a[1], -1)], 0);
+            squares.push([u, u, square]);
+            scaled.push((p, q));
+        }
+        let (lo, hi) = self.sum_parts(&squares, n as i64 * fixed::EPS as i64);
+        let mut d = self.digits(lo, 2);
+        // Move the top six bits of lo in front of the high limb.
+        let rest = self.linear(&[(d[1], 1), (hi, 64)], 0, 52, true);
+        let high = self.word(rest.n >> 22, 30, true);
+        let low = self.word(rest.n & ((1 << 22) - 1), 22, true);
+        self.eq([(rest, 1), (low, -1), (high, -(1 << 22))], 0);
+        d[1] = low;
+        d.extend(self.digits(high, 2));
         let b = self.digits(next, 2);
         for (z, upper) in [(&a, false), (&b, true)] {
             let sq = self.wide_mul(z, z);
@@ -763,17 +903,10 @@ impl Builder {
                 self.ge(&target, &prod, false);
             }
         }
-        x.iter()
-            .map(|&v| {
-                // s = a0 + 2^22 a1. Use (v + 2^28) for both unsigned
-                // products. Its bias contributes exactly 2^6 s to the
-                // high limb and nothing to the low 22 bits.
-                let [u, lo, p] = self.product_row(v.n + (1 << 28), a[0].n, 29, 22);
-                let [w, upper, q] = self.product_row(v.n + (1 << 28), a[1].n, 29, 22);
-                self.eq([(u, 1), (v, -1)], 1 << 28);
-                self.eq([(w, 1), (u, -1)], 0);
-                self.eq([(lo, 1), (a[0], -1)], 0);
-                self.eq([(upper, 1), (a[1], -1)], 0);
+        scaled
+            .into_iter()
+            .map(|(p, q)| {
+                // The 2^28 input bias contributes exactly 64*s to the high limb.
                 let carry = self.high(p, 22);
                 let hi = self.linear(&[(q, 1), (carry, 1), (s, -64)], 0, 36, false);
                 // Bound the upper limb before scaling. The difference
@@ -832,62 +965,88 @@ impl Builder {
         self.linear(&[(z, 1), (neg, 2)], 0, 32, false)
     }
 
-    // One 10-bit, one-chunk Shout read. The address, base and slope
-    // constraints all use the same 1024 indicators. Entry zero is the
-    // origin of the two output columns so that zero-filled padding is valid.
-    fn lookup(&mut self, kind: Lut, idx: V) -> (V, V) {
+    // Two 5-bit selectors address all 1024 entries. The linear row binds
+    // their digits to the address used in the magnitude decomposition.
+    // Shout checks both returned bit strings against this same address.
+    fn emit_rom(&mut self, i: usize, kind: Lut, id: u16) -> ShoutRomSpec {
+        let s = &self.slabs[i];
+        let start = s.indicator.unwrap().0 as u32;
+        let addr_chunks: Vec<_> = [start, start + 32]
+            .map(|base_wire| OneHotChunkSpec {
+                base_wire,
+                log_width: 5,
+            })
+            .into();
+        self.spec.onehot_chunks.extend_from_slice(&addr_chunks);
+        let mut terms: Vec<_> = (0..10)
+            .map(|b| (s.fields[0].0 as u32 + b, 1, b as u8))
+            .collect();
+        for j in 0..32 {
+            weighted(&mut terms, start + j, -i64::from(j));
+            weighted(&mut terms, start + 32 + j, -32 * i64::from(j));
+        }
+        self.spec.constraints.push(SparseRow::weighted(terms));
+
+        let sample = |a| i64::from(fixed::sample(kind, a));
+        let base = sample(0);
+        let slope = sample(1) - base;
+        let mut value_cols = vec![];
+        for (j, &(wire, bits, _)) in s.fields[1..].iter().enumerate() {
+            self.links
+                .push(WireLink::Rom(id, j as u16, wire as u32, bits as u8));
+            // WireLink reads an unsigned limb. Use the exact two's
+            // complement encoding, relative to the zero-padding entry.
+            value_cols.push(
+                (0..1024)
+                    .map(|a| {
+                        let v = if j == 0 {
+                            sample(a) - base
+                        } else {
+                            sample(a + 1) - sample(a) - slope
+                        };
+                        assert!((-(1 << (bits - 1))..1 << (bits - 1)).contains(&v));
+                        v & ((1 << bits) - 1)
+                    })
+                    .collect(),
+            );
+        }
+        ShoutRomSpec {
+            name: format!("qwen4/lut/{id}"),
+            log_entries: 10,
+            value_cols,
+            reader_table: 0,
+            addr_chunks,
+            virtual_out_id: id,
+        }
+    }
+
+    fn lut(&mut self, kind: Lut, x: V) -> V {
+        let (abs, sign, neg) = self.abs(x);
+        let hi = self.word(abs.n >> 24, 9, true);
         let sample = |i| i64::from(fixed::sample(kind, i));
         let lo = sample(0);
         let slope = sample(1) - lo;
         let (i, new) = self.slab(
             Kind::Rom(kind as u8),
             &[(10, true), (23, false), (18, false)],
-            1024,
+            64,
         );
         if new {
-            let s = &self.slabs[i];
-            let start = s.indicator.unwrap().0 as u32;
-            self.spec.onehot_chunks.push(OneHotChunkSpec {
-                base_wire: start,
-                log_width: 10,
-            });
-            for (j, &(wire, bits, _)) in s.fields.iter().enumerate() {
-                let mut terms = vec![];
-                for b in 0..bits {
-                    terms.push((
-                        (wire + b) as u32,
-                        if j > 0 && b + 1 == bits { -1 } else { 1 },
-                        b as u8,
-                    ));
-                }
-                for a in 0..1024 {
-                    let val = [a as i64, sample(a) - lo, sample(a + 1) - sample(a) - slope][j];
-                    weighted(&mut terms, start + a as u32, -val);
-                }
-                self.spec.constraints.push(SparseRow::weighted(terms));
-            }
+            self.roms.push((i, kind));
         }
-        let a = (idx.n & 1023) as usize;
-        let [addr, y, z] = self.append(
-            i,
-            [a as i64, sample(a) - lo, sample(a + 1) - sample(a) - slope],
+        let a = ((abs.n >> 14) & 1023) as usize;
+        let delta = sample(a + 1) - sample(a);
+        let [addr, base, change] = self.append(i, [a as i64, sample(a) - lo, delta - slope]);
+        // The ROM address and the product's unsigned 14-bit input are
+        // already range checked. Tie both directly to the magnitude.
+        let [frac, biased_slope, prod] = self.product_row(abs.n & 16383, delta + (1 << 17), 14, 18);
+        self.eq([(abs, 1), (hi, -(1 << 24)), (addr, -16384), (frac, -1)], 0);
+        self.eq([(biased_slope, 1), (change, -1)], slope + (1 << 17));
+        let y = self.round_linear(
+            &[(base, 16384), (prod, 1), (frac, -(1 << 17))],
+            lo * 16384,
+            14,
         );
-        self.eq([(idx, 1), (addr, -1)], 0);
-        (
-            self.linear(&[(y, 1)], lo, 23, false),
-            self.linear(&[(z, 1)], slope, 18, false),
-        )
-    }
-
-    fn lut(&mut self, kind: Lut, x: V) -> V {
-        let (abs, sign, neg) = self.abs(x);
-        let hi = self.word(abs.n >> 24, 9, true);
-        let idx = self.word((abs.n >> 14) & 1023, 10, true);
-        let frac = self.word(abs.n & 16383, 14, true);
-        self.eq([(abs, 1), (hi, -(1 << 24)), (idx, -16384), (frac, -1)], 0);
-        let (lo, slope) = self.lookup(kind, idx);
-        let ([product, a, b], offset) = self.product_terms(frac, slope, 15, 18);
-        let y = self.round_linear(&[(lo, 16384), product, a, b], offset, 14);
         let tail = self.at_least(hi, 1);
         let [biased, flag, drop] = self.product_row(y.n + (1 << 22), tail.n, 23, 1);
         self.eq([(biased, 1), (y, -1)], 1 << 22);
@@ -900,8 +1059,10 @@ impl Builder {
                 base
             }
             Lut::Sigmoid => {
-                let prod = self.product(base, sign, 23, 2);
-                self.linear(&[(sign, Q), (prod, -2), (base, -1)], Q, 22, true)
+                let [u, bit, p] = self.product_row(base.n + (1 << 22), -sign.n, 23, 1);
+                self.eq([(u, 1), (base, -1)], 1 << 22);
+                self.eq([(bit, 1), (sign, 1)], 0);
+                self.linear(&[(sign, Q + (1 << 23)), (p, 2), (base, -1)], Q, 22, true)
             }
             Lut::Silu | Lut::Softplus => {
                 self.linear(&[(base, 1), (abs, 1), (neg, -1)], 0, 32, false)
@@ -979,6 +1140,7 @@ use spliff_core::{
 // Each hidden Q20 field is split into two short digits. The opening checks
 // all 26 ring equations in the same masked projection as the model.
 struct Edge {
+    columns: Arc<Vec<[Ring60; PM60_RANK]>>,
     digits: Vec<V>,
     image: Vec<u64>,
 }
@@ -1015,7 +1177,12 @@ fn adjoint(x: &mut Ring60) {
     }
 }
 impl Edge {
-    fn new(b: &mut Builder, values: &[V], boundary: &mut Boundary) -> Self {
+    fn new(
+        b: &mut Builder,
+        values: &[V],
+        boundary: &mut Boundary,
+        templates: &mut Templates,
+    ) -> Self {
         let mut digits: Vec<_> = boundary
             .mask
             .iter()
@@ -1028,6 +1195,19 @@ impl Edge {
             digits.extend([lo, hi]);
         }
         assert_eq!(digits.len() % PM60_D, 0);
+        // All edges in one request have the same width. Store public
+        // keys by column so a transpose contracts all 26 rings together.
+        let n = digits.len() / PM60_D;
+        let columns = templates.boundary.get_or_insert_with(|| {
+            let mut cols = vec![[[0; PM60_D]; PM60_RANK]; n];
+            for (j, row) in edge_keys(n).enumerate() {
+                for (col, key) in cols.iter_mut().zip(row) {
+                    col[j] = key;
+                }
+            }
+            Arc::new(cols)
+        });
+        assert_eq!(columns.len(), n);
         if b.proving && boundary.image.is_empty() {
             let rings = Zeroizing::new(
                 digits
@@ -1037,45 +1217,46 @@ impl Edge {
                     .map(|chunk| slots60(&chunk.map(|v| v.n)))
                     .collect::<Vec<_>>(),
             );
-            boundary.image = edge_keys(rings.len())
-                .flat_map(|k| {
-                    let mut out = inner60(&k, &rings);
+            let mut row = vec![[0; PM60_D]; n];
+            boundary.image = (0..PM60_RANK)
+                .flat_map(|j| {
+                    for (x, col) in row.iter_mut().zip(columns.iter()) {
+                        *x = col[j];
+                    }
+                    let mut out = inner60(&row, &rings);
                     transform_ring60(&mut out, true);
                     out
                 })
                 .collect();
         }
         Self {
+            columns: Arc::clone(columns),
             digits,
             image: boundary.image.clone(),
         }
     }
     fn project(&self, tr: &mut Transcript, f: &mut Fold) {
-        let n = self.digits.len() / PM60_D;
-        let mut a = vec![[[0u64; PM60_D]; 4]; n];
-        for (keys, block) in edge_keys(n).zip(self.image.chunks_exact(PM60_D)) {
+        let mut weights = [[[0; PM60_D]; PM60_RANK]; 4];
+        for (row, block) in self.image.chunks_exact(PM60_D).enumerate() {
             let coins: [E4; PM60_D] = std::array::from_fn(|j| {
                 let k = tr.draw_e4(b"qwen4/edge");
                 f.rhs = f.rhs.add(k.scale(block[j]));
                 k
             });
-            for j in 0..4 {
+            for (j, limb) in weights.iter_mut().enumerate() {
                 let mut c = coins.map(|v| v.0[j]);
                 adjoint(&mut c);
                 transform_ring60(&mut c, false);
-                for (dst, key) in a.iter_mut().zip(&keys) {
-                    let p = inner60(std::slice::from_ref(key), std::slice::from_ref(&c));
-                    for (x, y) in dst[j].iter_mut().zip(p) {
-                        *x = spliff_core::field::add60(*x, y);
-                    }
-                }
+                limb[row] = c;
             }
         }
-        for (mut p, chunk) in a.into_iter().zip(self.digits.chunks_exact(PM60_D)) {
-            for v in &mut p {
-                transform_ring60(v, true);
-                adjoint(v);
-            }
+        for (col, chunk) in self.columns.iter().zip(self.digits.chunks_exact(PM60_D)) {
+            let p = weights.each_ref().map(|limb| {
+                let mut v = inner60(col, limb);
+                transform_ring60(&mut v, true);
+                adjoint(&mut v);
+                v
+            });
             for (i, &x) in chunk.iter().enumerate() {
                 f.add(x, E4(std::array::from_fn(|j| p[j][i])));
             }
@@ -1135,8 +1316,34 @@ mod tests {
             &mut b,
             &xs.iter().copied().cycle().take(32).collect::<Vec<_>>(),
             edge,
+            &mut Templates::default(),
         );
         Ok(Example(b.finish()?, link))
+    }
+
+    #[test]
+    fn tiled_signed_projection_matches_scalar() {
+        let mut tr = Transcript::new(&[31; 32], &[7; 32]);
+        let r: Vec<_> = (0..257).map(|_| tr.draw_e4(b"row")).collect();
+        for cols in [9, 257] {
+            let w: Vec<_> = (0..cols * r.len())
+                .map(|i| match i % 7 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => i as i16,
+                })
+                .collect();
+            let got = transpose(&w, &r, cols, None).unwrap();
+            for (i, &v) in got.iter().enumerate() {
+                let expected = r
+                    .iter()
+                    .zip(w[i..].iter().step_by(cols))
+                    .fold(E4::ZERO, |sum, (&a, &b)| {
+                        sum.add(a.scale(signed60(b.into())))
+                    });
+                assert_eq!(v, expected);
+            }
+        }
     }
 
     #[test]
@@ -1185,6 +1392,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn matrix_shift_independent_layout_and_endpoints() -> Result<()> {
+        let mut cache = Templates::default();
+        let build = |shift, cache: &mut Templates| {
+            let mut b = Builder::new(true);
+            let d = 1i64 << shift;
+            for q in [-2, -1, 0, 1, 2] {
+                for delta in [-1, 0, 1] {
+                    let raw = q * d + d / 2 + delta;
+                    let m = b.matrix_round(raw, shift);
+                    let z = m.value;
+                    assert_eq!(z.y.n, i64::from(fixed::rescale(raw, shift)));
+                    assert_eq!(z.r.n + m.upper.n + 2 * HALF, d - 1);
+                    assert_eq!(z.y.n * d + z.r.n + HALF - d / 2 - z.sign.n, raw);
+                    assert!(z.y.n != 0 || z.r.n != -HALF);
+                }
+            }
+            b.finish_with(cache)
+        };
+        let first = build(1, &mut cache)?;
+        for s in 2..=24 {
+            let other = build(s, &mut cache)?;
+            assert!(Arc::ptr_eq(&first.vk, &other.vk));
+            assert_eq!(first.ports, other.ports);
+        }
+        let mut different = Builder::new(false);
+        different.rounded(0, 23);
+        different.word(0, 25, false);
+        let other = different.finish_with(&mut cache)?;
+        assert_eq!(
+            first.vk.srel.tables[0].num_wires,
+            other.vk.srel.tables[0].num_wires
+        );
+        assert_ne!(first.vk.vk_digest, other.vk.vk_digest);
+        Ok(())
+    }
+
+    #[test]
+    fn biased_products_and_shared_norm_input() {
+        let mut b = Builder::new(true);
+        for n in [2, 17, 128, 2048] {
+            let a: Vec<i32> = (0..n).map(|i| (i * 7307 % 8192 - 4096) * 41).collect();
+            let c: Vec<i32> = (0..n).map(|i| (i * 73 % 256 - 128) * 153).collect();
+            let x: Vec<_> = a.iter().map(|&v| b.word(v.into(), 32, false)).collect();
+            let y: Vec<_> = c.iter().map(|&v| b.word(v.into(), 32, false)).collect();
+            assert_eq!(b.dot(&x, &y).n, i64::from(fixed::dot(&a, &c)));
+            for l2 in [false, true] {
+                assert!(same(&b.norm(&x, l2), &fixed::norm(&a, l2)));
+            }
+        }
+        assert!(b.error.is_none(), "{:?}", b.error);
     }
 
     #[test]
@@ -1244,12 +1504,21 @@ mod tests {
         let mut edge = Boundary::fresh()?;
         let p = build(true, &mut edge)?;
         let profile = spliff_core::TerminalProfile::CompactZk;
+        let statement = segment_statement(b"graph");
         let proof =
-            spliff_prover::folded::prove_projected(&p.0.vk, b"graph", &[&p.0.rows], profile, &p)
+            spliff_prover::folded::prove_projected(&p.0.vk, &statement, &[&p.0.rows], profile, &p)
                 .map_err(|e| format!("prove: {e:?}"))?;
+        assert!(p.0.vk.masks_transcript(&proof));
         let check = |v: &Example| {
-            spliff_verify::folded::verify_projected(&v.0.vk, b"graph", &proof, profile, vec![N], v)
-                .is_some()
+            spliff_verify::folded::verify_projected(
+                &v.0.vk,
+                &statement,
+                &proof,
+                profile,
+                vec![N],
+                v,
+            )
+            .is_some()
         };
         let mut v = build(false, &mut edge)?;
         assert!(check(&v));
@@ -1269,12 +1538,35 @@ use std::cell::{Cell, RefCell};
 pub(super) type Fetch<'a> = dyn Fn(&str, usize) -> Result<Vec<u8>> + 'a;
 type Key = (String, usize, usize);
 
+const HALF: i64 = 1 << 23;
+
+#[derive(Clone, Copy)]
+struct MatrixRound {
+    value: Rounded,
+    upper: V,
+}
+
+impl MatrixRound {
+    fn project(self, f: &mut Fold, shift: u8, k: E4, bound: E4) {
+        let d = 1i64 << shift;
+        let z = self.value;
+        // r + HALF and upper + HALF are nonnegative and sum to d-1.
+        // Use an independent bound coin even for repeated matrix calls.
+        f.add(z.y, k.scale(d as u64));
+        f.add(z.r, k.add(bound));
+        f.add(z.sign, E4::ZERO.sub(k));
+        f.add(self.upper, bound);
+        f.add(lit(HALF - d / 2), k);
+        f.add(lit(2 * HALF + 1 - d), bound);
+    }
+}
+
 enum Output {
-    Rounded(Vec<Rounded>),
+    Rounded(Vec<MatrixRound>),
     // The winning dot and all losing slacks. No losing logit is opened.
     Argmax {
         winner: usize,
-        raw: V,
+        dot: MatrixRound,
         score: V,
         signs: [V; 2],
         slack: Vec<V>,
@@ -1287,6 +1579,7 @@ struct Matrix {
 }
 
 struct Program<'a> {
+    model: Option<&'a super::FullQwen4IntModel>,
     catalog: &'a FullQwen4Catalog,
     fetch: &'a Fetch<'a>,
     b: RefCell<Builder>,
@@ -1309,8 +1602,8 @@ impl Program<'_> {
         if raw.len() != VOCAB || winner >= VOCAB {
             return Err("missing requested output token".into());
         }
-        let dot = b.word(raw[winner], 59, false);
-        let score = b.round(dot, 1 << shifts[winner]);
+        let dot = b.matrix_round(raw[winner], shifts[winner]);
+        let score = dot.value.y;
         let less = b.linear(&[(score, 1)], -1, 32, false);
         let signs = [b.sign(score), b.sign(less)];
         let accelerated = match self
@@ -1339,7 +1632,7 @@ impl Program<'_> {
             vec![],
             Output::Argmax {
                 winner,
-                raw: dot,
+                dot,
                 score,
                 signs,
                 slack,
@@ -1443,7 +1736,7 @@ impl Graph<V> for Program<'_> {
     fn linear(&self, name: &str, first: usize, n: usize, x: &[V]) -> Result<Vec<V>> {
         let mut b = self.b.borrow_mut();
         let mut jobs = self.matrices.borrow_mut();
-        if x.is_empty() || x.len() > 8192 {
+        if x.is_empty() || x.len() > 8192 || self.catalog.tensor(name)?.dims[0] != x.len() {
             return Err(format!("bad matrix input width for {name}").into());
         }
         let key = (name.to_owned(), first, n);
@@ -1473,20 +1766,33 @@ impl Graph<V> for Program<'_> {
             std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::btree_map::Entry::Vacant(o) => {
                 let mut weights = vec![];
-                let mut shifts = vec![];
-                for i in (0..n).step_by(8192) {
-                    let len = (n - i).min(8192);
-                    let (w, s) = self.catalog.matrix_from(name, first + i, len, self.fetch)?;
-                    if w.len() != x.len() * len || s.len() != len || s.iter().any(|&s| s > 24) {
-                        return Err(format!("bad matrix shape for {name}").into());
+                self.catalog.pages(name, first, n)?;
+                let mut shifts = Vec::with_capacity(n);
+                if b.proving {
+                    for i in (0..n).step_by(8192) {
+                        let len = (n - i).min(8192);
+                        if trace.is_some() {
+                            if let Some(s) = self
+                                .model
+                                .and_then(|m| m.cached_shifts(name, first + i, len))
+                            {
+                                shifts.extend_from_slice(&s);
+                                continue;
+                            }
+                        }
+                        let (w, s) = self.catalog.matrix_from(name, first + i, len, self.fetch)?;
+                        if trace.is_none() {
+                            if head {
+                                matvec(&w, x, &mut raw[i..i + len]);
+                            } else {
+                                weights.extend(w);
+                            }
+                        }
+                        shifts.extend(s);
                     }
-                    if head && b.proving && trace.is_none() {
-                        matvec(&w, x, &mut raw[i..i + len]);
+                    if shifts.len() != n || shifts.iter().any(|s| !(1..=24).contains(s)) {
+                        return Err(format!("bad matrix shifts for {name}").into());
                     }
-                    if !head {
-                        weights.extend(w);
-                    }
-                    shifts.extend(s);
                 }
                 o.insert(Matrix {
                     weights,
@@ -1512,25 +1818,35 @@ impl Graph<V> for Program<'_> {
                 return Err(format!("wrong quantization trace for {name}").into());
             }
         }
+        // Empty verifier hints have no effect on wire allocation. The
+        // projection obtains every real shift from authenticated bytes.
+        let placeholder;
+        let shifts = if b.proving {
+            &job.shifts
+        } else {
+            placeholder = vec![24; n];
+            &placeholder
+        };
         let (y, out) = if head {
             if first != 0 || !job.calls.is_empty() {
                 return Err("expected a single vocabulary projection".into());
             }
-            self.logits(&mut b, &raw, &job.shifts)?
+            self.logits(&mut b, &raw, shifts)?
         } else {
             let rounded: Vec<_> = raw
                 .into_iter()
-                .zip(&job.shifts)
-                .map(|(v, &s)| b.rounded(v, s))
+                .zip(shifts)
+                .map(|(v, &s)| b.matrix_round(v, s))
                 .collect();
             #[cfg(test)]
             if name.ends_with(".ffn_down_exps.weight") {
-                if let Some(z) = rounded.iter().find(|z| z.r.id != CONST) {
-                    mutations::mark("down quotient", z.y);
-                    mutations::mark("down remainder", z.r);
+                if let Some(z) = rounded.first() {
+                    mutations::mark("down quotient", z.value.y);
+                    mutations::mark("down remainder", z.value.r);
+                    mutations::mark("down complement", z.upper);
                 }
             }
-            let y = rounded.iter().map(|z| z.y).collect();
+            let y = rounded.iter().map(|z| z.value.y).collect();
             (y, Output::Rounded(rounded))
         };
         // At most 8192 * 2^15 * 2^31 = 2^59, including both signed minima.
@@ -1573,25 +1889,38 @@ fn transpose(
             _ => return None,
         }
     }
-    let mut sums = vec![[0i64; 8]; cols];
-    for (row, c) in w.chunks_exact(cols).zip(r) {
-        let k: [i64; 8] =
-            std::array::from_fn(|j| ((c.0[j / 2] >> (30 * (j % 2))) & 0x3fff_ffff) as i64);
-        for (s, &x) in sums.iter_mut().zip(row) {
-            for j in 0..8 {
-                s[j] += k[j] * i64::from(x);
+    // Each tile keeps 8 KiB of partial sums hot. Split the public
+    // challenges once and reuse them across independent column ranges.
+    const TILE: usize = 128;
+    let digits: Vec<[i32; 8]> = r
+        .iter()
+        .map(|c| std::array::from_fn(|j| ((c.0[j / 2] >> (30 * (j % 2))) & 0x3fff_ffff) as i32))
+        .collect();
+    let mut result = vec![E4::ZERO; cols];
+    let tile = |(block, out): (usize, &mut [E4])| {
+        let mut sums = [[0i64; 8]; TILE];
+        for (row, k) in w.chunks_exact(cols).zip(&digits) {
+            let xs = &row[block * TILE..][..out.len()];
+            for (s, &x) in sums.iter_mut().zip(xs) {
+                for j in 0..8 {
+                    s[j] += i64::from(k[j]) * i64::from(x);
+                }
             }
         }
+        for (v, s) in out.iter_mut().zip(&sums) {
+            *v = E4(std::array::from_fn(|j| {
+                signed60(i128::from(s[2 * j]) + (i128::from(s[2 * j + 1]) << 30))
+            }));
+        }
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if w.len() >= 65536 {
+        use rayon::prelude::*;
+        result.par_chunks_mut(TILE).enumerate().for_each(tile);
+        return Some(result);
     }
-    Some(
-        sums.into_iter()
-            .map(|s| {
-                E4(std::array::from_fn(|j| {
-                    signed60(i128::from(s[2 * j]) + (i128::from(s[2 * j + 1]) << 30))
-                }))
-            })
-            .collect(),
-    )
+    result.chunks_mut(TILE).enumerate().for_each(tile);
+    Some(result)
 }
 
 struct Ports<'a> {
@@ -1617,27 +1946,54 @@ impl Projection for Ports<'_> {
         }
         for ((name, first, n), matrix) in &self.jobs {
             let cols = matrix.calls.first()?.0.len();
-            let r: Vec<_> = (0..*n).map(|_| tr.draw_e4(b"qwen4/output-row")).collect();
+            let r: Vec<_> = coins(tr, b"qwen4/output-row/xof/v1", *n).collect();
             let mut rw = vec![E4::ZERO; cols];
+            let mut shifts = Vec::with_capacity(*n);
             for (part, c) in r.chunks(8192).enumerate() {
                 let i = part * 8192;
-                let material;
-                let w = if matrix.weights.is_empty() {
-                    let (weights, shifts) = self
-                        .catalog
-                        .matrix_from(name, first + i, c.len(), self.fetch)
-                        .ok()?;
-                    if shifts != matrix.shifts[i..i + c.len()] {
-                        return None;
+                let rows = i..i + c.len();
+                let expected = matrix.shifts.get(rows.clone());
+                let cached = self
+                    .engine
+                    .filter(|_| expected.is_some())
+                    .map(|e| e.project_cached_i16(name, first + i, cols, c));
+                let v = match cached {
+                    Some(Ok(v)) => {
+                        shifts.extend_from_slice(expected?);
+                        v
                     }
-                    material = weights;
-                    &material[..]
-                } else {
-                    &matrix.weights[i * cols..(i + c.len()) * cols]
+                    Some(Err(ProveError::Unsupported)) | None => {
+                        if matrix.weights.is_empty() {
+                            let (v, s) = self
+                                .catalog
+                                .project_from(name, first + i, c, self.fetch)
+                                .ok()?;
+                            if expected.is_some_and(|old| old != s) {
+                                return None;
+                            }
+                            shifts.extend(s);
+                            v
+                        } else {
+                            shifts.extend_from_slice(expected?);
+                            transpose(
+                                &matrix.weights[i * cols..rows.end * cols],
+                                c,
+                                cols,
+                                self.engine,
+                            )?
+                        }
+                    }
+                    _ => return None,
                 };
-                for (dst, v) in rw.iter_mut().zip(transpose(w, c, cols, self.engine)?) {
-                    *dst = dst.add(v);
+                if v.len() != cols {
+                    return None;
                 }
+                for (dst, x) in rw.iter_mut().zip(v) {
+                    *dst = dst.add(x);
+                }
+            }
+            if shifts.len() != *n || shifts.iter().any(|s| !(1..=24).contains(s)) {
+                return None;
             }
             for (x, y) in &matrix.calls {
                 let alpha = tr.draw_e4(b"qwen4/input-column");
@@ -1646,25 +2002,24 @@ impl Projection for Ports<'_> {
                 }
                 match y {
                     Output::Rounded(y) => {
-                        for ((&z, &k), &shift) in y.iter().zip(&r).zip(&matrix.shifts) {
-                            let k = alpha.mul(k);
-                            for (v, c) in z.terms(shift) {
-                                f.add(v, k.scale(signed60(c.into())));
-                            }
+                        let bounds = coins(tr, b"qwen4/remainder/xof/v1", y.len());
+                        for (((z, &k), &shift), bound) in y.iter().zip(&r).zip(&shifts).zip(bounds)
+                        {
+                            z.project(&mut f, shift, alpha.mul(k), bound);
                         }
                     }
                     Output::Argmax {
                         winner,
-                        raw,
+                        dot,
                         score,
                         signs,
                         slack,
                     } => {
                         let mut slacks = slack.iter();
-                        for (j, (&k, &shift)) in r.iter().zip(&matrix.shifts).enumerate() {
+                        for (j, (&k, &shift)) in r.iter().zip(&shifts).enumerate() {
                             let k = alpha.mul(k);
                             if j == *winner {
-                                f.add(*raw, k);
+                                dot.project(&mut f, shift, k, tr.draw_e4(b"qwen4/winner-bound"));
                                 continue;
                             }
                             let strict = usize::from(j < *winner);
@@ -1694,6 +2049,7 @@ pub(super) struct Segment<'a> {
 }
 
 pub(super) struct Setup<'a> {
+    pub model: Option<&'a super::FullQwen4IntModel>,
     pub catalog: &'a FullQwen4Catalog,
     pub fetch: &'a Fetch<'a>,
     pub engine: Option<&'a dyn FusedTableEngine>,
@@ -1755,6 +2111,7 @@ impl<'a> Setup<'a> {
         left: Option<&mut Boundary>,
         right: Option<&mut Boundary>,
         routes: Option<&[u8]>,
+        templates: &mut Templates,
     ) -> Result<Segment<'a>> {
         let proving = routes.is_none();
         let mut trace = std::collections::VecDeque::new();
@@ -1768,6 +2125,7 @@ impl<'a> Setup<'a> {
             }
         }
         let g = Program {
+            model: self.model,
             catalog: self.catalog,
             fetch: self.fetch,
             engine: self.engine,
@@ -1786,7 +2144,7 @@ impl<'a> Setup<'a> {
             for i in 0..self.tokens.len() * WIDTH {
                 input.push(b.word(values.map_or(0, |v| v[i]), 32, false));
             }
-            edges.push(Edge::new(&mut b, &input, edge));
+            edges.push(Edge::new(&mut b, &input, edge, templates));
         }
         let mut next = vec![];
         if let Some((pos, id)) = self.head {
@@ -1848,13 +2206,14 @@ impl<'a> Setup<'a> {
                 &mut g.b.borrow_mut(),
                 &next,
                 right.ok_or("missing output commitment")?,
+                templates,
             ));
         }
         let route = g.route.into_inner();
         if route.len() != g.cursor.get() || !g.trace.borrow().is_empty() {
             return Err("unexpected Qwen4 route or trace length".into());
         }
-        let compiled = g.b.into_inner().finish()?;
+        let compiled = g.b.into_inner().finish_with(templates)?;
         let ports = Ports {
             compiled,
             edges,

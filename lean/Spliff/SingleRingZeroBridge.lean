@@ -449,6 +449,20 @@ def advCons (S : List Int) := (dist g A S).prob (consistencyWin g A)
 def epsExt (S : List Int) := (dist g A S).prob (success g A)
 def eps (S : List Int) := (projections p).eval fun J => (challenges p S).prob (verify g A J)
 
+/-- Second stage of `runUniqWald`. It is entered only after a complete
+first attempt, and draws from the complete attempts alone. -/
+def afterFirst (S : List Int) (c : Coins) : Experiment Bool :=
+  if complete (base g) A c then
+    (completeCond S (base g) A).bind fun d => Experiment.pure (uniquenessWin g A c d)
+  else
+    Experiment.pure false
+
+/-- One attempt, followed by a second one repeated until it completes.
+The output is the uniqueness test of `advUniq` on the two attempts. -/
+def runUniqWald (S : List Int) : Experiment Bool := (dist g A S).bind (afterFirst g A S)
+
+def advUniqWald (S : List Int) := (runUniqWald g A S).prob id
+
 variable {g A} {c d : Coins}
 
 private theorem realizeBlock (s : Strict p) (hs : ChallengeAlphabet p S)
@@ -680,12 +694,16 @@ private theorem cover {α : Type} {D : Experiment α} (law : rewind% Experiment.
   simp only [rewind% vAdd]
   exact step
 
-private theorem perKey (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlphabet p S) :
+/-- Acceptance is covered by extraction, the four statistical events, a
+consistency collision and disagreement with one fixed reference. -/
+private theorem offCover (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlphabet p S)
+    (x : Sample) (ref : ∀ b, b < g.B → ∀ a, a < p.K →
+      let r := refs (p := p) x b a
+      r.1 = 1 ∨ Reference p A (g.C A b a) r) :
     let err := Frac.ofDiv p.K (S.length^p.tau) + Frac.ofDiv (g.B*p.K) (2^p.nProj) +
       epsGramExact S.length p.tau + Frac.ofDiv 1 (S.length^p.tau)
-    let gap := Frac.sub (eps g A S) (epsExt g A S + err + advCons g A S)
-    gap * gap ≤ advUniq g A S := by
-  obtain ⟨x,ref,uniq⟩ := modal g A s hs
+    value (eps g A S) ≤
+      value (epsExt g A S + err + advCons g A S) + value ((dist g A S).prob (off g A x)) := by
   let D := dist g A S
   let law := rewind% attemptsLaw hs (base g) A
   let proj := rewind% projLaw p
@@ -719,17 +737,144 @@ private theorem perKey (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlph
     (fun _ => partition s hs x)
   let err := Frac.ofDiv p.K (S.length^p.tau) + Frac.ofDiv (g.B*p.K) (2^p.nProj) +
       epsGramExact S.length p.tau + Frac.ofDiv 1 (S.length^p.tau)
-  have le : Frac.sub (eps g A S) (epsExt g A S + err + advCons g A S) ≤ D.prob (off g A x) := by
-    apply rewind% vSubLe
-    unfold value at acc
-    rw [← acc]
-    refine Rat.le_trans (ratLE.mp bd) ?_
-    unfold value err epsExt advCons
-    simp only [rewind% vAdd,← Rat.add_assoc]
-    exact rewind% plus (rewind% plus (rewind% plus (rewind% plus (rewind% plus
-      (rewind% plus Rat.le_refl (ratLE.mp (rewind% repeatBound hs (base g) A))) fr) hg) hp)
-        Rat.le_refl) Rat.le_refl
+  change value (eps g A S) ≤ value (epsExt g A S + err + advCons g A S) + value (D.prob (off g A x))
+  unfold value at acc ⊢
+  rw [← acc]
+  refine Rat.le_trans (ratLE.mp bd) ?_
+  unfold value err epsExt advCons
+  simp only [rewind% vAdd,← Rat.add_assoc]
+  exact rewind% plus (rewind% plus (rewind% plus (rewind% plus (rewind% plus
+    (rewind% plus Rat.le_refl (ratLE.mp (rewind% repeatBound hs (base g) A))) fr) hg) hp)
+      Rat.le_refl) Rat.le_refl
+
+private theorem perKey (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlphabet p S) :
+    let err := Frac.ofDiv p.K (S.length^p.tau) + Frac.ofDiv (g.B*p.K) (2^p.nProj) +
+      epsGramExact S.length p.tau + Frac.ofDiv 1 (S.length^p.tau)
+    let gap := Frac.sub (eps g A S) (epsExt g A S + err + advCons g A S)
+    gap * gap ≤ advUniq g A S := by
+  obtain ⟨x,ref,uniq⟩ := modal g A s hs
+  have le := rewind% vSubLe _ _ _ (offCover g A s hs x ref)
   exact Frac.le_trans (Frac.mul_le_mul le le) uniq
+
+/-- The reference that minimizes the missed mass is missed no more often
+than a repeated second attempt exposes a uniqueness collision. -/
+private theorem modalLinear (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlphabet p S) :
+    ∃ x : Sample, (∀ b, b < g.B → ∀ a, a < p.K →
+      let r := refs (p := p) x b a
+      r.1 = 1 ∨ Reference p A (g.C A b a) r) ∧
+      (dist g A S).prob (off g A x) ≤ advUniqWald g A S := by
+  let D := dist g A S
+  let miss := fun x => D.prob (off g A x)
+  let pi := D.prob (complete (base g) A)
+  have law := rewind% attemptsLaw hs (base g) A
+  obtain ⟨x,hx,_,best⟩ := minimizer miss (D.support.map (sample g A)) (fun _ _ => (1,[]))
+  refine ⟨x,?_,?_⟩
+  · intro b hb a ha
+    rcases hx with rfl | hx
+    · left; simp [refs,columns,ha,decode]
+    obtain ⟨c,hc,rfl⟩ := List.mem_map.mp hx
+    by_cases ok : complete (base g) A c
+    · right
+      unfold refs sample
+      simp only [ok,↓reduceIte]
+      exact (candidate_spec s (realizeBlock s hs hc ok hb)).1 a ha
+    left; simp [refs,sample,ok,columns,ha,decode]
+  apply ratLE.mpr
+  change value (miss x) ≤ _
+  by_cases hpos : 0 < pi.num
+  · let invPi : Frac := ⟨pi.den, pi.num, hpos⟩
+    have second (c : Coins) (hc : c ∈ D.support) (ok : complete (base g) A c) :
+        value (miss x) ≤ value (D.eval fun u =>
+          if complete (base g) A u then hit (id (uniquenessWin g A c u)) else 0) := by
+      refine Rat.le_trans (ratLE.mp (best _ (List.mem_map.mpr ⟨c,hc,rfl⟩))) ?_
+      apply rewind% Experiment.Law.mono law
+      intro u hu
+      by_cases h : off g A (sample g A c) u
+      · have cu := (Bool.and_eq_true_iff.mp h).1
+        rw [ite_eq_left cu]
+        exact rewind% hitLe fun _ => collide s hs hc hu ok h
+      rw [show hit (off g A (sample g A c) u) = 0 by simp [hit,h],rewind% vZero]
+      exact rewind% valNN _
+    have step : ∀ c ∈ D.support,
+        value (invPi * miss x * hit (complete (base g) A c)) ≤
+          value ((afterFirst g A S c).eval fun b => hit (id b)) := by
+      intro c hc
+      by_cases ok : complete (base g) A c
+      · have e : (afterFirst g A S c).eval (fun b => hit (id b)) =
+            invPi * D.eval (fun u =>
+              if complete (base g) A u then hit (id (uniquenessWin g A c u)) else 0) := by
+          simp only [afterFirst,ok,↓reduceIte,Experiment.bind,Experiment.pure,completeCond]
+          rw [dite_eq_left hpos]
+        rw [e]
+        unfold value
+        simp only [rewind% vMul,ok,hit,↓reduceIte,rewind% vOne,Rat.mul_one]
+        exact Rat.mul_le_mul_of_nonneg_left (second c hc ok) (rewind% valNN invPi)
+      have z : hit (complete (base g) A c) = 0 := by simp [hit,ok]
+      unfold value
+      rw [z,rewind% vMul,rewind% vZero,Rat.mul_zero]
+      exact rewind% valNN _
+    have bd := rewind% Experiment.Law.mono law step
+    have scale : value (invPi * miss x) * value pi = value (miss x) := by
+      unfold value
+      rw [rewind% vMul,Rat.mul_comm (rewind% val invPi),Rat.mul_assoc,
+        Rat.mul_comm (rewind% val invPi),rewind% val_mul_recip hpos,Rat.mul_one]
+    exact Rat.le_trans (rewind% leEq (scale.symm.trans
+      (rewind% Experiment.Law.mul law (invPi * miss x) fun c => hit (complete (base g) A c)).symm)) bd
+  have zero : value pi = 0 := rewind% val_zero_of_num_zero (by omega)
+  have le : value (miss x) ≤ value pi :=
+    rewind% Experiment.Law.mono law fun c _ => rewind% hitLe fun h => (Bool.and_eq_true_iff.mp h).1
+  exact Rat.le_trans (Rat.le_trans le (rewind% leEq zero)) (rewind% valNN _)
+
+/-- The repeated second stage has the expected cost of one attempt. -/
+private theorem waldCalls (g : Game p) (A : Mat) (hs : ChallengeAlphabet p S) :
+    (runUniqWald g A S).calls ≤ ((2 * (p.K + 1) : Nat) : Frac) := by
+  let D := dist g A S
+  let pi := D.prob (complete (base g) A)
+  have law := rewind% attemptsLaw hs (base g) A
+  have cond := rewind% completeCondLaw hs (base g) A
+  have one : value D.calls ≤ value ((p.K + 1 : Nat) : Frac) :=
+    Rat.le_trans (rewind% leEq (rewind% attemptCost hs (base g) A))
+      (ratLE.mp (expectedCalls_le hs (base g) A))
+  have stage (c : Coins) : value (afterFirst g A S c).calls =
+      value ((completeCond S (base g) A).calls * hit (complete (base g) A c)) := by
+    unfold afterFirst value
+    by_cases ok : complete (base g) A c
+    · simp only [ok,↓reduceIte,hit,rewind% vMul,rewind% vOne,Rat.mul_one]
+      exact rewind% finishCalls cond (uniquenessWin g A c)
+    simp only [ok,Bool.false_eq_true,↓reduceIte,hit,rewind% vMul,rewind% vZero,Rat.mul_zero]
+    exact rewind% vZero
+  have second : value (D.eval fun c => (afterFirst g A S c).calls) ≤ value D.calls := by
+    have e : value (D.eval fun c => (afterFirst g A S c).calls) =
+        value (completeCond S (base g) A).calls * value pi :=
+      (rewind% Experiment.Law.congr law fun c _ => stage c).trans
+        (rewind% Experiment.Law.mul law _ _)
+    rw [e]
+    unfold completeCond value
+    dsimp only
+    split
+    · rename_i hpos
+      rw [rewind% vMul,Rat.mul_assoc,Rat.mul_comm (rewind% val D.calls),← Rat.mul_assoc,
+        Rat.mul_comm (rewind% val _) (rewind% val pi),rewind% val_mul_recip hpos,Rat.one_mul]
+      exact Rat.le_refl
+    · have z : rewind% val (Experiment.pure (⟨fun _ _ => 0,fun _ _ => 0,fun _ _ => 0⟩ : Coins)).calls = 0 :=
+        rewind% vZero
+      rw [z,Rat.zero_mul]
+      exact rewind% valNN _
+  apply ratLE.mpr
+  change value (D.calls + D.eval fun c => (afterFirst g A S c).calls) ≤ _
+  unfold value at one second ⊢
+  rw [rewind% vAdd,rewind% vNat,Nat.two_mul,Rat.natCast_add,← rewind% vNat]
+  exact rewind% plus one (Rat.le_trans second one)
+
+private theorem perKeyLinear (g : Game p) (A : Mat) (s : Strict p) (hs : ChallengeAlphabet p S) :
+    let err := Frac.ofDiv p.K (S.length^p.tau) + Frac.ofDiv (g.B*p.K) (2^p.nProj) +
+      epsGramExact S.length p.tau + Frac.ofDiv 1 (S.length^p.tau)
+    eps g A S ≤ epsExt g A S + err + advCons g A S + advUniqWald g A S := by
+  obtain ⟨x,ref,uniq⟩ := modalLinear g A s hs
+  apply ratLE.mpr
+  unfold value
+  rw [rewind% vAdd]
+  exact Rat.le_trans (offCover g A s hs x ref) (Rat.add_le_add_left.mpr (ratLE.mp uniq))
 
 
 private theorem avgAdd (keys : List Mat) (f h : Mat → Frac) :
@@ -783,6 +928,18 @@ private theorem average (keys : List Mat) (hk : 0 < keys.length) (e : Frac)
     (discrete_cauchy_schwarz_frac _ hk (fun i => m (keys[i]?.getD (fun _ _ => 0))))
     (kmono (fun A => m A * m A) un h))
 
+private theorem averageLinear (keys : List Mat) (hk : 0 < keys.length) (e : Frac)
+    (f ex co un : Mat → Frac) (h : ∀ A, f A ≤ ex A + e + co A + un A) :
+    keyAvg keys f ≤ keyAvg keys ex + e + keyAvg keys co + keyAvg keys un := by
+  have bd := ratLE.mp (show keyAvg keys f ≤ keyAvg keys fun A => ex A + e + co A + un A from
+    Frac.mul_le_mul (Frac.le_refl _) (sumFrac_le fun _ _ => h _))
+  rw [avgAdd keys (fun A => ex A + e + co A) un,avgAdd keys (fun A => ex A + e) co,
+    avgAdd keys ex (fun _ => e),avgConst keys hk] at bd
+  apply ratLE.mpr
+  unfold value at bd ⊢
+  rw [rewind% vAdd,rewind% vAdd,rewind% vAdd]
+  exact bd
+
 theorem collision_of_win {β : Int} {v : Nat → Option Vec}
     (h : anyRangeBool g.B (fun b => won p A β (v b))) :
     ∃ b, b < g.B ∧ ∃ z, v b = some z ∧ MSISCollisionLe p A β z := by
@@ -824,6 +981,37 @@ theorem shared_block_theorem3_prime_knowledge_soundness {p : GramParams}
 #print axioms p60_eight_slot_splitting
 #print axioms p60_lyubashevsky_seiler
 #print axioms shared_block_theorem3_prime_knowledge_soundness
+
+open Shared in
+/-- Shared-block Theorem 3′ with the second attempt repeated until it
+completes. The uniqueness term enters once, with coefficient one, where
+the two-attempt statement bounds a squared gap. The acceptance,
+extraction and consistency terms are those of the two-attempt statement.
+The cost bounds refer to the `Experiment.calls` fields. -/
+theorem shared_block_theorem3_prime_wald_linear_soundness {p : GramParams}
+    (g : Game p) (S : List Int) (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S) :
+    let err := Frac.ofDiv p.K (S.length^p.tau) + Frac.ofDiv (g.B*p.K) (2^p.nProj) +
+      epsGramExact S.length p.tau + Frac.ofDiv 1 (S.length^p.tau)
+    (∀ A, (dist g A S).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
+      (runUniqWald g A S).calls ≤ ((2 * (p.K + 1) : Nat) : Frac)) ∧
+    (∀ A c, success g A c → witness g A (W (p := p) (sample g A c))) ∧
+    (∀ A c, consistencyWin g A c → ∃ b, b < g.B ∧ ∃ z,
+      consVector (gated g b) A c = some z ∧ MSISCollisionLe p A (betaConsUncond p) z) ∧
+    (∀ A c d, uniquenessWin g A c d → ∃ b, b < g.B ∧ ∃ z,
+      uniqVector (gated g b) A c d = some z ∧ MSISCollisionLe p A (betaUniq p) z) ∧
+    keyAvg keys (fun A => eps g A S) ≤
+      keyAvg keys (fun A => epsExt g A S) + err + keyAvg keys (fun A => advCons g A S) +
+        keyAvg keys (fun A => advUniqWald g A S) := by
+  refine ⟨fun A => ⟨?_,waldCalls g A hs⟩,fun A c h => ((success_iff g A c).mp h).2,
+    fun A c h => collision_of_win (g := g) (v := fun b => consVector (gated g b) A c) h,
+    fun A c d h => collision_of_win (g := g) (v := fun b => uniqVector (gated g b) A c d) h,
+    averageLinear keys hk _ _ _ _ _ (fun A => perKeyLinear g A s hs)⟩
+  apply Shared.ratLE.mpr
+  exact Rat.le_trans (rewind% leEq (rewind% attemptCost hs (base g) A))
+    (Shared.ratLE.mp (expectedCalls_le hs (base g) A))
+
+#print axioms shared_block_theorem3_prime_wald_linear_soundness
 
 
 /-! ## Two compression rounds
@@ -2520,6 +2708,25 @@ theorem cone_knowledge (blocks : Nat) (d : ConeDesc) (input : Nat → Bool) (out
   rw [int8ChallengeAlphabet_length] at bound
   exact bound
 
+/-- The repeated-attempt bound at the same descriptor, key and alphabet. -/
+theorem cone_knowledge_wald_linear (blocks : Nat) (d : ConeDesc) (input : Nat → Bool)
+    (out : Nat → Nat → Bool) (C : Mat → Nat → Mat) (Y : Mat → Mat → Nat → Mat)
+    (G : Mat → Mat → Mat) (Z : Mat → Mat → Mat → Nat → Mat)
+    (keys : List Mat) (hk : 0 < keys.length) :
+    let g := coneGame blocks d input out C Y G Z
+    let S := int8ChallengeAlphabet
+    let stat := Frac.ofDiv 256 (255^18) + Frac.ofDiv ((blocks+1)*256) (2^128) +
+      epsGramExact 255 18 + Frac.ofDiv 1 (255^18)
+    (∀ A, (runUniqWald g A S).calls ≤ ((514 : Nat) : Frac)) ∧
+    keyAvg keys (fun A => eps g A S) ≤
+      keyAvg keys (fun A => epsExt g A S) + stat + keyAvg keys (fun A => advCons g A S) +
+        keyAvg keys (fun A => advUniqWald g A S) := by
+  let g := coneGame blocks d input out C Y G Z
+  obtain ⟨calls,_,_,_,bound⟩ := shared_block_theorem3_prime_wald_linear_soundness
+    g _ keys hk pm60Strict int8PM60
+  rw [int8ChallengeAlphabet_length] at bound
+  exact ⟨fun A => (calls A).2,bound⟩
+
 end Shared
 
 namespace PM.HV
@@ -2725,7 +2932,9 @@ open PositiveConeGram.AxiomAudit in
   Spliff.SingleRingZeroBridge.p60_eight_slot_splitting
   Spliff.SingleRingZeroBridge.p60_lyubashevsky_seiler
   Spliff.SingleRingZeroBridge.shared_block_theorem3_prime_knowledge_soundness
+  Spliff.SingleRingZeroBridge.shared_block_theorem3_prime_wald_linear_soundness
   Spliff.SingleRingZeroBridge.Shared.cone_knowledge
+  Spliff.SingleRingZeroBridge.Shared.cone_knowledge_wald_linear
   Spliff.SingleRingZeroBridge.Shared.homomorphic_block_fold
   Spliff.SingleRingZeroBridge.pm60_zero_bridge_succinct_composed_soundness
   Spliff.SingleRingZeroBridge.PM.pm60_honest_complete

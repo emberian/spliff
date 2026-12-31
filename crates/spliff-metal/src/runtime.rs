@@ -108,6 +108,23 @@ kernels! {
     pm60_forward => 32,
     pm60_dot => 128,
     pm60_reduce => 128,
+    digit_encode => 128,
+    digit_partial => 256,
+    digit_partial_sum => 256,
+    digit_coins => 128,
+    digit_fold => 32,
+    digit_finish => 128,
+    range_scale => 128,
+    range_missing => 32,
+    range_reduce => 32,
+    range_hist => 128,
+    range_bins => 128,
+    range_quads => 32,
+    range_third => 32,
+    range_low => 128,
+    range_grid => 32,
+    range_bind => 128,
+    range_restore => 128,
 }
 
 pub(super) struct Device {
@@ -194,19 +211,25 @@ pub(super) struct Job<'a> {
 
 impl Job<'_> {
     pub fn buffer(&self, words: usize) -> Buffer {
-        let bytes = words.max(1).checked_mul(4).unwrap();
+        self.try_buffer(words).expect("Metal shared buffer")
+    }
+    pub fn try_buffer(&self, words: usize) -> Option<Buffer> {
+        let bytes = words.max(1).checked_mul(4)?;
+        if bytes > unsafe { msg!(self.runtime.device.id(),"maxBufferLength"=>usize) } {
+            return None;
+        }
         let raw = unsafe {
             msg!(self.runtime.device.id(),"newBufferWithLength:options:"=>Id,bytes=>usize,0=>usize)
         };
-        let obj = Object::new(raw, "shared buffer", null_mut()).unwrap();
+        let obj = Object(NonNull::new(raw)?);
         let ptr = unsafe { msg!(obj.id(),"contents"=>*mut u32) };
-        Buffer {
+        Some(Buffer {
             _obj: obj,
-            ptr: NonNull::new(ptr).unwrap(),
+            ptr: NonNull::new(ptr)?,
             words,
             owned: true,
             needs_scrub: self.needs_scrub,
-        }
+        })
     }
     pub fn upload(&self, data: &[u32]) -> Buffer {
         let mut buf = self.buffer(data.len());

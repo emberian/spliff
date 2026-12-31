@@ -1,4 +1,4 @@
-import Spliff.Srel.Codec
+import Spliff.Srel.SsaFusion
 
 /-! Independent SSA builder for the integer operations used by the VM
     emitter. Handles 0 and 1 are literals. Only external nodes name table
@@ -74,6 +74,9 @@ def plus (a b : Bits) (sub := false) : Dag Bits := do
     lo := lo+1
   if lo == a.size then
     return (a.zip b).map fun (x,y) => if sub && x == y then 0 else max x y
+  let cancel := fun i => sub && i < lo && a[i]! == b[i]!
+  let a := a.mapIdx fun i x => if cancel i then 0 else x
+  let b := b.mapIdx fun i x => if cancel i then 0 else x
   if a.all (· ≤ 1) && b.all (· ≤ 1) then
     let mut c := sub.toNat
     let mut z := #[]
@@ -198,6 +201,33 @@ private def count (d : Nat) (xs low : Bits) (flip := false) : Gen Unit := do
     if flip then op (.not d d)
   else op (.popCount d xs)
 
+/-- The linear constraints actually used by emitParity. The single-input
+fast path either aliases the input or emits the inverted row with p = []. -/
+def xorEquation (xs : List Wire) (r : Wire) (p : List Wire) (invert : Bool) :=
+  if invert then SsaFusion.invertedParityRow xs r p else SsaFusion.parityRow xs (r::p)
+
+theorem xorEquation_sound (w : Array Bool) (one : w[1]! = true) (xs p : List Wire)
+    (r : Wire) (flip : Bool) (arity : 1 ≤ xs.length ∧ xs.length ≤ 31)
+    (width : p.length = xs.length.log2)
+    (bounds : TermsInBounds w (xorEquation xs r p flip).terms.toList false)
+    (ok : checkRow w (xorEquation xs r p flip) = true) :
+    w[r]! = ((xs.map fun i => w[i]!).foldr Bool.xor false ^^ flip) ∧
+      2^p.length ≤ xs.length ∧ xs.length < 2^(p.length+1) := by
+  have hn : xs.length ≠ 0 := by omega
+  have hp : p.length ≤ 4 := by
+    have := (Nat.log2_lt hn (k := 5)).mpr (by omega)
+    omega
+  refine ⟨?_, by rw [width]; exact Nat.le_of_not_lt fun h =>
+    (Nat.lt_irrefl _) ((Nat.log2_lt hn).mpr h), by rw [width]; exact Nat.lt_log2_self⟩
+  cases flip
+  · simpa using ((SsaFusion.check_parity_row_iff w xs p r hp bounds).mp ok).1
+  · simpa using ((SsaFusion.check_inverted_parity_iff w one xs p r hp bounds).mp ok).1
+
+private def incrementComplement (dst top tmp x : Nat) : Gen Unit := do
+  op (.not tmp x)
+  for a in [dst:top] do op (.skipAdd a tmp #[a,a,tmp,tmp,0,0,0].toVector)
+  op (.xor top top tmp)
+
 private def emitParity (xs : Bits) (flip : Bool) : Gen Wire := do
   if xs.isEmpty then return flip.toNat
   if xs.size == 1 then
@@ -208,16 +238,18 @@ private def emitParity (xs : Bits) (flip : Bool) : Gen Wire := do
     return d
   let n := xs.size.log2+1
   let d ← alloc n
-  let mut eq : Array (Wire × Int8) := xs.map (·,1)
-  eq := if flip then eq ++ #[(d,1),(1,-1)] else eq.push (d,-1)
-  for j in [1:n] do eq := eq.push (d+j,-(2^j : Nat).toInt8)
-  row eq
+  let high := (List.range (n-1)).map fun i => d+1+i
+  row (xorEquation xs.toList d high flip).terms
   count d xs xs
   if flip then op (.not d d)
   return d
 
 private def emitAdd (w : Bits) (s : Sum) (stop : Nat) (xs : Operands) : Gen (Bits × Nat) := do
   let m := (xs.size-1).log2+1
+  let signed := xs.size == 2 || stop-s.lo > 1
+  let xs := xs.map fun (word,neg) => (word, signed && neg)
+  let first := (← get).numWires
+  let mut restore := false
   let negs := (xs.filter (·.2)).size
   let mut carry := (Array.range m).map fun i => (negs.testBit i).toNat
   let mut wires := w
@@ -234,11 +266,16 @@ private def emitAdd (w : Bits) (s : Sum) (stop : Nat) (xs : Operands) : Gen (Bit
       let mut col := #[]
       let mut low := #[carry[0]!]
       let mut tmp := dst+m
+      let mut deferred := #[]
       for (word,neg) in xs do
         let x := wires[word[start+j]!]!
-        low := low.push x
+        let deferBit := neg && x > 1 && tmp == (← get).numWires
+        low := low.push (if deferBit then 0 else x)
         if x != 0 then eq := eq.push (Weighted.packTerm x (if neg then -1 else 1) j)
-        if neg && x > 1 then
+        if deferBit then
+          deferred := deferred.push x
+          col := col.push 0
+        else if neg && x > 1 then
           op (.not tmp x)
           col := col.push tmp
           tmp := tmp+1
@@ -246,12 +283,22 @@ private def emitAdd (w : Bits) (s : Sum) (stop : Nat) (xs : Operands) : Gen (Bit
       if negs > 0 then eq := eq.push (Weighted.packTerm 1 negs.toInt8 j)
       scratch := max scratch tmp
       for x in carry, h in [:m] do col := col ++ Array.replicate (2^h) x
-      count dst col low (negs%2 == 1)
+      count dst col low ((negs-deferred.size)%2 == 1)
+      if !deferred.isEmpty then
+        if dst != first then restore := true
+        let spare := if dst == first then dst+m+1 else first
+        for x in deferred do incrementComplement dst (dst+m) spare x
       wires := wires.set! (s.bit (start+j)) dst
       eq := eq.push (Weighted.packTerm dst (-1) j)
       carry := (Array.range m).map (dst+1+·)
     for x in carry, j in [:m] do eq := eq.push (Weighted.packTerm x (-1) (n+j))
     row eq .weighted
+  if restore then
+    let mut a := wires[xs[0]!.1[s.lo]!]!
+    for (x,_) in xs.extract 1 xs.size do
+      op (.xor first a wires[x[s.lo]!]!)
+      a := first
+  if stop == s.a.size && xs.size == 2 then wires := wires.set! (s.bit stop) carry[0]!
   return (wires,scratch)
 
 def lower (g : Graph) (roots : Bits) : Gen Bits := do
@@ -327,5 +374,70 @@ def finish (scratch : Nat) : Gen Unit := do
   for w in #[scratch,scratch+1] ++ (Array.range (n+slots.size)).map (base+·) do
     op (.xor w 0 0)
     row #[(w,1)]
+
+/-! Block semantics. A leader reads the register and RAM snapshots once.
+New definitions shadow older definitions, including stores to dynamic addresses.
+Reads and writes have the same cell width. Partial overlaps require byte cells. -/
+namespace Block
+
+abbrev Reg := Fin 32
+abbrev Word := BitVec 64
+
+structure State where
+  regs : Reg → Word
+  ram : Word → Word
+
+inductive Instr where
+  | alu (rd a b : Reg) (op : Word → Word → Word)
+  | load (rd base : Reg) (offset : Word)
+  | store (base src : Reg) (offset : Word)
+
+def write {ι : Type} [DecidableEq ι] (v : ι → Word) (i : ι) (x : Word) :=
+  fun j => if j = i then x else v j
+
+def step (s : State) : Instr → State
+  | .alu d a b f =>
+    if d = 0 then s else { s with regs := write s.regs d (f (s.regs a) (s.regs b)) }
+  | .load d a k =>
+    if d = 0 then s else { s with regs := write s.regs d (s.ram (s.regs a + k)) }
+  | .store a b k => { s with ram := write s.ram (s.regs a + k) (s.regs b) }
+
+structure Definitions where
+  reg : List (Reg × Word) := []
+  mem : List (Word × Word) := []
+
+def read {ι : Type} [DecidableEq ι] (entry : ι → Word) : List (ι × Word) → ι → Word
+  | [], j => entry j
+  | (i,x) :: xs, j => if j = i then x else read entry xs j
+
+def retire (s : State) (p : Definitions) : State :=
+  ⟨read s.regs p.reg, read s.ram p.mem⟩
+
+def forward (s : State) (p : Definitions) (inst : Instr) : Definitions :=
+  let r := read s.regs p.reg
+  match inst with
+  | .alu d a b f =>
+    if d = 0 then p else { p with reg := (d, f (r a) (r b)) :: p.reg }
+  | .load d a k =>
+    if d = 0 then p else { p with reg := (d, read s.ram p.mem (r a + k)) :: p.reg }
+  | .store a b k => { p with mem := (r a + k, r b) :: p.mem }
+
+theorem retire_forward (s : State) (p : Definitions) (i : Instr) :
+    retire s (forward s p i) = step (retire s p) i := by
+  cases i <;> simp only [forward, step] <;> first | rfl | split <;> rfl
+
+theorem leader_forwarding_eq_sequential (s : State) (code : List Instr) (p : Definitions) :
+    retire s (code.foldl (forward s) p) = code.foldl step (retire s p) := by
+  induction code generalizing p with
+  | nil => rfl
+  | cons i code ih => rw [List.foldl_cons, ih, retire_forward, List.foldl_cons]
+
+theorem store_load_forward (s : State) (p : Definitions) (a b d : Reg)
+    (k : Word) (hd : d ≠ 0) :
+    let p' := forward s p (.store a b k)
+    (retire s (forward s p' (.load d a k))).regs d = (retire s p).regs b := by
+  simp [retire, forward, read, hd]
+
+end Block
 
 end Spliff.Srel.Vm.Ssa

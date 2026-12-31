@@ -399,11 +399,11 @@ impl Session {
         self.stage_parts(base, [words])
     }
 
-    // The final page of the tree key can carry the basis in the same DMA.
-    fn stage_parts<const N: usize>(
+    // The final page of the tree key can carry roots and block indices in the same DMA.
+    fn stage_parts<'a>(
         &mut self,
         mut base: DevicePtr,
-        parts: [&[u32]; N],
+        parts: impl IntoIterator<Item = &'a [u32]>,
     ) -> Result<()> {
         self.queues[0].reclaim(&self.d, &mut self.times)?;
         let h = self.queues[0].host;
@@ -458,29 +458,52 @@ impl Session {
     }
 
     fn stage_bytes(&mut self, base: DevicePtr, digits: &[i8]) -> Result<()> {
-        if !digits.len().is_multiple_of(4) {
+        self.stage_signed::<false>(base, digits)
+    }
+
+    // Pack eight signed radix-four digits into the two table indices
+    // consumed by the range kernel, directly on the pinned page.
+    fn stage_radix4(&mut self, base: DevicePtr, digits: &[i8]) -> Result<()> {
+        self.stage_signed::<true>(base, digits)
+    }
+
+    fn stage_signed<const PACK: bool>(&mut self, base: DevicePtr, digits: &[i8]) -> Result<()> {
+        let per_word = if PACK { 16 } else { 4 };
+        if !digits.len().is_multiple_of(per_word) {
             return Err("incomplete CUDA upload word".into());
         }
         self.queues[1].reclaim(&self.d, &mut self.times)?;
         let h = self.queues[1].host;
-        for (i, chunk) in digits.chunks(4 * INPUT_WORDS).enumerate() {
+        for (i, chunk) in digits.chunks(per_word * INPUT_WORDS).enumerate() {
             if i != 0 {
                 self.times.stream_syncs += 1;
                 self.d.sync(self.compute)?;
             }
-            // SAFETY: each chunk fits in the pinned queue and contains
-            // whole u32s. Copy as bytes so the source need not be u32-aligned.
-            unsafe {
-                h.cast::<i8>()
-                    .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
-                self.d.upload(
-                    self.compute,
-                    base + 4 * (i * INPUT_WORDS) as u64,
-                    h,
-                    chunk.len() / 4,
-                )?;
+            let words = chunk.len() / per_word;
+            // SAFETY: the reclaimed page has INPUT_WORDS aligned words.
+            // Each chunk fills an integral number of words before DMA.
+            if PACK {
+                let dst = unsafe { std::slice::from_raw_parts_mut(h.cast::<u16>(), words * 2) };
+                for (out, d) in dst.iter_mut().zip(chunk.as_chunks::<8>().0) {
+                    // Bias by two modulo four in each byte, then compact
+                    // pairs, groups of four and finally all eight codes.
+                    let x = u64::from_le_bytes(d.map(|v| v as u8));
+                    let x = (x ^ 0x0202_0202_0202_0202) & 0x0303_0303_0303_0303;
+                    let x = (x | (x >> 6)) & 0x000f_000f_000f_000f;
+                    let x = (x | (x >> 12)) & 0x0000_00ff_0000_00ff;
+                    *out = (x | (x >> 24)) as u16;
+                }
+            } else {
+                unsafe {
+                    h.cast::<i8>()
+                        .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len())
+                };
             }
-            self.times.upload_bytes += std::mem::size_of_val(chunk) as u64;
+            unsafe {
+                self.d
+                    .upload(self.compute, base + 4 * (i * INPUT_WORDS) as u64, h, words)?
+            };
+            self.times.upload_bytes += (4 * words) as u64;
         }
         Ok(())
     }

@@ -160,6 +160,7 @@ impl FoldedTablePlan {
 struct Columns {
     rows: usize,
     ends: Vec<usize>,
+    doubled: Vec<bool>,
     entries: Vec<(u32, i32)>,
     wide: Vec<(u32, u32, i64)>,
 }
@@ -204,19 +205,13 @@ impl Columns {
         let rows = Self::visit(t, |i, row, k| {
             let count = ends.get_mut(i)?;
             if let Ok(small) = i32::try_from(k) {
-                // Each half of a field element is below 2^30. Bounding the
-                // column l1 norm keeps all signed partial dots below 2^63.
-                sums[i] += u64::from(small.unsigned_abs());
-                if sums[i] >= 1 << 33 {
-                    return None;
-                }
+                sums[i] = sums[i].checked_add(u64::from(small.unsigned_abs()))?;
                 *count += 1;
             } else {
                 wide.push((i as u32, row, k));
             }
             Some(())
         })?;
-        drop(sums);
         let mut len = 0;
         for end in &mut ends {
             let count = *end;
@@ -231,9 +226,40 @@ impl Columns {
             }
             Some(())
         })?;
+        // Bit decompositions often have several consecutive columns
+        // with exactly the same row indices and doubled coefficients.
+        // Compare the original columns before compacting them in place.
+        // Large exceptional terms are still applied separately below.
+        let mut doubled = vec![false; width];
+        let (mut prev, mut start) = (0, 0);
+        for (i, &end) in ends.iter().enumerate() {
+            doubled[i] = end != start
+                && end - start == start - prev
+                && entries[prev..start].iter().zip(&entries[start..end])
+                    .all(|(&(a, x), &(b, y))| a == b && x.checked_mul(2) == Some(y));
+            // Only columns evaluated directly need the split 30-bit
+            // dot bound. Doubling operates on reduced field elements.
+            if !doubled[i] && sums[i] >= 1 << 33 {
+                return None;
+            }
+            prev = start;
+            start = end;
+        }
+        let (mut start, mut next) = (0, 0);
+        for (end, &repeat) in ends.iter_mut().zip(&doubled) {
+            if !repeat {
+                entries.copy_within(start..*end, next);
+                next += *end - start;
+            }
+            start = *end;
+            *end = next;
+        }
+        entries.truncate(next);
+        entries.shrink_to_fit();
         Some(Self {
             rows: rows as usize,
             ends,
+            doubled,
             entries,
             wide,
         })
@@ -247,8 +273,15 @@ impl Columns {
             power = power.mul(gamma);
         }
         let mut start = 0;
-        for (w, &end) in dst.iter_mut().zip(&self.ends) {
+        let mut value = E4::ZERO;
+        for ((w, &end), &repeat) in dst.iter_mut().zip(&self.ends).zip(&self.doubled) {
+            if repeat {
+                value = value.add(value);
+                *w = w.add(value);
+                continue;
+            }
             if end == start {
+                value = E4::ZERO;
                 continue;
             }
             let mut low = [0i64; 4];
@@ -260,11 +293,12 @@ impl Columns {
                     high[j] += i64::from(v[j][1]) * i64::from(k);
                 }
             }
-            *w = w.add(E4(core::array::from_fn(|j| {
+            value = E4(core::array::from_fn(|j| {
                 let sum = i128::from(low[j]) + (i128::from(high[j]) << 30);
                 // A fixed multiple of P60 exceeds the largest negative lift.
                 red128_p60((sum + (i128::from(P60) << 35)) as u128)
-            })));
+            }));
+            *w = w.add(value);
             start = end;
         }
         for &(wire, row, k) in &self.wide {
@@ -333,6 +367,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn doubled_columns_exclude_prior_weights_and_wide_exceptions() {
+        let mut spec = TableSpec {
+            name: "limbs".into(),
+            num_wires: 512,
+            num_hints: 0,
+            public_ties: 0,
+            constraints: vec![],
+            forward_schedule: vec![],
+            onehot_chunks: vec![],
+        };
+        for i in 0..128 {
+            spec.constraints.push(SparseRow::weighted(
+                (0..512).map(|w| (w, if i % 2 == 0 { 3 } else { -5 }, (w % 8) as u8)),
+            ));
+        }
+        spec.constraints.push(SparseRow::weighted([(3, -1, 36)]));
+        let plan = Columns::prepare(&spec).unwrap();
+        assert_eq!(plan.entries.len(), 128 * 64);
+        let mut tr = Transcript::cascade();
+        let gamma = tr.draw_e4(b"gamma");
+        let mut power = tr.draw_e4(b"power");
+        let mut got = draw_e4_vec(&mut tr, b"existing", 512);
+        let mut want = got.clone();
+        plan.add(&mut got, power, gamma);
+        for g in &spec.constraints {
+            for (w, k) in g.coefficients() {
+                add_scaled_i64(&mut want[w as usize], power, k);
+            }
+            power = power.mul(gamma);
+        }
+        assert_eq!(got, want);
     }
 
     #[test]

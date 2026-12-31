@@ -17,7 +17,7 @@ type Proof<T> = Result<T, ProveError>;
 enum Input {
     Columns([usize; 6]),
     Signed16,
-    Signed8,
+    Signed8(usize),
 }
 const _: () = assert!(PCS_BLOCK == 2048 && S1_BLOCK == 512);
 
@@ -39,7 +39,20 @@ pub(super) struct Plan {
 
 impl Plan {
     fn new(d: &Job<'_>, key: &[Spectrum], pitch: usize, rings: usize, count: usize) -> Proof<Self> {
-        if key.len() != S1_RANK * pitch || rings == 0 || rings > pitch || count == 0 {
+        if key.len() != S1_RANK * pitch {
+            return Err(ProveError::Layout);
+        }
+        Self::from_buffer(d, d.upload(words(key.as_flattened())), pitch, rings, count)
+    }
+
+    fn from_buffer(
+        d: &Job<'_>,
+        key: Buffer,
+        pitch: usize,
+        rings: usize,
+        count: usize,
+    ) -> Proof<Self> {
+        if key.len() != S1_RANK * pitch * 256 || rings == 0 || rings > pitch || count == 0 {
             return Err(ProveError::Layout);
         }
         // Each ring expands to a 1 KiB spectrum. Bound the shared workspace
@@ -48,7 +61,7 @@ impl Plan {
         let parts = rings.div_ceil(128);
         let roots = [0, 4, 2, 6, 1, 5, 3, 7].map(|e| pow60(ZETA16, e));
         Ok(Self {
-            key: d.upload(words(key.as_flattened())),
+            key,
             tw: d.upload(words(&roots)),
             spectra: d.buffer(limit * rings * 256),
             partial: d.buffer(limit * S1_RANK * parts * 256),
@@ -76,7 +89,11 @@ impl Plan {
                 (layout, np * k * wr * 2, false)
             }
             Input::Signed16 => ([0; 6], count * self.rings * 32, false),
-            Input::Signed8 => ([0; 6], count * self.rings * 16, true),
+            Input::Signed8(first) => (
+                [first, 0, 0, 0, 0, 0],
+                (first + count) * self.rings * 16,
+                true,
+            ),
         };
         if data.len() < required {
             return Err(ProveError::Layout);
@@ -212,7 +229,38 @@ pub(super) fn radix4(d: &Job<'_>, key: &[Spectrum], digits: &[i8]) -> Proof<Vec<
             }
             buf
         });
-        images.extend_from_slice(plan.compute(d, &data, blocks, Input::Signed8)?);
+        images.extend_from_slice(plan.compute(d, &data, blocks, Input::Signed8(0))?);
+    }
+    Ok(images)
+}
+
+/// The resident layer is already zero-extended and in key order. Use the
+/// full key pitch even for a shorter logical block. No stripe gathering.
+pub(super) fn resident(
+    d: &Job<'_>,
+    key: &[Spectrum],
+    data: &Buffer,
+    width: usize,
+    count: usize,
+) -> Proof<Vec<Image>> {
+    let pitch = key.len() / S1_RANK;
+    if !matches!(pitch, 2048 | 4096 | 8192) || pitch < width || key.len() != pitch * S1_RANK {
+        return Err(ProveError::Unsupported);
+    }
+    let _pool = Pool::new();
+    let src = words(key.as_flattened());
+    // SAFETY: the plan stays local and every batch completes before
+    // returning the prover's read-only frequency key.
+    let shared = unsafe { d.shared(src.as_ptr().cast_mut(), src.len()) };
+    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
+        eprintln!("metal pm60_key pitch={pitch} shared={}", shared.is_some());
+    }
+    let buffer = shared.unwrap_or_else(|| d.upload(src));
+    let mut plan = Plan::from_buffer(d, buffer, pitch, width, count)?;
+    let mut images = Vec::with_capacity(count);
+    for first in (0..count).step_by(plan.limit) {
+        let n = plan.limit.min(count - first);
+        images.extend_from_slice(plan.compute(d, data, n, Input::Signed8(first))?);
     }
     Ok(images)
 }

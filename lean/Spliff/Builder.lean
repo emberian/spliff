@@ -3,6 +3,24 @@ open PositiveConeGram.TopLevel PositiveConeGram.SchwartzZippel
 namespace Spliff.Circuits
 set_option maxHeartbeats 1000000
 
+/-- Additional rows can read any stored coordinate, including internal gate
+outputs. Both directions use the same assignment for the DAG and the ports. -/
+def DagRows {n m : Nat} (d : ConeDag n m) (w : Vec) : Prop :=
+  let cc := compileDag d
+  ∀ r, r < cc.N → PositiveConeGram.Extraction.affineWire cc.M cc.L cc.c w r = 0 ∨ PositiveConeGram.Extraction.affineWire cc.M cc.L cc.c w r = 1
+
+theorem compileDag_restrict_iff {n m : Nat} (d : ConeDag n m)
+    (wf : WfDag d) (distinct : DistinctInputs d) (rows : (Fin m → Int) → Prop) :
+    (∃ w, DagRows d w ∧ rows (fun i => w i.val)) ↔
+    ∃ env, evalDag d env = true ∧ rows (fun i => witnessOfDag d env i.val) := by
+  constructor
+  · rintro ⟨w, hw, hr⟩
+    obtain ⟨_, eq, ok, _⟩ := compileDag_sound_over_Z d wf distinct w hw
+    refine ⟨_, ok, ?_⟩
+    exact (funext (fun i : Fin m => eq i.val i.isLt) : (fun i : Fin m => w i.val) = _) ▸ hr
+  · rintro ⟨env, ok, hr⟩
+    exact ⟨_, (compileDag_complete d wf env ok).2, hr⟩
+
 structure Shape where
   inputs : Nat
   slots : Nat

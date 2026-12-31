@@ -58,56 +58,6 @@ fn and_wire(t: &mut TableSpec, a: u32, b: u32) -> u32 {
     dst
 }
 
-// Materialize each row once. Small tables transpose directly from the
-// packed words. For larger tables keep 64-lane planes for arbitrary
-// prover replays, including unaligned intervals and short final panels.
-fn packed_rows(
-    w: &mut Witness,
-    t: TableSpec,
-    rows: usize,
-    public: Option<Vec<u8>>,
-    prover: bool,
-    emit: impl Fn(usize, &mut Row) + Sync,
-) -> u16 {
-    if !prover {
-        let source = Packed::new(rows, &t, |_| unreachable!("relation has no witness"));
-        return w.with_outputs(t, source, public, 1);
-    }
-    let width = t.num_hints as usize;
-    let words = width.div_ceil(64);
-    let mut data = Zeroizing::new(vec![0u64; words * rows]);
-    data.par_chunks_exact_mut(words)
-        .enumerate()
-        .for_each(|(i, data)| {
-            let mut row = Row { data, pos: 0 };
-            emit(i, &mut row);
-            assert_eq!(row.pos, width);
-        });
-    if rows < 64 {
-        return w.prepacked_table(t, rows, public, data);
-    }
-    let mut planes = Zeroizing::new(vec![0u64; width * rows.div_ceil(64)]);
-    planes
-        .par_chunks_exact_mut(width)
-        .zip(data.par_chunks(64 * words))
-        .for_each(|(dst, src)| {
-            for (j, out) in dst.chunks_mut(32).enumerate() {
-                for (half, group) in src.chunks(32 * words).enumerate() {
-                    let mut tile = [0; 32];
-                    for (x, row) in tile.iter_mut().zip(group.chunks_exact(words)) {
-                        *x = (row[j / 2] >> (32 * (j % 2))) as u32;
-                    }
-                    spliff_core::srel::transpose32(&mut tile);
-                    for (v, x) in out.iter_mut().zip(tile) {
-                        *v |= u64::from(x) << (32 * half);
-                    }
-                }
-            }
-        });
-    let source = Packed::new(rows, &t, move |out| out.copy_groups(width, &planes));
-    w.with_outputs(t, source, public, 1)
-}
-
 fn pin(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
     for (i, chunk) in bytes.chunks(8).enumerate() {
         let mut data = [0; 8];
@@ -300,7 +250,7 @@ const SEED: u32 = 2 + 8 * PUBLIC as u32;
 const DIGEST: u32 = SEED + 256;
 const HINTS: u32 = DIGEST + 256;
 const SLACK: u32 = HINTS + 1024;
-fn challenge(w: &mut Witness, records: &[Record], public: Vec<u8>) -> (u16, Vec<OneHotChunkSpec>) {
+fn challenge(w: &mut Witness, records: &Arc<Vec<Record>>, public: Vec<u8>) -> (u16, Vec<OneHotChunkSpec>) {
     let n = public.len() / PUBLIC;
     let bits = n.next_power_of_two().ilog2() as u8;
     let mut t = public_table("challenge", SEED - 2, SLACK + 7 - SEED + 2 * bits as u32);
@@ -321,7 +271,7 @@ fn challenge(w: &mut Witness, records: &[Record], public: Vec<u8>) -> (u16, Vec<
     }
     terms.extend((first..SLACK).map(|i| (i, 1, 1)));
     equation(&mut t, &terms, -80);
-    let id = packed_rows(w, t, n, Some(public), !records.is_empty(), |i, row| {
+    let id = record_rows(w, t, n, Some(public), records, move |records, i, row| {
         let rec = &records[i];
         row.bytes(&rec.seed);
         row.bytes(&rec.digest);
@@ -358,6 +308,15 @@ fn linked(data: &[u8]) -> Result<Witness> {
     assemble(&public, params, records)
 }
 
+/// Run ExpandA, NTT(t1) and mu preprocessing from (pk, message) records
+/// for the usual single SampleInBall block per signature.
+pub fn ml_dsa44_preprocess(public: &[u8]) -> Result<(SrelBundle, Vec<u8>)> {
+    if public.len() > PUBLIC * 1024 {
+        return Err("oversized ML-DSA-44 public batch".into());
+    }
+    ml_dsa44_relation(public, &vec![1; public.len() / PUBLIC])
+}
+
 /// Derive the verification relation and statement for concatenated
 /// 1312-byte public keys and 32-byte messages. Supply one SampleInBall
 /// block count per record (normally 1). These are public shape parameters.
@@ -380,6 +339,7 @@ pub fn ml_dsa44_relation(public: &[u8], sample_blocks: &[u8]) -> Result<(SrelBun
 }
 
 fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) -> Result<Witness> {
+    let records = Arc::new(records);
     let n = params.len();
     let mut count = 0u32;
     for p in &mut params {
@@ -393,13 +353,13 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     let uniform = params.iter().all(|p| p.blocks == params[0].blocks);
     let stride = (params[0].blocks + 7) as usize;
     let starts: Vec<_> = params.iter().map(|p| p.first as usize).collect();
-    packed_rows(
+    record_rows(
         &mut w,
         hashes::keccak(false),
         count as usize,
         None,
-        !records.is_empty(),
-        |i, row| {
+        &records,
+        move |records, i, row| {
             let index = if uniform {
                 i / stride
             } else {
@@ -410,13 +370,13 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
             }
         },
     );
-    let coeff = packed_rows(
+    let coeff = record_rows(
         &mut w,
         coeff::spec(),
         coeff::ROWS * n,
         None,
-        !records.is_empty(),
-        |i, row| {
+        &records,
+        move |records, i, row| {
             let rec = &records[i / coeff::ROWS];
             let start = (i % coeff::ROWS) * coeff::LANES as usize;
             let (p, j) = (start / 256, start % 256);
@@ -430,13 +390,13 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
         },
     );
     let (challenge, clock) = challenge(&mut w, &records, public.to_vec());
-    let absorption = packed_rows(
+    let absorption = record_rows(
         &mut w,
         absorb(),
         7 * n,
         None,
-        !records.is_empty(),
-        |i, row| {
+        &records,
+        move |records, i, row| {
             let rec = &records[i / 7];
             let j = i % 7;
             let last;

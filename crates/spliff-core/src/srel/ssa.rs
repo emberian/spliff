@@ -590,9 +590,7 @@ impl SsaDag {
                 }
             }
         }
-        // A frontend may batch many cones into the same table. Avoid a
-        // whole-table rescan on every append in optimized builds.
-        debug_assert!(t.check_schedule() && t.lower_popcounts().is_some());
+        assert!(t.check_schedule() && t.lower_popcounts().is_some());
         roots.iter().map(|b| wire[b.index()]).collect()
     }
 }

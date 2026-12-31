@@ -225,10 +225,25 @@ impl Columns {
     }
 }
 
+// One u16 holds all eight radix-four digits, biased by two. For a
+// narrow source the top digit is unsigned, so its code starts at 0x8000.
+// Expand at most one key block per worker, or a bounded stripe for folding.
+type Codes = [u16; PM60_D];
+
+fn expand_codes(src: &[Codes], dst: &mut Vec<i8>) {
+    dst.resize(src.len() * PM60_D * PLANES, 0);
+    for (out, &code) in dst.chunks_exact_mut(PLANES).zip(src.as_flattened()) {
+        for (j, x) in out.iter_mut().enumerate() {
+            *x = ((code >> (2 * j)) & 3) as i8 - 2;
+        }
+    }
+}
+
 pub(crate) struct Committed<'a> {
-    resident: Option<Box<dyn crate::stage1::DigitsHandle + 'a>>,
+    pub(crate) resident: Option<Box<dyn crate::stage1::DigitsHandle + 'a>>,
     shape: Shape,
     digits: Zeroizing<Vec<i8>>,
+    codes: Zeroizing<Vec<Codes>>,
     repeated: Vec<bool>,
     pub linear: Zeroizing<Vec<E4>>,
     masks: Zeroizing<Vec<E4>>,
@@ -335,14 +350,24 @@ impl<'a> Committed<'a> {
                     if blocks.len() != lay.m {
                         return Err(ProveError::Layout);
                     }
-                    let stride = lay.mp;
-                    let mut next = vec![[0; PM60_D]; PCS_GAMMA * stride];
-                    let images: Vec<_> = blocks
-                        .into_par_iter()
-                        .map(|row| row.map(PcsKey::finish_frequency_dot))
-                        .collect();
-                    for (j, image) in images.iter().enumerate() {
-                        put_image(&mut next, stride, j, image);
+                    let next = spectrum_level(blocks, lay.mp);
+                    if let Some(handle) = resident.filter(|_| {
+                        !lay.compact() && block_width_for_tree(next.len()) == PCS_BLOCK
+                    }) {
+                        match handle.upper_blocks(key.prepared_freqs(), &next) {
+                            Ok(rows) => {
+                                let n = next.len().div_ceil(PCS_BLOCK);
+                                if rows.len() != n {
+                                    return Err(ProveError::Layout);
+                                }
+                                let upper = spectrum_level(rows, n.next_power_of_two());
+                                let mut levels = vec![Vec::new(), next];
+                                levels.extend(PcsTree::build_levels(key, upper, privacy));
+                                return Ok(levels);
+                            }
+                            Err(ProveError::Unsupported) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     return Ok(higher(next));
                 }
@@ -413,7 +438,17 @@ impl<'a> Committed<'a> {
             _ => None,
         };
         let mut data = Zeroizing::new(Vec::new());
-        if resident.is_none() {
+        let mut codes = Zeroizing::new(Vec::new());
+        if resident.is_none() && shape.narrow && shape.data >= 262_144
+            && skips_zero_rings(privacy) && !cfg!(target_family = "wasm")
+        {
+            codes.resize(source.rings, [0u16; PM60_D]);
+            codes.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
+                let ring = checked_ring((source.read)(i), 1 << 14).ok_or(ProveError::InvalidRow)?;
+                *dst = ring.map(|x| (x as u16).wrapping_add(0xc000));
+                Ok::<_, ProveError>(())
+            })?;
+        } else if resident.is_none() {
             data.resize(shape.size * 64, 0i8);
             data.par_chunks_mut(64 * PLANES)
                 .enumerate()
@@ -430,7 +465,12 @@ impl<'a> Committed<'a> {
         drop(w0_digits);
         // The encoding of zero depends on the sign plane. Only complete
         // blocks can reuse the same image and the same partial evaluation.
-        let repeated = if let Some(lay) = layer
+        let repeated = if !codes.is_empty() {
+            let width = layer.as_ref().ok_or(ProveError::Layout)?.r_blk / PLANES;
+            codes.par_chunks_exact(width)
+                .map(|block| block.iter().all(|r| *r == [0xc000; PM60_D]))
+                .collect()
+        } else if let Some(lay) = layer
             .as_ref()
             .filter(|_| resident.is_none() && skips_zero_rings(privacy))
         {
@@ -442,7 +482,7 @@ impl<'a> Committed<'a> {
             Vec::new()
         };
         #[cfg(feature = "folded-profile")]
-        if resident.is_none()
+        if !data.is_empty()
             && shape.narrow
             && privacy == PrivacyMode::ZkStructuralZeroSkip
             && std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some()
@@ -475,7 +515,22 @@ impl<'a> Committed<'a> {
             (None, Some(cols), roots)
         } else {
             let lay = layer.ok_or(ProveError::Layout)?;
-            let levels = match Self::digit_levels(
+            let levels = if !codes.is_empty() {
+                #[cfg(target_family = "wasm")]
+                unreachable!();
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let next = commit_level(shape.size, lay.r_blk, lay.mp, &repeated, |_, range| {
+                        let mut buf = Zeroizing::new(Vec::new());
+                        expand_codes(&codes[range.start / PLANES..range.end / PLANES], &mut buf);
+                        key.commit_block_radix4(buf.as_chunks::<PM60_D>().0, true)
+                    });
+                    let mut levels = PcsTree::build_levels(key, next, privacy);
+                    levels.insert(0, Vec::new());
+                    levels
+                }
+            } else {
+            match Self::digit_levels(
                 key,
                 &lay,
                 &data,
@@ -493,6 +548,7 @@ impl<'a> Committed<'a> {
                     Self::digit_levels(key, &lay, &data, privacy, &repeated, None, None)?
                 }
                 other => other?,
+            }
             };
             timer.next("hide_source");
             let tree = hide_tree(levels, key, &mask_bank, privacy)?;
@@ -503,6 +559,7 @@ impl<'a> Committed<'a> {
             shape,
             resident,
             digits: data,
+            codes,
             repeated,
             linear,
             masks,
@@ -795,6 +852,7 @@ pub(crate) fn prove<'a>(
             &linear,
             &v,
             &current.digits,
+            &current.codes,
             &current.masks,
             partials,
         )
@@ -842,6 +900,14 @@ pub(crate) fn prove<'a>(
         let partials = match current.resident.as_ref().map(|h| h.partials(&weights)) {
             Some(Ok(v)) if v.len() == lay.m => v,
             Some(Ok(_)) => return Err(ProveError::Layout),
+            None if !current.codes.is_empty() => {
+                let row = DigitWeights::new(&weights);
+                current.codes.par_chunks(lay.r_blk / PLANES)
+                    .map_init(|| Zeroizing::new(Vec::new()), |buf, block| {
+                        expand_codes(block, buf);
+                        row.partial(buf.as_chunks::<PM60_D>().0, privacy)
+                    }).collect()
+            }
             None => cpu(&current.digits),
             Some(Err(ProveError::Unsupported)) => {
                 current.digits.resize(shape.size * 64, 0);
@@ -880,6 +946,22 @@ pub(crate) fn prove<'a>(
             h.fold(&c, &mut out).map(|()| out)
         }) {
             Some(Ok(v)) => v,
+            None if !current.codes.is_empty() => {
+                let mut out = Zeroizing::new(vec![[0i64; PM60_D]; lay.r_blk]);
+                let mut buf = Zeroizing::new(Vec::new());
+                const BLOCKS: usize = 32;
+                for (i, chunk) in current.codes.chunks(BLOCKS * lay.r_blk / PLANES).enumerate() {
+                    expand_codes(chunk, &mut buf);
+                    let first = i * BLOCKS;
+                    let end = c.len().min(first + BLOCKS);
+                    let part = fold_digits(&c[first..end], lay.r_blk, &buf,
+                        &current.repeated[first..current.repeated.len().min(end)], privacy);
+                    for (sum, &x) in out.as_flattened_mut().iter_mut().zip(part.as_flattened()) {
+                        *sum += x;
+                    }
+                }
+                out
+            }
             None | Some(Err(ProveError::Unsupported)) => {
                 if current.digits.is_empty() {
                     current.digits.resize(shape.size * 64, 0);
@@ -896,6 +978,7 @@ pub(crate) fn prove<'a>(
         timer.next("release_digits");
         drop(current.resident.take());
         drop(current.digits);
+        drop(current.codes);
         timer.next("repack");
         let mut data = Zeroizing::new(vec![[0; 64]; lay.next.data]);
         for (i, x) in folded.iter().enumerate() {

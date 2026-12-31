@@ -141,6 +141,11 @@ pub trait Channel {
     fn round_reusing(&mut self, d: usize, _grid: Vec<F>) -> Option<Vec<F>> {
         self.round(d)
     }
+    /// A prover may derive an endpoint from the previous unmasked claim.
+    /// Readers always consume the full grid.
+    fn round_with_claim(&mut self, d: usize, grid: Vec<F>, _claim: Option<F>) -> Option<Vec<F>> {
+        self.round_reusing(d, grid)
+    }
     fn bind(&mut self, x: F);
 }
 mod mask;
@@ -869,6 +874,7 @@ fn run(
     sess: &mut Session<'_>,
     projection: Option<&dyn Projection>,
 ) -> Option<Opening> {
+    let mut timer = crate::profile::Span::new("link_index");
     let hidden = sess.masked();
     if hidden {
         tr.absorb_bytes(b"links/e4/hiding/v1", &[]);
@@ -892,9 +898,11 @@ fn run(
         &mut roms,
         &mut operands,
     )?;
+    timer.next("link_twist");
     let claim = claim.add(&twist(
         s, l, &tau, tr, sess, &mut rows, memories, &mut reads,
     )?);
+    timer.next("link_bindings");
     let claim = claim.add(&bindings(
         s, l, tr, &tau, &roms, &reads, &operands, &mut rows,
     )?);
@@ -949,6 +957,7 @@ fn run(
     // All fixed links of a given table height use the same row point.
     // A full bank XOF trace can cross 2^19 rows. Cache its dense
     // selectors too. All heights together use < 2^21 E4s (64 MiB).
+    timer.next("link_selectors");
     let mut selectors = vec![None; st.r.len() + 1];
     let mut strides = Default::default();
     // Each term's coefficient and public factors at the row point, and
@@ -991,6 +1000,7 @@ fn run(
         }
         scales.push(term);
     }
+    timer.next("link_open");
     let mut forms = Vec::with_capacity(opened.len());
     let total = |scales: &[F]| scales.iter().fold(F::ZERO, |a, &b| a.add(b));
     let r = if hidden {
@@ -1044,6 +1054,7 @@ fn run(
         }
         r
     };
+    timer.next("link_wires");
     let mut op = Opening {
         r,
         weights: s
@@ -1081,6 +1092,7 @@ fn run(
     }
     // Send the partials before any alpha coins: in the clear, or each
     // under its own pad.
+    timer.next("link_partials");
     op.z_pad = sess.pads();
     let mut lhs = Aff::default();
     for (a, e) in eq_table(&op.r[..bits(l.k)]).into_iter().enumerate() {

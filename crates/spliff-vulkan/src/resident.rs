@@ -553,7 +553,13 @@ impl ResidentFold for State<'_> {
         for (t, table) in self.tables.iter().enumerate() {
             let width = table.width;
             let z = planes + width * (k / 32);
-            let batch = ((ARENA_WORDS - z) / (9 * width)).min(64) as usize;
+            // Each table has its own pitch, so recompute the available
+            // output rows after reserving its transposed planes.
+            let batch =
+                (ARENA_WORDS.checked_sub(z).ok_or(Unsupported)? / (9 * width)).min(64) as usize;
+            if batch == 0 {
+                return Err(Unsupported);
+            }
             let np = self.fl.p_cnt[t];
             let mut rows = Vec::with_capacity(np * width as usize);
             for first in (0..np).step_by(batch) {

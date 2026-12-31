@@ -1,4 +1,4 @@
-//! Engine-backed columns for a single unlinked table. All challenge
+//! Engine-backed B4 columns, stacked independently per table. All challenge
 //! generation and the terminal opening are shared with the PM60 fold.
 use crate::{folded::RingOp, FusedTableEngine, ProveError, TableInputStream};
 use rayon::prelude::*;
@@ -66,20 +66,34 @@ impl Columns {
         let stride = shape.stride();
         let group = shape.pack.checked_mul(stride).ok_or(ProveError::Layout)?;
         let image_words = shape.image_words();
-        let columns = shape.groups.checked_mul(fl.k).ok_or(ProveError::Layout)?;
+        let columns = fl.c_panels(shape.table).checked_mul(fl.k).ok_or(ProveError::Layout)?;
         let len = columns.checked_mul(image_words).ok_or(ProveError::Layout)?;
-        let wr = fl.w_rings[0];
+        let wr = fl.w_rings[shape.table];
         if group == 0
             || len == 0
             || wr > stride / 64
-            || fl.p_cnt[0]
+            || fl.p_cnt[shape.table]
                 .checked_mul(fl.k)
                 .and_then(|n| n.checked_mul(wr))
                 != Some(words.len())
         {
             return Err(ProveError::Layout);
         }
-        match engine.packed_b4(fl, words, privacy) {
+        // The native stack kernels consume one table at a time. Keep
+        // the global K and pass only the current table's packing axes.
+        let local;
+        let geometry = if fl.n.len() == 1 {
+            fl
+        } else {
+            let t = shape.table;
+            local = FoldedLayout {
+                n: vec![fl.n[t]], w_rings: vec![wr], c_pack: vec![shape.pack],
+                p_cnt: vec![fl.p_cnt[t]], p_pad: vec![fl.p_pad[t]],
+                ..fl.clone()
+            };
+            &local
+        };
+        match engine.packed_b4(geometry, words, privacy) {
             Ok(v) => return Self::from_images(v, shape, fl),
             Err(ProveError::Unsupported) => {}
             Err(e) => return Err(e),
@@ -95,7 +109,7 @@ impl Columns {
             for (u, col) in (i * batch..).zip(cols.iter_mut()) {
                 for (lane, row) in col.chunks_exact_mut(stride / 64).enumerate() {
                     let p = (u / fl.k) * shape.pack + lane;
-                    if p < fl.p_cnt[0] {
+                    if p < fl.p_cnt[shape.table] {
                         let idx = (p * fl.k + u % fl.k) * wr;
                         row[..wr].copy_from_slice(&words[idx..idx + wr]);
                     } else {
@@ -140,7 +154,7 @@ impl Columns {
     ) -> Result<Self, ProveError> {
         let image_words = shape.image_words();
         let mut images = Zeroizing::new(images);
-        let cols = shape.groups.checked_mul(fl.k).ok_or(ProveError::Layout)?;
+        let cols = fl.c_panels(shape.table).checked_mul(fl.k).ok_or(ProveError::Layout)?;
         if images.is_empty() || cols.checked_mul(image_words) != Some(images.len()) {
             return Err(ProveError::Layout);
         }
@@ -157,6 +171,11 @@ impl Columns {
             r[B4_N..].copy_from_slice(&a.p2);
             Ok(())
         })?;
+        // Kernels emit only live groups. The multilinear group axis
+        // also contains wholly empty groups, whose images are zero.
+        let padded = shape.groups.checked_mul(fl.k)
+            .and_then(|n| n.checked_mul(image_words)).ok_or(ProveError::Layout)?;
+        images.resize(padded, 0);
         Ok(Self {
             data: images,
             image_words,
@@ -166,7 +185,14 @@ impl Columns {
         let n = self.data.len() / self.image_words;
         let plane = i / n;
         let start = (i % n) * self.image_words + (plane / C_DIGITS) * PM60_D;
-        core::array::from_fn(|c| split(i64::from(self.data[start + c]), C_BASE)[plane % C_DIGITS])
+        // Adding half a digit at each lower position incorporates all
+        // balanced carries before masking. Canonical images are < 2^31.
+        const BIAS: u32 = (C_BASE * (C_BASE + 1) / 2) as u32;
+        let d = plane % C_DIGITS;
+        let shift = C_BASE.ilog2() * d as u32;
+        let offset = if d < 2 { C_BASE as i32 / 2 } else { 0 };
+        let row = self.data[start..].first_chunk::<PM60_D>().unwrap();
+        row.map(|v| (((v + BIAS) >> shift) & (C_BASE as u32 - 1)) as i32 - offset)
     }
 }
 
@@ -345,7 +371,7 @@ fn check_response(z: &[Row]) -> Result<(), ProveError> {
 }
 
 pub(crate) struct Responses {
-    aux: Zeroizing<Vec<[i32; AUX]>>,
+    aux: Zeroizing<Vec<[DigitRing; AUX]>>,
 }
 impl Responses {
     pub(crate) fn new(
@@ -381,8 +407,8 @@ impl Responses {
         if spectra.len() != len / B4_N {
             return Err(ProveError::Layout);
         }
-        let mut aux = Zeroizing::new(vec![[0; AUX]; len]);
-        aux.par_chunks_exact_mut(B4_N)
+        let mut aux = Zeroizing::new(vec![[[0; PM60_D]; AUX]; len / PM60_D]);
+        aux.par_chunks_exact_mut(CHUNKS)
             .zip(spectra.par_iter_mut())
             .enumerate()
             .try_for_each(|(index, (dst, pair))| {
@@ -412,7 +438,7 @@ impl Responses {
                     let q1 = q / p;
                     let d = (q1 + Q_BASE / 2).rem_euclid(Q_BASE) - Q_BASE / 2;
                     let e = (q1 - d) / Q_BASE;
-                    dst[i] = [
+                    let digits = [
                         q0 as i32,
                         d as i32,
                         i32::try_from(e).map_err(|_| ProveError::Layout)?,
@@ -420,6 +446,9 @@ impl Responses {
                         b,
                         c,
                     ];
+                    for (plane, value) in dst[i / PM60_D].iter_mut().zip(digits) {
+                        plane[i % PM60_D] = value;
+                    }
                 }
                 Ok(())
             })?;
@@ -429,12 +458,12 @@ impl Responses {
     pub(crate) fn ring(&self, shape: &Shape, fl: &FoldedLayout, z: &[Row], i: usize) -> DigitRing {
         let j = i.wrapping_sub(shape.z.offset);
         if j < shape.z.len {
-            let stride = fl.w_pad_rings[0];
-            let p = j / stride % fl.p_pad[0];
-            let t = j / stride / fl.p_pad[0];
+            let stride = fl.w_pad_rings[shape.table];
+            let p = j / stride % fl.p_pad[shape.table];
+            let t = j / stride / fl.p_pad[shape.table];
             let start = j % stride * PM60_D;
             let mut ring = [0; PM60_D];
-            if p < fl.p_cnt[0] && start < shape.width {
+            if p < fl.p_cnt[shape.table] && start < shape.width {
                 for (dst, x) in ring
                     .iter_mut()
                     .zip(&z[p * shape.width + start..(p + 1) * shape.width])
@@ -452,7 +481,7 @@ impl Responses {
             if t < TAU {
                 let start =
                     (j / k % shape.groups * TAU + t) * shape.image_words() + plane / AUX * PM60_D;
-                return core::array::from_fn(|c| self.aux[start + c][plane % AUX]);
+                return self.aux[start / PM60_D][plane % AUX];
             }
         }
         [0; PM60_D]
@@ -463,9 +492,9 @@ mod host;
 
 // Transpose negacyclic multiplication against the randomly weighted
 // output. Mix ranks and primes before the convolution with u.
-fn adjoint(polys: &[B4Ring], w: &Weights, u: &[E4; PM60_D]) -> [[E4; PM60_D]; CHUNKS] {
-    let mut shifted = [[E4::ZERO; PM60_D]; CHUNKS];
-    for (s, chunk) in shifted.iter_mut().enumerate() {
+fn shifted_key(polys: &[B4Ring], w: &Weights) -> [E4; B4_N] {
+    let mut shifted = [E4::ZERO; B4_N];
+    for (s, chunk) in shifted.as_chunks_mut::<PM60_D>().0.iter_mut().enumerate() {
         let mut sums = [[0i128; 4]; PM60_D];
         for (k, a) in polys.iter().enumerate() {
             for (i, poly) in [&a.p1, &a.p2].into_iter().enumerate() {
@@ -484,20 +513,17 @@ fn adjoint(polys: &[B4Ring], w: &Weights, u: &[E4; PM60_D]) -> [[E4; PM60_D]; CH
         }
         *chunk = sums.map(|x| E4(x.map(signed60)));
     }
-    core::array::from_fn(|k| {
-        core::array::from_fn(|i| {
-            let mut sum = E4::ZERO;
-            for d in 0..PM60_D {
-                let s = k + (d + i) / PM60_D;
-                let term = shifted[s % CHUNKS][d].mul(u[(d + i) % PM60_D]);
-                sum = if s < CHUNKS {
-                    sum.add(term)
-                } else {
-                    sum.sub(term)
-                };
-            }
-            sum
-        })
+    shifted
+}
+
+fn adjoint(shifted: &[E4; B4_N], u: &[E4; PM60_D]) -> [E4; B4_N] {
+    core::array::from_fn(|i| {
+        let (k, c) = (i / PM60_D, i % PM60_D);
+        E4::sum_products((0..PM60_D).map(|d| {
+            let s = k + (d + c) / PM60_D;
+            let x = shifted[s % CHUNKS * PM60_D + d];
+            (if s < CHUNKS { x } else { E4::ZERO.sub(x) }, u[(d + c) % PM60_D])
+        }))
     })
 }
 
@@ -511,48 +537,49 @@ pub(crate) fn linear_ops(
     beta: &[E4; TAU],
     u: &[E4; PM60_D],
     factor: E4,
-) {
+    device: Option<&dyn crate::stage1::DigitsHandle>,
+) -> Result<(), ProveError> {
     let [c, z, q] = shape.segments(fl);
-    let mut entries = Vec::with_capacity(shape.c_len + shape.aux.len);
-    for r in 0..shape.rings() {
-        for (d, weight) in w.c(r).into_iter().enumerate() {
-            for (g, &p) in panel.iter().enumerate() {
-                let scale = factor.mul(weight).mul(p);
-                let start = c + ((r * C_DIGITS + d) * shape.groups + g) * fl.k;
-                entries.extend(
-                    alpha_bc
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &v)| (start + i, scale.mul(v))),
-                );
+    // Factor the column challenge out of every C and quotient block.
+    // The basis is reused for every rank, digit and panel group.
+    for (seg_off, columns, digits, pitch) in [
+        (c, alpha_bc, C_DIGITS, fl.k),
+        (q, beta.as_slice(), AUX, TAU.next_power_of_two()),
+    ] {
+        let mut blocks = Vec::with_capacity(shape.rings() * digits * shape.groups);
+        for r in 0..shape.rings() {
+            let weights = if digits == C_DIGITS { &w.c(r)[..] } else { &w.aux(r)[..] };
+            for &weight in weights {
+                let scale = factor.mul(weight);
+                for &p in panel {
+                    blocks.push((blocks.len() * pitch, scale.mul(p)));
+                }
             }
         }
-        for (d, weight) in w.aux(r).into_iter().enumerate() {
-            for (g, &p) in panel.iter().enumerate() {
-                let scale = factor.mul(weight).mul(p);
-                let start = q + ((r * AUX + d) * shape.groups + g) * TAU.next_power_of_two();
-                entries.extend(
-                    beta.iter()
-                        .enumerate()
-                        .map(|(i, &v)| (start + i, scale.mul(v))),
-                );
-            }
-        }
+        ops.push(RingOp::MatrixBlocks {
+            seg_off,
+            cols: columns.len(),
+            blocks,
+            base: columns.iter().map(|&x| u.map(|v| x.mul(v))).collect(),
+        });
     }
-    ops.push(RingOp::Sparse { entries, b: *u });
     let stride = shape.stride() / B4_N;
     let key = protocol::coefficients(stride * shape.pack);
-    let wr = fl.w_pad_rings[0];
-    let base: Vec<_> = key
-        .par_chunks_exact(B4_RANK)
-        .map(|polys| adjoint(polys, w, u))
-        .collect();
+    let wr = fl.w_pad_rings[shape.table];
+    let shifted: Vec<_> = key.par_chunks_exact(B4_RANK).map(|p| shifted_key(p, w)).collect();
+    let base = match device.map(|gpu| gpu.b4_adjoint(&shifted, u)) {
+        None | Some(Err(ProveError::Unsupported)) => shifted.par_iter().map(|v| adjoint(v, u)).collect(),
+        Some(result) => result?,
+    };
+    if base.len() != shifted.len() {
+        return Err(ProveError::Layout);
+    }
     for lane in 0..shape.pack {
         let mut blocks = Vec::new();
         for (j, &b) in beta.iter().enumerate() {
-            for p in (lane..fl.p_cnt[0]).step_by(shape.pack) {
+            for p in (lane..fl.p_cnt[shape.table]).step_by(shape.pack) {
                 blocks.push((
-                    (j * fl.p_pad[0] + p) * wr,
+                    (j * fl.p_pad[shape.table] + p) * wr,
                     factor.mul(b).mul(panel[p / shape.pack]),
                 ));
             }
@@ -562,9 +589,45 @@ pub(crate) fn linear_ops(
             seg_off: z,
             cols,
             blocks,
-            base: base[lane * stride..].as_flattened()[..cols].to_vec(),
+            base: base[lane * stride..].as_flattened().as_chunks::<PM60_D>().0[..cols].to_vec(),
         });
     }
+    Ok(())
+}
+
+/// One signed digit per Z column lets all three linear operators use
+/// the same block contraction. Expand only the public panel weights.
+pub(crate) fn matrices<'a>(
+    ops: &'a mut [RingOp],
+    z: crate::stage1::W0Z,
+) -> Option<Vec<crate::stage1::W0Matrix<'a>>> {
+    use crate::stage1::W0Matrix;
+    ops.iter_mut().map(|op| {
+        Some(match op {
+            RingOp::Sparse { entries, b } => W0Matrix {
+                base: core::slice::from_ref(b),
+                blocks: entries.clone(),
+            },
+            RingOp::MatrixBlocks { seg_off, cols, blocks, base } => W0Matrix {
+                base: base.get(..*cols)?,
+                blocks: blocks.iter().map(|&(i, w)| (*seg_off + i, w)).collect(),
+            },
+            RingOp::TensorZ { t: 0, pack: 1, panel_w, wire_w, tau_w, scale } => {
+                wire_w.resize(z.panel * PM60_D, E4::ZERO);
+                let mut blocks = Vec::with_capacity(TAU * panel_w.len());
+                for (j, &tau) in tau_w.iter().enumerate() {
+                    let weight = tau.mul(*scale);
+                    for (p, &panel) in panel_w.iter().enumerate() {
+                        if panel != E4::ZERO {
+                            blocks.push((z.start + j * z.plane + p * z.panel, weight.mul(panel)));
+                        }
+                    }
+                }
+                W0Matrix { base: wire_w.as_chunks::<PM60_D>().0, blocks }
+            }
+            _ => return None,
+        })
+    }).collect()
 }
 
 // A 1024-column fold reuses the same sign for all columns. Transpose

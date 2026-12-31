@@ -2,6 +2,7 @@
 //! output root and both balances to the next invocation in a single fold.
 //! The verification key depends only on the program and block count.
 use super::*;
+use rayon::prelude::*;
 use spliff_core::srel::WireLink;
 mod compile;
 
@@ -127,6 +128,10 @@ pub struct Execution {
     pub retirements: usize,
 }
 
+fn name(n: usize) -> String {
+    format!("rv64im/state_rollup/{n}/{}", blake3::hash(CODE))
+}
+
 fn relation(image: compile::Image, n: usize) -> Result<SrelBundle> {
     let compile::Image {
         table,
@@ -155,7 +160,7 @@ fn relation(image: compile::Image, n: usize) -> Result<SrelBundle> {
         ));
     }
     Ok(SrelBundle {
-        name: format!("rv64im/state_rollup/{n}/{}", blake3::hash(CODE)),
+        name: name(n),
         tables: vec![table],
         shout_roms: vec![rom],
         twist_memories: vec![],
@@ -172,28 +177,39 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     check_count(n)?;
     let image = compile::image(n)?;
     let retirements = image.pcs.len() * n;
-    let mut balances = chain.balances;
-    let mut prev = root(balances, chain.sibling);
-    let mut public = Vec::with_capacity(n * PUBLIC_BYTES);
-    let mut private = zeroize::Zeroizing::new(Vec::with_capacity(n));
-    let rom = decode_image(CODE)?;
-    let mut machine = Machine::default();
-    for (height, tx) in chain.transfers.into_iter().enumerate() {
-        let block = run_block(
-            &mut machine,
-            &rom,
-            &image.pcs,
-            prev,
-            chain.sibling,
-            balances,
-            tx,
-            height as u32,
-        )?;
-        public.extend(block.public);
-        private.push(block.private);
-        balances = block.next;
-        prev = block.public[32..64].try_into()?;
+    // Compute only the incoming balances in the serial pass. Each worker
+    // still executes the guest and checks every scheduled PC and exit code.
+    // Compare its outgoing balances and root with the next invocation.
+    let mut balances = zeroize::Zeroizing::new(Vec::with_capacity(n + 1));
+    balances.push(chain.balances);
+    for (i, &[x, y]) in chain.transfers.iter().enumerate() {
+        let [a, b] = balances[i];
+        balances.push([
+            a.wrapping_sub(x).wrapping_add(y),
+            b.wrapping_add(x).wrapping_sub(y),
+        ]);
     }
+    let mut public = vec![0; n * PUBLIC_BYTES];
+    let mut private = zeroize::Zeroizing::new(vec![[0; 12]; n]);
+    let rom = decode_image(CODE)?;
+    public.par_chunks_exact_mut(PUBLIC_BYTES)
+        .zip(private.par_iter_mut())
+        .enumerate()
+        .with_min_len(8)
+        .try_for_each_init(Machine::default, |machine, (height, (out, hints))| -> Result<()> {
+            let before = balances[height];
+            let block = run_block(
+                machine, &rom, &image.pcs, root(before, chain.sibling), chain.sibling,
+                before, chain.transfers[height], height as u32,
+            )?;
+            if block.next != balances[height + 1] {
+                return Err("rollup guest balance mismatch".into());
+            }
+            out.copy_from_slice(&block.public);
+            *hints = block.private;
+            Ok(())
+        })?;
+    check_junctions(&public)?;
     let mut srel = relation(image, n)?;
     let t = srel.tables.pop().unwrap();
     let caps = &srel.shout_roms[0].value_cols[0];
@@ -206,28 +222,33 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     });
     witness.srel = srel;
     witness.with_outputs(t, stream, Some(public), 1);
-    witness.statement.truncate(n * PUBLIC_BYTES);
     Ok(Execution {
         witness,
         retirements,
     })
 }
 
-/// Derive the key without executing the private inputs. Check the public
-/// framing and ordering as well as the proof's authenticated active count.
-pub fn verifier(n: usize, statement: &[u8], proof: &[u8]) -> Result<spliff_verify::VerifierKey> {
-    check_count(n)?;
-    if statement.len() != PUBLIC_BYTES * n {
-        return Err("wrong rollup statement length".into());
-    }
-    for (i, b) in statement.chunks_exact(PUBLIC_BYTES).enumerate() {
+fn check_junctions(public: &[u8]) -> Result<()> {
+    for (i, b) in public.chunks_exact(PUBLIC_BYTES).enumerate() {
         if b[96..] != (i as u32).to_le_bytes()
-            || i != 0
-                && b[..32] != statement[(i - 1) * PUBLIC_BYTES + 32..(i - 1) * PUBLIC_BYTES + 64]
+            || i != 0 && b[..32] != public[(i - 1) * PUBLIC_BYTES + 32..(i - 1) * PUBLIC_BYTES + 64]
         {
             return Err("invalid block height or root junction".into());
         }
     }
+    Ok(())
+}
+
+/// Derive the key without executing the private inputs. Check the public
+/// framing and ordering as well as the proof's authenticated active count.
+pub fn verifier(n: usize, statement: &[u8], proof: &[u8]) -> Result<spliff_verify::VerifierKey> {
+    check_count(n)?;
+    let mut trailer = Witness::new(&name(n), &[]).statement;
+    trailer.extend_from_slice(&(n as u64).to_le_bytes());
+    if statement.get(n * PUBLIC_BYTES..) != Some(trailer.as_slice()) {
+        return Err("invalid rollup statement trailer".into());
+    }
+    check_junctions(&statement[..n * PUBLIC_BYTES])?;
     let parsed = spliff_core::SpliffProof::from_bytes(proof).ok_or("invalid rollup proof")?;
     if parsed.needs_replay() || parsed.tables.len() != 1 || parsed.tables[0].active_rows != n as u64
     {

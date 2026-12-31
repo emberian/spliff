@@ -142,43 +142,44 @@ impl LedgerHash<'_> {
         header[1..9].copy_from_slice(&slot.to_le_bytes());
         header[13..15].copy_from_slice(&50093u16.to_le_bytes());
         header[19..].copy_from_slice(&1u16.to_le_bytes());
+        // Leaf headers, padding and Merkle sides have a single periodic
+        // layout across FEC sets. Only the indices and previous root vary.
+        let first = self.leaf(leaders[0].sha_rows[0]);
+        let count = 32 * leaders.len();
+        let all = self.repeat(count, SHRED_ROWS);
+        all.chain(first, LEAF.len() + 1019);
+        all.pin(first, 0, LEAF);
+        all.pin(first, LEAF.len(), &header[..9]);
         let shreds = self.repeat(32, SHRED_ROWS);
         for (k, leader) in leaders.iter().enumerate() {
-            let start = self.leaf(leader.sha_rows[0]);
-            shreds.chain(start, LEAF.len() + 1019);
-            shreds.pin(start, 0, LEAF);
+            let start = first + 32 * k * SHRED_ROWS;
             header[15..19].copy_from_slice(&((32 * k) as u32).to_le_bytes());
-            shreds.pin(start, LEAF.len(), &header[..9]);
             shreds.pin(start, LEAF.len() + 13, &header[13..]);
             for (j, &end) in leader.sha_rows.iter().enumerate() {
                 let leaf = start + j * SHRED_ROWS;
                 assert_eq!(self.leaf(end), leaf);
                 self.pin(leaf, LEAF.len() + 9, &((32 * k + j) as u32).to_le_bytes());
             }
-            if k != 0 {
-                // The signature links equate every digest of the previous set.
-                shreds.copy_digest(
-                    leaders[k - 1].sha_rows[0],
-                    start,
-                    LEAF.len() + 1051 - 64,
-                    32,
-                );
-            }
-            for level in 0..DEPTH {
-                let row = start + LEAF_BLOCKS + 2 * level;
-                shreds.node(row, None, None);
-                // Encode the shorter of contiguous runs of identical
-                // sides or repetitions at the same offset in each period.
-                let run = 1 << level;
-                let count = run.max(32 / (2 * run));
-                let step = if run == count { 1 } else { 2 * run };
-                let branch = self.repeat(count, step * SHRED_ROWS);
-                for offset in 0..32 / count {
-                    let j = if step == 1 { offset * run } else { offset };
-                    let node = row + j * SHRED_ROWS;
-                    let side = (j >> level) & 1;
-                    branch.copy_digest(node - 1, node, NODE.len() + 20 * side, 20);
-                }
+        }
+        // The signature links equate every digest of the previous set.
+        if leaders.len() > 1 {
+            self.repeat(count - 32, SHRED_ROWS).copy_digest(
+                leaders[0].sha_rows[0],
+                first + 32 * SHRED_ROWS,
+                LEAF.len() + 1051 - 64,
+                32,
+            );
+        }
+        for level in 0..DEPTH {
+            let row = first + LEAF_BLOCKS + 2 * level;
+            all.node(row, None, None);
+            // The last level has only the left branch in each set.
+            let period = (2 << level).min(32);
+            let branch = self.repeat(count / period, period * SHRED_ROWS);
+            for j in 0..period {
+                let node = row + j * SHRED_ROWS;
+                let side = (j >> level) & 1;
+                branch.copy_digest(node - 1, node, NODE.len() + 20 * side, 20);
             }
         }
         let mut roots: Vec<_> = leaders.iter().map(|s| s.sha_rows[0]).collect();
@@ -243,20 +244,23 @@ pub(super) fn bind(
     let public = c.row(
         "solana_block",
         || {
-            let mut t = public_table(64 + 512);
+            let mut t = public_table(64 + 512 + 64);
             for i in 0..64 {
                 linear(&mut t, [(2 + i, 1), (1, -((claim.slot >> i & 1) as i8))]);
             }
             t
         },
-        &[&claim.slot.to_le_bytes()[..], &claim.bank, &claim.id].concat(),
+        &[&claim.slot.to_le_bytes()[..], &claim.bank, &claim.id, &cert.target.to_le_bytes()].concat(),
     );
     for j in 0..32 {
         c.copy(at(public, 64 + 8 * j), h.input(footer, PAYLOAD + 14 + j), 8);
         c.copy(at(public, 320 + 8 * j), h.digest(id, j), 8);
     }
+    // The final word always names the signed slot. Only the successor
+    // case also authenticates this block's slot and id with that vote.
+    c.copy(at(vote, 8), at(public, 576), 64);
     let signed = if next.is_empty() {
-        c.pin(at(vote, 8), &482653432u64.to_le_bytes());
+        c.pin(at(vote, 8), &cert.target.to_le_bytes());
         footer
     } else {
         h.slot(claim.slot + 1, next);

@@ -111,6 +111,7 @@ fn encode(ring: &[i8; WIDTH * PLANES]) -> [u16; WIDTH] {
     core::array::from_fn(|k| code(&ring[k * PLANES..][..PLANES]) as u16)
 }
 
+#[derive(Clone, Copy)]
 struct Row {
     index: usize,
     l: E4,
@@ -118,12 +119,79 @@ struct Row {
     codes: [u16; WIDTH],
 }
 
-pub(super) struct Packed {
+// Factoring by low and high index bits avoids two padded, ring-sized
+// E4 vectors while the original digit codes are live.
+struct Point {
+    lo: Vec<E4>,
+    hi: Vec<E4>,
+}
+impl Point {
+    fn new(r: &[E4]) -> Self {
+        let (lo, hi) = r.split_at(r.len() / 2);
+        Self { lo: eq_e4(lo), hi: eq_e4(hi) }
+    }
+    fn at(&self, i: usize) -> E4 {
+        self.lo[i % self.lo.len()].mul(self.hi[i / self.lo.len()])
+    }
+    fn len(&self) -> usize {
+        self.lo.len() * self.hi.len()
+    }
+}
+
+struct Stream<'a> {
+    codes: &'a [[u16; WIDTH]],
+    live: Vec<usize>,
+    high: Point,
+    tau: Point,
+}
+
+pub(super) struct Packed<'a> {
+    stream: Option<Stream<'a>>,
     rows: Vec<Row>,
     hist: Vec<Bucket>,
 }
 
-impl Packed {
+impl<'a> Packed<'a> {
+    pub(super) fn from_codes(codes: &'a [[u16; WIDTH]], linear: &Linear<'_>, v: &Vanish) -> Self {
+        let n = linear.shape.data;
+        let high = Point::new(&linear.point[6..]);
+        let tau = Point::new(&v.tau[9..]);
+        let zero = if linear.shape.narrow { 0xc000 } else { 0x8000 };
+        let live = codes.par_iter().enumerate()
+            .filter_map(|(i, r)| (i >= n || *r != [zero; WIDTH]).then_some(i))
+            .collect();
+        let missing = (0..n).into_par_iter()
+            .filter(|&i| codes[i] == [zero; WIDTH])
+            .map(|i| [high.at(i), tau.at(i)])
+            .reduce(|| [E4::ZERO; 2], |mut a, b| {merge(&mut a, b); a});
+        let padding = E4::ONE.sub(spliff_verify::folded::lt_prefix_e4(codes.len(), &v.tau[9..]));
+        Self {
+            stream: Some(Stream { codes, live, high, tau }),
+            rows: vec![
+                Row { index: 0, l: missing[0].mul(linear.scale), eq: missing[1], codes: [zero; WIDTH] },
+                Row { index: 0, l: E4::ZERO, eq: padding, codes: [0xaaaa; WIDTH] },
+            ],
+            hist: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len() + self.stream.as_ref().map_or(0, |s| s.live.len())
+    }
+
+    fn row(&self, j: usize, linear: &Linear<'_>) -> Row {
+        if let Some(s) = &self.stream {
+            if let Some(&i) = s.live.get(j) {
+                return Row {
+                    index: i, codes: s.codes[i], eq: s.tau.at(i),
+                    l: if i < linear.shape.data { s.high.at(i).mul(linear.scale) } else { E4::ZERO },
+                };
+            }
+            return self.rows[j - s.live.len()];
+        }
+        self.rows[j]
+    }
+
     pub(super) fn new(digits: &[i8], linear: &Linear<'_>, high: &[E4], tau_hi: &[E4]) -> Self {
         let n = linear.shape.data;
         let zero = if linear.shape.narrow { 0xc000 } else { 0x8000 };
@@ -172,6 +240,7 @@ impl Packed {
             codes: [0xaaaa; WIDTH],
         });
         Self {
+            stream: None,
             rows,
             hist: Vec::new(),
         }
@@ -185,24 +254,22 @@ impl Packed {
         low: &[E4],
         tau_lo: &[E4],
     ) -> ([Bucket; 64], Vec<Bucket>) {
-        let workers = self
-            .rows
-            .len()
+        let workers = self.len()
             .div_ceil(4096)
             .min(rayon::current_num_threads())
             .min(16);
         let n = linear.shape.data;
         let low = Weights::new(low);
         let tau_lo = Weights::new(tau_lo);
-        self.hist = self
-            .rows
-            .par_chunks(self.rows.len().div_ceil(workers))
-            .map(|rows| {
+        let len = self.len();
+        self.hist = (0..workers).into_par_iter()
+            .map(|worker| {
                 let mut hist = vec![BucketSum::default(); CODES];
                 let mut counts = vec![0u8; CODES];
                 let mut left = [E4::ZERO; WIDTH];
                 let mut eq = [E4::ZERO; WIDTH];
-                for row in rows {
+                for j in worker * len / workers..(worker + 1) * len / workers {
+                    let row = self.row(j, linear);
                     let l = if row.index < n {
                         low.fill(row.l, &mut left);
                         &left
@@ -301,15 +368,17 @@ impl Packed {
             }
             let left = Weights::new(&low[..width]);
             let right = Weights::new(&eq[..width / 2]);
-            let poly = self
-                .rows
-                .par_chunks(128)
-                .enumerate()
-                .map(|(block, rows)| {
+            // For large inputs regenerate the bound suffix from the
+            // codes instead of retaining 32 E4 elements per live ring.
+            let prefix = eq_e4(&mask.r[3..]);
+            let poly = (0..self.len().div_ceil(128))
+                .into_par_iter()
+                .map(|block| {
                     let mut poly = Sums::default();
                     let mut ls = [E4::ZERO; WIDTH];
                     let mut eqs = [E4::ZERO; WIDTH / 2];
-                    for (offset, row) in rows.iter().enumerate() {
+                    for j in 128 * block..(128 * block + 128).min(self.len()) {
+                        let row = self.row(j, linear);
                         let l = if row.index < n {
                             left.fill(row.l, &mut ls);
                             &ls
@@ -320,8 +389,12 @@ impl Packed {
                         let at = |i: usize| {
                             if width == WIDTH {
                                 bound[row.codes[i] as usize]
+                            } else if self.stream.is_some() {
+                                let codes = &row.codes[i * prefix.len()..];
+                                Sample::new(E4::sum_products(prefix.iter().zip(codes)
+                                    .map(|(&e, &k)| (e, bound[k as usize].w))))
                             } else {
-                                Sample::new(values[128 * block + offset][i])
+                                Sample::new(values[j][i])
                             }
                         };
                         for j in 0..width / 2 {
@@ -344,7 +417,7 @@ impl Packed {
                     w[j] = lerp(w[2 * j], w[2 * j + 1], x);
                 }
             };
-            if width == WIDTH {
+            if width == WIDTH && self.stream.is_none() {
                 values = self
                     .rows
                     .par_iter()
@@ -364,6 +437,25 @@ impl Packed {
                 bind(pad);
             }
             width /= 2;
+        }
+        if let Some(stream) = self.stream {
+            let coeff = low[0].mul(linear.scale);
+            let prefix = eq_e4(&mask.r[3..]);
+            let zero = bound[self.rows[0].codes[0] as usize].w;
+            let pad = bound[0xaaaa].w;
+            return Some((0..stream.tau.len()).into_par_iter().map(|i| {
+                let w = match stream.codes.get(i) {
+                    None => pad,
+                    Some(row) if *row == self.rows[0].codes => zero,
+                    Some(row) => E4::sum_products(prefix.iter().zip(row)
+                        .map(|(&e, &k)| (e, bound[k as usize].w))),
+                };
+                Item {
+                    l: if i < n { stream.high.at(i).mul(coeff) }
+                        else { pads.get(i - n).map_or(E4::ZERO, |row| row[0]) },
+                    w, eq: stream.tau.at(i).mul(tau_lo[0]),
+                }
+            }).collect());
         }
         let end = self.rows.len() - 2;
         let zero = values[end][0];

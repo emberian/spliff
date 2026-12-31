@@ -26,6 +26,7 @@ fn kernel_source_hash() -> u128 {
         "kernels/quotient.cuh",
         "kernels/radix4.cuh",
         "kernels/digits.cuh",
+        "kernels/stage2.cuh",
     ] {
         println!("cargo:rerun-if-changed={path}");
         feed(path.as_bytes());

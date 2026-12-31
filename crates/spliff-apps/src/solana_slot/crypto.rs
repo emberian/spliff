@@ -24,14 +24,19 @@ fn at(Port(t, r, w): Port, offset: usize) -> Port {
 
 struct Batch {
     spec: TableSpec,
+    equation: Option<arithmetic::Equation>,
     rows: zeroize::Zeroizing<Vec<u64>>,
     public: Vec<u8>,
 }
 
 impl Batch {
+    fn stride(&self) -> usize {
+        self.equation.as_ref().map_or(self.spec.num_hints.div_ceil(64) as usize, arithmetic::Equation::stride)
+    }
+
     fn len(&self) -> usize {
         if self.spec.num_hints != 0 {
-            self.rows.len() / self.spec.num_hints.div_ceil(64) as usize
+            self.rows.len() / self.stride()
         } else {
             self.public.len() / (4 * self.spec.public_ties.div_ceil(32) as usize)
         }
@@ -39,16 +44,22 @@ impl Batch {
 
     fn emit(self, w: &mut Witness) {
         let n = self.len();
-        let Self { spec, rows, public } = self;
-        let public = (!public.is_empty()).then_some(public);
-        if spec.num_hints == 0 {
-            let source = Packed::new(n, &spec, |_| {});
-            w.with_outputs(spec, source, public, 1);
-        } else {
-            // Arithmetic already writes padded words. The shared stream
-            // transposes pairs of 32-bit planes and handles partial tiles.
-            w.prepacked_table(spec, n, public, rows);
-        }
+        let stride = self.stride();
+        let Self { spec, rows, public, equation } = self;
+        let width = spec.num_hints as usize;
+        let source = Packed::new(n, &spec, move |out| {
+            if let Some(plan) = &equation {
+                out.row_tiles(width, || plan.scratch(), |scratch, i, row| {
+                    plan.expand(scratch, &rows[i * stride..], row);
+                });
+            } else if width != 0 {
+                out.row_tiles(width, || (), |_, i, row| {
+                    row.data.copy_from_slice(&rows[i * stride..][..stride]);
+                    row.pos = width;
+                });
+            }
+        });
+        w.with_outputs(spec, source, (!public.is_empty()).then_some(public), 1);
     }
 }
 
@@ -121,6 +132,7 @@ impl Circuit {
             let id = batches.len();
             batches.push(Batch {
                 spec,
+                equation: None,
                 rows: Default::default(),
                 public: vec![],
             });
@@ -176,7 +188,7 @@ impl Circuit {
         w.srel.shout_roms.extend(self.roms.into_inner());
         let hw = w.srel.hotwire.as_mut().ok_or("missing execution trace")?;
         hw.bindings.extend(self.edges.into_inner());
-        hw.coalesce_bindings();
+        bindings::compact(hw);
         Ok(())
     }
 }

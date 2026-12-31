@@ -79,6 +79,40 @@ pub fn table_v_count(spec: &TableSpec, has_partial: bool) -> usize {
     n
 }
 
+/// Sum of `l * l + l` over the virtual cone rows of one panel, where `l`
+/// is the L1 norm of a row as a form in the physical wires. On Boolean
+/// wires such a row has magnitude at most `l` in every column, so this
+/// bounds its share of a Gram entry plus its share of the diagonal sum.
+/// Physical wires and their complements are bits themselves.
+pub fn table_cone_weight(spec: &TableSpec, has_partial: bool) -> Option<u128> {
+    let mut total = 2 * u128::from(spec.num_wires) * if has_partial { 2 } else { 1 };
+    let mut add = |l: u128| {
+        total = total.checked_add(l.checked_mul(l)?.checked_add(l)?)?;
+        Some(())
+    };
+    let l1 = |form: &mut dyn Iterator<Item = (u32, i64)>| {
+        form.map(|(_, k)| u128::from(k.unsigned_abs())).sum::<u128>()
+    };
+    for g in &spec.constraints {
+        if g.is_linear() {
+            continue;
+        }
+        if let Some(product) = g.bilinear() {
+            for mut form in product.cone_forms() {
+                add(l1(&mut form))?;
+            }
+        } else {
+            let l = l1(&mut g.coefficients());
+            add(l)?;
+            if g.mul_pair.is_some() {
+                // a + b - 2 * (the row's own form)
+                add(2 + 2 * l)?;
+            }
+        }
+    }
+    Some(total)
+}
+
 /// Deterministic layout of `X_C`, `X_YGZ`, `X_Z`, and combined `W_0` for a folded proof.
 #[derive(Clone, Debug)]
 pub struct FoldedLayout {
@@ -173,6 +207,15 @@ impl FoldedLayout {
         b4: Option<&Shape>,
         ports: usize,
     ) -> Option<Self> {
+        Self::with_shapes(s, l, b4.map(core::slice::from_ref), ports)
+    }
+
+    pub fn with_shapes(
+        s: &SrelBundle,
+        l: &Layout,
+        b4: Option<&[Shape]>,
+        ports: usize,
+    ) -> Option<Self> {
         let joint_z = b4.is_none();
         let t_cnt = s.tables.len();
         let k = l.k;
@@ -181,7 +224,7 @@ impl FoldedLayout {
             || l.n.contains(&0)
             || !k.is_power_of_two()
             || k > 1024
-            || b4.is_some_and(|shape| t_cnt != 1 || !shape.pack.is_power_of_two())
+            || b4.is_some_and(|shapes| shapes.len() != t_cnt)
         {
             return None;
         }
@@ -216,6 +259,7 @@ impl FoldedLayout {
         let mut max_p_pad = 1usize;
         let mut max_v_pad = 1usize;
         let mut max_w_pad = 64usize;
+        let mut cone_weight = 0u128;
 
         for (t, spec) in s.tables.iter().enumerate() {
             if spec.constraints.iter().any(|g| !g.folded_headroom_ok(k)) {
@@ -230,6 +274,8 @@ impl FoldedLayout {
             let sbp = sbc.next_power_of_two();
             let part = nt % k != 0;
             let vc = table_v_count(spec, part);
+            cone_weight = cone_weight
+                .checked_add(table_cone_weight(spec, part)?.checked_mul(pc as u128)?)?;
             max_p_pad = max_p_pad.max(pp);
             max_v_pad = max_v_pad.max(vc.checked_next_power_of_two()?);
             max_w_pad = max_w_pad.max(wpr.checked_mul(PM60_D)?);
@@ -248,11 +294,14 @@ impl FoldedLayout {
         let v_bits = max_v_pad.ilog2() as usize;
         let w_bits_max = max_w_pad.ilog2() as usize;
         let log_j = t_bits + p_bits + w_bits_max;
-        // Each Boolean coordinate contributes at most one to an entry.
+        // Each Boolean coordinate contributes at most one to an entry, and
+        // a cone row of L1 norm l at most l * l. With the diagonal sum the
+        // total stays below P60 / 2, so neither identity wraps.
         // The uniform-column test additionally sums K-1 adjacent distances.
         let gram_rows = l.gram_rows(s)?;
         if log_j > crate::tensor_bin1::MAX_LOG_J
             || gram_rows >= P60 / 2
+            || cone_weight >= u128::from(P60 / 2)
             || gram_rows.checked_mul(uniform_chain.saturating_sub(1) as u64)? >= P60
         {
             return None;
@@ -262,21 +311,21 @@ impl FoldedLayout {
         let c_pack: Vec<_> = (0..t_cnt)
             .map(|t| (S1_BLOCK / w_pad_rings[t]).max(1).min(p_pad[t]))
             .collect();
-        let c_pack = if let Some(shape) = b4 {
-            if shape.pack > p_pad[0] {
-                return None;
+        let (c_pack, c_lens) = if let Some(shapes) = b4 {
+            for (t, shape) in shapes.iter().enumerate() {
+                if shape.table != t || shape.width != s.tables[t].num_wires as usize
+                    || !shape.pack.is_power_of_two() || shape.pack > p_pad[t]
+                    || shape.groups != p_pad[t] / shape.pack {
+                    return None;
+                }
             }
-            vec![shape.pack]
+            (shapes.iter().map(|s| s.pack).collect(), shapes.iter().map(|s| s.c_len).collect::<Vec<_>>())
         } else {
-            c_pack
+            let lens = (0..t_cnt)
+                .map(|t| (S1_GAMMA * k).checked_mul(p_pad[t] / c_pack[t])?.checked_mul(sb_pad[t]))
+                .collect::<Option<Vec<_>>>()?;
+            (c_pack, lens)
         };
-        let c_lens: Vec<usize> = (0..t_cnt)
-            .map(|t| {
-                (S1_GAMMA * k)
-                    .checked_mul(p_pad[t] / c_pack[t])?
-                    .checked_mul(sb_pad[t])
-            })
-            .collect::<Option<_>>()?;
         // On wasm32 even valid 36-bit addresses need not have a physical
         // ring layout representable by usize. Each aligned segment uses
         // at most its next power of two since pack_aligned sorts by size.
@@ -288,11 +337,7 @@ impl FoldedLayout {
             size.checked_next_power_of_two()?;
             Some((segs, size))
         };
-        let (c_segs, c_total) = if let Some(shape) = b4 {
-            checked_pack(&[shape.c_len])?
-        } else {
-            checked_pack(&c_lens)?
-        };
+        let (c_segs, c_total) = checked_pack(&c_lens)?;
 
         // Link pads are fixed by the first root. The Gram pads need
         // only be fixed before the Gram challenges.
@@ -320,8 +365,8 @@ impl FoldedLayout {
         // A binary row times Alpha has magnitude at most 127*k. B4
         // uses a single response digit checked with the rest of W0.
         let z_digits = if k <= 128 || b4.is_some() { 1 } else { 2 };
-        let (z_segs, z_total) = if let Some(shape) = b4 {
-            (vec![shape.z], shape.total)
+        let (z_segs, z_total) = if let Some(shapes) = b4 {
+            (shapes.iter().map(|s| s.z).collect(), shapes[0].total)
         } else {
             let z_lens: Vec<usize> = (0..t_cnt)
                 .map(|t| {
@@ -569,6 +614,52 @@ fn alpha_mix(alpha: &[[i16; TAU]], beta: &[E4; TAU]) -> Vec<E4> {
             }))
         })
         .collect()
+}
+
+#[test]
+fn cone_rows_count_their_l1_norm() {
+    use spliff_core::srel::SparseRow;
+    let relation = |rows: Vec<SparseRow>| SrelBundle {
+        name: "cone".into(),
+        tables: vec![TableSpec {
+            name: "t".into(),
+            num_wires: 64,
+            public_ties: 0,
+            num_hints: 0,
+            onehot_chunks: Vec::new(),
+            constraints: rows,
+            forward_schedule: Vec::new(),
+        }],
+        shout_roms: Vec::new(),
+        twist_memories: Vec::new(),
+        hotwire: None,
+    };
+    let weight = |rows, partial| table_cone_weight(&relation(rows).tables[0], partial);
+    assert_eq!(weight(vec![], false), Some(128));
+    assert_eq!(weight(vec![], true), Some(256));
+    assert_eq!(weight(vec![SparseRow::linear(vec![(2, 1), (3, -1)])], false), Some(128));
+    // |1| + |2| + |-3| = 6, and 6 * 6 + 6 = 42.
+    let bit = SparseRow::affine_bit(vec![(2, 1), (3, 2), (4, -3)]);
+    assert_eq!(weight(vec![bit], false), Some(128 + 42));
+
+    // One affine bit of L1 norm 2^14 * 127 adds about 2^42 per panel. The
+    // table is admitted exactly while its panels keep the sum below
+    // P60 / 2. Without the row every size here is admitted.
+    let wide = SparseRow::affine_bit((0..1 << 14).map(|i| (2 + i % 62, 127)).collect());
+    let panels = |rows: Vec<SparseRow>, n: usize| {
+        let s = relation(rows);
+        let l = Layout::new(&s, vec![n], b"cone")?;
+        FoldedLayout::new(&s, &l).map(|_| n.div_ceil(l.k) as u128)
+    };
+    let per_panel = weight(vec![wide.clone()], false).unwrap();
+    let mut seen = [false; 2];
+    for log in 10..=29 {
+        let count = panels(vec![], 1 << log).unwrap();
+        let fits = per_panel * count < u128::from(P60 / 2);
+        assert_eq!(panels(vec![wide.clone()], 1 << log).is_some(), fits, "2^{log} rows");
+        seen[usize::from(fits)] = true;
+    }
+    assert_eq!(seen, [true; 2]);
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -828,6 +919,7 @@ fn linear_ports(
 
     // Eq 2..2+pt: public ties `Z[p, 2+i] = sum_{a} pub[p*k + a, i] * Alpha[a]`
     if pt > 0 {
+        let _span = crate::profile::Span::new("public_ties");
         let eq_p = eq_e4(r_p);
         for weight in &mut w[2..2 + pt] {
             *weight = gp;
@@ -920,6 +1012,7 @@ fn linear_ports(
 
     // Linear & weighted `SparseRow` gates:
     if let Some(plan) = columns {
+        let _span = crate::profile::Span::new("linear_gates");
         plan.add(&mut w, gp, gamma_lin);
         return (w, rhs);
     }
@@ -1037,6 +1130,47 @@ pub fn pow_eq_e4(mut gamma: E4, r: &[E4]) -> E4 {
     acc
 }
 
+// Return both the full geometric MLE and its suffix starting at `start`,
+// with the exponent reset to zero at the first padded wire. After j bits,
+// shift = gamma^(2^j - (start mod 2^j)). No inversions, even at gamma=0.
+fn wire_powers(mut gamma: E4, mut start: usize, point: impl Iterator<Item = E4>) -> (E4, E4) {
+    let (mut full, mut suffix, mut shift) = (E4::ONE, E4::ONE, gamma);
+    for x in point {
+        let lo = E4::ONE.sub(x);
+        if start & 1 == 0 {
+            suffix = lo.mul(suffix).add(x.mul(shift).mul(full));
+            shift = shift.mul(gamma);
+        } else {
+            suffix = x.mul(suffix);
+        }
+        full = full.mul(lo.add(x.mul(gamma)));
+        gamma = gamma.mul(gamma);
+        start >>= 1;
+    }
+    (full, if start == 0 { suffix } else { E4::ZERO })
+}
+
+#[test]
+fn wire_powers_match_ragged_and_full_panels() {
+    let mut tr = Transcript::cascade();
+    let mut r = draw_e4_vec(&mut tr, b"point", 8);
+    r[4] = E4::ONE;
+    r[6] = E4::ZERO;
+    let eq = eq_e4(&r);
+    for gamma in [E4::ZERO, E4::ONE, tr.draw_e4(b"power")] {
+        let mut suffix = E4::ZERO;
+        for i in (0..=eq.len()).rev() {
+            if i < eq.len() {
+                suffix = eq[i].add(gamma.mul(suffix));
+            }
+            assert_eq!(
+                wire_powers(gamma, i, r.iter().copied()),
+                (pow_eq_e4(gamma, &r), suffix)
+            );
+        }
+    }
+}
+
 /// Build the leaf rows and the adjoint weights used to share the inner
 /// matrix product across all terminal ties.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -1118,12 +1252,12 @@ pub fn build_leaf_terminal_rows(
     Some((rows, targets))
 }
 
-/// Verify a decoded standalone folded receipt (`columns = 3`).
+/// Verify a decoded standalone folded receipt (PM60 or B4).
 pub fn verify(vk: &crate::VerifierKey, statement: &[u8], p: &SpliffProof) -> Option<()> {
     // This entry point can receive a manually constructed proof. Enforce
     // the same word widths and ordinary profiles as the byte parser.
     if vk.binding.is_some()
-        || p.columns != 3
+        || !matches!(p.columns, 3 | 5)
         || p.profile == crate::TerminalProfile::CoSpliffZk
         || p.root_commitment.len() != p.profile.rank()
         || p.tables.len() > u16::MAX as usize
@@ -1245,10 +1379,11 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     p: &SpliffProof,
     summary: Option<&mut terminal::OpeningSummary>,
 ) -> Option<()> {
-    if p.columns != 3 {
+    let s = &vk.srel;
+    let is_b4 = p.columns == 5;
+    if !matches!(p.columns, 3 | 5) || (!WITH_LINKS && s.has_link_protocol()) {
         return None;
     }
-    let s = &vk.srel;
     if p.tables.len() != s.tables.len() || p.tables.is_empty() {
         return None;
     }
@@ -1260,11 +1395,11 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         .collect::<Option<_>>()?;
     // The largest table has distinct panel counts for K=128 and
     // K=1024. Validate *every* count below, including ragged tables.
-    let wide = WITH_LINKS
+    let wide = !is_b4 && WITH_LINKS
         && p.tables.iter().any(|t| {
             t.active_rows > 512 && u64::from(t.num_panels) == t.active_rows.div_ceil(1024)
         });
-    verify_schedule::<WITH_LINKS>(vk, statement, p, summary, active_rows, wide, false)
+    verify_schedule::<WITH_LINKS>(vk, statement, p, summary, active_rows, wide, is_b4)
 }
 
 /// A validated layout is specific to a relation, active lengths, column
@@ -1272,7 +1407,7 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
 pub(crate) struct Schedule {
     layout: Layout,
     folded: FoldedLayout,
-    b4: Option<Shape>,
+    b4: Option<Vec<Shape>>,
     wide: bool,
     with_links: bool,
     public_bits: usize,
@@ -1289,14 +1424,14 @@ impl Schedule {
         ports: usize,
     ) -> Option<Self> {
         let (layout, b4) = if is_b4 {
-            let (l, shape) = b4_folded::layout(s, *rows.first()?, statement)?;
+            let (l, shape) = b4_folded::bundle_layout(s, rows, statement)?;
             (l, Some(shape))
         } else if WITH_LINKS {
             (Layout::for_folded(s, rows, statement, wide)?, None)
         } else {
             (single_table_layout(s, rows, statement)?, None)
         };
-        let folded = FoldedLayout::with_projection(s, &layout, b4.as_ref(), ports)?;
+        let folded = FoldedLayout::with_shapes(s, &layout, b4.as_deref(), ports)?;
         // Layout construction checked these products and their sum.
         let public_bits = s
             .tables
@@ -1578,7 +1713,8 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         draw_tree_params(&mut tr, &fl.w0_z_levels)
     };
 
-    let weights = b4.map(|shape| b4_folded::Weights::draw(&mut tr, shape.rings()));
+    let weights = b4.map(|shapes| shapes.iter().map(|shape|
+        b4_folded::Weights::draw(&mut tr, shape.rings())).collect::<Vec<_>>());
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
     let gram_coin = tr.draw_e4(b"folded/gram-ledger");
     let link_coin = tr.draw_e4(b"folded/link-ledger");
@@ -1591,6 +1727,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
     let mut lin_rhs = Vec::with_capacity(s.tables.len());
     let mut pub_off = 0usize;
     let plans = s.folded_tables.get_or_init(|| {
+        let _span = crate::profile::Span::new("table_plans");
         s.tables
             .iter()
             .map(columns::FoldedTablePlan::prepare)
@@ -1639,8 +1776,8 @@ fn verify_with_ports<const WITH_LINKS: bool>(
     }
 
     let alpha_bc = alpha_mix(&alpha, &beta_c);
-    if b4.is_some() {
-        g_pow = g_pow.mul(gamma_0);
+    if let Some(shapes) = b4 {
+        for _ in shapes { g_pow = g_pow.mul(gamma_0); }
     } else {
         let off_c_base = e4_sum(&alpha_bc)
             .mul(e4_sum(&eta_c))
@@ -1729,6 +1866,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
                 let mut wire = Vec::with_capacity(6 + lw);
                 wire.extend_from_slice(&r0_c);
                 wire.extend_from_slice(&rt[..lw]);
+                let _span = crate::profile::Span::new("cone_dot");
                 let w_dot = plans[t].cone_dot(
                     spec.num_wires as usize,
                     fl.has_partial[t],
@@ -1747,6 +1885,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         g_pow = g_pow.mul(gamma_0);
     }
 
+    timer.next("gram_triangle");
     // Eq 2: Gram start on `G` inside `X_YGZ` (+ Eq 2b Off-Diagonal Gram chain when enabled)
     {
         if p_y0 != E4::ZERO {
@@ -1772,6 +1911,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         }
     }
 
+    timer.next("wire_dot");
     // Eq 3..3+T: `(V8)` linear ports on `X_Z`
     for t in 0..s.tables.len() {
         if p_z0 != E4::ZERO {
@@ -1798,12 +1938,13 @@ fn verify_with_ports<const WITH_LINKS: bool>(
     }
 
     timer.next("bridge");
-    if let (Some(shape), Some(weights)) = (b4, &weights) {
+    if let (Some(shapes), Some(weights)) = (b4, &weights) {
+        for (shape, weights) in shapes.iter().zip(weights) {
         let bridge = weights.eval(
             vk,
             shape,
             fl,
-            &eq_e4(&r_c_p[0]),
+            &eq_e4(&r_c_p[shape.table]),
             &alpha_bc,
             &beta_c,
             &u_c_vec,
@@ -1815,6 +1956,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         );
         l0_eval = l0_eval.add(g_pow.mul(bridge));
         g_pow = g_pow.mul(gamma_0);
+        }
     } else {
         // Add the stage-one key weights to the same batch as the tree equations.
         for t in 0..s.tables.len() {
@@ -1940,52 +2082,16 @@ fn verify_with_ports<const WITH_LINKS: bool>(
                     continue;
                 }
                 let nw = spec.num_wires as usize;
-                let w_pad = fl.w_pad_rings[t] * PM60_D;
                 let lw = fl.w_pad_rings[t].ilog2() as usize;
                 let lp = fl.p_pad[t].ilog2() as usize;
                 let rt = &r_z0[..zseg.log_align];
-                let eq_wr = eq_e4(&rt[..lw]);
                 let panels = &rt[lw..lw + lp];
                 let r_pl = &rt[lw + lp..lw + lp + z_bits];
 
-                // Live panels, padded wires.
                 let p_live = crate::range::eq_prefix(&r_lin_p[t], panels, fl.p_cnt[t]);
-                let mut w_pad_dot = E4::ZERO;
-                let mut gwp = E4::ONE;
-                let first_full_ring = nw.div_ceil(PM60_D);
-                let tail_end = (first_full_ring * PM60_D).min(w_pad);
-                if nw < tail_end {
-                    let er = eq_wr[nw / PM60_D];
-                    let mut inner = E4::ZERO;
-                    for w in nw..tail_end {
-                        inner = inner.add(gwp.mul(eq0_c[w % PM60_D]));
-                        gwp = gwp.mul(gamma_pad);
-                    }
-                    w_pad_dot = w_pad_dot.add(inner.mul(er));
-                }
-                if first_full_ring < fl.w_pad_rings[t] {
-                    let c_pow = pow_eq_e4(gamma_pad, &r0_c);
-                    let mut g64 = gamma_pad;
-                    for _ in 0..6 {
-                        g64 = g64.mul(g64);
-                    }
-                    let mut r_acc = E4::ZERO;
-                    for rr in first_full_ring..fl.w_pad_rings[t] {
-                        r_acc = r_acc.add(gwp.mul(eq_wr[rr]));
-                        gwp = gwp.mul(g64);
-                    }
-                    w_pad_dot = w_pad_dot.add(r_acc.mul(c_pow));
-                }
-                // Term B: padded panels `p_cnt[t] <= p < p_pad[t]`, all wires `0..w_pad`
                 let p_dead = crate::range::eq_points(&r_lin_p[t], panels).sub(p_live);
-                let w_all_dot = if p_dead != E4::ZERO {
-                    let mut rw = Vec::with_capacity(6 + lw);
-                    rw.extend_from_slice(&r0_c);
-                    rw.extend_from_slice(&rt[..lw]);
-                    pow_eq_e4(gamma_pad, &rw)
-                } else {
-                    E4::ZERO
-                };
+                let wire = r0_c.iter().chain(&rt[..lw]).copied();
+                let (w_all_dot, w_pad_dot) = wire_powers(gamma_pad, nw, wire);
                 let term = p_live.mul(w_pad_dot).add(p_dead.mul(w_all_dot));
                 ev = ev.add(pt.mul(term).mul(eval_z_planes(fl.z_digits, r_pl, &beta_lin)));
             }

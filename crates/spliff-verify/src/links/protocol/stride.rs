@@ -7,8 +7,21 @@ use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 
 struct Grid {
     rho: Vec<F>,
-    eq: Vec<F>,
+    count: usize,
+    eq: crate::LazyKey<Vec<F>>,
     mass: F,
+}
+
+impl Grid {
+    fn new(rho: Vec<F>, count: usize) -> Self {
+        let mass = crate::folded::lt_prefix_e4(count, &rho);
+        Self { rho, count, eq: Default::default(), mass }
+    }
+
+    // Aligned runs need only rho and its prefix mass on the verifier.
+    fn weights(&self) -> &[F] {
+        &self.eq.get_or_init(|| eq_table(&self.rho))[..self.count]
+    }
 }
 
 #[derive(Clone)]
@@ -29,7 +42,7 @@ impl Rows {
     pub fn dense(&self, n: usize) -> Vec<F> {
         let mut v = vec![F::ZERO; n];
         for run in &self.0 {
-            for (i, &x) in run.grid.eq.iter().enumerate() {
+            for (i, &x) in run.grid.weights().iter().enumerate() {
                 let y = &mut v[run.start + i * run.step];
                 *y = y.add(run.weight.mul(x));
             }
@@ -38,7 +51,7 @@ impl Rows {
     }
     pub(super) fn eval(&self, r: &[F], cache: &mut Cache) -> F {
         F::sum_products(self.0.iter().map(|run| {
-            let count = run.grid.eq.len();
+            let count = run.grid.count;
             let key = (r.len(), run.start, run.step, count);
             let value = cache.entry(key).or_insert_with(|| {
                 // A singleton has no stride bits. Its unused step can
@@ -46,16 +59,20 @@ impl Rows {
                 if count == 1 {
                     return at(r, run.start);
                 }
-                if run.step.is_power_of_two() && run.start < run.step {
+                if run.step.is_power_of_two() {
                     let lo = run.step.ilog2() as usize;
                     let hi = lo + run.grid.rho.len();
-                    return at(&r[..lo], run.start)
-                        .mul(crate::range::eq_prefix(&r[lo..hi], &run.grid.rho, count))
-                        .mul(at(&r[hi..], 0));
+                    // A fixed high prefix is also possible when the
+                    // varying bits of the start address are all zero.
+                    if hi <= r.len() && hi < usize::BITS as usize && (run.start >> lo << lo) == (run.start >> hi << hi) {
+                        return at(&r[..lo], run.start & (run.step - 1))
+                            .mul(crate::range::eq_prefix(&r[lo..hi], &run.grid.rho, count))
+                            .mul(at(&r[hi..], run.start >> hi));
+                    }
                 }
                 F::sum_products(
                     run.grid
-                        .eq
+                        .weights()
                         .iter()
                         .enumerate()
                         .map(|(i, &x)| (x, at(r, run.start + i * run.step))),
@@ -79,12 +96,28 @@ fn singleton_stride_uses_only_the_start_row() {
         start: 0,
         step: 1024,
         weight: F::ONE,
-        grid: Arc::new(Grid { rho: vec![], eq: vec![F::ONE], mass: F::ONE }),
+        grid: Arc::new(Grid::new(vec![], 1)),
     }]);
     assert_eq!(rows.eval(&[], &mut Cache::new()), F::ONE);
     let r = point(&mut Transcript::cascade(), b"row", 3);
     assert_eq!(rows.eval(&r, &mut Cache::new()), at(&r, 0));
 }
+
+#[test]
+fn aligned_strides_need_no_dense_grid() {
+    let mut tr = Transcript::cascade();
+    let r = point(&mut tr, b"row", 8);
+    for (start, step, count, aligned) in [(67, 4, 11, true), (7, 4, 11, false), (4, 3, 17, false)] {
+        let grid = Arc::new(Grid::new(point(&mut tr, b"grid", bits(count)), count));
+        let rows = Rows(vec![Run { start, step, grid: grid.clone(), weight: F::ONE }]);
+        let got = rows.eval(&r, &mut Cache::new());
+        assert_eq!(grid.eq.get().is_none(), aligned);
+        let dense = rows.dense(1 << r.len());
+        assert_eq!(grid.mass, dense.iter().copied().fold(F::ZERO, F::add));
+        assert_eq!(got, F::sum_products(dense.into_iter().zip(eq_table(&r))));
+    }
+}
+
 impl Builder {
     pub fn new(links: &[WireLink], tr: &mut Transcript) -> Self {
         let max = links.iter().map(|l| l.repetitions()).max().unwrap_or(1);
@@ -107,10 +140,7 @@ impl Builder {
         link.instance(count.checked_sub(1)?)?;
         let grid = self.grids.entry(count).or_insert_with(|| {
             let rho = self.rho[..bits(count.into())].to_vec();
-            let mut eq = eq_table(&rho);
-            eq.truncate(count.into());
-            let mass = eq.iter().copied().fold(F::ZERO, F::add);
-            Arc::new(Grid { rho, eq, mass })
+            Arc::new(Grid::new(rho, count.into()))
         });
         let mut expected = F::ZERO;
         for off in (0..n).step_by(32) {

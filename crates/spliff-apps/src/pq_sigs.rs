@@ -8,7 +8,7 @@ use spliff_core::{
     srel::{Port, WireLink},
     HotwireLinkSpec,
 };
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
 
 fn read_batch(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -291,7 +291,7 @@ fn lean(rows: &mut Trace, sha: bool, rec: &[u8]) -> Result<Node> {
             });
             clock += 1;
         }
-        debug_assert_eq!(clock, (layer + 1) * CYCLES);
+        assert_eq!(clock, (layer + 1) * CYCLES);
         let mut v = hash(rows, 2, 0, e, chains.as_flattened());
         for (i, sibling) in sig[944..].chunks_exact(16).enumerate() {
             let lr = pair(rows, v, sibling, e >> i);
@@ -772,8 +772,8 @@ fn write_node(r: &mut Row, sha: bool, mut node: Node) {
     r.bytes(&node);
 }
 
-fn lean_chain_tables(w: &mut Witness, sha: bool, aux: &[Auxiliary], hw: &mut HotwireLinkSpec) {
-    let groups = 2 * aux.len();
+fn lean_chain_tables(w: &mut Witness, sha: bool, n: usize, aux: &Arc<Vec<Auxiliary>>, hw: &mut HotwireLinkSpec) {
+    let groups = 2 * n;
     let total = groups * CYCLES;
     let bits = total.next_power_of_two().ilog2();
     for id in [BEGIN, STEP, END] {
@@ -875,7 +875,7 @@ fn lean_chain_tables(w: &mut Witness, sha: bool, aux: &[Auxiliary], hw: &mut Hot
                 }
             }
         }
-        let idx = packed_rows(w, t, groups * per, None, |i, r| {
+        let idx = record_rows(w, t, groups * per, None, aux, move |aux, i, r| {
             let group = i / per;
             let record = &aux[group / 2];
             let j = i % per;
@@ -936,31 +936,25 @@ fn write_key(r: &mut Row, record: &Auxiliary, sha: bool) {
     }
 }
 
-// Each worker writes disjoint, word-aligned rows. The shared stream
-// transposes 32 lanes at a time and serves repeated reads from planes.
-fn packed_rows(
+// Keep a single zeroizing record set for all tables. Inputs::fill_batch
+// transposes only the requested interval, including unaligned replays.
+// Public-only relation construction never invokes the writer.
+fn record_rows<T: Send + Sync + 'static>(
     w: &mut Witness,
     t: TableSpec,
     rows: usize,
     public: Option<Vec<u8>>,
-    emit: impl Fn(usize, &mut Row) + Sync,
+    records: &Arc<Vec<T>>,
+    emit: impl Fn(&[T], usize, &mut Row) + Send + Sync + 'static,
 ) -> u16 {
-    let width = t.num_hints as usize;
-    let words = width.div_ceil(64);
-    let mut data = Zeroizing::new(vec![0u64; rows * words]);
-    data.par_chunks_exact_mut(words)
-        .enumerate()
-        .with_min_len(64)
-        .for_each(|(i, data)| {
-            let mut r = Row { data, pos: 0 };
-            emit(i, &mut r);
-            assert_eq!(r.pos, width);
-        });
-    w.prepacked_table(t, rows, public, data)
+    let records = Arc::clone(records);
+    w.output_table(t, rows, public, 1, move |i, r| emit(&records, i, r))
 }
 
 fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, slh: bool) {
-    let n = aux.len();
+    let n = public.len() / if slh { 64 } else { 68 };
+    assert!(aux.is_empty() || aux.len() == n);
+    let aux = Arc::new(aux);
     let sha = hash == Hash::Sha256;
     let mut plan = Wiring {
         sha,
@@ -984,7 +978,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
         virtual_reads: vec![],
         bindings: Vec::with_capacity(plan.links.len() + if slh { 18 } else { 4 * n + 80 }),
     };
-    let id = packed_rows(w, t, n, Some(public), |i, r| {
+    let id = record_rows(w, t, n, Some(public), &aux, move |aux, i, r| {
         for &digest in &aux[i].digests {
             r.bytes(&digest);
             if slh {
@@ -1003,7 +997,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     let layout = PathLayout::new(slh, sha);
     let per = plan.path as usize;
     let path = layout.table(&mut hw.bindings);
-    let id = packed_rows(w, path, n * per, None, |i, r| {
+    let id = record_rows(w, path, n * per, None, &aux, move |aux, i, r| {
         let record = &aux[i / per];
         let start = (i % per) * layout.levels;
         let pairs = &record.pairs[start..][..layout.levels];
@@ -1037,7 +1031,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     assert_eq!(id, PATH);
     if slh {
         let t = wots_table(&mut hw.bindings);
-        let id = packed_rows(w, t, n * WOTS_ROWS, None, |i, r| {
+        let id = record_rows(w, t, n * WOTS_ROWS, None, &aux, move |aux, i, r| {
             let record = &aux[i / WOTS_ROWS];
             let j = i % WOTS_ROWS;
             let layer = j / (35 * 5);
@@ -1052,9 +1046,8 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
         });
         assert_eq!(id, WOTS);
     } else {
-        lean_chain_tables(w, sha, &aux, &mut hw);
+        lean_chain_tables(w, sha, n, &aux, &mut hw);
     }
-    aux.into_par_iter().for_each(drop);
     // Product links already apply to every row. Only the fixed template
     // needs relocation by the per-record row pitches.
     let mut template = HotwireLinkSpec {
@@ -1100,6 +1093,24 @@ fn tree_shape(profile: &str) -> Result<(usize, usize, usize, Hash)> {
     })
 }
 
+/// Rebuild the verifier key and dense statement from the relying party's
+/// public records. Each is pk (32 bytes), message (32 bytes), and for
+/// leanXMSS only, a little-endian u32 leaf index.
+pub fn tree_relation(profile: &str, public_records: &[u8]) -> Result<(SrelBundle, Vec<u8>)> {
+    let (_, capacity, per, hash) = tree_shape(profile)?;
+    let slh = profile == "slh-dsa-64";
+    let stride = if slh { 64 } else { 68 };
+    let n = public_records.len() / stride;
+    if !(1..=capacity).contains(&n) || public_records.len() != n * stride {
+        return Err("invalid public signature batch shape".into());
+    }
+    let mut w = Witness::new(profile, &[]);
+    let spec = hashes::tree_compression(hash)?;
+    w.packed(spec, n * per, |_| unreachable!("relation has no witness"));
+    link_tree(&mut w, hash, public_records.to_vec(), vec![], slh);
+    Ok((w.srel, w.statement))
+}
+
 fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witness> {
     let (stride, capacity, per, hash) = tree_shape(profile)?;
     let n = count.unwrap_or(capacity);
@@ -1120,7 +1131,7 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
         public.extend_from_slice(&rec[..public_len]);
     }
     let pad = Block::new(IV, &[0; 64], if hash == Hash::Blake3 { 11 } else { 0 });
-    let mut rows = vec![pad; n * per];
+    let mut rows = Zeroizing::new(vec![pad; n * per]);
     let mut aux: Vec<_> = (0..n)
         .map(|_| Auxiliary {
             pairs: Vec::with_capacity(if slh_profile { 14 * 12 + 7 * 9 } else { 32 }),
@@ -1131,8 +1142,7 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
             ..Auxiliary::default()
         })
         .collect();
-    let result = data
-        .par_chunks_exact(stride)
+    data.par_chunks_exact(stride)
         .zip(rows.par_chunks_exact_mut(per))
         .zip(aux.par_iter_mut())
         .try_for_each(|((rec, rows), aux)| -> Result<()> {
@@ -1151,20 +1161,22 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
                 return Err("signature root mismatch".into());
             }
             Ok(())
-        });
-    if let Err(error) = result {
-        use zeroize::Zeroize;
-        rows.zeroize();
-        return Err(error);
-    }
+        })?;
     let mut w = Witness::new(profile, &[]);
-    hashes::compressions(&mut w, hash, rows)?;
+    let spec = hashes::tree_compression(hash)?;
+    let fields = if hash == Hash::Blake3 { 26 } else { 24 };
+    assert_eq!(spec.num_hints as usize, fields * 32);
+    w.table(spec, rows.len(), move |i, out| {
+        for field in 0..fields {
+            out.put(rows[i].field(field).into(), 32);
+        }
+    });
     link_tree(&mut w, hash, public, aux, slh_profile);
     Ok(w)
 }
 
 mod ml;
-pub use ml::ml_dsa44_relation;
+pub use ml::{ml_dsa44_preprocess, ml_dsa44_relation};
 
 #[cfg(test)]
 mod tests {
@@ -1337,6 +1349,10 @@ mod tests {
     // rejected by the public tie of that wire: the witness is a valid
     // signature, presented for a key or message it does not sign.
     fn receipts(w: &Witness) {
+        let width = w.srel.tables[PUBLIC as usize].public_ties as usize / 8;
+        let (key, statement) = tree_relation(&w.srel.name, &w.statement[..width]).unwrap();
+        assert!(key == w.srel);
+        assert_eq!(statement, w.statement);
         let (key_bit, message_bit) = (128 + 77, 256);
         crate::reprove::assert_public_ties_bind(
             &w.srel,
@@ -1344,6 +1360,51 @@ mod tests {
             &w.streams(),
             &[key_bit, message_bit],
         );
+    }
+
+    #[test]
+    fn appended_record_rejected_by_key() -> Result<()> {
+        use spliff_core::{PrivacyMode, SpliffProof};
+        use spliff_verify::{links::fold::Layout, VerifierKey};
+
+        let id = PUBLIC as usize;
+        for (profile, record, stride) in [
+            ("leanxmss-blake3", fixture("leanxmss-blake3"), 68usize),
+            ("slh-dsa-64", slh_kat_record(), 64usize),
+        ] {
+            let w = tree_batch(profile, &record, Some(1))?;
+            let (key, statement) = tree_relation(profile, &record[..stride])?;
+            let vk = VerifierKey::from_srel(key);
+            let proof = spliff_prover::try_prove_relation(
+                &spliff_cpu::CpuEngine::new(),
+                &w.srel,
+                &w.statement,
+                &w.streams(),
+                PrivacyMode::ZkConstantTime,
+            )
+            .unwrap();
+            assert!(vk.verify(&statement, &proof), "{profile}");
+
+            // A second, different message with the same private digits still
+            // satisfies every local equation of the record table.
+            let mut row = crate::tests::check_row(&w, id, 0);
+            row[2 + 256] ^= true;
+            assert!(w.srel.tables[id].check_assignment(&row), "{profile}");
+            let mut extra = statement[..stride].to_vec();
+            extra[32] ^= 1;
+            let mut claimed = statement.clone();
+            claimed.splice(stride..stride, extra);
+            let mut receipt = SpliffProof::from_bytes(&proof).unwrap();
+            receipt.tables[id].active_rows = 2;
+            let offset = claimed.len() - 8 * (receipt.tables.len() - id);
+            claimed[offset..offset + 8].copy_from_slice(&2u64.to_le_bytes());
+            receipt.statement_digest = *blake3::hash(&claimed).as_bytes();
+            let counts: Vec<_> = receipt.tables.iter().map(|t| t.active_rows as usize).collect();
+            assert!(vk.srel.check_row_counts(&counts).is_none(), "{profile}");
+            assert!(Layout::for_folded(&vk.srel, counts, &claimed, false).is_none(), "{profile}");
+            assert!(!vk.verify(&claimed, &receipt.to_bytes()), "{profile}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -350,6 +350,14 @@ pub(crate) fn lamport(messages: &[u8]) -> Result<Witness> {
 /// Private compressions with free chaining values. The caller binds each
 /// chaining value, by links to another row or by pinning a constant.
 pub(crate) fn compressions(w: &mut Witness, hash: Hash, blocks: Vec<Block>) -> Result<()> {
+    if hash == Hash::Sha256 {
+        let spec = relation(hash, false, false)?;
+        let blocks = zeroize::Zeroizing::new(blocks);
+        w.packed(spec, blocks.len(), move |out| {
+            out.words(24, |i, j| blocks[i].field(j));
+        });
+        return Ok(());
+    }
     compression_table(w, hash, blocks, false, None, Chaining::Free)
 }
 
@@ -605,12 +613,29 @@ fn round_table(
     Ok(())
 }
 
+// Signature trees use variable-length BLAKE3 blocks with counter zero.
+pub(super) fn tree_compression(hash: Hash) -> Result<TableSpec> {
+    if hash == Hash::Blake3 {
+        Ok(compact::tree(false))
+    } else {
+        relation(hash, false, false)
+    }
+}
+
 fn emitted(hash: Hash) -> Result<Option<SrelBundle>> {
     let Some(dir) = std::env::var_os("SPLIFF_SREL_DIR").map(std::path::PathBuf::from) else {
         return Ok(None);
     };
     let path = dir.join(format!("{}.srel", hash.name()));
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(test)]
+    let allow_fixture = std::env::var_os("SPLIFF_TEST_ALLOW_UNPINNED_SREL").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    #[cfg(not(test))]
+    let allow_fixture = false;
+    if !allow_fixture {
+        check_digest(hash, &bytes)?;
+    }
     let b = SrelBundle::decode(&bytes).ok_or("invalid hash .srel")?;
     if b.tables.len() != 1
         || !b.shout_roms.is_empty()
@@ -621,6 +646,19 @@ fn emitted(hash: Hash) -> Result<Option<SrelBundle>> {
         return Err("incompatible hash relation".into());
     }
     Ok(Some(b))
+}
+
+// Pin the complete emitted file before applying private-output rewrites.
+fn check_digest(hash: Hash, bytes: &[u8]) -> Result<()> {
+    let expected = match hash {
+        Hash::Sha256 => "a8fe6369e37c6f4dbc50d8dbe867187cf3eadc4d2350dab0b6ad84468334271c",
+        Hash::Blake3 => "03cf69dae44ed847c7eb5465074d4376cf8f65c991073925bbd7ba3edafdc397",
+        _ => return Ok(()),
+    };
+    if blake3::hash(bytes) != blake3::Hash::from_hex(expected)? {
+        return Err(format!("unexpected {}.srel digest", hash.name()).into());
+    }
+    Ok(())
 }
 
 fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
@@ -663,6 +701,20 @@ pub(crate) use compact::{account_xof_block, blake3_keyed_block, keccak, xof_bloc
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_compressions_reject_substitution() -> Result<()> {
+        for (hash, bytes) in [
+            (Hash::Sha256, &include_bytes!("../../../srel/sha256.srel")[..]),
+            (Hash::Blake3, &include_bytes!("../../../srel/blake3.srel")[..]),
+        ] {
+            check_digest(hash, bytes)?;
+            let mut changed = SrelBundle::decode(bytes).unwrap();
+            changed.tables[0].constraints.pop();
+            assert!(check_digest(hash, &changed.encode()).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn account_xof_binds_dead_inputs_and_both_output_halves() {
         let t = account_xof_block();

@@ -273,7 +273,14 @@ impl<'a> Session<'a> {
             if self.dry() {
                 y.resize(d.checked_add(1)?, F::ZERO);
             } else {
-                y = self.io.round_reusing(d, y)?;
+                // Check the initial claim independently. Subsequent rounds
+                // use only the previous interpolation, before masking.
+                let claim = match self.mode {
+                    Mode::Prove(_) if !st.r.is_empty() => Some(self.current(&st)?),
+                    Mode::Clear if !st.r.is_empty() => Some(st.public),
+                    _ => None,
+                };
+                y = self.io.round_with_claim(d, y, claim)?;
             }
             let x = self.round(tr, &mut st, d, &mut y)?;
             if !self.dry() {

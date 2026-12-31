@@ -24,17 +24,18 @@ fn put_nat(row: &mut Row<'_>, x: &Nat, width: usize) {
     }
 }
 
-struct Scratch {
-    words: Vec<u64>,
+#[derive(zeroize::ZeroizeOnDrop)]
+pub(super) struct Scratch {
     columns: Vec<i64>,
     values: Vec<[u64; 2]>,
 }
 
 // Prefix in bits: operands, residues, quotients, optional unreduced sums.
 // Product hints follow the prefix, then the signed column carries.
-struct Equation {
+#[derive(Clone)]
+pub(super) struct Equation {
     name: String,
-    scratch: RefCell<Scratch>,
+    prefix_bits: usize,
     op: Op,
     p: Vec<i64>,
     width: usize,
@@ -75,6 +76,7 @@ impl Equation {
             }
             _ => &[],
         };
+        let prefix_bits = carries;
         let products: Vec<_> = operands
             .iter()
             .map(|&ports| {
@@ -112,11 +114,6 @@ impl Equation {
             let bits = (bound.ilog2() + 2) as usize;
             (if op == Op::Reduce { 33 } else { width / 8 }, bits)
         };
-        let scratch_len = products
-            .iter()
-            .map(Products::scratch_len)
-            .max()
-            .unwrap_or(0);
         let hints = carries
             + outputs * (columns - 1) * carry_bits
             + if pair { 2 * (width / 32 - 1) } else { 0 };
@@ -138,31 +135,49 @@ impl Equation {
             } else {
                 Nat::default()
             },
-            scratch: RefCell::new(Scratch {
-                words: vec![0; hints.div_ceil(64)],
-                columns: vec![0; columns * outputs],
-                values: Vec::with_capacity(scratch_len),
-            }),
+            prefix_bits,
         }
     }
 
+    pub(super) fn stride(&self) -> usize {
+        self.prefix_bits.div_ceil(64)
+    }
+
+    // Keep only the inputs of the deterministic integer expansion. A single
+    // immutable plan serves all rows, including unaligned replay batches.
     fn emit(&self, c: &Circuit, prefix: impl FnOnce(&mut Row<'_>)) -> Port {
-        let mut scratch = self.scratch.borrow_mut();
-        let Scratch {
-            words,
-            columns,
-            values,
-        } = &mut *scratch;
-        words.fill(0);
+        let row = c.append(&self.name, || self.matrix(), |batch| {
+            batch.equation.get_or_insert_with(|| self.clone());
+            let start = batch.rows.len();
+            batch.rows.resize(start + self.stride(), 0);
+            let mut out = Row { data: &mut batch.rows[start..], pos: 0 };
+            prefix(&mut out);
+            assert_eq!(out.pos, self.prefix_bits);
+        });
+        if row.1 == 0 {
+            for plan in &self.products {
+                plan.links(row.0, &mut c.edges.borrow_mut());
+            }
+        }
+        row
+    }
+
+    pub(super) fn scratch(&self) -> Scratch {
+        let outputs = if matches!(self.op, Op::Pair(_)) { 2 } else { 1 };
+        Scratch {
+            columns: vec![0; self.columns * outputs],
+            values: Vec::with_capacity(self.products.iter().map(Products::scratch_len).max().unwrap_or(0)),
+        }
+    }
+
+    pub(super) fn expand(&self, scratch: &mut Scratch, src: &[u64], hints: &mut Row<'_>) {
+        let Scratch { columns, values } = scratch;
         columns.fill(0);
-        let mut hints = Row {
-            data: words,
-            pos: 0,
-        };
-        prefix(&mut hints);
+        hints.data[..self.stride()].copy_from_slice(&src[..self.stride()]);
+        hints.pos = self.prefix_bits;
         for (i, plan) in self.products.iter().enumerate() {
             let mut parts = [0; 48];
-            plan.write(&mut parts[..self.columns], &mut hints, values);
+            plan.write(&mut parts[..self.columns], hints, values);
             for (chunk, weight) in columns.chunks_exact_mut(self.columns).zip(self.weights(i)) {
                 for (column, part) in chunk.iter_mut().zip(parts) {
                     *column += i64::from(weight) * part;
@@ -170,16 +185,7 @@ impl Equation {
             }
         }
         assert_eq!(hints.pos, self.carries);
-        if let Err(message) = self.write_carries(columns, &mut hints) {
-            c.fail(message);
-        }
-        let row = c.words(&self.name, || self.matrix(), words);
-        if row.1 == 0 {
-            for plan in &self.products {
-                plan.links(row.0, &mut c.edges.borrow_mut());
-            }
-        }
-        row
+        self.write_carries(columns, hints).expect("inconsistent field operation");
     }
 
     // ac ± bd and (a+b)(c+d) - ac - bd.

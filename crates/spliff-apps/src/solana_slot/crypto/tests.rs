@@ -138,9 +138,17 @@ fn product_links(c: &Circuit, id: u16) -> Vec<WireLink> {
         .collect()
 }
 
+fn expanded_row(batch: &Batch, index: usize) -> Vec<u64> {
+    let src = &batch.rows[index * batch.stride()..][..batch.stride()];
+    let Some(plan) = &batch.equation else { return src.to_vec() };
+    let mut data = vec![0; batch.spec.num_hints.div_ceil(64) as usize];
+    plan.expand(&mut plan.scratch(), src, &mut Row { data: &mut data, pos: 0 });
+    data
+}
+
 fn checked_arithmetic(batch: &Batch, index: usize, links: &[WireLink]) -> Vec<bool> {
     let t = &batch.spec;
-    let src = &batch.rows[index * t.num_hints.div_ceil(64) as usize..];
+    let src = expanded_row(batch, index);
     let hints: Vec<_> = (0..t.num_hints as usize)
         .map(|i| src[i / 64] >> (i % 64) & 1 != 0)
         .collect();
@@ -249,7 +257,8 @@ fn slot_primitive_rows_reject_tampering() -> Result<()> {
         }
         drop(f);
         let batch = c.batches.borrow_mut().swap_remove(mul as usize);
-        let data: Vec<_> = batch.rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(batch.stride() * 4 < batch.spec.num_hints.div_ceil(64) as usize);
+        let data: Vec<_> = (0..batch.len()).flat_map(|i| expanded_row(&batch, i)).flat_map(u64::to_le_bytes).collect();
         let bits = batch.spec.num_hints as usize;
         let stride = bits.div_ceil(64) * 8;
         let reference = Inputs {
@@ -329,7 +338,7 @@ fn journal_links() -> Result<()> {
         j.record(&blocks, 0..32, 32..64, &key, &neg, &pos)?;
     }
     j.emit(&mut w, blocks)?;
-    let id = 1;
+    let id = 0;
     let t = &w.srel.tables[id];
     assert_eq!(t.num_wires, 7298);
     assert!(t.constraints.iter().all(|r| r.is_linear()));
@@ -607,7 +616,7 @@ fn field_edges(c: &Circuit, prefix: &str, bits: u16) -> bool {
         if !b.spec.name.starts_with(prefix) {
             return None;
         }
-        let stride = b.spec.num_hints.div_ceil(64) as usize;
+        let stride = b.stride();
         assert_eq!((w - 2) % 64, 0);
         let start = r as usize * stride + (w - 2) as usize / 64;
         Some(&b.rows[start..start + bits as usize / 64])

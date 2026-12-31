@@ -126,7 +126,19 @@ pub trait FusedTableEngine: Send + Sync {
         Err(ProveError::Unsupported)
     }
 
-    /// Select the B4 standalone transcript for large unlinked tables.
+    /// Reuse a pinned Qwen4 matrix from the forward pass. The cache key
+    /// includes both dimensions. A miss falls back to authenticated pages.
+    fn project_cached_i16(
+        &self,
+        _name: &str,
+        _first: usize,
+        _cols: usize,
+        _r: &[spliff_core::E4],
+    ) -> Result<Vec<spliff_core::E4>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Select the B4 standalone transcript for supported folded tables.
     /// Replay-only engines leave this off.
     fn accelerated_b4(&self) -> bool {
         false
@@ -342,6 +354,7 @@ pub fn prove_folded_1024_with_engine(
 /// what it reads from the statement bytes: public ties, the trailer and
 /// its row counts. With `claimed == proved` this is
 /// [try_prove_relation_with_profile].
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn prove_claiming_for_tests(
     engine: &dyn FusedTableEngine,
@@ -407,8 +420,8 @@ fn prove_routed(
     let fold_or_b4 = || {
         if claimed.is_none()
             && engine.accelerated_b4()
-            && spliff_verify::b4_folded::eligible(srel, counts[0])
-            && counts[0] >= 1024
+            && spliff_verify::b4_folded::bundle_eligible(srel, &counts)
+            && (counts[0] >= 1024 || srel.has_link_protocol() || counts.len() > 1)
         {
             return prove_b4_standalone_with_engine(
                 engine, &vk, statement, streams, privacy, profile,
@@ -485,12 +498,18 @@ fn prove_routed(
         {
             return fold_or_b4();
         }
-        stage1::checked_rows(t, stream, n, |_, row| {
-            x.extend(row.iter().copied().map(i64::from));
-            Ok(())
-        })?;
+        if layout.is_none() {
+            stage1::checked_rows(t, stream, n, |_, row| {
+                x.extend(row.iter().copied().map(i64::from));
+                Ok(())
+            })?;
+        }
     }
-    match prove_direct(&vk, statement_digest, profile, tables, sys, layout, x) {
+    let matrix = layout
+        .as_ref()
+        .map(|l| links::direct_matrix(srel, l, streams, statement, &mut x))
+        .transpose()?;
+    match prove_direct(&vk, statement_digest, profile, tables, sys, matrix, x) {
         Err(ProveError::Size) => fold_or_b4(),
         res => res,
     }
@@ -564,7 +583,7 @@ fn prove_direct(
     profile: TerminalProfile,
     tables: Vec<TableFoldSummary>,
     mut sys: relation::System,
-    layout: Option<spliff_verify::links::fold::Layout>,
+    matrix: Option<links::Matrix<'_>>,
     mut x: Zeroizing<Vec<i64>>,
 ) -> Result<Vec<u8>, ProveError> {
     if sys.coords != x.len() {
@@ -587,7 +606,7 @@ fn prove_direct(
     // The pads of the link transcript follow the witness rows, so the
     // root binds them before the first link challenge. The link tie adds
     // its rows to the matrix after that root.
-    let (pads, tie_rows) = match &layout {
+    let (pads, tie_rows) = match matrix.as_ref().map(|m| m.l) {
         Some(l) => (
             spliff_verify::small_links::pad_count(&vk.srel, l).ok_or(ProveError::Size)?,
             spliff_verify::small_links::tie_rows(&vk.srel),
@@ -618,8 +637,8 @@ fn prove_direct(
     )?;
     proof.root_commitment = commitment.root;
     let mut tr = begin(&proof);
-    let prefix = if let Some(l) = layout {
-        links::direct(&mut sys, &vk.srel, &l, &mut tr, &x, pads).ok_or(ProveError::Sumcheck)?
+    let prefix = if let Some(m) = matrix {
+        links::direct(&mut sys, &m, &mut tr, &x, pads).ok_or(ProveError::Sumcheck)?
     } else {
         Vec::new()
     };

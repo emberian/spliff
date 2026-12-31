@@ -33,6 +33,26 @@ type LazyKey<T> = std::sync::OnceLock<T>;
 #[cfg(not(feature = "std"))]
 type LazyKey<T> = core::cell::OnceCell<T>;
 
+// Only hold the guard to look up or publish a completed public matrix
+// projection. In particular, never wait on a Rayon job while holding it.
+#[derive(Default)]
+struct ProjectionCache<T> {
+    #[cfg(feature = "std")]
+    entries: std::sync::Mutex<T>,
+    #[cfg(not(feature = "std"))]
+    entries: core::cell::RefCell<T>,
+}
+
+impl<T> ProjectionCache<T> {
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(feature = "std")]
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(feature = "std"))]
+        let mut guard = self.entries.borrow_mut();
+        f(&mut guard)
+    }
+}
+
 const fn larger(a: usize, b: usize) -> usize {
     if a > b {
         a
@@ -68,10 +88,9 @@ pub struct VerifierKey {
     pcs_key_cell: LazyKey<pcs::PcsKey>,
     #[cfg(not(feature = "std"))]
     leaf_freqs: LazyKey<alloc::vec::Vec<spliff_core::field::ntt16::Spectrum>>,
-    #[cfg(feature = "std")]
-    pub(crate) b4_coefficients: std::sync::RwLock<std::sync::Arc<b4_folded::SplitKey>>,
     #[cfg(not(feature = "std"))]
     pub(crate) b4_coefficients: core::cell::RefCell<b4_folded::SplitKey>,
+    b4_projection: ProjectionCache<Option<b4_folded::Projection>>,
     binding: Option<cascade::FoldBinding>,
 }
 
@@ -94,10 +113,9 @@ impl VerifierKey {
             pcs_key_cell: LazyKey::new(),
             #[cfg(not(feature = "std"))]
             leaf_freqs: LazyKey::new(),
-            #[cfg(feature = "std")]
-            b4_coefficients: Default::default(),
             #[cfg(not(feature = "std"))]
             b4_coefficients: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            b4_projection: Default::default(),
             binding: None,
         }
     }
@@ -143,6 +161,14 @@ impl VerifierKey {
         let _ = self.pcs_key().slots_for_width(pcs::layers::MAX_WIDTH);
         let _ = self.terminal_key_for_width(WIDTH);
         let _ = self.leaf_spectra();
+    }
+
+    /// Discard challenge-dependent matrix projections for a fresh-point
+    /// benchmark. The std PCS key and its bounded cache are process-wide.
+    #[cfg(feature = "folded-profile")]
+    pub fn clear_folded_projections(&self) {
+        self.pcs_key().clear_projections();
+        self.b4_projection.with(|last| *last = None);
     }
 
     /// Attach a reference made by an independent replay of the intended
@@ -228,21 +254,45 @@ impl VerifierKey {
     /// Verify a receipt with any ordinary terminal profile. Three-party
     /// receipts require [Self::verify_co_spliff] or [Self::verify_with_profile].
     pub fn verify(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
+        self.verify_and_counts(statement_bytes, proof_bytes).is_some()
+    }
+
+    /// [Self::verify], returning the active row count of every table in
+    /// table order. The counts are those the proof was checked against.
+    /// A statement with a `SPLIFF-APP` trailer repeats them. An opaque
+    /// statement of a single unlinked table does not, so a caller that
+    /// means a particular number of rows compares it with this result.
+    pub fn verify_and_counts(
+        &self,
+        statement_bytes: &[u8],
+        proof_bytes: &[u8],
+    ) -> Option<alloc::vec::Vec<u64>> {
         if let Some(binding) = &self.binding {
-            return self.verify_folded(statement_bytes, proof_bytes, binding);
+            return self
+                .verify_folded(statement_bytes, proof_bytes, binding)
+                .then(|| binding.tables.iter().map(|t| t.active_rows).collect());
         }
         self.check_inner::<true, false>(statement_bytes, proof_bytes, None)
-            .is_some()
     }
 
     /// Single-table verification without a replay binding or link sumchecks.
     /// This specialization lets Wasm builds omit the link protocol.
     pub fn verify_single_table(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
+        self.verify_single_table_rows(statement_bytes, proof_bytes).is_some()
+    }
+
+    /// [Self::verify_single_table], returning the table's active row count.
+    pub fn verify_single_table_rows(
+        &self,
+        statement_bytes: &[u8],
+        proof_bytes: &[u8],
+    ) -> Option<u64> {
         if self.binding.is_some() || self.srel.tables.len() != 1 {
-            return false;
+            return None;
         }
-        self.check_inner::<false, false>(statement_bytes, proof_bytes, None)
-            .is_some()
+        self.check_inner::<false, false>(statement_bytes, proof_bytes, None)?
+            .first()
+            .copied()
     }
 
     /// Direct opening for exactly two unlinked rows. Only an
@@ -287,7 +337,7 @@ impl VerifierKey {
         statement: &[u8],
         bytes: &[u8],
         summary: Option<&mut terminal::OpeningSummary>,
-    ) -> Option<()> {
+    ) -> Option<alloc::vec::Vec<u64>> {
         // Reject unsupported modes and oversized direct responses before
         // the wire parser allocates and copies the response.
         let header = bytes.strip_prefix(spliff_core::PROOF_MAGIC)?;
@@ -320,25 +370,23 @@ impl VerifierKey {
             return None;
         }
         drop(_decode);
-        if p.columns == 5 {
-            return b4_folded::verify(self, statement, &p, summary);
+        match p.columns {
+            3 | 5 => folded::verify_inner::<WITH_LINKS>(self, statement, &p, summary)?,
+            1 if p.cascade_commitments.is_empty() => {
+                let mut tr = terminal::begin(&p);
+                let (linear, rhs) = self.linear::<WITH_LINKS>(&mut p, statement, &mut tr)?;
+                terminal::verify_direct(
+                    self.terminal_key_for_width(linear[0].len()),
+                    &p,
+                    tr,
+                    &linear,
+                    rhs,
+                    summary,
+                )?;
+            }
+            _ => return None,
         }
-        if p.columns == 3 {
-            return folded::verify_inner::<WITH_LINKS>(self, statement, &p, summary);
-        }
-        if p.columns != 1 || !p.cascade_commitments.is_empty() {
-            return None;
-        }
-        let mut tr = terminal::begin(&p);
-        let (linear, rhs) = self.linear::<WITH_LINKS>(&mut p, statement, &mut tr)?;
-        terminal::verify_direct(
-            self.terminal_key_for_width(linear[0].len()),
-            &p,
-            tr,
-            &linear,
-            rhs,
-            summary,
-        )
+        Some(p.tables.iter().map(|t| t.active_rows).collect())
     }
 
     fn linear<const WITH_LINKS: bool>(

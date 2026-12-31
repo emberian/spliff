@@ -18,39 +18,47 @@ const _: () = assert!(TAU == 18 && BIN1_R == 768 && S1_BLOCK == 512);
 const _: () = assert!(128 * 127 < 1 << 14);
 const _: () = assert!(MAX_K * (BIN1_R + MAX_K + 1) <= INPUT_WORDS);
 
-// For c = 8q + r, X^c evaluates to TWISTS[slot]^q * ZETA16^(f*r).
-// Both axes of the prepared key are bit-reversed.
-static SPECTRUM_BASIS: [[u64; 128]; 64] = {
-    use spliff_core::field::{pow60, TWISTS, ZETA16};
-    assert!(ZETA16 == 155_081_206_635_847_819);
-    let mut powers = [0; 16];
-    let mut i = 0;
-    while i < 16 {
-        powers[i] = pow60(ZETA16, i as u64);
+// Same order and Shoup quotients as field::ntt16. Append the eight
+// roots to each prepared key so every stripe can reuse the upload.
+const TREE_ROOTS: [[u64; 2]; 8] = {
+    use spliff_core::field::{pow60, P60, ZETA16};
+    let mut roots = [[0; 2]; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let exponent = i.reverse_bits() >> (usize::BITS - 3);
+        let w = pow60(ZETA16, exponent as u64);
+        roots[i] = [w, (((w as u128) << 64) / P60 as u128) as u64];
         i += 1;
     }
-    let mut basis = [[0; 128]; 64];
-    let mut point = 0usize;
-    while point < 128 {
-        let slot = point / 16;
-        let odd = 2 * (slot.reverse_bits() >> (usize::BITS - 3)) + 1;
-        assert!(TWISTS[slot] == powers[odd]);
-        let f = point.reverse_bits() >> (usize::BITS - 4);
-        let mut c = 0;
-        while c < 64 {
-            basis[c][point] = powers[(odd * (c / 8) + f * (c % 8)) % 16];
-            c += 1;
-        }
-        point += 1;
-    }
-    basis
+    roots
 };
 
-#[cfg(not(target_family = "wasm"))]
+// The program arena is idle during tree commitment. Each split writes
+// just one reduced dot per rank and frequency, independent of ring count.
+const TREE_COLUMNS: usize = 128;
+const TREE_WORDS: usize = S1_RANK * 256;
+const _: () = assert!(S1_RANK == 12 && TREE_COLUMNS <= 256);
+
 #[test]
-fn spectrum_basis_matches_prepared_key() {
-    for (c, row) in SPECTRUM_BASIS.iter().enumerate() {
-        assert_eq!(*row, spliff_core::field::ntt16::forward_binary(1u64 << c));
+fn tree_roots_match_prepared_key() {
+    use spliff_core::field::{mul60, ntt16::forward_binary, P60, TWISTS};
+    let x = forward_binary(2);
+    for (i, &[w, q]) in TREE_ROOTS.iter().enumerate() {
+        assert_eq!(w, x[2 * i]);
+        assert_eq!(
+            TREE_ROOTS[4 + i / 2][0],
+            if i % 2 == 0 {
+                TWISTS[i]
+            } else {
+                P60 - TWISTS[i]
+            }
+        );
+        for a in [0, 1, P60 - 1, 7 * P60, u64::MAX] {
+            let hi = ((q as u128 * a as u128) >> 64) as u64;
+            let r = a.wrapping_mul(w).wrapping_sub(hi.wrapping_mul(P60));
+            assert!(r < 2 * P60);
+            assert_eq!(r % P60, mul60(a % P60, w));
+        }
     }
 }
 
@@ -73,7 +81,6 @@ struct State<'a> {
     tables: &'a SrelBundle,
     privacy: PrivacyMode,
     buffers: Vec<DevicePtr>,
-    spectrum: Option<DevicePtr>,
     tree_key_loaded: bool,
     rollout_owns_scratch: bool,
     w0: w0::Cache,
@@ -85,7 +92,6 @@ impl Drop for State<'_> {
     fn drop(&mut self) {
         self.gpu.report_intervals("resident");
         let w0 = self.w0.release(&mut self.gpu);
-        self.buffers.extend(self.spectrum.take());
         let own = self.gpu.retire_buffers(&self.buffers);
         let scratch = if self.rollout_owns_scratch && own.is_ok() {
             Ok(())
@@ -103,55 +109,68 @@ enum Stripe<'a> {
     Byte(&'a [i8]),
 }
 
-// The final partial byte stripe is zero-extended by splf_spectrum.
-// All complete stripes reuse the same key, spectrum and pinned pages.
+// The last split clips its loop to the public length, equivalent to
+// literal zero padding. Reuse the same key and pinned pages across calls.
 fn tree_stripe(
     gpu: &mut Session,
     privacy: PrivacyMode,
-    ptr: DevicePtr,
     key: Option<&[[u64; 128]]>,
     stripe: Stripe<'_>,
     out: &mut Vec<spliff_prover::stage1::BlockSpectrum>,
 ) -> Result<()> {
     const WIDTH: usize = 2048;
     const KEY: usize = WIDTH * S1_RANK;
-    const _: () = assert!((KEY + 64) * 128 * 8 <= PROJECTION_BYTES);
-    let (input, rings, byte_rings) = match stripe {
-        Stripe::Short(p, d) if d.len().is_multiple_of(WIDTH) => (p, d.len(), 0),
+    const SPLITS: usize = WIDTH / TREE_COLUMNS;
+    const _: () = assert!(KEY * 128 * 8 + std::mem::size_of_val(&TREE_ROOTS) <= PROJECTION_BYTES);
+    const _: () = assert!(64 * SPLITS * TREE_WORDS <= PLAN_WORDS);
+    const _: () = assert!(64 * TREE_WORDS * 4 <= TREE * 32);
+    let sparse = privacy == PrivacyMode::ZkStructuralZeroSkip;
+    let (input, rings, packed) = match stripe {
+        Stripe::Short(p, d) if d.len().is_multiple_of(WIDTH) => (p, d.len(), false),
         Stripe::Byte(d) if d.len().is_multiple_of(64) => {
-            (gpu.ring, d.len() / 64, (d.len() / 64) as u32)
+            // Preserve the full signed-byte API. Constant-time callers
+            // never inspect the witness to select an encoding.
+            (
+                gpu.ring,
+                d.len() / 64,
+                sparse && d.iter().all(|&x| (-2..=1).contains(&x)),
+            )
         }
         _ => return Err("invalid digit stripe".into()),
     };
     if rings == 0 || rings > 64 * WIDTH || key.is_some_and(|k| k.len() != KEY) {
         return Err("invalid digit stripe".into());
     }
-    let spectrum = gpu.d.function(c"splf_spectrum")?;
-    let dot = gpu.d.function(c"splf_tree_dot")?;
-    let basis = gpu.projection + (KEY * 128 * 8) as u64;
+    let dot = gpu
+        .d
+        .function(if packed { c"digit_tree" } else { c"splf_tree" })?;
+    let join = gpu.d.function(c"digit_join")?;
     gpu.begin()?;
     if let Some(rows) = key {
         gpu.stage_u64s(
             gpu.projection,
-            [rows.as_flattened(), SPECTRUM_BASIS.as_flattened()],
+            [rows.as_flattened(), TREE_ROOTS.as_flattened()],
         )?;
     }
     match stripe {
         Stripe::Short(_, d) => gpu.stage_digits(input, d.as_flattened())?,
+        Stripe::Byte(d) if packed => gpu.stage_radix4(input, d)?,
         Stripe::Byte(d) => gpu.stage_bytes(input, d)?,
     }
-    let n = rings.div_ceil(WIDTH);
-    let active = match privacy {
-        PrivacyMode::ZkStructuralZeroSkip => gpu.program,
-        PrivacyMode::ZkConstantTime => 0,
-    };
-    gpu.start_interval("splf_spectrum")?;
-    launch!(gpu,@spectrum,[(n * WIDTH) as u32,1,1],128,input,basis,ptr,active,byte_rings,2048u32,0u64);
-    gpu.end_interval()?;
+    let n = rings.div_ceil(WIDTH) as u32;
+    let splits = SPLITS as u32;
     gpu.start_interval("splf_tree_dot")?;
-    launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile,active,2048u32,1u32);
+    if packed {
+        launch!(gpu,@dot,[n,splits,1],128,input,gpu.projection,gpu.program,
+                rings as u32,WIDTH as u32,WIDTH as u32,0u64);
+    } else {
+        let shorts = u32::from(matches!(stripe, Stripe::Short(..)));
+        launch!(gpu,@dot,[n,splits,1],128,input,gpu.projection,gpu.program,
+                rings as u32,u32::from(sparse),shorts);
+    }
+    launch!(gpu,@join,[n,S1_RANK as u32,1],128,gpu.program,gpu.tile,splits);
     gpu.end_interval()?;
-    out.extend(spectra(gpu.read(gpu.tile, n * S1_RANK * 256)?));
+    out.extend(spectra(gpu.read(gpu.tile, n as usize * TREE_WORDS)?));
     gpu.complete();
     Ok(())
 }
@@ -440,7 +459,6 @@ fn trace_inputs<'a>(
         tables,
         privacy,
         buffers: Vec::new(),
-        spectrum: None,
         tree_key_loaded: false,
         rollout_owns_scratch: false,
         w0: w0::Cache::default(),
@@ -842,13 +860,11 @@ impl State<'_> {
         digits: &[[i16; 64]],
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>> {
         let gpu = &mut *self.gpu;
-        let ptr = self.spectrum.ok_or("missing spectrum buffer")?;
         let input = self.w0.stripe(gpu.ring, digits.len(), key.is_some())?;
         let mut out = Vec::new();
         tree_stripe(
             gpu,
             self.privacy,
-            ptr,
             key,
             Stripe::Short(input, digits),
             &mut out,
@@ -1080,26 +1096,10 @@ impl ResidentFold for State<'_> {
         if key.is_none() && !self.tree_key_loaded {
             return Err(ProveError::Layout);
         }
-        if self.spectrum.is_none() {
-            self.spectrum = Some(
-                self.gpu
-                    .d
-                    .alloc(128 << 20)
-                    .map_err(|_| ProveError::Unsupported)?,
-            );
-        }
         self.tree(key, digits).map_err(failure)
     }
 
     fn retain_w0(&mut self, source: W0Source) {
-        // Reserve the tree scratch first. A cache miss must leave the
-        // regular GPU commitment path available.
-        if self.spectrum.is_none() {
-            self.spectrum = self.gpu.d.alloc(128 << 20).ok();
-            if self.spectrum.is_none() {
-                return;
-            }
-        }
         let len = match source {
             W0Source::C => self.layout.c_total,
             W0Source::Z => self.layout.z_total,

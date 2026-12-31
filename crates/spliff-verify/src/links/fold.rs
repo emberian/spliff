@@ -82,7 +82,23 @@ impl Layout {
     /// Wider columns are opt-in for linked PM60 receipts. Keep the
     /// explicit response and the small direct layout on their original K.
     pub fn for_folded(s: &SrelBundle, n: Vec<usize>, stmt: &[u8], wide: bool) -> Option<Self> {
-        if n.len() != s.tables.len()
+        let k = if wide {
+            if *n.iter().max()? <= 512 || !s.has_link_protocol() {
+                return None;
+            }
+            1024
+        } else {
+            (*n.iter().max()?).min(128).next_power_of_two()
+        };
+        Self::with_arity(s, n, stmt, k)
+    }
+
+    /// B4 selects a common K from the public table geometry before
+    /// computing offsets, virtual address dimensions and headroom.
+    pub(crate) fn with_arity(s: &SrelBundle, n: Vec<usize>, stmt: &[u8], k: usize) -> Option<Self> {
+        if !k.is_power_of_two()
+            || k > 1024
+            || n.len() != s.tables.len()
             || n.is_empty()
             || n.contains(&0)
             || n.iter().try_fold(0usize, |sum, &x| sum.checked_add(x))?
@@ -91,14 +107,6 @@ impl Layout {
             return None;
         }
         let row_bits = bits(*n.iter().max()?);
-        let k = if wide {
-            if row_bits < 10 || !s.has_link_protocol() {
-                return None;
-            }
-            1024
-        } else {
-            1 << row_bits.min(7)
-        };
         let (mut m, mut public) = (0usize, 0usize);
         let mut offsets = vec![];
         let mut chunks = vec![vec![]; n.len()];
@@ -146,7 +154,7 @@ impl Layout {
         for r in &s.shout_roms {
             let b = register(r.reader_table as usize, &r.addr_chunks)?;
             if b != r.log_entries as usize
-                || r.value_cols.is_empty()
+                || !r.values_are_read()
                 || r.value_cols.iter().any(|v| {
                     v.len().checked_ilog2() != Some(b as u32) || !v.len().is_power_of_two()
                 })

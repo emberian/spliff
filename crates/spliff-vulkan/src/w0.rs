@@ -90,7 +90,7 @@ fn products(gpu: &Lease<'_>, blocks: u32, bits: u32) -> Proof<std::ops::Range<u3
     Ok(range)
 }
 
-fn spectra(words: &[u32]) -> impl Iterator<Item = BlockSpectrum> + '_ {
+pub(crate) fn spectra(words: &[u32]) -> impl Iterator<Item = BlockSpectrum> + '_ {
     words
         .chunks_exact(S1_RANK * 256)
         .map(|v| std::array::from_fn(|r| std::array::from_fn(|i| decode(&v[256 * r + 2 * i..]))))
@@ -172,7 +172,9 @@ impl<'a> Cache<'a> {
         } else {
             INPUT
         };
-        let end = gpu.upload_digits(INPUT, digits.as_flattened());
+        let end = gpu
+            .upload_digits(INPUT, digits.as_flattened())
+            .map_err(failure)?;
         gpu.begin(start..end, 0..0).map_err(failure)?;
         gpu.stamp(1);
         if let Some((index, len)) = self.next {

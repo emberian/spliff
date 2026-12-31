@@ -1,11 +1,12 @@
 import Spliff.UnifiedProtocol
 import Spliff.DesignLaws
+import Spliff.Recursion.Circuit
 
 /-!
 # `Spliff.Recursion`: integer facts behind the in-circuit verifier of `recursion.rs`
 
 The circuit in `crates/spliff-apps/src/recursion.rs` and `recursion/lattice.rs` verifies a
-one-column SPLF60 product receipt with bit wires, weighted rows and product links.
+single-table, one-column SPLF60 receipt with bit wires, weighted rows and product links.
 Sections 2 to 8 study the integer gadgets with the Rust parameters (`P60 = 2^60 - 399`, row `l1` bound `2^42`, coins of magnitude `127`, at most `1024`
 columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 study abstract folds.
 Section 11 models the public split verifier with abstract hash and proof checks.
@@ -41,8 +42,8 @@ Section 11 models the public split verifier with abstract hash and proof checks.
    are given. `norm_reset_decider_accepts_every_target`: a verifier that checks only the two
    target equations and a final decider does not learn that absorbed claims had short
    openings. No verifier in the reference implementation checks the fold.
-10. `tree_conditional_extraction`, `chain_conditional_extraction`: induction over an ASSUMED
-    per-node extraction step. No object in the Rust satisfies that assumption, and
+10. `tree_conditional_extraction`, `chain_conditional_extraction`: induction given a local
+    extraction step. The theorems
     `treeBudget_union_bound` and `chainBudget_union_bound` bound accepting extraction
     failures given unconditional bounds for the individual nodes of a finite run.
     `tree_level_linear_loss` charges extraction and completeness jointly by level.
@@ -50,12 +51,13 @@ Section 11 models the public split verifier with abstract hash and proof checks.
 11. `Split.verify_iff_opened`, `Split.linear_loss`: the two checks per extension compose
     along the actual public history with one failure charge per pair of proofs.
 
-Not modelled: the copy links that route wires between stages, the slot transform stage
-(`ring_transform_stage`), `Kernel::canonical`, the `nonce` and `operator` stages, the hash
-stages, the split of a 23-bit digit into pieces of at most seven bits, and the partial sums
-`Kernel::zero` uses for rows of more than 60,000 terms. The statements of sections 3 to 7 are
-about bit values of one witness column; the passage from folded rows back to columns is the
-subject of the folded protocol, not of this file.
+12. `direct_recursion_circuit_implies_child_acceptance` connects a decoded stage
+    assignment and its byte encoding to the unlinked single-table verifier.
+
+The stage semantics use the verifier's BLAKE3 functions and an expanded matrix supplied
+by the key. The digest stage uses the emitted sparse rows directly. Other stages are
+specified at their arithmetic boundaries. Lowering, extraction from an outer folded
+proof, and the separate E4 link prefix are outside the byte-refinement theorem.
 -/
 
 namespace Spliff.Recursion
@@ -3943,14 +3945,10 @@ theorem norm_reset_decider_accepts_every_target {cols rank : Nat}
 
 /-! ## 10. Abstract conditional composition lemmas
 
-No object in the Rust satisfies the hypotheses of this section. No step circuit verifies a
-proof of itself, and the enclosing proofs are folded-PCS proofs for which no in-circuit
-verifier exists, so nothing instantiates `ChainScheme.StepVerify` or the per-node
-implications `hLeafExt`, `hStepExt`. The final two theorems put those implications in
-a finite experiment. They require per-node failure bounds and allow correlated runs. -/
+Section 11 instantiates the chain interface by replay of the two proofs at each height.
+The probabilistic lemmas take per-node failure bounds and allow correlated runs. -/
 
-/-- An abstract proof system on a `K`-ary tree of statements. It has no instance in this
-development. -/
+/-- A proof system on a `K`-ary tree of statements. -/
 structure TreeScheme (K : Nat) where
   Stmt : Type
   Wit : Type
@@ -4035,8 +4033,7 @@ one per leaf of a depth-`d` tree. -/
 def treeBudget (K d : Nat) (ε_outer ε_leaf : Frac) : Frac :=
   ((geomNodes K d : Nat) : Frac) * ε_outer + ((K ^ d : Nat) : Frac) * ε_leaf
 
-/-- **Conditional extraction on a `K`-ary tree.** No object in the Rust satisfies the
-hypotheses `hLeafExt`, `hStepExt`, and no error probability is bounded here. ASSUME that an
+/-- **Conditional extraction on a `K`-ary tree.** Assume that an
 accepting leaf proof gives a witness or `BreakLeaf`, and that an accepting proof at level
 `j + 1` gives `K` accepting child proofs at level `j` or `BreakOuter j`. Then by induction on
 the depth, an accepting root at depth `d` gives witnesses for `K^d` leaf statements bound to
@@ -4234,8 +4231,7 @@ theorem treeBudget_arithmetic (K : Nat) :
       (Nat.mul_lt_mul_of_pos_right hlt17 (Nat.pow_pos (by decide)))
       (Nat.pow_pos (by decide))
 
-/-- An abstract chain of steps with an accumulator. It has no instance in this development:
-nothing in the Rust provides a `StepVerify` that checks a proof of the previous step. -/
+/-- A sequence of verified transitions and an accumulator opening. -/
 structure ChainScheme (rank width : Nat) where
   State : Type
   Wit : Type
@@ -4274,8 +4270,7 @@ def ValidChain {rank width : Nat} (I : ChainScheme rank width)
 def chainBudget (T : Nat) (ε_step ε_acc : Frac) : Frac :=
   ((T + 1 : Nat) : Frac) * (ε_step + ε_acc)
 
-/-- **Conditional extraction on a chain.** No object in the Rust satisfies the `StepVerify`
-hypotheses `hBaseExt`, `hStepExt`, and no error probability is bounded here. ASSUME that an
+/-- **Conditional extraction on a chain.** Assume that an
 accepting accumulator proof gives a witness the decider accepts or `BreakAcc`, that an
 accepting step at height `0` with such a witness has state `I.s0` or `BreakStep 0`, and that
 an accepting step at height `t + 1` with such a witness gives a previous state, a step
@@ -4701,8 +4696,8 @@ end
 /-! ## 11. Split receipts and incremental verification
 
 The two verifier functions include their respective keys and the selected profile.
-The hash functions stand for BLAKE3 on a single byte and on two concatenated digests.
-The step relation checks the private state transition. The verifier sees only its result. -/
+The hash functions stand for BLAKE3 on the entire statement and on pairs of digests.
+Both proof statements contain the same old and new depths. -/
 namespace Split
 
 abbrev Digest := Vector UInt8 32
@@ -4725,27 +4720,35 @@ structure Head where
   step : Digest
   matrix : Digest
   state : Digest
+  depth : Nat
+  deriving DecidableEq
 
 def genesis : Head :=
   let zero : Digest := Vector.replicate 32 0
-  ⟨zero, zero, zero⟩
+  ⟨zero, zero, zero, 0⟩
 
 structure Hashes where
-  tag : UInt8 → Digest
+  tag : ByteArray → Digest
   combine : Digest → Digest → Digest
 
-def advance (h : Hashes) (prev : Head) (tag : UInt8) (link state : Digest) : Head :=
-  ⟨h.combine (h.combine prev.step (h.tag tag)) link, h.combine prev.matrix link, state⟩
+def advance (h : Hashes) (prev : Head) (tag : ByteArray) (link state : Digest) : Head :=
+  ⟨h.combine (h.combine prev.step (h.tag tag)) link, h.combine prev.matrix link, state, prev.depth+1⟩
 
-def transition (h : Hashes) (prev : Head) (tag : UInt8) (link input : Digest) : Head :=
-  advance h prev tag link (h.combine prev.state input)
+def transition (h : Hashes) (prev : Head) (tag : ByteArray) (link : Digest) : Head :=
+  advance h prev tag link (h.combine prev.state (h.tag tag))
 
-/-- Lists are concatenated in order, giving public rows of 160 and 96 bytes. -/
+def heights (prev next : Head) : Digest :=
+  Vector.ofFn fun i => if i.val < 8 then (prev.depth >>> (8*i.val)).toUInt8
+    else if i.val < 16 then (next.depth >>> (8*(i.val-8))).toUInt8 else 0
+
+/-- Public rows are 192 and 128 bytes, including two little-endian u64s
+and sixteen padding bytes. -/
 def extensionRows (key : Digest) (prev next : Head) : List Digest × List Digest :=
-  ([key, prev.step, next.step, prev.state, next.state], [key, prev.matrix, next.matrix])
+  ([key, prev.step, next.step, prev.state, next.state, heights prev next],
+   [key, prev.matrix, next.matrix, heights prev next])
 
 /-- A fixed nonempty batch publishes two 64-byte rows and carries no application state. -/
-def batchRows (h : Hashes) (key : Digest) (items : List (UInt8 × Digest)) :
+def batchRows (h : Hashes) (key : Digest) (items : List (ByteArray × Digest)) :
     List Digest × List Digest :=
   let out := items.foldl (fun prev item => advance h prev item.1 item.2 prev.state) genesis
   ([key, out.step], [key, out.matrix])
@@ -4758,20 +4761,32 @@ structure Extension where
 
 abbrev Check := List Digest → ByteArray → Bool
 
+def validTransition (h : Hashes) (prev : Head) (tag : ByteArray) (e : Extension) : Bool :=
+  decide (prev.depth + 1 < 2^64 ∧ (prev.depth = 0 → prev = genesis) ∧
+    e.state = h.combine prev.state (h.tag tag))
+
+theorem transition_bound {h : Hashes} {prev : Head} {tag : ByteArray} {e : Extension}
+    (ok : validTransition h prev tag e = true) :
+    (prev.depth = 0 → prev = genesis) ∧
+    advance h prev tag e.link e.state = transition h prev tag e.link ∧
+    (transition h prev tag e.link).depth = prev.depth+1 ∧ prev.depth+1 < 2^64 := by
+  obtain ⟨small, base, state⟩ := of_decide_eq_true ok
+  exact ⟨base, congrArg (advance h prev tag e.link) state, rfl, small⟩
+
 def verifyHistory (h : Hashes) (key : Digest) (step matrix : Check) :
-    Head → List UInt8 → List Extension → Option Head
+    Head → List ByteArray → List Extension → Option Head
   | prev, [], [] => some prev
   | prev, tag :: tags, e :: es =>
     let next := advance h prev tag e.link e.state
     let rows := extensionRows key prev next
-    if step rows.1 e.stepProof && matrix rows.2 e.matrixProof then
+    if validTransition h prev tag e && (step rows.1 e.stepProof && matrix rows.2 e.matrixProof) then
       verifyHistory h key step matrix next tags es
     else none
   | _, _, _ => none
 
 /-- Checking a history from genesis consumes exactly one extension per tag. -/
 theorem verified_length (h : Hashes) (key : Digest) (step matrix : Check)
-    (prev out : Head) (tags : List UInt8) (es : List Extension)
+    (prev out : Head) (tags : List ByteArray) (es : List Extension)
     (ok : verifyHistory h key step matrix prev tags es = some out) :
     tags.length = es.length := by
   induction tags generalizing prev es with
@@ -4785,48 +4800,80 @@ theorem verified_length (h : Hashes) (key : Digest) (step matrix : Check)
       · exact congrArg Nat.succ (ih _ _ ok)
       · contradiction
 
+theorem verified_depth (h : Hashes) (key : Digest) (step matrix : Check)
+    (prev out : Head) (tags : List ByteArray) (es : List Extension)
+    (ok : verifyHistory h key step matrix prev tags es = some out) :
+    out.depth = prev.depth + tags.length := by
+  induction tags generalizing prev es with
+  | nil => cases es <;> simp_all [verifyHistory]
+  | cons tag tags ih =>
+    cases es with
+    | nil => simp [verifyHistory] at ok
+    | cons e es =>
+      simp only [verifyHistory] at ok
+      split at ok
+      · have htail := ih _ _ ok
+        simp only [advance, List.length_cons] at htail ⊢
+        omega
+      · contradiction
+
+/-- The crossing consists of the packed boundary followed by the private
+opening digest. A disagreement gives a collision for distinct byte strings. -/
+def linkHash (tr : Transcript) (key : Digest) (profile : UInt8) (u : List UInt8) :=
+  tr linkDomain key [("profile", [profile]), ("boundary", u)] "link"
+
+def LinkCollision (tr : Transcript) (key : Digest) (profile : UInt8) (link : Digest) :=
+  ∃ u v, u ≠ v ∧ linkHash tr key profile u = link ∧ linkHash tr key profile v = link
+
+theorem link_binding {tr : Transcript} {key link : Digest} {profile : UInt8} {u v : List UInt8}
+    (a : linkHash tr key profile u = link) (b : linkHash tr key profile v = link)
+    (safe : ¬LinkCollision tr key profile link) : u = v :=
+  Classical.byContradiction fun ne => safe ⟨u, v, ne, a, b⟩
+
 /-- The two checks use the same public link but open their private crossings
 separately. The boundary includes the commitment to the signed opening. -/
 structure Scheme where
-  Boundary : Type
+  tr : Transcript
+  profile : UInt8
   hashes : Hashes
   key : Digest
   step : Check
   matrix : Check
-  stepOpens : List Digest → ByteArray → Digest → Boundary → Digest → Prop
-  matrixOpens : List Digest → ByteArray → Digest → Boundary → Prop
+  stepOpens : List Digest → ByteArray → List UInt8 → Prop
+  matrixOpens : List Digest → ByteArray → List UInt8 → Prop
 
 variable (P : Scheme)
 
-def Opened : Head → List UInt8 → List Extension → Head → Prop
+def Opened : Head → List ByteArray → List Extension → Head → Prop
   | h, [], [], tip => h = tip
   | h, tag :: tags, e :: es, tip =>
     let next := advance P.hashes h tag e.link e.state
     let rows := extensionRows P.key h next
-    (∃ u input, next = transition P.hashes h tag e.link input ∧
-      P.stepOpens rows.1 e.stepProof e.link u input ∧ P.matrixOpens rows.2 e.matrixProof e.link u) ∧
+    (validTransition P.hashes h tag e = true ∧
+      ∃ u, linkHash P.tr P.key P.profile u = e.link ∧
+        P.stepOpens rows.1 e.stepProof u ∧ P.matrixOpens rows.2 e.matrixProof u) ∧
     Opened next tags es tip
   | _, _, _, _ => False
 
-/-- At each reached pair, require local extraction and honest completeness
-for each proof and binding of their common link. No earlier proof is
-implicitly checked by an extension. -/
-def Local (h : Head) (tag : UInt8) (e : Extension) : Prop :=
+/-- Local extraction and completeness refer to the reached public rows.
+Only a collision at this particular link is excluded. -/
+def Local (h : Head) (tag : ByteArray) (e : Extension) : Prop :=
   let next := advance P.hashes h tag e.link e.state
   let s := (extensionRows P.key h next).1
   let m := (extensionRows P.key h next).2
-  (P.step s e.stepProof = true ↔ ∃ u input, next = transition P.hashes h tag e.link input ∧
-    P.stepOpens s e.stepProof e.link u input) ∧
-  (P.matrix m e.matrixProof = true ↔ ∃ v, P.matrixOpens m e.matrixProof e.link v) ∧
-  ∀ u v input, P.stepOpens s e.stepProof e.link u input → P.matrixOpens m e.matrixProof e.link v → u = v
+  (P.step s e.stepProof = true ↔ ∃ u, linkHash P.tr P.key P.profile u = e.link ∧
+    P.stepOpens s e.stepProof u) ∧
+  (P.matrix m e.matrixProof = true ↔ ∃ v, linkHash P.tr P.key P.profile v = e.link ∧
+    P.matrixOpens m e.matrixProof v) ∧
+  ¬ LinkCollision P.tr P.key P.profile e.link
 
 /-- The local assumptions only concern the input pair and its actual prefix. -/
-def Checks : Head → List UInt8 → List Extension → Nat → Prop
+def Checks : Head → List ByteArray → List Extension → Nat → Prop
   | h, t :: _, e :: _, 0 => Local P h t e
   | h, t :: ts, e :: es, i+1 => Checks (advance P.hashes h t e.link e.state) ts es i
   | _, _, _, _ => True
 
-theorem verify_iff_opened (h : Head) (tags : List UInt8) (es : List Extension) (tip : Head)
+theorem verify_iff_opened (h : Head) (tags : List ByteArray) (es : List Extension) (tip : Head)
     (good : ∀ i, i < tags.length → Checks P h tags es i) :
     verifyHistory P.hashes P.key P.step P.matrix h tags es = some tip ↔ Opened P h tags es tip := by
   induction tags generalizing h es with
@@ -4841,22 +4888,23 @@ theorem verify_iff_opened (h : Head) (tags : List UInt8) (es : List Extension) (
       dsimp only
       split
       · next ok =>
-        obtain ⟨hs, hm⟩ := Bool.and_eq_true_iff.mp ok
-        obtain ⟨u, input, state, hu⟩ := step.mp hs
-        obtain ⟨v, hv⟩ := matrix.mp hm
-        obtain rfl := bind u v input hu hv
-        exact ⟨fun a => ⟨⟨u, input, state, hu, hv⟩, tail.mp a⟩, fun a => tail.mpr a.2⟩
+        obtain ⟨state, checks⟩ := Bool.and_eq_true_iff.mp ok
+        obtain ⟨hs, hm⟩ := Bool.and_eq_true_iff.mp checks
+        obtain ⟨u, lu, hu⟩ := step.mp hs
+        obtain ⟨v, lv, hv⟩ := matrix.mp hm
+        obtain rfl := link_binding lu lv bind
+        exact ⟨fun a => ⟨⟨state, u, lu, hu, hv⟩, tail.mp a⟩, fun a => tail.mpr a.2⟩
       · next bad =>
         refine ⟨by simp, ?_⟩
-        rintro ⟨⟨u, input, state, hu, hv⟩, _⟩
-        exact False.elim (bad (Bool.and_eq_true_iff.mpr
-          ⟨step.mpr ⟨u, input, state, hu⟩, matrix.mpr ⟨u, hv⟩⟩))
+        rintro ⟨⟨state, u, lu, hu, hv⟩, _⟩
+        exact False.elim (bad (Bool.and_eq_true_iff.mpr ⟨state, Bool.and_eq_true_iff.mpr
+          ⟨step.mpr ⟨u, lu, hu⟩, matrix.mpr ⟨u, lu, hv⟩⟩⟩))
 
 /-- Joint extraction and completeness loss for the actual two-proof history.
 The bound is per extension, including link disagreement. No independence
 between heights, between proofs, or between openings is needed. -/
 theorem linear_loss {Ω : Type} (coins : List Ω) (live : 0 < coins.length)
-    (tags : List UInt8) (ext : Ω → List Extension) (ε : Frac)
+    (tags : List ByteArray) (ext : Ω → List Extension) (ε : Frac)
     (localBound : ∀ i, i < tags.length →
       failureProbability coins (fun ω => ¬ Checks P genesis tags (ext ω) i) ≤ ε) :
     failureProbability coins (fun ω => ∃ tip,
@@ -4868,13 +4916,256 @@ theorem linear_loss {Ω : Type} (coins : List Ω) (live : 0 < coins.length)
   exact Classical.byContradiction fun none => bad (verify_iff_opened P _ _ _ _
     (fun i hi => Classical.byContradiction fun h => none ⟨i, hi, h⟩))
 
+
+/-- The public matrix-chain digest embeds into one ring by zero extension.
+This is an interface for the public cursor. The two folded proof verifications
+are performed at every height by `verifyHistory`. -/
+def cursorWitness (d : Digest) : Fin 1 → Fin 64 → Int :=
+  fun _ i => if hi : i.val < 32 then (d[i.val].toNat : Int) else 0
+
+def cursorMatrix : Fin 1 → Fin 1 → R60 := fun _ _ => oneRq P60 64
+def cursorBound : Nat := 1*64*(255*255)
+def cursor (d : Digest) : LatticeAccInst 1 :=
+  ⟨fun r => dotR60 (cursorMatrix r) (vecToR60 (cursorWitness d))⟩
+
+theorem cursor_decides (d : Digest) :
+    AccDecides cursorMatrix cursorBound (cursor d) (cursorWitness d) := by
+  refine ⟨fun _ => rfl, normSqVec_le_of_inf _ 255 ?_⟩
+  intro col k
+  unfold cursorWitness
+  split
+  · next hi =>
+    have h := (d[k.val]).toNat_lt
+    simp only [Int.natAbs_natCast]
+    omega
+  · decide
+
+def sameRing (a b : R60) : Bool := decide (∀ i : Fin 64, a i = b i)
+
+theorem sameRing_iff (a b : R60) : sameRing a b = true ↔ a = b := by
+  unfold sameRing
+  rw [decide_eq_true_eq]
+  exact ⟨funext, fun e i => congrFun e i⟩
+
+def checkCursor (acc : LatticeAccInst 1) (d : Digest) :=
+  sameRing (acc.U 0) ((cursor d).U 0)
+
+theorem checkCursor_sound (acc : LatticeAccInst 1) (d : Digest)
+    (ok : checkCursor acc d = true) :
+    AccDecides cursorMatrix cursorBound acc (cursorWitness d) := by
+  rw [checkCursor, sameRing_iff] at ok
+  refine ⟨fun r => ?_, (cursor_decides d).2⟩
+  have hr : r = 0 := Fin.ext (by omega)
+  rw [hr, ok]
+  exact (cursor_decides d).1 0
+
+def replay (t : Nat) (tip : Head) (tags : List ByteArray)
+    (acc : LatticeAccInst 1) (es : List Extension) : Bool :=
+  decide (tags.length = t ∧
+    verifyHistory P.hashes P.key P.step P.matrix genesis tags es = some tip) &&
+    sameRing (acc.U 0) ((cursor tip.matrix).U 0)
+
+theorem replay_iff (t : Nat) (tip : Head) (tags : List ByteArray)
+    (acc : LatticeAccInst 1) (es : List Extension) :
+    replay P t tip tags acc es = true ↔
+    (tags.length = t ∧ verifyHistory P.hashes P.key P.step P.matrix genesis tags es = some tip) ∧
+    acc.U 0 = (cursor tip.matrix).U 0 := by
+  rw [replay, Bool.and_eq_true_iff, decide_eq_true_eq, sameRing_iff]
+
+/-- The verifier takes the ordered statements from the relying party.
+The proof contains the complete extension list, starting at genesis. -/
+def historyScheme : ChainScheme 1 1 where
+  State := Head × List ByteArray
+  Wit := ByteArray × Extension
+  StepProof := List Extension
+  AccProof := Digest
+  A := cursorMatrix
+  B_acc_sq := cursorBound
+  s0 := (genesis, [])
+  StepRel := fun prev next w =>
+    next.2 = prev.2 ++ [w.1] ∧
+    verifyHistory P.hashes P.key P.step P.matrix prev.1 [w.1] [w.2] = some next.1
+  StepVerify := fun t state acc es => replay P t state.1 state.2 acc es
+  AccVerify := checkCursor
+
+theorem history_step_sound (t : Nat) (tip : Head) (tags : List ByteArray)
+    (acc : LatticeAccInst 1) (es : List Extension)
+    (ok : (historyScheme P).StepVerify t (tip, tags) acc es = true) :
+    verifyHistory P.hashes P.key P.step P.matrix genesis tags es = some tip ∧
+    tip.depth = t ∧ es.length = t ∧ acc.U 0 = (cursor tip.matrix).U 0 := by
+  obtain ⟨⟨count, run⟩, bind⟩ := (replay_iff P t tip tags acc es).mp ok
+  have depth := verified_depth _ _ _ _ _ _ _ _ run
+  have len := verified_length _ _ _ _ _ _ _ _ run
+  exact ⟨run, by simpa [genesis, count] using depth, len.symm.trans count, bind⟩
+
+theorem history_acc_sound (acc : LatticeAccInst 1) (d : Digest)
+    (ok : (historyScheme P).AccVerify acc d = true) :
+    AccDecides cursorMatrix cursorBound acc (cursorWitness d) := by
+  simp only [historyScheme] at ok
+  exact checkCursor_sound acc d ok
+
+theorem history_base (tip : Head) (tags : List ByteArray) (acc : LatticeAccInst 1)
+    (es : List Extension) (ok : (historyScheme P).StepVerify 0 (tip, tags) acc es = true) :
+    tip = genesis ∧ tags = [] ∧ es = [] := by
+  obtain ⟨run, _, len, _⟩ := history_step_sound P _ _ _ _ _ ok
+  have empty := List.eq_nil_of_length_eq_zero len
+  subst es
+  cases tags with
+  | nil => exact ⟨(Option.some.inj run).symm, rfl, rfl⟩
+  | cons => simp [verifyHistory] at run
+
+/-- Split a successful nonempty replay at its last verified extension. -/
+theorem history_last (start tip : Head) (tags : List ByteArray) (es : List Extension)
+    (run : verifyHistory P.hashes P.key P.step P.matrix start tags es = some tip)
+    (nonempty : tags ≠ []) :
+    ∃ prev ts proof tag e, tags = ts ++ [tag] ∧ es = proof ++ [e] ∧
+      verifyHistory P.hashes P.key P.step P.matrix start ts proof = some prev ∧
+      verifyHistory P.hashes P.key P.step P.matrix prev [tag] [e] = some tip := by
+  induction tags generalizing start es with
+  | nil => contradiction
+  | cons x xs ih =>
+    cases es with
+    | nil => simp [verifyHistory] at run
+    | cons y ys =>
+      by_cases empty : xs = []
+      · subst xs
+        have len := verified_length _ _ _ _ _ _ _ _ run
+        have nil : ys = [] := by simpa using len.symm
+        subst ys
+        exact ⟨start, [], [], x, y, rfl, rfl, rfl, run⟩
+      rw [verifyHistory] at run
+      dsimp only at run
+      split at run
+      · next yes =>
+        obtain ⟨prev, ts, proof, tag, e, a, b, first, last⟩ := ih _ _ run empty
+        refine ⟨prev, x::ts, y::proof, tag, e, congrArg (List.cons x) a,
+          congrArg (List.cons y) b, ?_, last⟩
+        rw [verifyHistory]
+        dsimp only
+        rw [ite_eq_left yes]
+        exact first
+      · contradiction
+
+/-- Instantiate all three local implications of chain composition. The
+witnesses here are the verified proof pairs, with private opening extraction
+accounted for separately by `verify_iff_opened` and `linear_loss`. -/
+theorem history_valid (t : Nat) (tip : (historyScheme P).State)
+    (r : ChainTipReceipt (historyScheme P)) (ok : TipVerify (historyScheme P) t tip r = true) :
+    ∃ states wits W, ValidChain (historyScheme P) t tip states wits ∧
+      AccDecides cursorMatrix cursorBound r.accInst W := by
+  have acc : ∀ u d, (historyScheme P).AccVerify u d = true →
+      (∃ W, AccDecides (historyScheme P).A (historyScheme P).B_acc_sq u W) ∨ False := by
+    intro u d hd
+    exact Or.inl ⟨cursorWitness d, history_acc_sound P u d hd⟩
+  have result := chain_conditional_extraction (historyScheme P)
+    (fun _ _ => False) (fun _ _ _ _ => False) (fun _ _ => False) acc
+    (by
+      rintro ⟨head, tags⟩ u proof _ hp _
+      obtain ⟨hg, ht, _⟩ := history_base P head tags u proof hp
+      exact Or.inl (Prod.ext hg ht))
+    (by
+      rintro n ⟨head, tags⟩ u proof _ hp _
+      obtain ⟨⟨len, run⟩, _⟩ := (replay_iff P (n+1) head tags u proof).mp hp
+      obtain ⟨prev, ts, es, tag, e, a, _, first, last⟩ :=
+        history_last P genesis head tags proof run (by intro he; simp [he] at len)
+      have count : ts.length = n := by simpa [a] using len
+      exact Or.inl ⟨(prev,ts), (tag,e), cursor prev.matrix, es, cursorWitness prev.matrix,
+        ⟨a, last⟩, (replay_iff P n prev ts _ es).mpr ⟨⟨count, first⟩, rfl⟩,
+        cursor_decides prev.matrix⟩)
+    t tip r ok
+  rcases result with good | bad | ⟨_, _, _, _, _, bad⟩ | ⟨_, _, _, bad⟩
+  · exact good
+  · contradiction
+  · contradiction
+  · contradiction
+
 end Split
+
+/-! ## 12. Single-table direct receipts -/
+
+open Spliff.SinterVerifier Spliff.SinterVerifier.Splf60V2
+
+def transformedSlot (a : Words) (s : Fin 8) : SlotRing P60 8 :=
+  fun r => Fin.ofNat P60 (atW (transform a 0) (8*s.val+r.val)).toNat
+
+theorem ring_transform_stage (a : Words) (f : Rq P60 64)
+    (len : 64 ≤ a.size) (enc : ∀ i : Fin 64, (atW a i.val).toNat = (f i).val)
+    (s : Fin 8) :
+    transformedSlot a s = rqToSlots P60 8 ZETA16 f (Leaf.slotIndex s) := by
+  funext r
+  have h := Leaf.transform_spec a 0 f len (by simpa using enc) s r
+  simp only [Nat.zero_add] at h
+  apply Fin.ext
+  unfold transformedSlot
+  rw [h]
+  exact Nat.mod_eq_of_lt (Fin.isLt _)
+
+/-- The slot index in memory is bit reversed. The same twist is used
+by the 16-point cyclic convolution and by the ring decomposition. -/
+theorem ring_transform_ntt16 (a b : Words) (f g : Rq P60 64)
+    (la : 64 ≤ a.size) (lb : 64 ≤ b.size)
+    (ea : ∀ i : Fin 64, (atW a i.val).toNat = (f i).val)
+    (eb : ∀ i : Fin 64, (atW b i.val).toNat = (g i).val) (s : Fin 8) :
+    ntt16MulSlot (root (Leaf.slotIndex s)) (transformedSlot a s) (transformedSlot b s) =
+      mulSlot P60 8 (root (Leaf.slotIndex s)) (rqToSlots P60 8 ZETA16 f (Leaf.slotIndex s))
+        (rqToSlots P60 8 ZETA16 g (Leaf.slotIndex s)) := by
+  rw [ring_transform_stage a f la ea, ring_transform_stage b g lb eb,
+    ntt16_slot8_mul_sound.2.2.1.2]
+
+theorem direct_residue_rows (x : Int) (rows : Direct.ResidueRows x) :
+    x % 1152921504606846577 = 0 := by
+  obtain ⟨m, D, carry, q, value, start, finish, digits⟩ := rows
+  rw [radix23_chain_sound m D carry start finish digits] at value
+  omega
+
+/-- Receipt bytes must encode the same private assignment as the parent.
+The projected forms and targets are computed from the table, public bits,
+endpoint pair and transcript draws. No external projection is supplied. -/
+theorem direct_recursion_circuit_implies_child_acceptance
+    {p : Direct.Program} {stmt proof : ByteArray} {oracle : Direct.Oracle} {w : Direct.Trace}
+    (rows : Direct.Circuit p stmt oracle w) (encoding : Direct.Encoding w proof)
+    (ro : Direct.Matches oracle) :
+    Splf60V2Acceptance p.key (Direct.receiptProjection p stmt proof).1
+      (Direct.receiptProjection p stmt proof).2 proof := by
+  rw [Direct.projection_from_bytes rows encoding ro, Direct.copy_sound rows.projected,
+    Direct.copy_sound rows.targets]
+  exact verifySplf60V2_sound (beq_iff_eq.mpr (Direct.circuit_verifies rows encoding ro direct_residue_rows))
 
 end Spliff.Recursion
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.Recursion.Direct.digest_rows_sound
+  Spliff.Recursion.Direct.route_sound
+  Spliff.Recursion.Direct.nonce_rows_sound
+  Spliff.Recursion.Direct.copy_sound
+  Spliff.Recursion.Direct.transform_rows_sound
+  Spliff.Recursion.Direct.ring_rows_sound
+  Spliff.Recursion.Direct.canonical_sound
+  Spliff.Recursion.Direct.tie_constants_sound
+  Spliff.Recursion.Direct.operator_sound
+  Spliff.Recursion.Direct.rounds_sound
+  Spliff.Recursion.Direct.mixes_sound
+  Spliff.Recursion.Direct.matrix_sound
+  Spliff.Recursion.Direct.replay_rounds
+  Spliff.Recursion.Direct.replay_mixes
+  Spliff.Recursion.Direct.projection_from_bytes
+  Spliff.Recursion.direct_residue_rows
+  Spliff.Recursion.Direct.residual_norm
+  Spliff.Recursion.Direct.circuit_verifies
+  Spliff.Recursion.ring_transform_stage
+  Spliff.Recursion.ring_transform_ntt16
+  Spliff.Recursion.direct_recursion_circuit_implies_child_acceptance
   Spliff.Recursion.Split.verified_length
+  Spliff.Recursion.Split.verified_depth
+  Spliff.Recursion.Split.transition_bound
+  Spliff.Recursion.Split.link_binding
+  Spliff.Recursion.Split.cursor_decides
+  Spliff.Recursion.Split.history_step_sound
+  Spliff.Recursion.Split.history_acc_sound
+  Spliff.Recursion.Split.history_base
+  Spliff.Recursion.Split.history_last
+  Spliff.Recursion.Split.history_valid
   Spliff.Recursion.bitsVal_range
   Spliff.Recursion.bitsVal_complete
   Spliff.Recursion.fitsSigned_iff_signed_bits

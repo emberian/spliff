@@ -13,6 +13,7 @@ unsafe impl<T> Sync for Cell<T> {}
 
 static BUF: Cell<Vec<u8>> = Cell(UnsafeCell::new(Vec::new()));
 static KEY: Cell<Option<Prepared>> = Cell(UnsafeCell::new(None));
+static COUNTS: Cell<Vec<u64>> = Cell(UnsafeCell::new(Vec::new()));
 
 #[no_mangle]
 pub extern "C" fn alloc_buf(len: usize) -> *mut u8 {
@@ -37,7 +38,20 @@ pub extern "C" fn init_vk(addr: usize, len: usize) -> bool {
     unsafe {
         let key = &mut *KEY.0.get();
         let buf = &*BUF.0.get();
-        *key = view(buf, addr, len).and_then(prepare);
+        let next = view(buf, addr, len).and_then(prepare);
+        // The ABI owns one key at a time. Move only the universal
+        // matrices across successful relation changes. All digests,
+        // schedules and terminal matrices belong to the new relation.
+        #[cfg(not(any(feature = "std", feature = "wasm-folded")))]
+        let next = next.map(|mut next| {
+            if let Some(old) = key.take() {
+                next.pcs_key_cell = old.pcs_key_cell;
+                next.leaf_freqs = old.leaf_freqs;
+                next.b4_coefficients = old.b4_coefficients;
+            }
+            next
+        });
+        *key = next;
         key.is_some()
     }
 }
@@ -53,6 +67,32 @@ pub extern "C" fn verify_receipt(stmt: usize, n: usize, proof: usize, m: usize) 
         };
         vk.verify(s, p)
     }
+}
+
+/// Verify and keep the active row count of every table. Returns the number
+/// of tables, or zero if the receipt was rejected. The counts stay at
+/// [counts_ptr] as native `u64` words until the next call.
+#[no_mangle]
+pub extern "C" fn verify_receipt_counts(stmt: usize, n: usize, proof: usize, m: usize) -> usize {
+    unsafe {
+        let key = &*KEY.0.get();
+        let buf = &*BUF.0.get();
+        let counts = &mut *COUNTS.0.get();
+        counts.clear();
+        let (Some(vk), Some(s), Some(p)) = (key.as_ref(), view(buf, stmt, n), view(buf, proof, m))
+        else {
+            return 0;
+        };
+        if let Some(rows) = vk.verify_and_counts(s, p) {
+            *counts = rows;
+        }
+        counts.len()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn counts_ptr() -> *const u64 {
+    unsafe { (&*COUNTS.0.get()).as_ptr() }
 }
 
 #[cfg(not(feature = "wasm-folded"))]
@@ -75,6 +115,10 @@ struct Prepared {
 impl Prepared {
     fn verify(&self, s: &[u8], p: &[u8]) -> bool {
         self.binding.check(&self.key, s, p).is_some()
+    }
+    fn verify_and_counts(&self, s: &[u8], p: &[u8]) -> Option<Vec<u64>> {
+        self.verify(s, p)
+            .then(|| self.binding.tables.iter().map(|t| t.active_rows).collect())
     }
 }
 

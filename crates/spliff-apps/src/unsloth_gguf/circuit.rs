@@ -564,9 +564,10 @@ fn projections(
                     dot.word(x, 8, -1, shape.q_offset.trailing_zeros() as u8);
                 }
             }
-            dot.constant(i64::from(
-                shape.center + 128 * shape.q_offset * sub_len as i32,
-            ));
+            dot.constant(
+                i64::from(shape.center)
+                    + 128 * i64::from(shape.q_offset) * i64::try_from(sub_len).expect("GGUF group size"),
+            );
             if shape.groups == 0 {
                 acc = dot;
                 break;

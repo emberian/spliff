@@ -56,8 +56,9 @@ In the direct layout, K is one. Each table begins immediately after the
 last active row of its predecessor. Its coordinate count is
 `active_rows * num_wires`. Every pointer chunk gets a one-hot equation,
 including chunks declared only on a port. Zero- and one-chunk Shout
-descriptors add no value messages. The relation must express any uses
-of those values as linear equations on the active wire or indicators.
+descriptors declare a pointer and carry no value columns: a descriptor
+with values and fewer than two chunks is rejected. The relation states
+such a lookup as linear equations on the active wire or indicators.
 Nonlinear links run the hiding transcript below and reduce to one E4
 equation on the committed rows and pads. Its four base-field coordinates
 become four linear equations in the same matrix sumcheck. The prover and
@@ -80,8 +81,7 @@ distinct `folded/hiding/v6/k1024` transcript domain. The normal K cap remains
 
 The optional `SPLIFF-APP\x01` trailer follows the dense public bits.
 The shared statement check matches the relation name and all active
-row counts. Applications must enforce their intended counts when they
-omit the trailer.
+row counts. A linked relation must carry the trailer.
 
 ## Hiding link transcript
 

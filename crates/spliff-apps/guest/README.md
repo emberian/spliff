@@ -45,7 +45,9 @@ statement for that block, in order of previous root, new root, batch
 digest and height. The two following balances stay private. The host
 supplies the genesis claim and passes outputs between invocations. The
 guest recomputes both roots and returns success in `a0` at ECALL. The
-statement concatenates the 100-byte records in increasing height order.
+statement concatenates the 100-byte records in increasing height order,
+followed by the standard `SPLIFF-APP` trailer with the relation name,
+empty payload and active block count.
 
 ## What the receipt checks
 

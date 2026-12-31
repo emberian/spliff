@@ -50,7 +50,8 @@ kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* w
     } else {
         int x, y;
         if(s.bytes) {
-            device const char* digits=reinterpret_cast<device const char*>(words)+64*i;
+            device const char* digits=reinterpret_cast<device const char*>(words)
+                                      +64ul*(s.first*s.rings+i);
             x=digits[lane]; y=digits[lane+32];
         } else {
             device const short* digits=reinterpret_cast<device const short*>(words)+64*i;
@@ -108,6 +109,7 @@ kernel void pm60_dot(constant PmShape& s [[buffer(0)]],device const uint2* spect
 kernel void pm60_reduce(constant PmShape& s [[buffer(0)]], device const ulong* partial [[buffer(1)]],
         device ulong* result [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     ulong sum=0;
-    for(uint j=0;j<s.parts;j++) sum+=partial[(i/128*s.parts+j)*128+i%128];
-    result[i]=pm_canon((sum&((1ul<<60)-1))+(sum>>60)*399);
+    // An 8192-ring block has 64 partials. Only 16 fit unreduced.
+    for(uint j=0;j<s.parts;j++) sum=pm_canon(sum+partial[(i/128*s.parts+j)*128+i%128]);
+    result[i]=sum;
 }

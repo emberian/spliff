@@ -15,6 +15,420 @@ on active and padded columns. It does not derive them from the folded wire parse
 The offsets inside W0 and the key flattening are supplied by the caller.
 -/
 
+namespace Spliff.Circuits
+open PositiveConeGram.TopLevel Spliff.UnifiedProtocol
+
+/-- A byte port reads three words from the DAG. The final carry is a
+stored bit, and the seven intermediate carries are local to the port. -/
+structure BytePort (m : Nat) where
+  a : Fin 8 → Fin 8 → Fin m
+  b : Fin 8 → Fin 8 → Fin m
+  s : Fin 8 → Fin 8 → Fin m
+  out : Fin m
+
+def portBytes {m : Nat} (w : Fin m → Int) (x : Fin 8 → Fin 8 → Fin m) (j : Nat) : Int :=
+  if h : j < 8 then ((List.finRange 8).map fun i => 2^i.val * w (x ⟨j,h⟩ i)).sum else 0
+
+def BytePort.check {m : Nat} (u : BytePort m) (w : Fin m → Int) (packedMode : Bool) :=
+  let a := portBytes w u.a
+  let b := portBytes w u.b
+  let s := portBytes w u.s
+  Bytes 8 a ∧ Bytes 8 b ∧ Bytes 8 s ∧
+    if packedMode then packed 8 a + packed 8 b = packed 8 s + 2^64 * w u.out
+    else ∃ c, CarryChain 8 a b s c ∧ c 8 = w u.out
+
+/-- Arbitrarily many one-hot chunks and carry chains, including overlapping
+ports. Byte bounds are retained on both sides, as in the carry theorem. -/
+theorem compileDagWithPorts_sat_iff {n m no nu : Nat} (d : ConeDag n m)
+    (wf : WfDag d) (distinct : DistinctInputs d) (width : Fin no → Nat)
+    (O : ∀ j, Fin (width j) → Fin m) (U : Fin nu → BytePort m) :
+    (∃ w, DagRows d w ∧
+      (∀ j, ((List.finRange (width j)).map fun i => w (O j i).val).sum = 1) ∧
+      ∀ j, (U j).check (fun i => w i.val) false) ↔
+    ∃ env, evalDag d env = true ∧
+      (∀ j, ∃ y, witnessOfDag d env (O j y).val = 1 ∧
+        ∀ i, i ≠ y → witnessOfDag d env (O j i).val = 0) ∧
+      ∀ j, (U j).check (fun i => witnessOfDag d env i.val) true := by
+  let ports := fun w : Fin m → Int =>
+    (∀ j, ((List.finRange (width j)).map fun i => w (O j i)).sum = 1) ∧
+    ∀ j, (U j).check w false
+  refine (compileDag_restrict_iff d wf distinct ports).trans ?_
+  have byte (w : Fin m → Int) (u : BytePort m) : u.check w false ↔ u.check w true := by
+    simp only [BytePort.check, Bool.false_eq_true, ↓reduceIte]
+    exact and_congr_right fun ha => and_congr_right fun hb => and_congr_right fun hs =>
+      virtual_byte_carry_add64_iff _ _ _ ha hb hs _
+  apply exists_congr
+  intro env
+  apply and_congr_right
+  intro ok
+  apply and_congr _ (forall_congr' fun i => byte _ (U i))
+  apply forall_congr'
+  intro j
+  rw [z_onehot_linear_iff _ (fun i => (compileDag_complete d wf env ok).1 _ (O j i).isLt)]
+  constructor
+  · rintro ⟨y,h,_⟩
+    exact ⟨y,h⟩
+  · rintro ⟨y,h⟩
+    refine ⟨y,h,fun z hz => ?_⟩
+    by_cases e : z = y
+    · exact e
+    · have := h.2 z e
+      exact False.elim (by have := hz.1; omega)
+
+end Spliff.Circuits
+
+namespace Spliff.UnifiedProtocol
+open Spliff.SingleRingZeroBridge Slot Spliff.PaperProofs Lean.Grind
+open PositiveConeGram.SchwartzZippel
+
+private def histogram : List Nat → Nat → E
+  | [], _ => 0
+  | j :: js, i => (if i = j then 1 else 0) + 1 * histogram js i
+
+private theorem mass_histogram (cycles : List Nat) (r : List E) :
+    cycleMass cycles r = mle (histogram cycles) r := by
+  induction cycles with
+  | nil => exact (mle_const 0 r).symm
+  | cons j js ih =>
+    change cyclePoint j r + cycleMass js r =
+      mle (fun i => (if i = j then 1 else 0) + (1:E) * histogram js i) r
+    rw [mle_lin, Semiring.one_mul, ih]
+    rfl
+
+/-- A single uniform vector from S^W. Taking S to enumerate E gives error
+at most W/|E|. This is the multilinear coverage check, including duplicates. -/
+theorem hotwire_cycle_random_point {W T : Nat} (bound : T ≤ 2^W)
+    (cycles : List Nat) (len : cycles.length = T) (bad : ¬ cycles.Perm (List.range T))
+    (S : List E) (nd : S.Nodup) :
+    ((tuples S W).filter fun r => decide (cycleMass cycles r = ltPrefix T r)).length ≤
+      W * S.length ^ (W-1) := by
+  let diff := fun i => histogram cycles i + (-1:E) * (if i < T then 1 else 0)
+  have test (r : List E) : (cycleMass cycles r = ltPrefix T r) = (mle diff r = 0) := by
+    unfold diff
+    rw [mass_histogram, hotwire_lt_prefix_closed, mle_lin]
+    apply propext
+    grind only
+  simp only [test]
+  apply mle_zero_count_le S nd
+  apply Classical.byContradiction
+  intro h
+  apply bad
+  apply (hotwire_cycle_permutation_iff bound cycles len).mp
+  intro r hr
+  rw [test, ← mle_const (0:E) r]
+  apply (mle_eq_iff W _ _).mpr _ r hr
+  intro i hi
+  exact Classical.byContradiction (fun ne => h ⟨i,hi,ne⟩)
+
+/-- For the univariate grand-product variant, encoding must distinguish
+all cycle labels used on either side. Monicity saves one root. -/
+theorem hotwire_cycle_product_random_point {T : Nat} (cycles : List Nat)
+    (len : cycles.length = T) (bad : ¬ cycles.Perm (List.range T))
+    (encode : Nat → E) (decode : E → Nat)
+    (faithful : ∀ j, j ∈ cycles ∨ j < T → decode (encode j) = j)
+    (S : List E) (nd : S.Nodup) :
+    (S.filter fun z => decide (Bus.product (cycles.map encode) z =
+      Bus.product ((List.range T).map encode) z)).length ≤ T - 1 := by
+  rcases Bus.product_error (cycles.map encode) ((List.range T).map encode)
+      (by simp [len]) S nd (fun z => decide (Bus.product (cycles.map encode) z =
+        Bus.product ((List.range T).map encode) z)) (fun _ _ => of_decide_eq_true) with perm | hits
+  · have recover (xs : List Nat) (h : ∀ j ∈ xs, j ∈ cycles ∨ j < T) :
+        (xs.map encode).map decode = xs := by
+      rw [List.map_map]
+      exact (List.map_congr_left (g := id) fun j hj => faithful j (h j hj)).trans (List.map_id _)
+    have p := perm.map decode
+    rw [recover _ (fun _ h => .inl h), recover _ (fun _ h => .inr (List.mem_range.mp h))] at p
+    exact False.elim (bad p)
+  · simpa only [List.length_map,len] using hits
+
+end Spliff.UnifiedProtocol
+
+namespace Spliff.WholeSystemSecurity.ClassicalROM
+open PositiveConeGram.SchwartzZippel PositiveConeGram.Extraction
+open PositiveConeGram.SecurityReduction PositiveConeGram.GameExtractor PositiveConeGram.TopLevel
+open Spliff.PaperProofs Spliff.InteractiveRewinding
+open Spliff.AdaptiveQrom Spliff.AdaptiveQrom.Quantum
+
+set_option autoImplicit false
+set_option maxHeartbeats 1600000
+
+variable {Q N L : Nat} {p : GramParams}
+
+abbrev Tape (Q : Nat) := Fin Q → Mat
+
+def before (t : Tape Q) (i : Fin Q) : Tape Q :=
+  fun k => if k < i then t k else fun _ _ => 0
+
+def put (t : Tape Q) (i : Fin Q) (x : Mat) : Tape Q :=
+  fun k => if k = i then x else t k
+
+/-- Lazy sampling, indexed by first occurrence. A slot has independent
+projection and challenge answers, of which an ordinary query reads only
+one. Repeated queries use their original index. A second-domain query
+names its earlier first-domain parent. The final output selects a path.
+Include verifier lookups in Q if the output omits either query. -/
+structure Prover (Q : Nat) where
+  first : Mat → Fin Q → Tape Q → Tape Q → Mat
+  second : Mat → Fin Q → Tape Q → Tape Q → Fin Q × (Mat × Mat)
+  finish : Mat → Tape Q → Tape Q → Fin Q × Fin Q × Mat
+
+variable (base : InteractiveResamplingGame p) (P : Prover Q) (A : Mat)
+
+/-- Guess the two oracle positions. The commitment sees neither fresh
+answer. The header sees J only. Every reply replays the same auxiliary
+tapes with both fresh answers installed. -/
+def replay (ij : Fin Q × Fin Q) (h g : Tape Q) : InteractiveResamplingGame p :=
+  let (i,j) := ij
+  { base with
+    commit := fun a => P.first a i (before h i) (before g i)
+    header := fun a J => (P.second a j (before (put h i J) j) (before g j)).2
+    reply := fun a J M => (P.finish a (put h i J) (put g j (matOfCols M))).2.2 }
+
+def accepts (h g : Tape Q) : Bool :=
+  let (i,j,z) := P.finish A h g
+  let C := P.first A i (before h i) (before g i)
+  let (parent,Y,G) := P.second A j (before h j) (before g j)
+  decide (i < j ∧ parent = i) &&
+    checkPerColPublicIoGramBool p base.N base.nPub base.L base.c_col base.O base.U
+      A (h i) C Y G (matOfCols (g j)) z
+
+def hitAt (ij : Fin Q × Fin Q) (h g : Tape Q) : Rat :=
+  let out := P.finish A h g
+  if (out.1,out.2.1) = ij then bit (accepts base P A h g) else 0
+
+private theorem cut_put (t : Tape Q) {i j : Fin Q} (le : i ≤ j) (x : Mat) :
+    before (put t j x) i = before t i := by
+  funext k
+  by_cases e : k = j
+  · subst k; simp [before, show ¬j < i by omega]
+  · simp [before, put, e]
+
+theorem replay_bound (ij : Fin Q × Fin Q) (h g : Tape Q) (J M : Mat) :
+    hitAt base P A ij (put h ij.1 J) (put g ij.2 M) ≤
+    bit (gameAnchorAcceptBool p (replay base P ij h g) A J M) := by
+  rcases ij with ⟨i,j⟩
+  have nn (b : Bool) : 0 ≤ bit b := by cases b <;> decide
+  unfold hitAt
+  dsimp only
+  cases e : P.finish A (put h i J) (put g j M) with
+  | mk a rest =>
+    rcases rest with ⟨b,z⟩
+    split
+    · next eq =>
+      obtain ⟨rfl,rfl⟩ := Prod.mk.inj eq
+      by_cases lt : a < b
+      · simp only [accepts, e, cut_put _ (Fin.le_refl _), cut_put _ (Fin.le_of_lt lt),
+          replay, gameAnchorAcceptBool, show ∀ t k x, put (Q := Q) t k x k = x by simp [put],
+          show matOfCols (matOfCols M) = M from rfl]
+        exact (show ∀ a b, bit (a && b) ≤ bit b by intro a b; cases a <;> cases b <;> decide) _ _
+      · simp only [accepts, e, lt, false_and, decide_false, Bool.false_and]
+        exact nn _
+    · exact nn _
+
+private theorem size_pos (Q N : Nat) [NeZero N] : 0 < (allOracles (Fin Q) N).length := by
+  rw [allOracles_length]
+  exact Nat.pow_pos (Nat.pos_of_ne_zero (NeZero.ne N))
+
+private theorem swap_one [NeZero N] (i : Fin Q) (f : Oracle (Fin Q) N → Rat) :
+    avg (allOracles (Fin Q) N) f = avg (allOracles (Fin Q) N) fun h =>
+      avg (enum (Fin N)) fun z => f (update h i z) := by
+  have pos : 0 < (enum (Fin N)).length := by
+    change 0 < (List.finRange N).length
+    rw [List.length_finRange]
+    exact Nat.pos_of_ne_zero (NeZero.ne N)
+  simpa only [avg_const pos] using (oracle_swap i (fun H (_ : Fin N) => f H)).symm
+
+private theorem swap_two [NeZero N] [NeZero L] (i j : Fin Q)
+    (f : Oracle (Fin Q) N → Oracle (Fin Q) L → Rat) :
+    (avg (allOracles (Fin Q) N) fun h => avg (allOracles (Fin Q) L) (f h)) =
+    avg (allOracles (Fin Q) N) fun h => avg (allOracles (Fin Q) L) fun g =>
+      avg (enum (Fin N)) fun z => avg (enum (Fin L)) fun t => f (update h i z) (update g j t) := by
+  rw [swap_one i]
+  apply congrArg (avg _)
+  funext h
+  rw [avg_swap (allOracles (Fin Q) L) (enum (Fin N))]
+  apply congrArg (avg _)
+  funext z
+  exact swap_one j _
+
+def readTape (l : List Mat) (h : Oracle (Fin Q) l.length) : Tape Q := fun i => l.get (h i)
+
+private theorem read_update (l : List Mat) (h : Oracle (Fin Q) l.length) (i : Fin Q)
+    (z : Fin l.length) : readTape l (update h i z) = put (readTape l h) i (l.get z) := by
+  funext k
+  by_cases e : k = i <;> simp [readTape, update, put, e]
+
+private theorem indices (l : List Mat) (f : Mat → Rat) :
+    avg (enum (Fin l.length)) (fun i => f (l.get i)) = avg l f := by
+  change avg (List.finRange l.length) _ = _
+  have eq : (List.finRange l.length).map l.get = l := by
+    apply List.ext_getElem (by simp)
+    intro i _ _
+    simp
+  unfold avg
+  rw [List.length_finRange]
+  have e := congrArg (List.map f) eq
+  simp only [List.map_map, Function.comp_def] at e
+  rw [e]
+
+def pairs (q : Nat) := (List.finRange q).flatMap fun i => (List.finRange q).map (Prod.mk i)
+
+private theorem count_pairs : (pairs Q).length = Q * Q := by
+  suffices ∀ l : List (Fin Q),
+      (l.flatMap fun i => (List.finRange Q).map (Prod.mk i)).length = l.length * Q by
+    simpa [pairs] using this (List.finRange Q)
+  intro l
+  induction l with
+  | nil => simp
+  | cons a l ih => rw [List.flatMap_cons,List.length_append,ih,List.length_map,
+      List.length_finRange,List.length_cons,Nat.succ_mul,Nat.add_comm]
+
+variable [law : ProjectionLaw p] (S : List Int) {num den : Nat}
+
+def charge (num den : Nat) (g : InteractiveResamplingGame p) (A : Mat) : Rat :=
+  value ((runExtractor S g A).prob Option.isSome +
+      (Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+        Frac.ofDiv (p.K * num) den) +
+      (runBcons S g A).prob (won p A (betaConsUncond p)) +
+      (runBuniqWald S g A).prob (won p A (betaUniq p)))
+
+/-- Classical two-query guessing reduction with the actual Wald extractor.
+A deterministic prover may choose its final path adaptively. The RHS
+averages over a uniformly guessed pair and both independent oracle tapes.
+The Q² multiplies the interactive extraction, error and collision terms. -/
+theorem fiat_shamir_gram_rom_extraction (positive : 0 < Q)
+    (clear : Clearing p num den) (strict : Strict p) (alphabet : ChallengeAlphabet p S)
+    (rounds : 1 ≤ p.tau) [NeZero law.samples.length] [NeZero (matrices S p.K p.tau).length] :
+    let js := law.samples
+    let ms := matrices S p.K p.tau
+    let hs := allOracles (Fin Q) js.length
+    let gs := allOracles (Fin Q) ms.length
+    (∀ ij h g W, some W ∈ (runExtractor S (replay base P ij h g) A).support →
+      Witness (replay base P ij h g) A W) ∧
+    (avg hs fun h => avg gs fun g =>
+      bit (accepts base P A (readTape js h) (readTape ms g))) ≤
+    ((Q*Q : Nat) : Rat) * avg (pairs Q) fun ij => avg hs fun h => avg gs fun g =>
+      charge S num den (replay base P ij (readTape js h) (readTape ms g)) A := by
+  intro js ms hs gs
+  refine ⟨fun ij h g => (finite_draw_extraction clear strict alphabet rounds _ A).1, ?_⟩
+  let f := fun ij h g => hitAt base P A ij (readTape js h) (readTape ms g)
+  have union (h g) : bit (accepts base P A (readTape js h) (readTape ms g)) ≤
+      ((pairs Q).map fun ij => f ij h g).sum := by
+    let out := P.finish A (readTape js h) (readTape ms g)
+    have mem : (out.1,out.2.1) ∈ pairs Q := List.mem_flatMap.mpr
+      ⟨_,List.mem_finRange _,List.mem_map.mpr ⟨_,List.mem_finRange _,rfl⟩⟩
+    have nn (ij) : 0 ≤ f ij h g := by unfold f hitAt bit; dsimp only; split <;> first | decide | split <;> decide
+    simpa only [f, hitAt, out, ↓reduceIte] using term_le _ (fun ij => f ij h g) nn _ mem
+  have hp : 0 < hs.length := size_pos _ _
+  have gp : 0 < gs.length := size_pos _ _
+  refine Rat.le_trans (avg_mono hp fun h _ => avg_mono gp fun g _ => union h g) ?_
+  have scale (k : Fin Q × Fin Q → Rat) :
+      ((Q*Q : Nat) : Rat) * avg (pairs Q) k = ((pairs Q).map k).sum := by
+    rw [avg,count_pairs,Rat.mul_comm,Rat.div_mul_cancel
+      (Rat.ne_of_gt (Rat.natCast_pos.mpr (Nat.mul_pos positive positive)))]
+  rw [scale]
+  simp only [avg_sum]
+  apply rsum_le
+  intro ij _
+  rw [swap_two ij.1 ij.2 (f ij)]
+  apply avg_mono hp
+  intro h _
+  apply avg_mono gp
+  intro g _
+  refine Rat.le_trans ?_ (finite_draw_extraction clear strict alphabet rounds
+    (replay base P ij (readTape js h) (readTape ms g)) A).2
+  rw [← indices law.samples]
+  apply avg_mono (by change 0 < (List.finRange _).length; rw [List.length_finRange]; exact law.nonempty)
+  intro z _
+  rw [← indices (matrices S p.K p.tau)]
+  apply avg_mono (by change 0 < (List.finRange _).length; rw [List.length_finRange]
+                     exact Nat.pos_of_ne_zero (NeZero.ne _))
+  intro t _
+  simp only [f, read_update]
+  exact replay_bound base P A ij _ _ _ _
+
+/-- An out-of-order header query can name a projection before seeing
+the reply to the corresponding commitment query. Charge its probability
+to the largest atom of the projection law, including repeated samples. -/
+abbrev Prediction (Q : Nat) := Fin Q → Tape Q → Tape Q → Mat
+
+open Classical in
+noncomputable def guessed (guess : Prediction Q) (ij : Fin Q × Fin Q) (h g : Tape Q) :=
+  decide (ij.2 < ij.1 ∧ guess ij.2 (before h ij.2) (before g ij.2) = h ij.1)
+
+noncomputable def acceptsEitherOrder (guess : Prediction Q) (h g : Tape Q) : Bool :=
+  let (i,j,z) := P.finish A h g
+  let C := P.first A i (before h i) (before g i)
+  let (_,Y,G) := P.second A j (before h j) (before g j)
+  accepts base P A h g || (guessed guess (i,j) h g &&
+    checkPerColPublicIoGramBool p base.N base.nPub base.L base.c_col base.O base.U
+      A (h i) C Y G (matOfCols (g j)) z)
+
+private theorem avg_pair {X : Type} (l : List X) (f g : X → Rat) :
+    avg l (fun x => f x + g x) = avg l f + avg l g := by
+  simpa only [List.map_cons,List.map_nil,List.sum_cons,List.sum_nil,Rat.add_zero,
+    Bool.false_eq_true,↓reduceIte] using avg_sum l [true,false] (fun x b => if b then f x else g x)
+
+open Classical in
+theorem fiat_shamir_any_order (positive : 0 < Q)
+    (guess : Prediction Q) {δ : Rat} (nn : 0 ≤ δ)
+    (atom : ∀ x, avg law.samples (fun y => bit (decide (x = y))) ≤ δ)
+    (clear : Clearing p num den) (strict : Strict p) (alphabet : ChallengeAlphabet p S)
+    (rounds : 1 ≤ p.tau) [NeZero law.samples.length] [NeZero (matrices S p.K p.tau).length] :
+    let js := law.samples
+    let ms := matrices S p.K p.tau
+    let hs := allOracles (Fin Q) js.length
+    let gs := allOracles (Fin Q) ms.length
+    (avg hs fun h => avg gs fun g =>
+      bit (acceptsEitherOrder base P A guess (readTape js h) (readTape ms g))) ≤
+    ((Q*Q : Nat) : Rat) * (avg (pairs Q) (fun ij => avg hs fun h => avg gs fun g =>
+      charge S num den (replay base P ij (readTape js h) (readTape ms g)) A) + δ) := by
+  intro js ms hs gs
+  have plus {a b c d : Rat} (h : a ≤ b) (e : c ≤ d) : a+c ≤ b+d := by grind
+  let early := fun h g ij => bit (guessed guess ij (readTape js h) (readTape ms g))
+  have union (h g : Tape Q) :
+      bit (acceptsEitherOrder base P A guess h g) ≤ bit (accepts base P A h g) +
+        ((pairs Q).map fun ij => bit (guessed guess ij h g)).sum := by
+    let out := P.finish A h g
+    have mem : (out.1,out.2.1) ∈ pairs Q := List.mem_flatMap.mpr
+      ⟨_,List.mem_finRange _,List.mem_map.mpr ⟨_,List.mem_finRange _,rfl⟩⟩
+    have pos ij : 0 ≤ bit (guessed guess ij h g) := by cases guessed guess ij h g <;> decide
+    have bound := term_le _ _ pos _ mem
+    have or (x y z : Bool) : bit (x || (y && z)) ≤ bit x + bit y := by
+      cases x <;> cases y <;> cases z <;> decide +kernel
+    exact Rat.le_trans (or _ _ _) (plus Rat.le_refl bound)
+  have hp : 0 < hs.length := size_pos _ _
+  have gp : 0 < gs.length := size_pos _ _
+  refine Rat.le_trans (avg_mono hp fun h _ => avg_mono gp fun g _ => union _ _) ?_
+  rw [Rat.mul_add]
+  simp only [avg_pair]
+  refine plus (fiat_shamir_gram_rom_extraction base P A S positive clear strict
+    alphabet rounds).2 ?_
+  change (avg hs fun h => avg gs fun g => ((pairs Q).map (early h g)).sum) ≤ _
+  simp only [avg_sum]
+  rw [← count_pairs, ← rsum_const]
+  apply rsum_le
+  intro ij _
+  rw [swap_one ij.1]
+  refine Rat.le_trans (avg_mono hp (g := fun _ => δ) ?_) (by rw [avg_const hp]; exact Rat.le_refl)
+  intro h _
+  rw [avg_swap]
+  refine Rat.le_trans (avg_mono gp (g := fun _ => δ) ?_) (by rw [avg_const gp]; exact Rat.le_refl)
+  intro g _
+  have live : 0 < (enum (Fin js.length)).length := by
+    change 0 < (List.finRange _).length
+    rw [List.length_finRange]
+    exact law.nonempty
+  by_cases lt : ij.2 < ij.1
+  · have hδ := atom (guess ij.2 (before (readTape js h) ij.2) (before (readTape ms g) ij.2))
+    rw [← indices] at hδ
+    simpa only [early, guessed, read_update, cut_put _ (Fin.le_of_lt lt),
+      show ∀ t k x, put (Q := Q) t k x k = x by simp [put], lt, true_and] using hδ
+  · simp only [early,guessed,lt,false_and,decide_false,avg_const live]
+    exact nn
+
+end Spliff.WholeSystemSecurity.ClassicalROM
+
 namespace Spliff.WholeSystemSecurity
 
 open Lean.Grind Spliff.UnifiedProtocol Spliff.SinterVerifier.Splf60V2
@@ -1720,16 +2134,23 @@ theorem extract_root (chain : Chain m tag width data B depth A term root)
     {T : Roots m} (ht : chain.rootBlocks = some T) :
     ∃ w, Opens A T w ∧
       ((∀ v, Opens A T v → v = w) ∨ Nonempty (Collision A tag width B term)) := by
-  obtain ⟨w,hd,ho,bind⟩ := (fast_hiding_pcs_bottom_up_extraction chain).2 T ht
-  refine ⟨w,⟨hd,ho⟩,?_⟩
-  by_cases c : Nonempty (Collision A tag width B term)
-  · exact .inr c
-  left
-  intro v hv
-  funext j i k
-  apply Classical.byContradiction
-  intro h
-  exact c (bind j (v j) (hv.1 j) (hv.2 j) ⟨i,k,h⟩)
+  cases chain with
+  | leaf fork => simp [FastPcsChain.rootBlocks] at ht
+  | layer step next =>
+    simp only [FastPcsChain.rootBlocks] at ht
+    injection ht with hT
+    subst hT
+    obtain ⟨hd, ho, bind⟩ := (fast_hiding_pcs_bottom_up_extraction (.layer step next)).1
+    refine ⟨step.witness, ⟨hd, ho⟩, ?_⟩
+    by_cases c : Nonempty (Collision A tag width B term)
+    · exact .inr c
+    left
+    intro v hv
+    funext j i k
+    apply Classical.byContradiction
+    intro h
+    obtain ⟨col, _⟩ := bind j (v j) (hv.1 j) (hv.2 j) ⟨i,k,h⟩
+    exact c ⟨.inner 0 col⟩
 
 /-- Logical coefficient in layers.rs. A ring takes 512 consecutive
 small digits, with the plane index varying fastest. -/
@@ -1809,9 +2230,9 @@ unprojected integer relations. Each range, Gram and fold view must open
 the corresponding root. The roots may change with the Alpha challenge. -/
 theorem opened_root_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K)}
     {j : Folded.TensorBin1} {α : Fin K → Int} (s : Segments K)
-    {terminal : Option (Fin K) → Fin (profileRank tag) → R60}
-    (chain : ∀ a, Chain m tag width data B depth A term (terminal a))
-    {T : Option (Fin K) → Roots m} (ht : ∀ a, (chain a).rootBlocks = some (T a))
+    {T : Option (Fin K) → Roots m}
+    (roots : ∀ a, ∃ w, Opens A (T a) w ∧
+      ((∀ v, Opens A (T a) v → v = w) ∨ Nonempty (Collision A tag width B term)))
     {rng gram fold : Rewinds K m}
     (hr : ∀ a, Opens A (T a) (rng a)) (hg : ∀ a, Opens A (T a) (gram a))
     (hf : ∀ a, Opens A (T a) (fold a)) (sign : ∀ a, SignCheck (rng a))
@@ -1825,7 +2246,7 @@ theorem opened_root_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K
   · exact .inr (.inl col)
   have agree (v : Rewinds K m) (hv : ∀ a, Opens A (T a) (v a)) : v = rng := by
     funext a
-    obtain ⟨w,_,bind⟩ := extract_root (chain a) (ht a)
+    obtain ⟨w,_,bind⟩ := roots a
     have same := bind.resolve_right col
     exact (same _ (hv a)).trans (same _ (hr a)).symm
   rw [agree gram hg] at checks common
@@ -1835,6 +2256,122 @@ theorem opened_root_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K
     intro u i k
     exact narrow_range _ (fun _ _ => (hr a).1 u i _) (sign a u i k)
   · exact .inr (.inr alt)
+
+theorem fixed_opened_root_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K)}
+    {j : Folded.TensorBin1} {α : Fin K → Int} (s : Segments K)
+    {terminal : Option (Fin K) → Fin (profileRank tag) → R60}
+    (chain : ∀ a, Chain m tag width data B depth A term (terminal a))
+    {T : Option (Fin K) → Roots m} (ht : ∀ a, (chain a).rootBlocks = some (T a))
+    {rng gram fold : Rewinds K m}
+    (hr : ∀ a, Opens A (T a) (rng a)) (hg : ∀ a, Opens A (T a) (gram a))
+    (hf : ∀ a, Opens A (T a) (fold a)) (sign : ∀ a, SignCheck (rng a))
+    (common : s.common gram) (checks : Folded.BasisChecks panels j (s.readout gram))
+    (v4 : Folded.FoldCheck s.id key n b (s.readout fold) α (s.z (fold none))) :
+    ((∀ a, Opens A (T a) (rng a) ∧ Ranged (rng a)) ∧ s.common rng ∧
+      Folded.TablesValid panels (s.readout rng).Z ∧
+      ∀ i, i < n → s.z (rng none) i = Folded.mix (s.readout rng).Z α i) ∨
+    Nonempty (Collision A tag width B term) ∨ Nonempty (WholeSystemMsisCollision s.id key n) := by
+  exact opened_root_sound s (fun a => extract_root (chain a) (ht a)) hr hg hf sign common checks v4
+
+/-- One fork at the full-width outer commitment. Both descendants can
+shrink independently down to signed Whiteout leaves. -/
+structure RootFork (A : Matrix) (term : Fin (profileRank tag) → Fin width → R60)
+    (B depth : Nat) (T : Roots m) where
+  step : LayerFork .twoBit 12 m R_BLK_STEPPED A
+  root : step.T = T
+  left : ∀ j, Stepped.Chain A term B R_BLK_STEPPED depth R_BLK_STEPPED (step.wDigits1 j)
+  right : ∀ j, Stepped.Chain A term B R_BLK_STEPPED depth R_BLK_STEPPED (step.wDigits2 j)
+
+variable {T₀ : Roots m}
+
+/-- The actual field expression cleared by the outer fork, before centering. -/
+def RootFork.xExt (f : RootFork A term B depth T₀) (j : Fin m) (i : Fin R_BLK_STEPPED) : R60 :=
+  let δ := intToRq P60 64 (fun t => f.step.cFork1 j t - f.step.cFork2 j t)
+  let w₁ t := DigitMode.twoBit.recomposeFold (f.step.wDigits1 j i t)
+  let w₂ t := DigitMode.twoBit.recomposeFold (f.step.wDigits2 j i t)
+  mulRq P60 64 (invRq P60 3 ZETA16 δ)
+    (fun t => intToRq P60 64 w₁ t - intToRq P60 64 w₂ t)
+
+theorem RootFork.extract (f : RootFork A term B depth T₀) :
+    Opens A T₀ f.step.witness ∧
+    ((∀ v, Opens A T₀ v → v = f.step.witness) ∨ Nonempty (Collision A tag width B term)) := by
+  let step : RecursiveLayerStep .twoBit 12 m R_BLK_STEPPED A :=
+    ⟨f.step, fun j => (Stepped.bottom_up (f.left j) (alt := B) (budget := leafBudget B)
+      (Nat.le_refl _)).1, fun j => (Stepped.bottom_up (f.right j) (alt := B)
+        (budget := leafBudget B) (Nat.le_refl _)).1⟩
+  obtain ⟨digits, opened, bind⟩ := layer_fork_extract step
+  refine ⟨⟨digits, fun j r => (opened j r).trans (congrFun (congrFun f.root j) r)⟩, ?_⟩
+  by_cases col : Nonempty (Collision A tag width B term)
+  · exact .inr col
+  left
+  intro v hv
+  funext j i k
+  apply Classical.byContradiction
+  intro ne
+  obtain ⟨c, _⟩ := bind j (v j) (hv.1 j)
+    (fun r => (hv.2 j r).trans (congrFun (congrFun f.root.symm j) r)) ⟨i,k,ne⟩
+  exact col ⟨.inner depth c⟩
+
+/-- The structured message fixes its public root on each rewind. The
+three extraction trees have the same key and images, but can have
+different responses. The mode selects the stage-one arithmetic. -/
+structure FoldedSplf60V2Receipt (K m tag width B depth : Nat) (A : Matrix)
+    (term : Fin (profileRank tag) → Fin width → R60) where
+  columns : Nat
+  layout : Segments K
+  profile : 1 ≤ tag ∧ tag ≤ 4
+  mode : columns = if layout.b4 then 5 else 3
+  widthOk : width ≤ LEAF_RINGS_STEPPED + bankWidth tag 0
+  budget : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * 26)
+  roots : Option (Fin K) → Roots m
+  rangeFork : ∀ a, RootFork A term B depth (roots a)
+  gramFork : ∀ a, RootFork A term B depth (roots a)
+  foldFork : ∀ a, RootFork A term B depth (roots a)
+
+variable (r : FoldedSplf60V2Receipt K m tag width B depth A term)
+
+def FoldedSplf60V2Receipt.W : Rewinds K m := fun a => (r.rangeFork a).step.witness
+def FoldedSplf60V2Receipt.G : Rewinds K m := fun a => (r.gramFork a).step.witness
+def FoldedSplf60V2Receipt.Z : Rewinds K m := fun a => (r.foldFork a).step.witness
+
+/-- Center the independently cleared Gram responses before reading any
+table coordinates. The range fork need not use the same responses. -/
+def FoldedSplf60V2Receipt.xExt : Rewinds K m :=
+  fun a u i t => centeredF60 ((r.gramFork a).xExt u i t)
+
+/-- Conditional special soundness. No digit-valid opening or equality of
+the extracted views is supplied. The fork equations, top sign, common
+pre-challenge data and exact unprojected checks are required. -/
+theorem folded_receipt_tables_or_msis_collision {n b : Nat} {key : Key}
+    {panels : List (Folded.Panel K)} {j : Folded.TensorBin1} {α : Fin K → Int}
+    (sign : ∀ a, SignCheck (r.W a)) (common : r.layout.common r.G)
+    (checks : Folded.BasisChecks panels j (r.layout.readout r.G))
+    (v4 : Folded.FoldCheck r.layout.id key n b (r.layout.readout r.Z) α (r.layout.z (r.Z none))) :
+    ((r.columns = 3 ∨ r.columns = 5) ∧ leafBudget B ≤ foldedTerminalSq tag ∧
+     (∀ a, Opens A (r.roots a) (r.W a) ∧ Ranged (r.W a)) ∧
+     r.xExt = r.W ∧
+     (∀ a u i, (r.gramFork a).xExt u i = intToRq P60 64 (r.W a u i)) ∧
+     Folded.TablesValid panels (r.layout.readout r.W).Z ∧
+     ∀ i, i < n → r.layout.z (r.W none) i = Folded.mix (r.layout.readout r.W).Z α i) ∨
+    Nonempty (Collision A tag width B term) ∨ Nonempty (WholeSystemMsisCollision r.layout.id key n) := by
+  have hr (a) := (r.rangeFork a).extract
+  have hg (a) := (r.gramFork a).extract
+  have hf (a) := (r.foldFork a).extract
+  rcases opened_root_sound r.layout (T := r.roots) (fun a => ⟨r.W a, hr a⟩) (rng := r.W) (gram := r.G)
+      (fold := r.Z) (fun a => (hr a).1) (fun a => (hg a).1) (fun a => (hf a).1)
+      sign common checks v4 with good | col
+  · by_cases col : Nonempty (Collision A tag width B term)
+    · exact .inr (.inl col)
+    have same (a) : r.W a = (r.gramFork a).step.witness :=
+      ((hg a).2.resolve_right col) _ (hr a).1
+    refine .inl ⟨by rw [r.mode]; split <;> simp,
+      (collision_budgets r.profile.1 r.profile.2 r.widthOk r.budget).1,
+      good.1, funext fun a => (same a).symm, ?_, good.2.2⟩
+    intro a u i
+    rw [same]
+    funext t
+    exact (intToFq_centeredF60 ((r.gramFork a).xExt u i t)).symm
+  · exact .inr col
 
 end Radix
 

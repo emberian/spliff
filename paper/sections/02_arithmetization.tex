@@ -55,7 +55,7 @@ Integer bitness supports exact arithmetic at bit, popcount, word, and byte granu
 For certified bits $a$ and $b$ (or $a,b,c$), requiring $s-2z\in\B$ on $s=a+b$ (or $s=a+b+c$) forces $z=\lfloor s/2\rfloor\in\B$ because $s\in[0,3]$ has a unique quotient and remainder on division by two; in $\mathsf{Ex}$, $a+b-2z\in\B$ certifies both $z=a\land b$ and $x=a\oplus b$.
 For multi-operand bit column $j$, a five-input skip adder combines five input bits with two lower carries, $p_j=\sum_{\ell=1}^5 b_{\ell j}+l_{j-1}+h_{j-2}$ and $y_j=p_j-2l_j-4h_j$ (missing carries zero).
 Storing $(l_j,h_j)$ and testing only $l_j,y_j\in\B$ forces $h_j\in\B$ by induction: $p_j\in[0,7]$ implies $4h_j=p_j-2l_j-y_j\in[-3,7]$, whose only multiples of $4$ are $0$ and $4$.
-More generally, because binary positional representation on $[0,2^w-1]$ is injective, counting $1\le k\le 31$ certified bits $b_1,\dots,b_k\in\B$ requires $w=\lfloor\log_2 k\rfloor+1\le 5$ stored output bits $y_0,\dots,y_{w-1}\in\B$ and one exact linear port $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ (or four affine bit rows eliminating the top wire), using zero quadratic \textsc{and} gates.
+More generally, because binary positional representation on $[0,2^w-1]$ is injective, counting $1\le k\le 31$ certified bits $b_1,\dots,b_k\in\B$ requires $w=\lfloor\log_2 k\rfloor+1\le 5$ stored output bits $y_0,\dots,y_{w-1}\in\B$ and one exact linear port $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ (or four affine bit rows eliminating the top wire), using zero quadratic \textsc{and} gates (\code{SsaFusion.multi_xor_witness}).
 
 \paragraph{Weighted-word decomposition and bilinear permutation rows.}
 Parity determines the low bit of an integer sum.
@@ -66,7 +66,7 @@ Formally, for $n\ge 1$ and $0\le x<2^{n+1}$, placing $n$ stored digits $d_0,\dot
 \]
 forces $d_{n-1}=\lfloor x/2^n\rfloor\in\B$ and makes $r+2\sum_{i=0}^{n-2}2^i d_i$ the least nonnegative residue of $x$ modulo $2^n$.
 Three 32-bit summands occupy 33 bit rows and seven occupy 34, cutting the SHA-256~\cite{sha} compression cone from 27,648 to 20,272 slots and BLAKE3~\cite{blake} from 18,944 to 15,472 slots (the encoded \code{.srel} tables occupy 20,465--20,562 and 15,962--16,090 committed wires after constants, public outputs, and cleared scratch).
-For 24-round Keccak-$f[1600]$, folding linear $\theta,\rho,\pi,\iota$ steps into affine forms and recovering each $\chi$ product from its output bit and carry realizes the 38,400-product ($24\times 1{,}600$) theoretical floor in a single unlinked row of 102,724--103,047 physical wires without committing separate product planes.
+For 24-round Keccak-$f[1600]$, folding linear $\theta,\rho,\pi,\iota$ steps into affine forms and recovering each $\chi$ product from its output bit and carry uses $24\times 1{,}600=38{,}400$ products, one per $\chi$ output bit. The standalone relation uses 102,724--103,047 physical wires without separate product planes. The 40,000-wire compact cone is a separate benchmark.
 
 \paragraph{Byte-carry addition and virtual-machine tables.}
 Write $[a]=\sum_{i=0}^7 256^i a_i$ for an unsigned 64-bit word with range-checked bytes $a_i,b_i,s_i\in[0,255]$.

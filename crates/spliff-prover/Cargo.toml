@@ -6,6 +6,9 @@ license.workspace = true
 
 [features]
 folded-profile = ["spliff-verify/folded-profile"]
+# Entry points that bind a statement other than the one proved. Only
+# negative tests of a verifier enable this.
+test-hooks = []
 
 [[example]]
 name = "folded_profile"

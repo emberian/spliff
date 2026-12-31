@@ -4,7 +4,7 @@ use super::*;
 use core::arch::x86_64::*;
 
 #[inline]
-pub(super) fn avx2() -> bool {
+pub(crate) fn avx2() -> bool {
     #[cfg(feature = "std")]
     {
         std::is_x86_feature_detected!("avx2")
@@ -197,7 +197,7 @@ macro_rules! transform {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn mul_lazy_avx2(w: Twiddle60, x: __m256i) -> __m256i {
+pub(super) fn mul_lazy_avx2(w: Twiddle60, x: __m256i) -> __m256i {
     let hi = |v| _mm256_srli_epi64::<32>(v);
     let lo = |v| _mm256_and_si256(v, _mm256_set1_epi64x(0xffff_ffff));
     let y = _mm256_set1_epi32(w.1 as i32);
@@ -259,9 +259,9 @@ fn avx2_shoup_full_words() {
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx512ifma,avx512dq")]
-pub(super) unsafe fn transform_ifma(x: &mut Ring60, inverse: bool) {
-    let mul = |w: Twiddle60, x| {
+pub(super) fn mul_lazy_ifma(w: Twiddle60, x: __m512i) -> __m512i {
         let y = _mm512_set1_epi64(w.1 as i64);
         let xh = _mm512_srli_epi64::<52>(x);
         let yh = _mm512_srli_epi64::<52>(y);
@@ -278,7 +278,10 @@ pub(super) unsafe fn transform_ifma(x: &mut Ring60, inverse: bool) {
             _mm512_mullo_epi64(x, _mm512_set1_epi64(w.0 as i64)),
             _mm512_mullo_epi64(q, _mm512_set1_epi64(P60 as i64)),
         )
-    };
+}
+    
+#[target_feature(enable = "avx512ifma,avx512dq")]
+pub(super) unsafe fn transform_ifma(x: &mut Ring60, inverse: bool) {
     transform!(
         x,
         inverse,
@@ -287,6 +290,6 @@ pub(super) unsafe fn transform_ifma(x: &mut Ring60, inverse: bool) {
         _mm512_set1_epi64,
         _mm512_add_epi64,
         _mm512_sub_epi64,
-        mul
+        mul_lazy_ifma
     );
 }

@@ -73,12 +73,9 @@ struct Input {
     }
     D F eq(U i) const { return tau[i/64]*params->tau[i%64]; }
     D void halves(U i,F &u,F &v) const {
-        // One unsigned byte per signed digit. Adding two modulo 256
-        // independently avoids carrying across byte boundaries.
-        L d=i<padded ? digits[i]:0;
-        U code=0;
-#pragma unroll
-        for (U j=0;j<8;j++) code|=((U(d>>(8*j))+2)&3)<<(2*j);
+        // Only the streamed range path calls halves. It uploads two-bit
+        // codes. The resident path starts range_grid at nonzero stride.
+        U code=i<padded ? reinterpret_cast<const unsigned short *>(digits)[i] : 0xaaaa;
         u=params->table[code&255];
         v=params->table[code>>8];
     }

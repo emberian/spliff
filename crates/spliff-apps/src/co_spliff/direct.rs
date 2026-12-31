@@ -84,9 +84,9 @@ pub(super) const SHORT_NORM_SQ: u128 = {
 /// `ln M` in Q100, rounded down.
 pub(super) const LN_M: i128 = (((24 * ALPHA + 1) << 100) / (2 * ALPHA * ALPHA)) as i128;
 /// The data mask has this many shared random bits per coordinate.
-pub(super) const DATA_BITS: usize = 26;
+pub(super) const DATA_BITS: usize = terminal::CO_SPLIFF_DATA_BITS;
 /// `|c W|_inf <= |c|_1 <= 2 * 64` for a lift with coefficients in `-2..=2`.
-pub(super) const BETA: i64 = 2 * PM60_D as i64;
+pub(super) const BETA: i64 = terminal::CO_SPLIFF_BETA;
 /// Deeper sumchecks have more pad rings than `SHORT_NORM_SQ` carries with
 /// the margin that `tests::rep3_short_norm_cap_holds_except_with_probability_2_128` checks.
 pub(super) const MAX_ROUNDS: usize = 16;
@@ -403,7 +403,7 @@ impl Predicate {
         mut states: Three<&mut PartyState>,
         c: &[i8; PM60_D],
         channel: &mut ChannelStats,
-    ) -> bool {
+    ) -> Result<bool> {
         let out = self.compile(c);
         let pitch = self.rings.div_ceil(64);
         trace::run(
@@ -412,22 +412,33 @@ impl Predicate {
             &mut self.work,
             self.rings,
             channel,
-        );
+        )?;
         for p in self.work.iter_mut() {
             // The output plane lies beyond the input prefix overwritten here.
-            debug_assert!(out * pitch >= 2 + self.rings);
+            assert!(out * pitch >= 2 + self.rings);
             let (inputs, result) = p.nodes.split_at_mut(out * pitch);
             for (r, dst) in inputs[2..2 + self.rings].iter_mut().enumerate() {
                 *dst = result[r / 64].map(|v| v >> (r % 64) & 1);
             }
         }
-        trace::run(&self.all, states, &mut self.work, 1, channel);
+        trace::run(&self.all, states, &mut self.work, 1, channel)?;
+        #[cfg(test)]
+        if tests::FAULT.get() == tests::Fault::Predicate {
+            self.work[0].nodes[self.top][1] ^= 1;
+        }
         let result = self.work.each_ref().map(|p| p.nodes[self.top]);
+        for i in 0..3 {
+            if result[i][1] != result[(i + 1) % 3][0] {
+                return Err("REP3 cheating: inconsistent predicate replicas".into());
+            }
+        }
         let sent = channel.exchange(result.map(|v| [v[1] as u8 & 1]));
         let opened: Three<u8> =
             array::from_fn(|i| (result[i][0] ^ result[i][1]) as u8 & 1 ^ sent[i][0]);
-        assert!(opened[0] == opened[1] && opened[1] == opened[2]);
-        opened[0] == 1
+        if opened[0] != opened[1] || opened[1] != opened[2] {
+            return Err("REP3 cheating: predicate opening disagreement".into());
+        }
+        Ok(opened[0] == 1)
     }
 }
 
@@ -876,8 +887,8 @@ fn opening(
     let mut d = trace::DaBits::new(start * DATA_BITS);
     let mut predicate = Predicate::new(start / PM60_D, DATA_BITS);
     let mut images = vec![[0; PM60_D]; RANK + TIES];
-    let mut response = vec![[0; PM60_D]; width];
-    let mut z = Vec::with_capacity(width * PM60_D);
+    let mut response = Zeroizing::new(vec![[0; PM60_D]; width]);
+    let mut z = Zeroizing::new(Vec::with_capacity(width * PM60_D));
     let mut attempts = Attempts::default();
     for _ in 0..ATTEMPTS {
         attempts.masks += 1;
@@ -885,7 +896,7 @@ fn opening(
             parties.each_mut().map(|p| &mut p.state),
             &mut d,
             &mut traffic.setup,
-        );
+        )?;
         let [a, b, c] = map_parties(parties.each_mut(), true, |p| {
             p.mask(&d[p.state.id], vk, &rows)
         });
@@ -921,13 +932,15 @@ fn opening(
             parties.each_mut().map(|p| &mut p.state),
             &lift,
             &mut traffic.proof,
-        );
+        )?;
         attempts.predicate.rounds += traffic.proof.rounds - before.rounds;
         attempts.predicate.bytes_per_party +=
             traffic.proof.bytes_per_party - before.bytes_per_party;
         if !accepted {
             continue;
         }
+        #[cfg(test)]
+        tests::RESPONSES.set(tests::RESPONSES.get() + 1);
         attempts.opened += 1;
         let c = slots60(&lift.map(i64::from));
         open(
@@ -937,22 +950,26 @@ fn opening(
         );
         let mut base = terminal::hint_base(vk, &response, &roots, &c).ok_or("response width")?;
         z.clear();
-        for ring in &mut response {
+        for ring in response.iter_mut() {
             transform_ring60(ring, true);
             z.extend(ring.map(centered));
         }
-        // Tail events of an opened, witness-independent response.
-        let Some(hint) = pack_hint(&base, high, K + 2) else {
-            continue;
-        };
+        // Once a response has opened, a failed cut must never trigger
+        // another attempt on the same witness.
+        #[cfg(test)]
+        if tests::FAULT.get() == tests::Fault::Outside {
+            z[start - 1] = (1 << (DATA_BITS - 1)) - BETA;
+        }
+        if !terminal::co_spliff_in_box(&z[..start]) {
+            return Err("REP3 cheating: opened data response outside the inner box".into());
+        }
+        let hint = pack_hint(&base, high, K + 2).ok_or("REP3 invalid opened response hint")?;
         let carry = use_hint(&mut base, &hint, K + 2).ok_or("invalid carries")?;
         let bound = (2 * ((width + RANK) * PM60_D) as u128) << (2 * K);
         if norm_sq(&z) + carry > bound || z.iter().any(|v| v.unsigned_abs() > 12u64 << K) {
-            continue;
+            return Err("REP3 cheating: opened response failed norm or coefficient cut".into());
         }
-        let Some(response) = rice_pack(&z, K) else {
-            continue;
-        };
+        let response = rice_pack(&z, K).ok_or("REP3 invalid opened response encoding")?;
         let mut bytes = pack_lift(PROFILE, &lift).ok_or("challenge lift")?;
         bytes.extend(hint);
         bytes.extend(response);
@@ -992,7 +1009,7 @@ pub fn prove_rep3(vk: &VerifierKey, statement: &[u8], hints: Three<HintShare>) -
     }
     let mut traffic = Traffic::default();
     let binary = trace::evaluate(t, statement, hints, &mut traffic)?;
-    let arithmetic = trace::convert(binary, sys.coords, &mut traffic);
+    let arithmetic = trace::convert(binary, sys.coords, &mut traffic)?;
     let [a, b, c] = arithmetic.map(|p| Prover::new(p, rounds));
     let mut parties = [a?, b?, c?];
     let [a, b, c] = map_parties(parties.each_mut(), true, |p| p.commit(vk));

@@ -1,6 +1,7 @@
 //! Product grids shared by direct and folded links. A block owns consecutive
 //! row pairs of one term. Its scratch depends on degree, independent of height.
 use super::*;
+use spliff_core::field::{red128_p60, sub60, E4Products};
 use std::ops::Range;
 
 pub(crate) trait Factors<C: ?Sized>: Sync {
@@ -8,6 +9,9 @@ pub(crate) trait Factors<C: ?Sized>: Sync {
     fn coeff(&self) -> F;
     fn degree(&self) -> usize;
     fn at(&self, columns: &C, factor: usize, row: usize) -> F;
+    fn scalars<'a>(&self, _columns: &'a C) -> Option<&'a [u64]> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -19,6 +23,7 @@ pub(crate) struct Rounds {
 #[derive(Default)]
 struct Scratch {
     grid: Vec<F>,
+    quadratic: [F; 3],
     sums: Vec<F>,
     product: Vec<F>,
     varying: Vec<(F, F)>,
@@ -29,12 +34,16 @@ impl Rounds {
         &mut self,
         grid: &mut Vec<F>,
         degree: usize,
+        claim: Option<F>,
         terms: &[impl Factors<C>],
         columns: &C,
     ) -> Option<()> {
         const BLOCK: usize = 1024;
         self.jobs.clear();
         for (id, term) in terms.iter().enumerate() {
+            if term.coeff() == F::ZERO {
+                continue;
+            }
             let pairs = term.rows(columns).div_ceil(2);
             for start in (0..pairs).step_by(BLOCK) {
                 self.jobs.push((id, start..(start + BLOCK).min(pairs)));
@@ -43,7 +52,9 @@ impl Rounds {
         let jobs = &self.jobs;
         let count = jobs.len().min(rayon::current_num_threads());
         if count == 0 {
-            return None;
+            grid.clear();
+            grid.resize(degree + 1, F::ZERO);
+            return (!terms.is_empty()).then_some(());
         }
         if self.workers.len() < count {
             self.workers.resize_with(count, Scratch::default);
@@ -52,7 +63,7 @@ impl Rounds {
         let run = |(i, scratch): (usize, &mut Scratch)| {
             scratch.reset(degree);
             for (id, pairs) in jobs.iter().skip(i).step_by(count) {
-                scratch.add(&terms[*id], columns, pairs.clone());
+                scratch.add(&terms[*id], columns, pairs.clone(), claim.is_none());
             }
         };
         if count == 1 {
@@ -66,6 +77,23 @@ impl Rounds {
             for (dst, &v) in grid.iter_mut().zip(&worker.grid) {
                 *dst = dst.add(v);
             }
+        }
+        if degree >= 2 {
+            // All quadratics share the same three basis polynomials. Remove
+            // the other degrees (including zero-extended short terms) before
+            // recovering the missing endpoint. Extend only once per round.
+            let mut totals = [F::ZERO; 3];
+            for worker in workers {
+                for (sum, v) in totals.iter_mut().zip(worker.quadratic) {
+                    *sum = sum.add(v);
+                }
+            }
+            let [zero, mut one, delta] = totals;
+            if let Some(value) = claim {
+                one = value.sub(grid[0]).sub(grid[1]).sub(zero);
+            }
+            let half = one.add(delta);
+            extend(grid, &mut [zero, one, half.add(half).sub(zero)], F::ONE);
         }
         Some(())
     }
@@ -101,6 +129,7 @@ impl Scratch {
         let width = degree + 1;
         self.grid.resize(width, F::ZERO);
         self.grid.fill(F::ZERO);
+        self.quadratic = [F::ZERO; 3];
         if degree > 2 {
             self.sums.resize(width * (width + 1) / 2, F::ZERO);
             self.product.resize(width, F::ZERO);
@@ -109,7 +138,7 @@ impl Scratch {
         }
     }
 
-    fn add<C: ?Sized>(&mut self, term: &impl Factors<C>, columns: &C, pairs: Range<usize>) {
+    fn add<C: ?Sized>(&mut self, term: &impl Factors<C>, columns: &C, pairs: Range<usize>, need_one: bool) {
         let d = term.degree();
         let at = |j, i| term.at(columns, j, i);
         if term.rows(columns) == 1 {
@@ -119,15 +148,30 @@ impl Scratch {
             return;
         }
         if d == 2 {
-            let mut grid = crate::pcs::pair_grid(pairs.filter_map(|h| {
-                let (a, c) = (at(0, 2 * h), at(0, 2 * h + 1));
-                if a == F::ZERO && c == F::ZERO {
-                    return None;
+            let values = if let Some(scalars) = term.scalars(columns) {
+                scalar_grid(pairs, |i| at(0, i), scalars, need_one)
+            } else {
+                let [mut zero, mut one, mut delta] = [(); 3].map(|_| E4Products::default());
+                for h in pairs {
+                    let (a, c) = (at(0, 2 * h), at(0, 2 * h + 1));
+                    if a == F::ZERO && c == F::ZERO {
+                        continue;
+                    }
+                    let (b, d) = (at(1, 2 * h), at(1, 2 * h + 1));
+                    if b == F::ZERO && d == F::ZERO {
+                        continue;
+                    }
+                    zero.push(a, b);
+                    if need_one {
+                        one.push(c, d);
+                    }
+                    delta.push(c.sub(a), d.sub(b));
                 }
-                let (b, d) = (at(1, 2 * h), at(1, 2 * h + 1));
-                (b != F::ZERO || d != F::ZERO).then_some([[a, b], [c, d]])
-            }));
-            extend(&mut self.grid, &mut grid, term.coeff());
+                [zero.finish(), one.finish(), delta.finish()]
+            };
+            for (dst, v) in self.quadratic.iter_mut().zip(values) {
+                *dst = dst.add(if term.coeff() == F::ONE { v } else { term.coeff().mul(v) });
+            }
             return;
         }
         if d == 1 {
@@ -194,4 +238,35 @@ impl Scratch {
             }
         }
     }
+}
+
+// Unsigned limbs and two's-complement ports are base-field scalars before
+// the first bind. Each sum contains at most 256 products below 2^120.
+fn scalar_grid(pairs: Range<usize>, at: impl Fn(usize) -> F, values: &[u64], need_one: bool) -> [F; 3] {
+    let mut result = [F::ZERO; 3];
+    for start in (pairs.start..pairs.end).step_by(256) {
+        let mut sums = [[0u128; 4]; 3];
+        for h in start..pairs.end.min(start + 256) {
+            let (b,d) = (values[2*h],values[2*h+1]);
+            if b | d == 0 {
+                continue;
+            }
+            let (a,c) = (at(2*h),at(2*h+1));
+            if a == F::ZERO && c == F::ZERO {
+                continue;
+            }
+            let (x,y) = (c.sub(a),sub60(d,b));
+            for j in 0..4 {
+                sums[0][j] += u128::from(a.0[j]) * u128::from(b);
+                if need_one {
+                    sums[1][j] += u128::from(c.0[j]) * u128::from(d);
+                }
+                sums[2][j] += u128::from(x.0[j]) * u128::from(y);
+            }
+        }
+        for (dst, sum) in result.iter_mut().zip(sums) {
+            *dst = dst.add(F(sum.map(red128_p60)));
+        }
+    }
+    result
 }

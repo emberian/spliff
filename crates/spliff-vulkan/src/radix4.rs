@@ -20,7 +20,7 @@ const SHARD: usize = 1 << 24;
 const _: () = assert!(SHARD * 9 + (408 + 64 * 64) * 32 <= 160 << 20);
 const OUT: u32 = 98304 * 8;
 
-fn read(words: &[u32]) -> E4 {
+pub(crate) fn read(words: &[u32]) -> E4 {
     E4(std::array::from_fn(|i| decode(&words[2 * i..])))
 }
 
@@ -179,7 +179,7 @@ fn prove(
 }
 
 // One row remains per allocation. Finish the high coordinates on the host.
-fn finish(mut rows: Vec<[E4; 3]>, a: E4, b: E4, bind: &mut Radix4Bind<'_>) -> Proof<E4> {
+pub(crate) fn finish(mut rows: Vec<[E4; 3]>, a: E4, b: E4, bind: &mut Radix4Bind<'_>) -> Proof<E4> {
     let mix = |pair: &[[E4; 3]], x: E4| -> [E4; 3] {
         std::array::from_fn(|j| pair[0][j].add(pair[1][j].sub(pair[0][j]).mul(x)))
     };

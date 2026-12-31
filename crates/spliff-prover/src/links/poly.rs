@@ -124,11 +124,7 @@ impl Matrix<'_> {
                 }
                 v
             }
-            Factor::Pair(x, y) => eq_table(x)
-                .into_iter()
-                .zip(eq_table(y))
-                .map(|(a, b)| a.mul(b))
-                .collect(),
+            Factor::Pair(x, y) => paired_eq(x, y),
             Factor::Lt(time) => {
                 let mut out = eq_table(time);
                 let mut after = F::ZERO;
@@ -141,27 +137,20 @@ impl Matrix<'_> {
             }
             Factor::Limbs(limbs) => {
                 let mut v = vec![F::ZERO; n];
-                for (i, dst) in v.iter_mut().take(self.l.n[t]).enumerate() {
+                fill_link_rows(&mut v[..self.l.n[t]], |(i, dst)| {
                     let base = self.index(t, i);
                     let col = &self.w[i % self.l.k];
-                    for &(w, bits, c) in limbs {
-                        let x = word_slice(col, base + w, bits);
-                        *dst = dst.add(c.scale(x));
-                    }
-                }
+                    *dst = partials::limb_dot(limbs, |w,bits| word_slice(col,base+w,bits));
+                });
                 v
             }
             Factor::W(weights) => {
-                let mut v = vec![F::ZERO; n];
-                // Transpose the small wire alphabet before extension-field
-                // arithmetic. The delta limbs stay scalar on the first grid.
-                for (i, dst) in v.iter_mut().take(self.l.n[t]).enumerate() {
-                    for &(w, c) in weights {
-                        if self.wire_bit(t, i, w) != 0 {
-                            *dst = dst.add(c);
-                        }
-                    }
-                }
+                let mut v = partials::contract_rows(
+                    self.l.n[t], weights,
+                    |u,i| self.wire_bit(t,u,i),
+                    |u,i,bits| word_slice(&self.w[u % self.l.k],self.index(t,u)+i,bits),
+                );
+                v.resize(n,F::ZERO);
                 v
             }
         }
@@ -298,7 +287,7 @@ mod tests {
         let mut grid = Vec::new();
         for _ in 0..8 {
             rounds
-                .evaluate(&mut grid, 7, std::slice::from_ref(&packed), &())
+                .evaluate(&mut grid, 7, None, std::slice::from_ref(&packed), &())
                 .unwrap();
             for (i, &y) in grid.iter().enumerate() {
                 let at =

@@ -4,7 +4,239 @@ use crate::ProveError;
 use spliff_verify::links::fold::Row;
 use zeroize::Zeroizing;
 
-/// Stream checked scalar rows for direct proofs and the host link matrix.
+use crate::binary::{linear_zero, transpose, virtual_bits};
+use rayon::prelude::*;
+use spliff_core::{BitSliceOp, TableSpec};
+use spliff_verify::links::fold::Layout;
+
+/// Check a block of row-major public inputs and load their wire planes.
+pub(crate) fn public_planes(
+    planes: &mut [u64],
+    words: &[u32],
+    statement: &[u8],
+    bit_offset: usize,
+) -> Result<(), ProveError> {
+    let ties = planes.len();
+    let stride = ties.div_ceil(32);
+    for (i, group) in planes.chunks_mut(64).enumerate() {
+        let mut tile = [0; 64];
+        let mask = u64::MAX >> (64 - group.len());
+        for (r, row) in words.chunks_exact(stride).enumerate() {
+            let src = &row[2 * i..];
+            let bits = u64::from(src[0]) | (u64::from(src.get(1).copied().unwrap_or(0)) << 32);
+            let start = bit_offset + r * ties + i * 64;
+            if bits & mask != crate::stage1::statement_word(statement, start, group.len()) {
+                return Err(ProveError::InvalidRow);
+            }
+            tile[r] = bits;
+        }
+        let rows = words.len() / stride;
+        if rows * group.len() < 192 {
+            // A full transpose takes six stages of 32 pair exchanges.
+            for (j, dst) in group.iter_mut().enumerate() {
+                *dst = tile[..rows]
+                    .iter()
+                    .rev()
+                    .fold(0, |x, &v| (x << 1) | ((v >> j) & 1));
+            }
+        } else {
+            crate::binary::transpose(&mut tile);
+            group.copy_from_slice(&tile[..group.len()]);
+        }
+    }
+    Ok(())
+}
+
+/// Both host evaluation and device import check the exact planes used for
+/// the commitment. Unused lanes are zero and excluded from one-hot counts.
+pub(crate) fn check_planes(
+    spec: &TableSpec, l: &Layout, t: usize, planes: &[u64], live: u64, parallel: bool,
+) -> Result<(), ProveError> {
+    if planes[0] != 0 || planes[1] != live {
+        return Err(ProveError::InvalidRow);
+    }
+    for c in &l.chunks[t] {
+        let base = c.base_wire as usize;
+        let mut seen = 0;
+        let mut dup = 0;
+        for &bits in &planes[base..][..1 << c.log_width] {
+            dup |= seen & bits;
+            seen |= bits;
+        }
+        if seen != live || dup != 0 {
+            return Err(ProveError::InvalidRow);
+        }
+    }
+    for &(_, c, limit) in l.windows.iter().filter(|x| x.0 == t) {
+        let base = c.base_wire as usize;
+        if planes[base..][limit..1 << c.log_width]
+            .iter()
+            .any(|&x| x != 0)
+        {
+            return Err(ProveError::InvalidRow);
+        }
+    }
+    let valid = |g: &spliff_core::srel::SparseRow| {
+        if g.is_linear() {
+            linear_zero(g, planes)
+        } else {
+            virtual_bits(g, planes, |_| {}).is_some()
+        }
+    };
+    // Small device batches can still contain very wide circuits.
+    let ok = if parallel && spec.constraints.len() >= 4096 {
+        spec.constraints.par_iter().all(valid)
+    } else {
+        spec.constraints.iter().all(valid)
+    };
+    ok.then_some(()).ok_or(ProveError::InvalidRow)
+}
+
+/// Validated schedule and public input range for one table.
+pub(crate) struct Trace<'a> {
+    pub spec: &'a TableSpec,
+    pub layout: &'a Layout,
+    pub table: usize,
+    pub statement: &'a [u8],
+    pub public: usize,
+}
+
+impl Trace<'_> {
+    /// Fill whole, word-padded rows. The folded prover supplies its final
+    /// storage. The explicit matrix reuses a bounded slab across panels.
+    pub fn evaluate(&self, stream: &dyn crate::TableInputStream, first: usize, dst: &mut [u64]) -> Result<(), ProveError> {
+        let spec = self.spec;
+        let nw = spec.num_wires as usize;
+        let wr = nw.div_ceil(64);
+        let pt = spec.public_ties as usize;
+        let nh = spec.num_hints as usize;
+        let pw = pt.div_ceil(32);
+        let rows = dst.len() / wr;
+        let batch = rows.clamp(1,4096);
+        // An identity hint schedule can load full row words, including
+        // Qwen's very wide ports. Validate the mapping before bypassing it.
+        let packed = stream.packed_words().filter(|data| {
+            pt == 0 && nh == nw - 2 && nh != 0 &&
+            data.len() == self.layout.n[self.table] * nh.div_ceil(64) &&
+            spec.forward_schedule.len() == nh &&
+            spec.forward_schedule.iter().enumerate().all(|(i, op)| matches!(
+                *op, BitSliceOp::Hint{dst, hint_idx} if dst as usize == i + 2 && hint_idx as usize == i
+            ))
+        });
+        let mut words = vec![0; batch * pw];
+        let mut hints = Zeroizing::new(vec![0; if packed.is_some() {0} else {nh * batch.div_ceil(32)}]);
+        for (i,out) in dst.chunks_mut(batch*wr).enumerate() {
+            let start = first+i*batch;
+            let count = out.len()/wr;
+            let pitch = count.div_ceil(32);
+            let public = &mut words[..count*pw];
+            if packed.is_none() {
+                let planes = &mut hints[..nh*pitch];
+                if i != 0 {
+                    planes.fill(0);
+                    public.fill(0);
+                }
+                stream.fill_batch(start as u64,count,public,planes);
+            }
+            out.par_chunks_mut(64*wr).enumerate().try_for_each_init(
+                || Zeroizing::new(vec![0u64;nw]),
+                |wp,(b,rows)| {
+                    let r0 = b*64;
+                    let len = rows.len()/wr;
+                    let live_mask = u64::MAX >> (64-len);
+                    wp[1]=live_mask;
+                    if let Some(data) = packed {
+                        let stride=nh.div_ceil(64);
+                        for (j,group) in wp[2..].chunks_mut(64).enumerate() {
+                            let mut tile=[0;64];
+                            for (r,v) in tile[..len].iter_mut().enumerate() {
+                                *v=data[(start+r0+r)*stride+j];
+                            }
+                            transpose(&mut tile);
+                            group.copy_from_slice(&tile[..group.len()]);
+                        }
+                    } else {
+                        public_planes(&mut wp[2..2+pt], &public[r0*pw..(r0+len)*pw], self.statement, self.public+(start+r0)*pt)?;
+                        evaluate_u64_planes(spec, wp, &hints, pitch, r0, len, live_mask);
+                    }
+                    check_planes(spec,self.layout,self.table,wp,live_mask,count<256)?;
+                    for (j,src) in wp.chunks(64).enumerate() {
+                        let mut tile=[0;64];
+                        tile[..src.len()].copy_from_slice(src);
+                        transpose(&mut tile);
+                        for (row,word) in rows.chunks_exact_mut(wr).zip(tile) {
+                            row[j]=word;
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+        Ok(())
+    }
+}
+
+// Schedule validation guarantees every source has been written. Unused
+// destinations stay zero in the worker scratch across consecutive blocks.
+fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pitch: usize, r0: usize, len: usize, live_mask: u64) {
+    // Each hint plane spans at most two words in this block.
+    let w32 = r0 / 32;
+    for op in &spec.forward_schedule {
+        match *op {
+            BitSliceOp::Hint { dst, hint_idx } => {
+                let i = hint_idx as usize * pitch + w32;
+                let lo = u64::from(hint_planes[i]);
+                let hi = if len > 32 {
+                    u64::from(hint_planes[i + 1])
+                } else {
+                    0
+                };
+                wp[dst as usize] = (lo | (hi << 32)) & live_mask;
+            }
+            BitSliceOp::And { dst, a, b } => {
+                wp[dst as usize] = wp[a as usize] & wp[b as usize];
+            }
+            BitSliceOp::Xor { dst, a, b } => {
+                wp[dst as usize] = wp[a as usize] ^ wp[b as usize];
+            }
+            BitSliceOp::Not { dst, a } => {
+                wp[dst as usize] = live_mask ^ wp[a as usize];
+            }
+            BitSliceOp::Maj3 { dst, a, b, c } => {
+                let (wa, wb, wc) =
+                    (wp[a as usize], wp[b as usize], wp[c as usize]);
+                wp[dst as usize] = (wa & wb) ^ ((wa ^ wb) & wc);
+            }
+            BitSliceOp::PopCount { dst, ref inputs } => {
+                let bits = spliff_core::srel::popcount_planes(
+                    inputs,
+                    0,
+                    |i| wp[i as usize],
+                    |a, b, c| (a ^ b ^ c, (a & b) ^ ((a ^ b) & c)),
+                );
+                let n = spliff_core::srel::popcount_width(inputs.len())
+                    .unwrap();
+                wp[dst as usize..][..n].copy_from_slice(&bits[..n]);
+            }
+            BitSliceOp::SkipAdd {
+                dst_lo,
+                dst_hi,
+                inputs,
+            } => {
+                let [a, b, c, d, e, f, g] =
+                    inputs.map(|ix| wp[ix as usize]);
+                let maj = |x: u64, y: u64, z: u64| (x & y) ^ ((x ^ y) & z);
+                let x = maj(a, b, c);
+                let y = maj(d, e, f);
+                let z = maj(a ^ b ^ c, d ^ e ^ f, g);
+                wp[dst_lo as usize] = x ^ y ^ z;
+                wp[dst_hi as usize] = maj(x, y, z);
+            }
+        }
+    }
+
+}
+
+/// Scalar scratch for small unlinked direct proofs.
 /// Input buffers start at zero because streams may only set the live bits.
 pub(crate) fn checked_rows(
     spec: &spliff_core::TableSpec,
@@ -271,25 +503,111 @@ pub struct DigitSource<'a> {
 
 impl DigitSource<'_> {
     pub fn coefficients(&self) -> Result<Zeroizing<Vec<[i16; 64]>>, ProveError> {
-        use rayon::prelude::*;
-        let mut rows = Zeroizing::new(vec![[0i16; 64]; self.rings]);
-        let bias = if self.narrow { 16384 } else { 32768 };
-        rows.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
-            let row = (self.read)(i);
-            if row.iter().any(|x| !(-bias..bias).contains(x)) {
-                return Err(ProveError::InvalidRow);
-            }
-            *dst = row.map(|v| v as i16);
-            Ok(())
-        })?;
+        let mut rows = Zeroizing::new(vec![[0; 64]; self.rings]);
+        self.fill(0, &mut rows)?;
         Ok(rows)
     }
+
+    fn fill(&self, first: usize, rows: &mut [[i16; 64]]) -> Result<(), ProveError> {
+        use rayon::prelude::*;
+        let bias = if self.narrow { 16384 } else { 32768 };
+        rows.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
+            *dst = crate::pcs::checked_ring((self.read)(first + i), bias)
+                .ok_or(ProveError::InvalidRow)?;
+            Ok(())
+        })
+    }
+
+    /// Run the reader outside the engine lock and reuse one checked page.
+    pub fn stripes(
+        &self,
+        size: usize,
+        mut send: impl FnMut(usize, &[[i16; 64]]) -> Result<(), ProveError>,
+    ) -> Result<(), ProveError> {
+        if size == 0 {
+            return Err(ProveError::Layout);
+        }
+        let mut page = Zeroizing::new(vec![[0; 64]; size.min(self.rings)]);
+        for first in (0..self.rings).step_by(size) {
+            let rows = &mut page[..size.min(self.rings - first)];
+            self.fill(first, rows)?;
+            send(first, rows)?;
+        }
+        Ok(())
+    }
 }
+
+use spliff_core::E4;
+use spliff_verify::links::fold::TAU;
+
+/// Digit offsets are in logical rings, before radix-four expansion.
+#[derive(Clone, Copy)]
+pub struct W0Z {
+    pub start: usize,
+    pub panel: usize,
+    pub plane: usize,
+}
+
+pub struct W0Gram<'a> {
+    pub z: W0Z,
+    pub panels: usize,
+    pub rows: usize,
+    pub spec: &'a spliff_core::TableSpec,
+    pub lambda: &'a [E4; TAU],
+    pub mu: &'a [E4; TAU],
+    pub diag: E4,
+}
+
+/// One coefficient basis shared by disjoint weighted blocks. Blocks in
+/// different matrices may overlap and their linear weights must add.
+pub struct W0Matrix<'a> {
+    pub base: &'a [[E4; 64]],
+    pub blocks: Vec<(usize, E4)>,
+}
+
+pub struct W0Linear<'a> {
+    pub rings: usize,
+    pub matrices: Vec<W0Matrix<'a>>,
+    pub z: W0Z,
+    pub j: &'a TensorBin1,
+    pub eta: &'a [E4; BIN1_R],
+    pub beta: &'a [E4; TAU],
+}
+
+/// Host transcript callback for a quadratic round at 0 and 2.
+pub type W0Bind<'a> = dyn FnMut([E4; 2]) -> Option<E4> + 'a;
 
 /// Proof-local copy of one non-leaf's signed digits, in block order.
 /// The handle belongs to the engine which accepted the upload, including
 /// when that engine was selected through a composite. No host pointer cache.
 pub trait DigitsHandle {
+    /// Optional narrow B4 reductions. Unsupported is permitted only
+    /// before the first bind, so the host can replay the entire reduction.
+    fn gram(&self, _input: &W0Gram<'_>, _bind: &mut W0Bind<'_>) -> Result<[E4; 2], ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    fn linear(&self, _input: &W0Linear<'_>, _bind: &mut W0Bind<'_>) -> Result<[E4; 2], ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    fn b4_adjoint(
+        &self,
+        _shifted: &[[E4; 256]],
+        _u: &[E4; 64],
+    ) -> Result<Vec<[E4; 256]>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Commit a full-width upper tree level in signed coefficient order.
+    fn upper_blocks(
+        &self,
+        _key: &[[u64; 128]],
+        _rings: &[[i32; 64]],
+    ) -> Result<Vec<BlockSpectrum>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
     /// Recover signed digits only if the device declines a later pass.
     fn download(&self, out: &mut [i8]) -> Result<(), ProveError>;
     /// One product per logical block. The row stride is key.len() / S1_RANK,

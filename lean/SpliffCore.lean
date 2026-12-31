@@ -25,6 +25,7 @@ import Spliff.SinterVerifier
 import Spliff.FastHidingPcs
 import Spliff.PcsSoundness
 import Spliff.WholeSystemSecurity
+import Spliff.HardnessEstimates
 import Spliff.CoInference
 import Spliff.FullTransformer
 
@@ -33,6 +34,36 @@ open Lean Elab Command
 
 -- Hand-named declarations plus an exhaustive check for generated proofs.
 #assert_std_axioms
+  Spliff.Circuits.compileDag_restrict_iff
+  Spliff.Circuits.compileDagWithPorts_sat_iff
+  Spliff.UnifiedProtocol.hotwire_cycle_random_point
+  Spliff.UnifiedProtocol.hotwire_cycle_product_random_point
+  Spliff.Srel.SsaFusion.chained_add_sub
+  Spliff.Srel.SsaFusion.checked_add_sub
+  Spliff.Srel.SsaFusion.truncate_producers
+  Spliff.Srel.Vm.Ssa.xorEquation_sound
+  Spliff.Srel.Vm.Ssa.Block.leader_forwarding_eq_sequential
+  Spliff.Srel.Vm.Ssa.Block.store_load_forward
+  Spliff.Srel.Vm.Ssa.Block.leader_rows_sound
+  Spliff.InteractiveRewinding.finite_draw_extraction
+  Spliff.WholeSystemSecurity.ClassicalROM.fiat_shamir_gram_rom_extraction
+  Spliff.WholeSystemSecurity.ClassicalROM.fiat_shamir_any_order
+  Spliff.WholeSystemSecurity.Radix.folded_receipt_tables_or_msis_collision
+  Spliff.CoSpliff.Clamp.gaussian_clamp_tail
+  Spliff.CoSpliff.Clamp.attempt_tail
+  Spliff.CoSpliff.Clamp.three_party_attempt
+  Spliff.CoSpliff.accepted_passive_view
+  Spliff.CoSpliff.passive_joint_view
+  Spliff.FullTransformer.top_eight_from_rows
+  Spliff.FullTransformer.softmax_double_row
+  Spliff.FullTransformer.ceiling_sound
+  Spliff.FullTransformer.Circuit.RmsRow.sound
+  Spliff.FullTransformer.Circuit.Checked.sound
+  Spliff.FullTransformer.Circuit.Head.sound
+  Spliff.FullTransformer.Circuit.BoundaryRows.linked
+  Spliff.FullTransformer.Circuit.Certificate.discharge
+  Spliff.FullTransformer.qwen4_batched_graph_sound
+  Spliff.FullTransformer.qwen4_panel_graph_sound
   PositiveConeGram.TopLevel.eval_sum7LinExpr
   PositiveConeGram.TopLevel.wireSoundFor_weaken_skipAdder7
   PositiveConeGram.TopLevel.wireSoundFor_skipAdder7LowCarryWire
@@ -356,7 +387,9 @@ open Lean Elab Command
   Spliff.SingleRingZeroBridge.Slot.embedF4_mul
   Spliff.SingleRingZeroBridge.Slot.embedF4_intCast
   Spliff.SingleRingZeroBridge.shared_block_theorem3_prime_knowledge_soundness
+  Spliff.SingleRingZeroBridge.shared_block_theorem3_prime_wald_linear_soundness
   Spliff.SingleRingZeroBridge.Shared.cone_knowledge
+  Spliff.SingleRingZeroBridge.Shared.cone_knowledge_wald_linear
   Spliff.SingleRingZeroBridge.Shared.homomorphic_block_fold
   Spliff.SingleRingZeroBridge.pm60_zero_bridge_succinct_composed_soundness
   Spliff.SingleRingZeroBridge.PM.pm60_honest_complete
@@ -697,6 +730,9 @@ open Lean Elab Command
   Spliff.FastHidingPcs.eqVanish_soundness_lt_twoNeg233
   Spliff.FastHidingPcs.fusedLinearVanish_beta_sound_count_le
   Spliff.FastHidingPcs.fusedLinearVanish_joint_sound_count_le
+  Spliff.FastHidingPcs.radixSumcheck_sound_count_le
+  Spliff.FastHidingPcs.fusedLinearVanish_sumcheck_total_sound
+  Spliff.FastHidingPcs.fusedLinearVanish_sumcheck_total_error
   Spliff.FastHidingPcs.degree_fused_1bit_round
   Spliff.FastHidingPcs.degree_fused_2bit_round
   Spliff.FastHidingPcs.degree_radix_round
@@ -746,9 +782,9 @@ open Lean Elab Command
   Spliff.FastHidingPcs.Stepped.prefix_collision
   Spliff.FastHidingPcs.Stepped.Leaf.planes_exact
   Spliff.FastHidingPcs.Stepped.bottom_up
-  Spliff.FastHidingPcs.whiteout_1col_leaf_256_msis_130bit_certified
+  Spliff.FastHidingPcs.whiteout_1col_leaf_256_radius_bounds
   Spliff.FastHidingPcs.whiteout_1col_leaf_extract
-  Spliff.FastHidingPcs.recursive_layer_step_extract
+  Spliff.FastHidingPcs.digit_openings_collide
   Spliff.FastHidingPcs.fast_hiding_pcs_bottom_up_extraction
   Spliff.PcsSoundness.exists_nonzero_kernel_linear
   Spliff.PcsSoundness.exists_nonzero_kernel_dotR60
@@ -813,6 +849,7 @@ open Lean Elab Command
   Spliff.CoInference.streaming_log_eq
   Spliff.CoInference.nowrap_of_bounds
   Spliff.CoInference.pm60_single_weight_opening
+  Spliff.CoInference.not_modelCollision_self
   Spliff.CoInference.pm60_session_sound
   Spliff.CoInference.route_top_k
   Spliff.CoInference.moe_eight_of_256

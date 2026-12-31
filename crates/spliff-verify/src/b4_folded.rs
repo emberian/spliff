@@ -8,13 +8,13 @@ use crate::{
     links::fold::{Layout, TAU},
     pcs::{e4_dot, pack_aligned, AlignedSeg},
     tensor_bin1::eq_e4,
-    terminal, VerifierKey,
+    VerifierKey,
 };
 use alloc::{vec, vec::Vec};
 use spliff_core::{
     b4::{self, PRIMES},
     field::*,
-    SpliffProof, SrelBundle, Transcript,
+    SrelBundle, Transcript,
 };
 
 pub const DOMAIN: &[u8] = b"folded/b4/hiding/v4";
@@ -60,12 +60,14 @@ const _: () = {
 /// A panel occupies whole B4 polynomials, including the last partial one.
 /// The layout and device paths must agree on the same power-of-two pack.
 pub fn panel_pack(wire_rings: usize, panels: usize) -> Option<usize> {
-    if !(1..=MAX_WIDTH / PM60_D).contains(&wire_rings) || !(1..=64).contains(&panels) {
+    // Each group is an independent stack. More groups do not change
+    // the coefficient bound. Wider rows reduce the pack accordingly.
+    if wire_rings == 0 || wire_rings > MAX_STACK / PM60_D || panels == 0 {
         return None;
     }
     let stride = wire_rings.div_ceil(CHUNKS) * B4_N;
     let capacity = 1 << (MAX_STACK / stride).ilog2();
-    Some(panels.next_power_of_two().min(MAX_PACK).min(capacity))
+    Some(panels.checked_next_power_of_two()?.min(MAX_PACK).min(capacity))
 }
 
 pub fn eligible(s: &SrelBundle, n: usize) -> bool {
@@ -90,35 +92,92 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
     {
         return None;
     }
+    l.m = n.div_ceil(l.k) * s.tables[0].num_wires as usize;
+    let shape = shapes(s, &l)?.pop()?;
+    Some((l, shape))
+}
+
+/// The original one-table schedule retains its wire and row limits.
+/// Linked bundles also use the wider native trace sizes, with each
+/// polynomial stack bounded independently by MAX_STACK.
+pub fn bundle_eligible(s: &SrelBundle, rows: &[usize]) -> bool {
+    rows.len() == s.tables.len()
+        && !rows.is_empty()
+        && if s.tables.len() == 1 && !s.has_link_protocol() {
+            eligible(s, rows[0])
+        } else {
+            s.tables.iter().zip(rows).all(|(spec, &n)| {
+                (1..=262_144).contains(&n) && b4::layout(spec.num_wires as usize).is_some()
+            })
+        }
+}
+
+// Estimate the two large digit vectors plus Y and the triangular Gram
+// matrix. A tiny table still costs a full group of K column images.
+// Keep K deterministic and independent of the witness or device.
+fn cost(s: &SrelBundle, rows: &[usize], k: usize) -> usize {
+    let mut rings = 2 * folded::Y_COLUMN_RINGS * k
+        + folded::G_DIGITS * (k * (k + 1) / 2).div_ceil(PM60_D).next_power_of_two();
+    for (spec, &n) in s.tables.iter().zip(rows) {
+        let wr = (spec.num_wires as usize).div_ceil(PM60_D);
+        let pp = n.div_ceil(k).next_power_of_two();
+        let pack = panel_pack(wr, pp).expect("validated B4 geometry");
+        rings = rings.saturating_add((pp / pack) * RINGS * (k * C_DIGITS + TAU.next_power_of_two() * AUX));
+        rings = rings.saturating_add(pp * wr.next_power_of_two() * TAU);
+    }
+    rings
+}
+
+pub fn bundle_layout(s: &SrelBundle, rows: Vec<usize>, stmt: &[u8]) -> Option<(Layout, Vec<Shape>)> {
+    if !bundle_eligible(s, &rows) {
+        return None;
+    }
+    if s.tables.len() == 1 && !s.has_link_protocol() {
+        let (l, shape) = layout(s, rows[0], stmt)?;
+        return Some((l, vec![shape]));
+    }
+    let max = rows.iter().max()?.next_power_of_two().min(MAX_K);
+    let mut k = [32, 64, 128, 256, 512, 1024].into_iter()
+        .filter(|&k| k <= max && (!s.has_uniform_columns() || k == max))
+        .min_by_key(|&k| cost(s, &rows, k))
+        .unwrap_or(max);
+    while k > 128 && s.tables.iter().any(|t| t.constraints.iter().any(|g| !g.folded_headroom_ok(k))) {
+        k /= 2;
+    }
+    let l = Layout::with_arity(s, rows, stmt, k)?;
+    let shapes = shapes(s, &l)?;
+    Some((l, shapes))
+}
+
+fn shapes(s: &SrelBundle, l: &Layout) -> Option<Vec<Shape>> {
     let rank = b4_rank_for_k(l.k);
     let rings = rank * 2 * CHUNKS;
-    let width = s.tables[0].num_wires as usize;
-    let panels = n.div_ceil(l.k);
-    l.m = panels * width;
-    let pp = panels.next_power_of_two();
-    let pack = panel_pack(width.div_ceil(PM60_D), panels)?;
-    let groups = pp / pack;
-    let c_len = groups * l.k * rings * C_DIGITS;
-    let z_len = pp * width.div_ceil(PM60_D).next_power_of_two() * TAU;
-    let aux_len = groups * TAU.next_power_of_two() * rings * AUX;
-    let (segs, total) = pack_aligned(&[z_len, aux_len]);
-    Some((
-        l,
-        Shape {
-            rank,
-            pack,
-            groups,
-            width,
-            c_len,
-            z: segs[0],
-            aux: segs[1],
-            total,
-        },
-    ))
+    let mut lens = Vec::with_capacity(2 * s.tables.len());
+    let mut tables = Vec::with_capacity(s.tables.len());
+    for (spec, &n) in s.tables.iter().zip(&l.n) {
+        let width = spec.num_wires as usize;
+        let panels = n.div_ceil(l.k);
+        let pp = panels.checked_next_power_of_two()?;
+        let wr = width.div_ceil(PM60_D);
+        let pack = panel_pack(wr, panels)?;
+        let groups = pp / pack;
+        let c_len = groups.checked_mul(l.k * rings * C_DIGITS)?;
+        lens.push(pp.checked_mul(wr.next_power_of_two() * TAU)?);
+        lens.push(groups.checked_mul(TAU.next_power_of_two() * rings * AUX)?);
+        tables.push((width, pack, groups, c_len));
+    }
+    lens.iter().try_fold(0usize, |sum, n| sum.checked_add(n.checked_next_power_of_two()?))?;
+    let (segs, total) = pack_aligned(&lens);
+    total.checked_next_power_of_two()?;
+    Some(tables.into_iter().enumerate().map(|(table, (width, pack, groups, c_len))| Shape {
+        table, rank, pack, groups, width, c_len,
+        z: segs[2 * table], aux: segs[2 * table + 1], total,
+    }).collect())
 }
 
 #[derive(Clone, Debug)]
 pub struct Shape {
+    pub table: usize,
     pub rank: usize,
     pub pack: usize,
     pub groups: usize,
@@ -145,24 +204,11 @@ impl Shape {
     pub fn segments(&self, fl: &FoldedLayout) -> [usize; 3] {
         let z = fl.w0_z_levels[0].0.offset;
         [
-            fl.w0_c_levels[0].0.offset,
+            fl.w0_c_levels[0].0.offset + fl.c_segs[self.table].offset,
             z + self.z.offset,
             z + self.aux.offset,
         ]
     }
-}
-
-pub(crate) fn verify(
-    vk: &VerifierKey,
-    statement: &[u8],
-    p: &SpliffProof,
-    summary: Option<&mut terminal::OpeningSummary>,
-) -> Option<()> {
-    let [table] = p.tables.as_slice() else {
-        return None;
-    };
-    let rows = vec![usize::try_from(table.active_rows).ok()?];
-    folded::verify_schedule::<false>(vk, statement, p, summary, rows, false, true)
 }
 
 // The four 64-coefficient pieces of each polynomial need independent
@@ -229,6 +275,7 @@ pub(crate) type SplitKey = Vec<[u16; 4]>;
 type Factor = [[u32; 4]; 2];
 
 fn split_key(rings: usize) -> SplitKey {
+    let _span = crate::profile::Span::new("b4_expand");
     let mut out = vec![[0; 4]; rings.div_ceil(4) * DIGITS];
     // Consume the same rejection stream as coefficients(), with bounded
     // scratch even when the verifier retains the full prefix on Wasm.
@@ -360,7 +407,16 @@ unsafe fn contract_avx2(key: &[[u16; 4]], factors: &[Factor]) -> [E4; 4] {
     sums.map(|s| combine(unsafe { core::mem::transmute(s) }))
 }
 
+// The split matrix always starts at column zero. Reuse only the
+// projection on the exact same coefficient factors. Lane and polynomial
+// weights are applied afresh, including the tail of the final block.
+pub(crate) struct Projection {
+    factors: Vec<Factor>,
+    dots: alloc::sync::Arc<Vec<[E4; 4]>>,
+}
+
 fn key_eval(
+    cache: &crate::ProjectionCache<Option<Projection>>,
     key: &[[u16; 4]],
     weights: &Weights,
     u: &[E4; PM60_D],
@@ -416,28 +472,31 @@ fn key_eval(
     let stride = shape.stride() / B4_N;
     let count = lane.len() * stride;
     let key = &key[..count.div_ceil(4) * DIGITS];
-    let evaluate = |(block, digits): (usize, &[[u16; 4]])| {
-        let dots = contract(digits, &factors);
-        let mut sum = E4::ZERO;
-        for (i, dot) in dots.into_iter().take(count - 4 * block).enumerate() {
-            let index = 4 * block + i;
-            sum = sum.add(lane[index / stride].mul(rows[index % stride]).mul(dot));
-        }
-        sum
-    };
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
-    if count >= 16 && rayon::current_num_threads() > 1 {
-        use rayon::prelude::*;
-        return key
-            .par_chunks_exact(DIGITS)
-            .enumerate()
-            .map(evaluate)
-            .reduce(|| E4::ZERO, E4::add);
-    }
-    key.chunks_exact(DIGITS)
-        .enumerate()
-        .map(evaluate)
-        .fold(E4::ZERO, E4::add)
+    let blocks = count.div_ceil(4);
+    let cached = cache.with(|last| {
+        last.as_ref()
+            .filter(|p| p.dots.len() >= blocks && p.factors == factors)
+            .map(|p| p.dots.clone())
+    });
+    let dots = cached.unwrap_or_else(|| {
+        let _span = crate::profile::Span::new("b4_contract");
+        let compute = |digits: &[[u16; 4]]| contract(digits, &factors);
+        let serial = || key.chunks_exact(DIGITS).map(compute).collect::<Vec<_>>();
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        let values = if count >= 16 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            key.par_chunks_exact(DIGITS).map(compute).collect()
+        } else {
+            serial()
+        };
+        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+        let values = serial();
+        let dots = alloc::sync::Arc::new(values);
+        cache.with(|last| *last = Some(Projection { factors, dots: dots.clone() }));
+        dots
+    });
+    E4::sum_products(lane.iter().zip(dots.as_flattened().chunks_exact(stride))
+        .map(|(&weight, row)| (weight, e4_dot(row, &rows))))
 }
 
 impl Weights {
@@ -456,6 +515,10 @@ impl Weights {
         pc: E4,
         pz: E4,
     ) -> E4 {
+        let t = shape.table;
+        let seg = fl.c_segs[t];
+        let pc = pc.mul(seg.prefix_weight(r_c));
+        let r_c = &r_c[..seg.log_align];
         let c_stride = fl.k * shape.groups;
         let c_log = c_stride.ilog2() as usize;
         let a = e4_dot(alpha_bc, &eq_e4(&r_c[..fl.log_k]));
@@ -483,37 +546,37 @@ impl Weights {
         );
         sum = sum.mul(e4_dot(u, x));
 
-        let wr = fl.w_pad_rings[0].ilog2() as usize;
+        let wr = fl.w_pad_rings[t].ilog2() as usize;
+        let lp = fl.p_pad[t].ilog2() as usize;
         let z = &r_z[..shape.z.log_align];
-        let panels = eq_e4(&z[wr..wr + fl.p_bits]);
-        let tau = e4_dot(beta, &eq_e4(&z[wr + fl.p_bits..])[..TAU]);
+        let panels = eq_e4(&z[wr..wr + lp]);
+        let tau = e4_dot(beta, &eq_e4(&z[wr + lp..])[..TAU]);
         let mut lane = vec![E4::ZERO; shape.pack];
-        for p in 0..fl.p_cnt[0] {
+        for p in 0..fl.p_cnt[t] {
             lane[p % shape.pack] = lane[p % shape.pack].add(panels[p].mul(eq_cp[p / shape.pack]));
         }
         let rings = shape.pack * shape.stride() / B4_N;
         let need = rings.div_ceil(4) * DIGITS;
         #[cfg(feature = "std")]
         let az = {
+            use std::sync::{Arc, LazyLock, RwLock};
+            // b4::key_tiles uses one fixed stream for every relation.
+            static CACHE: LazyLock<RwLock<Arc<SplitKey>>> = LazyLock::new(Default::default);
             // Drop the lock before entering Rayon. A worker can also
             // serve another verification that needs a wider key.
-            let mut key = vk
-                .b4_coefficients
+            let mut key = CACHE
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if key.len() < need {
                 let grown = split_key(rings);
-                let mut cache = vk
-                    .b4_coefficients
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
                 if cache.len() < need {
-                    *cache = std::sync::Arc::new(grown);
+                    *cache = Arc::new(grown);
                 }
                 key = cache.clone();
             }
-            key_eval(&key, self, u, x, &z[..wr], &lane, shape)
+            key_eval(&vk.b4_projection, &key, self, u, x, &z[..wr], &lane, shape)
         };
         #[cfg(not(feature = "std"))]
         let az = {
@@ -521,7 +584,7 @@ impl Weights {
                 *vk.b4_coefficients.borrow_mut() = split_key(rings);
             }
             let guard = vk.b4_coefficients.borrow();
-            key_eval(&guard, self, u, x, &z[..wr], &lane, shape)
+            key_eval(&vk.b4_projection, &guard, self, u, x, &z[..wr], &lane, shape)
         };
         sum.add(pz.mul(shape.z.prefix_weight(r_z)).mul(tau).mul(az))
     }
@@ -629,6 +692,7 @@ mod tests {
                 }
                 assert_eq!(
                     key_eval(
+                        &Default::default(),
                         &split_key(shape.pack * stride),
                         &weights,
                         &u,

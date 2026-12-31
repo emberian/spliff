@@ -183,7 +183,7 @@ fn main() -> Result<()> {
         }
     };
     if name == "sha256" {
-        assert_eq!(s.tables[0].num_wires, 20562)
+        assert_eq!(s.tables[0].num_wires, hashes::SHA_BITS)
     }
     let bytes = s.encode();
     let vk = VerifierKey::from_srel_with_digest(

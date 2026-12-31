@@ -576,6 +576,16 @@ pub struct ShoutRomSpec {
     pub virtual_out_id: u16,
 }
 
+impl ShoutRomSpec {
+    /// The link protocol reads value columns through an address of two or
+    /// more chunks, and such a ROM has at least one column. A shorter
+    /// address only declares a pointer: its lookups are linear rows of the
+    /// relation, and it declares no values that nothing would check.
+    pub fn values_are_read(&self) -> bool {
+        self.value_cols.is_empty() == (self.addr_chunks.len() < 2)
+    }
+}
+
 /// `Twist` read-write register or RAM space with write increments `Δ` and vectorized block offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwistMemSpec {
@@ -901,6 +911,33 @@ pub struct SrelBundle {
 }
 
 impl SrelBundle {
+    /// Fixed Copy and Pin endpoints declare a table's extent in the key.
+    /// Row-wise links (including Product and Virtual) have no fixed extent.
+    pub fn check_row_counts(&self, rows: &[usize]) -> Option<()> {
+        if rows.len() != self.tables.len() {
+            return None;
+        }
+        let Some(hw) = &self.hotwire else { return Some(()) };
+        let mut extent = alloc::vec![0; rows.len()];
+        let mut include = |Port(t, r, _): Port| {
+            let end = extent.get_mut(usize::from(t))?;
+            *end = (*end).max(usize::try_from(r).ok()?.checked_add(1)?);
+            Some(())
+        };
+        for &link in &hw.bindings {
+            // Strides are positive. instance also rejects arithmetic overflow.
+            match link.instance(link.repetitions().checked_sub(1)?)? {
+                WireLink::Copy(a, b, _) => {
+                    include(a)?;
+                    include(b)?;
+                }
+                WireLink::Pin(a, ..) => include(a)?,
+                _ => {}
+            }
+        }
+        extent.iter().zip(rows).all(|(&end, &n)| end == 0 || end == n).then_some(())
+    }
+
     /// Enable the zero-sumcheck Off-Diagonal Gram cross-column equality check on this bundle.
     pub fn with_uniform_columns(mut self) -> Self {
         let hw = self.hotwire.get_or_insert_with(|| HotwireLinkSpec {
@@ -1030,6 +1067,9 @@ impl SrelBundle {
         }
         out.extend_from_slice(&u32::try_from(self.shout_roms.len()).ok()?.to_le_bytes());
         for rom in &self.shout_roms {
+            if !rom.values_are_read() {
+                return None;
+            }
             push_str(&mut out, &rom.name)?;
             out.push(rom.log_entries);
             out.extend_from_slice(&u32::try_from(rom.value_cols.len()).ok()?.to_le_bytes());
@@ -1204,14 +1244,18 @@ impl SrelBundle {
             let reader_table = r.u16()?;
             let addr_chunks = r.chunks()?;
             let virtual_out_id = r.u16()?;
-            shout_roms.push(ShoutRomSpec {
+            let rom = ShoutRomSpec {
                 name: rom_name,
                 log_entries,
                 value_cols,
                 reader_table,
                 addr_chunks,
                 virtual_out_id,
-            });
+            };
+            if !rom.values_are_read() {
+                return None;
+            }
+            shout_roms.push(rom);
         }
         let n_mems = r.u32()? as usize;
         if n_mems > r.rem() {
@@ -2130,6 +2174,63 @@ mod tests {
     }
 
     #[test]
+    fn rom_values_need_a_chunked_address() {
+        let pointer = ShoutRomSpec {
+            name: String::from("sbox"),
+            log_entries: 0,
+            value_cols: Vec::new(),
+            reader_table: 0,
+            addr_chunks: Vec::new(),
+            virtual_out_id: 0,
+        };
+        let bundle = |rom: &ShoutRomSpec| SrelBundle {
+            name: String::from("rom"),
+            tables: alloc::vec![TableSpec {
+                name: String::from("t"),
+                num_wires: 8,
+                public_ties: 0,
+                num_hints: 0,
+                onehot_chunks: Vec::new(),
+                constraints: Vec::new(),
+                forward_schedule: Vec::new(),
+            }],
+            shout_roms: alloc::vec![rom.clone()],
+            twist_memories: Vec::new(),
+            hotwire: None,
+        };
+        let chunk = OneHotChunkSpec {
+            base_wire: 2,
+            log_width: 0,
+        };
+        let bytes = bundle(&pointer).try_encode().unwrap();
+        assert_eq!(SrelBundle::decode(&bytes).unwrap(), bundle(&pointer));
+        // Zero and one chunk: a value column has no reader.
+        for chunks in [Vec::new(), alloc::vec![chunk]] {
+            let mut rom = pointer.clone();
+            rom.addr_chunks = chunks;
+            assert!(bundle(&rom).try_encode().is_some());
+            rom.value_cols.push(alloc::vec![42]);
+            assert!(!rom.values_are_read());
+            assert!(bundle(&rom).try_encode().is_none());
+        }
+        // The same declaration written by hand does not decode.
+        let at = bytes.windows(4).position(|w| w == b"sbox").unwrap() + 5;
+        assert_eq!(bytes[at..at + 4], [0; 4]);
+        let mut forged = bytes.clone();
+        forged[at] = 1;
+        let column = [1u32.to_le_bytes().as_slice(), 42i64.to_le_bytes().as_slice()].concat();
+        forged.splice(at + 4..at + 4, column);
+        assert!(SrelBundle::decode(&forged).is_none());
+        // Two chunks read their columns and need one.
+        let mut rom = pointer.clone();
+        rom.addr_chunks = alloc::vec![chunk, chunk];
+        assert!(bundle(&rom).try_encode().is_none());
+        rom.value_cols.push(alloc::vec![42]);
+        let read = bundle(&rom).try_encode().unwrap();
+        assert_eq!(SrelBundle::decode(&read).unwrap(), bundle(&rom));
+    }
+
+    #[test]
     fn srel_encode_decode_roundtrip_full() {
         let bundle = SrelBundle {
             name: String::from("test_full_srel"),
@@ -2176,10 +2277,16 @@ mod tests {
                 log_entries: 1,
                 value_cols: alloc::vec![alloc::vec![10, -20]],
                 reader_table: 0,
-                addr_chunks: alloc::vec![OneHotChunkSpec {
-                    base_wire: 4,
-                    log_width: 1,
-                }],
+                addr_chunks: alloc::vec![
+                    OneHotChunkSpec {
+                        base_wire: 4,
+                        log_width: 1,
+                    },
+                    OneHotChunkSpec {
+                        base_wire: 6,
+                        log_width: 0,
+                    },
+                ],
                 virtual_out_id: 1,
             }],
             twist_memories: alloc::vec![TwistMemSpec {

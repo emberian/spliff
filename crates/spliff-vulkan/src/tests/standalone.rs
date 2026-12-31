@@ -275,6 +275,44 @@ fn tensor_high_coordinate_and_single_plane() {
 
 #[test]
 #[ignore = "requires Vulkan hardware"]
+fn wide_multi_table_fold() {
+    // 64 panels of the first table exceed the entire arena as i16 Z.
+    // The second table changes the pitch and ends in a partial panel.
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let (mut s, mut stmt) = instance(8192);
+    let (mut tail, bits) = instance(129);
+    stmt.extend(bits);
+    s.tables.push(tail.tables.remove(0));
+    for (t, width) in s.tables.iter_mut().zip([102724, 33025]) {
+        t.num_wires = width;
+        t.forward_schedule.extend((65..width).map(|dst| Not { dst, a: 0 }));
+    }
+    let layout = Layout::for_folded(&s, vec![8192, 129], &stmt, false).unwrap();
+    let fl = FoldedLayout::new(&s, &layout).unwrap();
+    let mut state = engine
+        .resident_fold(
+            &s,
+            &fl,
+            &[&Inputs(8192), &Inputs(129)],
+            &stmt,
+            PrivacyMode::ZkStructuralZeroSkip,
+        )
+        .unwrap();
+    let alpha = [1i16; 18];
+    let z = state.fold(&vec![alpha; fl.k]).unwrap();
+    for (t, rows) in z.iter().enumerate() {
+        let width = s.tables[t].num_wires as usize;
+        assert_eq!(rows.len(), fl.p_cnt[t] * width);
+        for (p, panel) in rows.chunks_exact(width).enumerate() {
+            let live = (fl.n[t] - p * fl.k).min(fl.k) as i16;
+            assert_eq!(panel[1], [live; 18]);
+            assert_eq!(panel[width - 1], [live; 18]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
 fn resident_pm60_full_block() {
     use spliff_prover::stage1::{S1_BLOCK, S1_RANK};
     let engine = VulkanRdnaEngine::try_new().unwrap();

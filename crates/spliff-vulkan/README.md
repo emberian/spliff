@@ -33,9 +33,10 @@ for adapter in VulkanRdnaEngine::available_devices()? {
 The device needs Vulkan 1.3, maintenance4, full compute subgroups with
 size control, shuffle and vote, integer dot products, timestamps, 16 KiB of
 workgroup storage, and cached coherent host-visible staging memory.
-The pipeline layout binds the arena and one auxiliary buffer for the
-trace, split key, retained digits or a range-proof shard. PM60, PCS
-stripes and the B4 quotient contraction also need shaderInt64.
+The pipeline layout binds the arena, an auxiliary buffer for the trace,
+split key or working rows, and a third buffer for the resident digits
+during the range proof. PM60, PCS stripes, resident digits and the B4
+quotient contraction also need shaderInt64.
 Devices without it can still render traces and compute B4 column images.
 The pipelines request full wave32. Gram can use the native subgroup
 size when a workgroup cannot run eight waves of 32.
@@ -76,21 +77,35 @@ the coefficient challenges arrive.
 
 One wave transforms a 64-coefficient ring into 128 frequencies using
 register shuffles. Each 128-bit accumulator holds 256 canonical products.
-The non-leaf radix-four commitments upload signed bytes directly. The
-last block is zero-padded on the device. The key stays in the arena
-while the spectrum and tree kernels process successive stripes. The
-range proof keeps the transcript, masking and first two rounds on the
-host. In structural mode, a wave32 reduction returns six evaluations
-per shard for each following challenge. The first GPU round shares a
-24 MiB lookup table for the 65,536 possible eight-digit codes. A shard
-uses at most 1,056 MiB. A large proof can use eight shards. Insufficient
-device storage permits host fallback before the first GPU challenge.
+In structural mode, `resident_digits` uploads checked i16 coefficients
+and expands each into eight signed radix-four bytes on the GPU. The
+same proof-local buffers feed commitments, range proofs, block partials
+and the negacyclic fold. Logical blocks have 1,024 to 8,192 digit rings.
+Complete blocks of logical zeros share an image and a partial. The last
+short block has literal zero padding. The fold uses every block's own
+quinary challenge and checks the signed i16 response bound.
+
+The range pass builds 65,536 weighted bins on the GPU. Two 256-entry
+histograms let the host apply the masks and bind the first two variables.
+The third grid uses the full bins. The next six grids share the low
+weights across rings. Each shard represents all logical zero rings
+with one slot and all absent rings with another. Once the six coefficient
+variables are bound, the GPU restores the original order for the ring
+rounds. Each grid returns six E4 evaluations per shard. The host combines
+the final rows across shards and owns all transcript challenges.
+
+A shard holds up to 1,048,576 logical rings. Smaller storage limits
+reduce the shard size. If the range workspace cannot be reserved before
+the prefix, the prover can recover the signed bytes for host evaluation.
+The separate `radix4_tail` path still accepts host-expanded digits.
 
 For B4, the quotient pass splits the public key in the arena immediately
 after computing the images. It retains both spectra until the prover
-supplies the signed Z rows. The device returns both contractions for
-each source prime. The host still checks inverse transforms, CRT,
-exact division and digit ranges.
+supplies the signed Z rows. Each batch fits complete panel groups, the
+roots and both output contractions into the 192 MiB arena. The device
+also limits the batch to the space available for transformed Z alongside
+the retained key. The final group may contain fewer live panels. The
+host still checks inverse transforms, CRT, exact division and digit ranges.
 
 The default `ZkStructuralZeroSkip` mode permits witness-dependent timing.
 An empty ring overwrites the entire output spectrum, including reused
@@ -102,7 +117,7 @@ with the same verifier used by the CLI. The timer covers proving only.
 
 ```sh
 SPLIFF_FOLDED_TIMINGS=1 cargo run --release -p spliff-vulkan --features spliff-apps \
-  --example standalone -- b4/sha256 65536 pm60/sha256 8192
+  --example standalone -- b4/sha256 65536 b4/blake3 65536 b4/simon128 65536 b4/keccak 65536
 ```
 
 The example checks `verify_hiding` and the requested column count.

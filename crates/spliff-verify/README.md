@@ -77,12 +77,16 @@ verification in the new transcript domains.
 The first statement bits are public wires in table, row, wire order, low bit
 first, without row padding. The optional `SPLIFF-APP\x01` trailer starts at
 the next byte. Its relation name and ordered active row counts must match.
-Multiple tables carrying public wires require a trailer. A linked split
-statement with exactly 512 public bits may instead use `SPLIFF-PREFIX\x01`
-and a 64-byte payload. Unused public bits must be zero, except that a single
-raw bit in a one-row, one-table statement may share its byte with context.
-The whole statement enters the transcript. Applications supply the meaning
-of the payload and check their intended counts when the trailer is absent.
+A relation with several tables, links, a ROM or a memory requires a trailer.
+A linked split statement with exactly 512 public bits may instead use
+`SPLIFF-PREFIX\x01` and a 64-byte payload. Without a trailer a table with
+public wires has exactly one row, so a statement fixes its row counts. Unused
+public bits must be zero, except that a single raw bit in such a one-row
+statement may share its byte with context. A single unlinked table without
+public wires also accepts an opaque statement, which does not bind the
+count: read it from `VerifierKey::verify_and_counts` (Wasm
+`verify_receipt_counts`). The whole statement enters the transcript.
+Applications supply the meaning of the payload.
 
 Each direct table summary has one panel, a packing factor of one and a
 zero stage-one digest. The direct witness has exactly `sum(active_rows * num_wires)` coordinates.
@@ -138,12 +142,11 @@ assert!(vk.with_fold_binding(reference).verify(&statement, &receipt));
 
 ## Measurements and tests
 
-For scale, the small prepared-key verification reference is about **172 µs
-native** and **0.81 ms Wasm**. Times depend on the profile, hardware and
-runtime. The [paired trials](../../benchmarks/e2e/verifier_profiles.csv)
-record 200 warm checks of the same 44-row CompactZk AND receipt on M2 Max,
-with medians of 169.5 µs native and 0.697 ms in Node. Large folded workloads
-also pay for their relation, links and PCS checks.
+The [paired transfer trials](../../benchmarks/e2e/verifier_profiles_v03.csv)
+cover all four ordinary direct profiles on three CPUs. Each runtime checks
+the same serialized SPL transfer receipt 200 times after 20 warm-ups.
+The [application runs](../../benchmarks/e2e/workloads_e2e.csv) report
+both first-use and prepared-key timings on larger relations.
 
 Run the standalone checks from the workspace root. The last two commands
 include the full RV64IM and SHA-256 batches. The opt-in `hash64k` test

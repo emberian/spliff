@@ -1,6 +1,50 @@
 use super::*;
+use crate::stage1::public_planes;
 use spliff_core::{srel::SparseRow, TableSpec};
 use spliff_verify::links::fold::visit_v;
+
+#[test]
+fn mixed_grids_match_literal_sums_with_and_without_claim() {
+    let mut tr = Transcript::new(&[18;32], &[37;32]);
+    let n=4096;
+    let mut cols = vec![
+        LinkColumn::Dense((0..n).map(|_|tr.draw_e4(b"a")).collect()),
+        LinkColumn::Scalar((0..n).map(|i| if i%7<2 {0} else {P60-1}).collect()),
+        LinkColumn::Dense((0..n).map(|_|tr.draw_e4(b"b")).collect()),
+        LinkColumn::Dense(vec![tr.draw_e4(b"short")]),
+    ];
+    let terms = [vec![0,1],vec![0,2],vec![0,1,2],vec![2],vec![3,3]]
+        .map(|cols| LinkPoly{coeff:tr.draw_e4(b"c"),cols});
+    let mut rounds=crate::links::grid::Rounds::default();
+    for _ in 0..2 {
+        let expected:Vec<_>=(0..=3).map(|i| {
+            let mut sum=E4::ZERO;
+            for term in &terms {
+                let pairs=cols[term.cols[0]].len()/2;
+                if pairs==0 {
+                    let v=cols[3].at(0);
+                    sum=sum.add(term.coeff.mul(v).mul(v).mul(E4::ONE.sub(E4::from_scalar(i))));
+                }
+                for h in 0..pairs {
+                    let product=term.cols.iter().fold(term.coeff,|prod,&j|{
+                        let a=cols[j].at(2*h);
+                        let b=cols[j].at(2*h+1);
+                        prod.mul(a.add(b.sub(a).scale(i)))
+                    });
+                    sum=sum.add(product);
+                }
+            }
+            sum
+        }).collect();
+        for claim in [None,Some(expected[0].add(expected[1]))] {
+            let mut grid=vec![];
+            rounds.evaluate(&mut grid,3,claim,&terms,cols.as_slice()).unwrap();
+            assert_eq!(grid,expected);
+        }
+        let x=tr.draw_e4(b"bind");
+        for col in &mut cols { col.bind(x); }
+    }
+}
 
 #[test]
 fn public_planes_match_unaligned_statement_and_ignore_word_padding() {
@@ -66,7 +110,7 @@ pub(super) fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut Packe
         twist_memories: vec![],
         hotwire: None,
     };
-    let l = Layout::new(&s, rows.to_vec(), &[]).unwrap();
+    let l = crate::links::test_layout(&s, rows, &[]);
     let fl = FoldedLayout::new(&s, &l).unwrap();
     let mut seed = 0xd6e8_feb8_6659_fd93u64;
     let tables = rows

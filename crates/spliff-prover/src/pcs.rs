@@ -4,13 +4,16 @@ use rayon::prelude::*;
 use spliff_core::{field::*, PrivacyMode, Ring60, Slot8, Transcript, E4};
 #[cfg(any(test, not(target_family = "wasm")))]
 use spliff_verify::pcs::PCS_BLOCK;
+#[cfg(test)]
+use spliff_verify::pcs::{
+    negacyclic_bilinear, short_claim, AlignedLayerLayout, TensorChallenges, TreeCheckParams,
+    DIGIT_OFFSET, SHORT_MAX, SHORT_WIDTH,
+};
 use spliff_verify::{
     pcs::{
-        block_width_for_tree, e4_sc_next, negacyclic_bilinear, short_claim, AlignedLayerLayout,
-        AlignedSeg, PcsKey, RootDigits, TensorChallenges, TreeCheckParams, DIGIT_OFFSET,
-        DIGIT_POWERS, DIGIT_SHIFT, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK,
-        PCS_ULO_BITS, PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, SHORT_MAX,
-        SHORT_WIDTH, W_POWERS,
+        block_width_for_tree, e4_sc_next, AlignedSeg, PcsKey, RootDigits, DIGIT_POWERS,
+        DIGIT_SHIFT, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK, PCS_ULO_BITS,
+        PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, W_POWERS,
     },
     tensor_bin1::eq_e4,
 };
@@ -236,10 +239,32 @@ pub(crate) fn narrow_ring(
     dst: &mut [i16; PM60_D],
     ring: [i32; PM60_D],
 ) -> Result<(), crate::ProveError> {
-    for (d, v) in dst.iter_mut().zip(ring) {
-        *d = i16::try_from(v).map_err(|_| crate::ProveError::Layout)?;
-    }
+    *dst = checked_ring(ring, 32768).ok_or(crate::ProveError::Layout)?;
     Ok(())
+}
+
+/// Bias the whole ring before the range test. An OR reduction exposes
+/// independent SIMD lanes and checks every coordinate before narrowing.
+#[inline]
+pub(crate) fn checked_ring(ring: [i32; PM60_D], bias: i32) -> Option<[i16; PM60_D]> {
+    let bits = ring.iter().fold(0, |s, x| s | x.wrapping_add(bias));
+    ((bits as u32) < 2 * bias as u32).then(|| ring.map(|v| v as i16))
+}
+
+/// Finish independent spectra and write contiguous planes. The zero
+/// suffix of each plane represents the absent blocks of a ragged level.
+#[cfg(not(target_family = "wasm"))]
+fn spectrum_level(blocks: Vec<crate::stage1::BlockSpectrum>, stride: usize) -> Vec<[i32; PM60_D]> {
+    let images: Vec<_> = blocks.into_par_iter()
+        .map(|row| row.map(PcsKey::finish_frequency_dot)).collect();
+    let mut out = vec![[0; PM60_D]; PCS_GAMMA * stride];
+    out.par_chunks_exact_mut(stride).enumerate().for_each(|(plane, dst)| {
+        let shift = 15 * (plane % PCS_DIGITS);
+        for (row, image) in dst.iter_mut().zip(&images) {
+            *row = image[plane / PCS_DIGITS].map(|x| ((x >> shift) & 32767) as i32 - DIGIT_SHIFT as i32);
+        }
+    });
+    out
 }
 
 type Levels = Vec<Vec<[i32; PM60_D]>>;
@@ -639,16 +664,6 @@ fn push_tree_ulo(
     ops.push(LayerOp::sparse(entries, *u));
 }
 
-/// Link terms need all three values before their grids can be combined.
-/// The quadratic coefficient is the product of the two first differences.
-pub(crate) fn pair_grid(pairs: impl Iterator<Item = [[E4; 2]; 2]> + Clone) -> [E4; 3] {
-    let zero = E4::sum_products(pairs.clone().map(|[[a, b], _]| (a, b)));
-    let one = E4::sum_products(pairs.clone().map(|[_, [a, b]]| (a, b)));
-    let delta = E4::sum_products(pairs.map(|[[a, b], [c, d]]| (c.sub(a), d.sub(b))));
-    let half = one.add(delta);
-    [zero, one, half.add(half).sub(zero)]
-}
-
 /// Only the endpoints at 0 and 2 are transmitted. The verifier recovers
 /// the value at 1 from the claim. Check it independently in debug builds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -992,6 +1007,7 @@ fn fold_blocks(
 /// Run a degree-2 `E4` inner-product sumcheck for `\sum_{i=0}^{N-1} l[i] * w[i] == target`,
 /// pushing `(zero, two)` per round and final `w_end` into `sink`.
 /// Returns `(r_point, w_end)`.
+#[cfg(test)]
 pub fn prove_e4_inner_sumcheck(
     l: Vec<E4>,
     w: Vec<E4>,
@@ -1062,6 +1078,7 @@ fn inner_sumcheck(
 
 // At most 2048 products of a signed i32 and a 60-bit limb fit
 // in i128. Reduce once per output limb, including for ragged blocks.
+#[cfg(test)]
 fn block_partial(
     weights: &[E4],
     rings: impl Iterator<Item = [i32; PM60_D]>,
@@ -1083,6 +1100,7 @@ fn block_partial(
     sums.map(|acc| E4(acc.map(signed60)))
 }
 
+#[cfg(test)]
 enum NextLayer {
     Tree(PcsTree),
     Columns {
@@ -1093,6 +1111,7 @@ enum NextLayer {
 
 /// Bind the column images before the sumcheck fixes the query. The low
 /// digits remain private and will be folded with the same coins as W.
+#[cfg(test)]
 fn short_columns(
     key: &PcsKey,
     data: &[[i32; PM60_D]],
@@ -1111,6 +1130,7 @@ fn short_columns(
     low
 }
 
+#[cfg(test)]
 fn open_short_columns(
     tr: &mut Transcript,
     roots: &[Ring60],
@@ -1167,6 +1187,7 @@ pub type LayerOpening = (
 /// emitting intermediate 32-bit `Power2Round` roots into `roots_out` and `E4` messages into `sink`.
 /// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`.
 /// Uses the default zero-skipping policy.
+#[cfg(test)]
 pub fn prove_layers(
     key: &PcsKey,
     tr: &mut Transcript,
@@ -1189,6 +1210,7 @@ pub fn prove_layers(
 }
 
 /// Open a tree with the same local privacy policy used to commit it.
+#[cfg(test)]
 pub fn prove_layers_with_privacy(
     key: &PcsKey,
     tr: &mut Transcript,
@@ -1207,6 +1229,7 @@ pub fn prove_layers_with_privacy(
 /// The transcript and the opening are the same in both modes. Under
 /// `ZkConstantTime` no committed ring is compared with zero, so every
 /// partial evaluation, fold product and level commitment is computed.
+#[cfg(test)]
 pub(crate) fn prove_layers_from(
     key: &PcsKey,
     tr: &mut Transcript,

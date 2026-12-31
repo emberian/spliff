@@ -14,6 +14,11 @@ pub struct Form {
 }
 
 impl Form {
+    /// Sparse coefficients in compiler order, including repeated indices.
+    pub fn terms(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.first.into_iter().chain(self.rest.iter().copied())
+    }
+
     #[inline]
     pub fn var(i: usize) -> Self {
         Self {
@@ -115,33 +120,35 @@ impl System {
     }
 }
 
-/// The SPLIFF-APP payload is opaque application data. The transcript
-/// binds it through the statement digest. Its semantics require public
-/// row ties or a separate application check against trusted inputs.
+/// Check the framing of a statement against the row counts of a receipt.
 ///
-/// Verify dense public bit framing and any trailer following `ceil(public_bits / 8)`.
+/// The statement starts with the public wires as dense bits and ends with
+/// one of
+/// - a `SPLIFF-APP\x01` trailer: relation name, opaque payload and the
+///   active row count of every table as its last `8 * tables` bytes;
+/// - a 64-byte `SPLIFF-PREFIX\x01` digest of a linked split chain, after
+///   exactly 512 public bits;
+/// - nothing, for a single unlinked table with one row;
+/// - opaque bytes, for a single unlinked table without public wires.
 ///
-/// Rejects:
-/// - trailer-less statements when more than one table carries public ties,
-/// - non-zero unused high bits in the final partial public byte (except for a
-///   single-table, single-row, single-public-bit leaf carrying a caller-bound
-///   7-bit context tag in the same byte),
-/// - any non-empty tail on `public_bits > 0` that is neither a valid `SPLIFF-APP\x01`
-///   trailer whose final `active_rows.len() * 8` bytes match `active_rows` nor a 64-byte
-///   `SPLIFF-PREFIX\x01` linked split-chain digest trailer,
-/// - any malformed `SPLIFF-APP*` header on `public_bits == 0`.
+/// A trailer reads its counts from the end of the statement, and without
+/// one a table with public wires has one row, so no statement is accepted
+/// with two different count vectors unless it is the opaque form. A relation
+/// with several tables, links, a ROM or a memory always needs a trailer. The
+/// opaque form does not bind the count: its callers read it from
+/// [`VerifierKey::verify_and_counts`](crate::VerifierKey::verify_and_counts).
 ///
-/// This prevents prefix-truncation forgeries where a malicious prover reports fewer rows
-/// so the real `SPLIFF-APP\x01` trailer shifts behind unproved public rows.
+/// Unused bits of the last public byte are zero. The one exception is a
+/// single public bit without a trailer, whose byte carries seven bits of
+/// context that only the statement digest binds.
 pub fn check_app_statement(
     s: &SrelBundle,
     active_rows: &[usize],
     public_bits: usize,
     stmt: &[u8],
 ) -> Option<()> {
-    if active_rows.len() != s.tables.len() {
-        return None;
-    }
+    // Check key-side extents even for trailerless and cached statements.
+    s.check_row_counts(active_rows)?;
     let expected = s.tables.iter().zip(active_rows).try_fold(0usize, |sum, (t, &n)| {
         sum.checked_add(n.checked_mul(t.public_ties as usize)?)
     })?;
@@ -150,37 +157,29 @@ pub fn check_app_statement(
     }
     let pub_bytes = public_bits.div_ceil(8);
     let tail = stmt.get(pub_bytes..)?;
-    if tail.is_empty() {
-        if public_bits > 0 && s.tables.iter().filter(|t| t.public_ties > 0).count() > 1 {
-            return None;
-        }
-        let single_bit_context = pub_bytes == 1
-            && public_bits == 1
-            && s.tables.len() == 1
-            && active_rows == [1];
-        if !single_bit_context
-            && public_bits % 8 != 0
-            && (stmt[pub_bytes - 1] >> (public_bits % 8)) != 0
+    let padded = public_bits % 8 != 0 && (stmt[pub_bytes - 1] >> (public_bits % 8)) != 0;
+    if let Some(prefix) = tail.strip_prefix(b"SPLIFF-PREFIX\x01") {
+        return (!padded && prefix.len() == 64 && public_bits == 512 && s.has_link_protocol())
+            .then_some(());
+    }
+    let Some(app) = tail.strip_prefix(b"SPLIFF-APP\x01") else {
+        // Row counts are part of what a linked relation states.
+        if s.tables.len() != 1
+            || s.has_link_protocol()
+            || !s.shout_roms.is_empty()
+            || !s.twist_memories.is_empty()
         {
             return None;
         }
-        return Some(());
-    }
-    if public_bits % 8 != 0 && (stmt[pub_bytes - 1] >> (public_bits % 8)) != 0 {
+        if s.tables[0].public_ties == 0 {
+            return (!tail.starts_with(b"SPLIFF-APP")).then_some(());
+        }
+        return (tail.is_empty() && active_rows == [1] && (!padded || public_bits == 1))
+            .then_some(());
+    };
+    if padded || (public_bits == 0 && s.tables.iter().any(|t| t.public_ties > 0)) {
         return None;
     }
-    if public_bits == 0 {
-        if s.tables.iter().any(|t| t.public_ties > 0) {
-            return None;
-        }
-        if !tail.starts_with(b"SPLIFF-APP") {
-            return Some(());
-        }
-    }
-    if let Some(prefix) = tail.strip_prefix(b"SPLIFF-PREFIX\x01") {
-        return (prefix.len() == 64 && public_bits == 512 && s.has_link_protocol()).then_some(());
-    }
-    let app = tail.strip_prefix(b"SPLIFF-APP\x01")?;
     let name = s.name.as_bytes();
     if u32::from_le_bytes(app.get(..4)?.try_into().ok()?) as usize != name.len() {
         return None;
@@ -592,5 +591,94 @@ mod tests {
         assert!(check_app_statement(&no_pub, &[5], 0, &app0).is_some());
         assert!(check_app_statement(&no_pub, &[], 0, &app0[..app0.len() - 8]).is_none());
         assert!(check_app_statement(&no_pub, &[4], 0, &app0).is_none());
+    }
+
+    fn trailer(name: &str, payload: usize, counts: &[u64]) -> Vec<u8> {
+        let mut t = b"SPLIFF-APP\x01".to_vec();
+        t.extend((name.len() as u32).to_le_bytes());
+        t.extend(name.as_bytes());
+        t.extend((payload as u64).to_le_bytes());
+        t.resize(t.len() + payload, 0x5a);
+        for n in counts {
+            t.extend(n.to_le_bytes());
+        }
+        t
+    }
+
+    /// Every count from 0 to `max` that the framing check accepts.
+    fn accepted(s: &SrelBundle, stmt: &[u8], max: usize) -> Vec<usize> {
+        let pt = s.tables[0].public_ties as usize;
+        (0..=max)
+            .filter(|&n| check_app_statement(s, &[n], n * pt, stmt).is_some())
+            .collect()
+    }
+
+    #[test]
+    fn a_statement_has_one_row_count() {
+        // Three public rows whose second row spells a one-row trailer.
+        let s = dummy_bundle("shielded-transfer", false);
+        let mut forged = alloc::vec![0x11u8; 128];
+        let head = trailer(&s.name, 0, &[]);
+        let fill = 256 - head.len() - 8;
+        forged.extend(&trailer(&s.name, fill, &[1]));
+        assert_eq!(forged.len(), 3 * 128);
+        assert_eq!(accepted(&s, &forged, 4), [1]);
+        // The same rows under their own trailer bind three.
+        let mut honest = forged.clone();
+        honest.extend(trailer(&s.name, 0, &[3]));
+        assert_eq!(accepted(&s, &honest, 4), [3]);
+        // Without a trailer only one row is a statement.
+        assert_eq!(accepted(&s, &[0x11; 128], 4), [1]);
+        assert_eq!(accepted(&s, &[0x11; 384], 4), []);
+
+        // Four public bits per row: a zero second row is not optional.
+        let mut nibble = dummy_bundle("nibble", false);
+        nibble.tables[0].public_ties = 4;
+        assert_eq!(accepted(&nibble, &[0x0a], 4), [1]);
+        assert_eq!(accepted(&nibble, &[0x1a], 4), []);
+        let mut two = alloc::vec![0x0a];
+        two.extend(trailer("nibble", 0, &[2]));
+        assert_eq!(accepted(&nibble, &two, 4), [2]);
+
+        // One public bit: the other seven are context of a single row.
+        let mut bit = dummy_bundle("bit", false);
+        bit.tables[0].public_ties = 1;
+        assert_eq!(accepted(&bit, &[0xff], 9), [1]);
+        let mut eight = alloc::vec![0xff];
+        eight.extend(trailer("bit", 0, &[8]));
+        assert_eq!(accepted(&bit, &eight, 9), [8]);
+
+        // Linked relations, ROMs, memories and several tables state their
+        // counts. An opaque statement binds none of them.
+        let mut linked = dummy_bundle("run", true);
+        linked.tables[0].public_ties = 0;
+        assert_eq!(accepted(&linked, b"run of 65536 cycles", 8), []);
+        assert_eq!(accepted(&linked, b"", 8), []);
+        assert_eq!(accepted(&linked, &trailer("run", 3, &[5]), 8), [5]);
+        let mut memory = dummy_bundle("ram", false);
+        memory.tables[0].public_ties = 0;
+        memory.twist_memories.push(spliff_core::srel::TwistMemSpec {
+            name: alloc::string::String::new(),
+            log_cells: 0,
+            block_words: 1,
+            accessor_table: 0,
+            addr_chunks: alloc::vec![],
+            delta_wires: alloc::vec![],
+        });
+        assert_eq!(accepted(&memory, b"opaque", 8), []);
+        assert_eq!(accepted(&memory, &trailer("ram", 0, &[3]), 8), [3]);
+        let mut tables = dummy_bundle("pair", false);
+        tables.tables[0].public_ties = 0;
+        tables.tables.push(tables.tables[0].clone());
+        assert!(check_app_statement(&tables, &[2, 3], 0, b"opaque").is_none());
+        let both = trailer("pair", 0, &[2, 3]);
+        assert!(check_app_statement(&tables, &[2, 3], 0, &both).is_some());
+        assert!(check_app_statement(&tables, &[3, 2], 0, &both).is_none());
+
+        // A single unlinked table without public wires keeps opaque
+        // statements. Its count comes from the receipt, not the statement.
+        let mut opaque = dummy_bundle("opaque", false);
+        opaque.tables[0].public_ties = 0;
+        assert_eq!(accepted(&opaque, b"label", 3), [0, 1, 2, 3]);
     }
 }

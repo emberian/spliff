@@ -26,7 +26,7 @@ pub(crate) use router::Decision;
 use router::{EXPERTS, LAYERS, SLOTS};
 pub use shielded::{
     shielded_joins, shielded_joins_with_paths, shielded_transfers, shielded_transfers_with_paths,
-    Note, ShieldedJoin, ShieldedTransfer,
+    shielded_join_relation, Note, ShieldedJoin, ShieldedJoinPublic, ShieldedTransfer,
 };
 pub const QWEN_PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 

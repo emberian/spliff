@@ -38,7 +38,10 @@ pub fn check_receipt_layout(tokens: usize) -> Result<()> {
         twist_memories: vec![],
         hotwire: None,
     };
-    let mut layout = Layout::for_folded(&physical, vec![rows, calls], &[], false)
+    let mut stmt = crate::Witness::new("qwen4/physical", &[]).statement;
+    stmt.extend_from_slice(&(rows as u64).to_le_bytes());
+    stmt.extend_from_slice(&(calls as u64).to_le_bytes());
+    let mut layout = Layout::for_folded(&physical, vec![rows, calls], &stmt, false)
         .ok_or("invalid Qwen row counts")?;
     // This lower bound has no links yet. Account for the same panel
     // width that the projected protocol selects on the linked bundle.

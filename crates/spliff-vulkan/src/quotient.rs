@@ -34,6 +34,7 @@ pub(crate) struct Key<'a> {
     panels: u32,
     pack: u32,
     width: u32,
+    groups_per_batch: usize,
 }
 
 impl<'a> Key<'a> {
@@ -45,8 +46,17 @@ impl<'a> Key<'a> {
             return Ok(None);
         }
         let blocks = width.div_ceil(256) * pack;
-        let batch = panels.div_ceil(pack) as usize * TAU;
-        let words = (4 * B4_RANK + batch) * blocks as usize * 2 * B4_N;
+        // Keep the split key across groups. The input and output share
+        // the arena, and the auxiliary descriptor also bounds the batch.
+        let group_words = pack as usize * width as usize * 9 + TAU * 4 * B4_RANK * 512;
+        let spectral_rows = gpu.storage_limit() / (blocks as usize * 2 * B4_N * 4);
+        let groups_per_batch = (panels.div_ceil(pack) as usize)
+            .min(((device::ARENA_WORDS - ROOT_WORDS) as usize) / group_words)
+            .min(spectral_rows.saturating_sub(4 * B4_RANK) / TAU);
+        if groups_per_batch == 0 {
+            return Ok(None);
+        }
+        let words = (4 * B4_RANK + groups_per_batch * TAU) * blocks as usize * 2 * B4_N;
         let Ok(buffer) = gpu.alloc(words) else {
             return Ok(None);
         };
@@ -67,6 +77,7 @@ impl<'a> Key<'a> {
             panels,
             pack,
             width,
+            groups_per_batch,
         }))
     }
 
@@ -74,38 +85,41 @@ impl<'a> Key<'a> {
         if z.len() != (self.width * self.panels) as usize {
             return Err(ProveError::Layout);
         }
-        let batch = self.panels.div_ceil(self.pack) * TAU as u32;
         gpu.bind_aux(Some(&self.buffer));
-        gpu.upload(0, &roots());
-        let dst = gpu.upload_digits(ROOT_WORDS, z.as_flattened());
-        let range = dst..dst + batch * 4 * B4_RANK as u32 * 512;
-        gpu.begin(0..dst, 0..0).map_err(failure)?;
-        gpu.stamp(1);
-        gpu.dispatch(
-            device::QUOTIENT_NTT,
-            &[
+        let mut out = Vec::new();
+        let rows = self.groups_per_batch * self.pack as usize * self.width as usize;
+        for chunk in z.chunks(rows) {
+            let panels = chunk.len() as u32 / self.width;
+            let batch = panels.div_ceil(self.pack) * TAU as u32;
+            gpu.upload(0, &roots());
+            let dst = gpu
+                .upload_digits(ROOT_WORDS, chunk.as_flattened())
+                .map_err(failure)?;
+            let range = dst..dst + batch * 4 * B4_RANK as u32 * 512;
+            gpu.begin(0..dst, 0..0).map_err(failure)?;
+            gpu.stamp(1);
+            gpu.dispatch(
+                device::QUOTIENT_NTT,
+                &[
+                    self.blocks,
+                    ROOT_WORDS,
+                    self.width,
+                    panels,
+                    self.pack,
+                    gpu.zero_skip(),
+                ],
                 self.blocks,
-                ROOT_WORDS,
-                self.width,
-                self.panels,
-                self.pack,
-                gpu.zero_skip(),
-            ],
-            self.blocks,
-            batch,
-        );
-        gpu.barrier();
-        gpu.dispatch(
-            device::QUOTIENT_DOT,
-            &[self.blocks, dst],
-            8 * B4_RANK as u32,
-            batch,
-        );
-        gpu.finish(range.clone()).map_err(failure)?;
-        Ok(gpu
-            .read(range)
-            .chunks_exact(1024)
-            .map(|pair| {
+                batch,
+            );
+            gpu.barrier();
+            gpu.dispatch(
+                device::QUOTIENT_DOT,
+                &[self.blocks, dst],
+                8 * B4_RANK as u32,
+                batch,
+            );
+            gpu.finish(range.clone()).map_err(failure)?;
+            out.extend(gpu.read(range).chunks_exact(1024).map(|pair| {
                 std::array::from_fn(|d| {
                     let x = &pair[512 * d..][..512];
                     B4Ring {
@@ -113,7 +127,8 @@ impl<'a> Key<'a> {
                         p2: x[256..].try_into().unwrap(),
                     }
                 })
-            })
-            .collect())
+            }));
+        }
+        Ok(out)
     }
 }

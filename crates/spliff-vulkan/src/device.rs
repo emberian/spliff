@@ -200,6 +200,7 @@ impl<'a> Lease<'a> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         self.bind_aux(None);
+        self.bind_digits(None);
         if let Err(msg) = self.scrub() {
             eprintln!("Vulkan arena scrub failed: {msg}");
         }
@@ -243,8 +244,8 @@ impl Loader {
                 if (!discrete && p.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU)
                     || p.api_version < vk::API_VERSION_1_3
                     || u64::from(p.limits.max_storage_buffer_range) < BYTES
-                    || p.limits.max_per_stage_descriptor_storage_buffers < 2
-                    || p.limits.max_descriptor_set_storage_buffers < 2
+                    || p.limits.max_per_stage_descriptor_storage_buffers < 3
+                    || p.limits.max_descriptor_set_storage_buffers < 3
                     || p.limits.max_compute_shared_memory_size < 16384
                     || p.limits.max_compute_work_group_invocations < 256
                 {
@@ -434,7 +435,7 @@ impl Gpu {
         );
         let storage = vk::DescriptorType::STORAGE_BUFFER;
         let compute = vk::ShaderStageFlags::COMPUTE;
-        let bindings = [0, 1].map(|binding| {
+        let bindings = [0, 1, 2].map(|binding| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
                 .descriptor_type(storage)
@@ -488,6 +489,7 @@ impl Gpu {
             &[],
         );
         self.bind_aux(None);
+        self.bind_digits(None);
         self.pool = d
             .create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
@@ -519,6 +521,13 @@ impl Gpu {
                         | RADIX_INIT
                         | RADIX_BIND
                         | RADIX_GRID
+                        | DIGIT_PARTIAL
+                        | DIGIT_DOT
+                        | DIGIT_INIT
+                        | DIGIT_HIST
+                        | DIGIT_BINS
+                        | DIGIT_GRID
+                        | DIGIT_BIND
                 )
             {
                 self.pipelines.push(vk::Pipeline::null());
@@ -563,6 +572,16 @@ impl Gpu {
     // Binding 1 holds the trace or retained digits between submissions.
     // Replay aliases it to the arena so both shader paths have valid buffers.
     pub fn bind_aux(&self, storage: Option<&Storage<'_>>) {
+        self.bind_storage(1, storage);
+    }
+
+    // The resident range pass needs the immutable digits alongside
+    // its mutable rows. Other passes leave this binding on the arena.
+    pub fn bind_digits(&self, storage: Option<&Storage<'_>>) {
+        self.bind_storage(2, storage);
+    }
+
+    fn bind_storage(&self, binding: u32, storage: Option<&Storage<'_>>) {
         let (buf, bytes) = storage.map_or((self.vram.handle, BYTES), |s| {
             (s.buffer.handle, 4 * u64::from(s.words))
         });
@@ -571,7 +590,7 @@ impl Gpu {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
                     .dst_set(self.set)
-                    .dst_binding(1)
+                    .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&info)],
                 &[],
@@ -664,10 +683,11 @@ impl Gpu {
     }
 
     /// Pack straight into staging. The input need only be aligned for i16.
-    pub fn upload_digits(&self, offset: u32, digits: &[i16]) -> u32 {
+    pub fn upload_digits(&self, offset: u32, digits: &[i16]) -> Result<u32> {
         let (pairs, tail) = digits.as_chunks::<2>();
-        assert!(tail.is_empty() && offset <= ARENA_WORDS);
-        assert!(pairs.len() <= (ARENA_WORDS - offset) as usize);
+        if !tail.is_empty() || offset as usize + pairs.len() > ARENA_WORDS as usize {
+            return Err("unaligned or oversized digit upload".into());
+        }
         let end = offset + pairs.len() as u32;
         self.touch_staging(end);
         // SAFETY: the checked destination is idle and does not alias the input.
@@ -678,16 +698,27 @@ impl Gpu {
                     .write(lo as u16 as u32 | ((hi as u16 as u32) << 16));
             }
         }
-        end
+        Ok(end)
     }
 
     pub fn upload_u64(&self, words: &[u64]) -> u32 {
-        assert!(words.len() <= ARENA_WORDS as usize / 2);
-        let end = 2 * words.len() as u32;
+        self.upload_at(0, words)
+    }
+
+    pub fn upload_e4(&self, offset: u32, values: &[spliff_core::E4]) -> u32 {
+        const _: () = assert!(size_of::<spliff_core::E4>() == 32);
+        // SAFETY: repr(C) E4 contains four initialized u64s without padding.
+        let words = unsafe { slice::from_raw_parts(values.as_ptr().cast(), values.len() * 4) };
+        self.upload_at(offset, words)
+    }
+
+    fn upload_at(&self, offset: u32, words: &[u64]) -> u32 {
+        assert!(offset <= ARENA_WORDS && words.len() <= (ARENA_WORDS - offset) as usize / 2);
+        let end = offset + 2 * words.len() as u32;
         self.touch_staging(end);
         // SAFETY: each checked destination pair is aligned for u32.
         unsafe {
-            let dst = self.mapped.0.cast::<[u32; 2]>();
+            let dst = self.mapped.0.add(offset as usize).cast::<[u32; 2]>();
             for (i, &word) in words.iter().enumerate() {
                 dst.add(i).write([word as u32, (word >> 32) as u32]);
             }

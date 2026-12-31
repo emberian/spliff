@@ -135,35 +135,74 @@ fn bit_reverse(a: &mut [u32; N]) {
     }
 }
 
-fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
-    let roots = if inverse {
-        &INVERSE[prime]
-    } else {
-        &FORWARD[prime]
-    };
-    if inverse {
-        bit_reverse(a);
-    }
-    for step in 0..8 {
-        let n = if inverse { 128 >> step } else { 1 << step };
-        let half = N / (2 * n);
-        for (i, pair) in a.chunks_exact_mut(2 * half).enumerate() {
-            let w = roots[n + i];
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64"
+))]
+mod simd;
+
+// Number stages by forward order. The inverse visits the same groups
+// in reverse, with the Shoup multiplication after the subtraction.
+#[inline(always)]
+fn stages<const INV: bool>(
+    a: &mut [u32; N],
+    roots: &[[u32; 2]; N],
+    steps: core::ops::Range<usize>,
+    mut group: impl FnMut(&mut [u32], &mut [u32], [u32; 2]),
+) {
+    for i in 0..steps.len() {
+        let step = if INV { steps.end - 1 - i } else { steps.start + i };
+        let n = 1 << step;
+        let half = 128 >> step;
+        for (pair, &w) in a.chunks_exact_mut(2 * half).zip(&roots[n..2 * n]) {
             let (lo, hi) = pair.split_at_mut(half);
-            for (x, y) in lo.iter_mut().zip(hi) {
-                let b = if inverse { *y } else { mul_root::<P>(*y, w) };
-                // Shoup accepts the entire u32 range, including this lazy difference.
-                let diff = *x + P - b;
-                *x = reduce::<P>(*x + b);
-                *y = if inverse {
-                    mul_root::<P>(diff, w)
-                } else {
-                    reduce::<P>(diff)
-                };
-            }
+            group(lo, hi, w);
         }
     }
+}
+
+#[inline]
+fn scalar<const P: u32, const INV: bool>(
+    a: &mut [u32; N],
+    roots: &[[u32; 2]; N],
+    steps: core::ops::Range<usize>,
+) {
+    stages::<INV>(a, roots, steps, |lo, hi, w| {
+        for (x, y) in lo.iter_mut().zip(hi) {
+            let b = if INV { *y } else { mul_root::<P>(*y, w) };
+            // Shoup accepts the entire u32 range, including this lazy difference.
+            let diff = *x + P - b;
+            *x = reduce::<P>(*x + b);
+            *y = if INV { mul_root::<P>(diff, w) } else { reduce::<P>(diff) };
+        }
+    });
+}
+
+#[inline]
+fn wide<const P: u32, const INV: bool>(a: &mut [u32; N], roots: &[[u32; 2]; N]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::field::avx2() {
+        // SAFETY: the feature check includes OS support for AVX2.
+        return unsafe { simd::wide::<P, INV>(a, roots) };
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    simd::wide::<P, INV>(a, roots);
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    scalar::<P, INV>(a, roots, 0..6);
+}
+
+fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
     if inverse {
+        bit_reverse(a);
+        scalar::<P, true>(a, &INVERSE[prime], 6..8);
+        wide::<P, true>(a, &INVERSE[prime]);
         // P = 1 mod 256. Choose k so (v + kP)/256 is integral, then
         // split P = 1 + 256m to keep every operation in 32-bit lanes.
         const { assert!(N == 256 && P % 256 == 1 && P < 1 << 31) };
@@ -172,6 +211,8 @@ fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
             *v = ((*v + 255) >> 8) + k * (P >> 8);
         }
     } else {
+        wide::<P, false>(a, &FORWARD[prime]);
+        scalar::<P, false>(a, &FORWARD[prime], 6..8);
         bit_reverse(a);
     }
 }
@@ -210,10 +251,8 @@ impl BlockKey {
     pub fn new(rings: usize) -> Self {
         let native = key(rings);
         #[cfg(feature = "std")]
-        let cross = native
-            .iter()
-            .copied()
-            .map(|mut r| {
+        let cross = {
+            let swap = |mut r: B4Ring| {
                 transform(&mut r, true);
                 let mut swapped = B4Ring {
                     p1: r.p2.map(reduce::<B4_P1>),
@@ -221,8 +260,16 @@ impl BlockKey {
                 };
                 transform(&mut swapped, false);
                 swapped
-            })
-            .collect();
+            };
+            #[cfg(not(target_family = "wasm"))]
+            if rings >= 16 {
+                use rayon::prelude::*;
+                // Indexed collection preserves the rejection stream's order.
+                let cross = native.par_iter().copied().map(swap).collect();
+                return Self { native, cross };
+            }
+            native.iter().copied().map(swap).collect()
+        };
         Self {
             native,
             #[cfg(feature = "std")]
@@ -446,6 +493,39 @@ mod tests {
         assert!(key_tiles(7, 3).flatten().collect::<Vec<_>>() == key(7));
         assert_eq!(key_tiles(7, 3).nth(2).unwrap(), &key(7)[6 * R..]);
     }
+    #[test]
+    fn wide_stages_match_scalar() {
+        fn check<const P: u32, const INV: bool>(mut a: [u32; N], roots: &[[u32; 2]; N]) {
+            let mut expected = a;
+            scalar::<P, INV>(&mut expected, roots, 0..6);
+            wide::<P, INV>(&mut a, roots);
+            assert_eq!(a, expected);
+        }
+        for mut r in key(1) {
+            for (values, p) in [(&mut r.p1, B4_P1), (&mut r.p2, B4_P2)] {
+                values[..4].copy_from_slice(&[0, 1, p - 2, p - 1]);
+                values[128..132].copy_from_slice(&[p - 1, p - 2, 1, 0]);
+            }
+            check::<B4_P1, false>(r.p1, &FORWARD[0]);
+            check::<B4_P1, true>(r.p1, &INVERSE[0]);
+            check::<B4_P2, false>(r.p2, &FORWARD[1]);
+            check::<B4_P2, true>(r.p2, &INVERSE[1]);
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn parallel_cross_keeps_column_order() {
+        let key = BlockKey::new(16);
+        assert_eq!(key.cross.len(), 16 * R);
+        for (mut native, mut cross) in key.native.into_iter().zip(key.cross) {
+            transform(&mut native, true);
+            transform(&mut cross, true);
+            assert_eq!(cross.p1, native.p2.map(|v| v % B4_P1));
+            assert_eq!(cross.p2, native.p1);
+        }
+    }
+
     #[test]
     fn signed_spectrum_roundtrip() {
         let v = [i32::MIN, -(B4_P2 as i32), -1, 0, 1, B4_P1 as i32, i32::MAX];

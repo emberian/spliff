@@ -3,6 +3,7 @@ mod chain;
 mod co_inference;
 mod co_spliff;
 mod qwen4_full;
+mod solana;
 use spliff_apps::{
     hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
@@ -39,11 +40,17 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              Extend a hash chain by one fresh product receipt and one
              BLAKE3 state step per extension, two folded proofs each.
              Defaults to 3 steps on CPU. --tip saves every extension.
-             chain --replay FILE verifies a saved history, all of it.
+             chain --replay FILE verifies the history from genesis.
+             --expect-tags 1,3,5 pins the ordered bytes during replay.
+             --expect-head HEX pins the 32-byte step digest.
   hashes     sha256 | blake3 | simon128 | keccak [--fastbool]
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
              --fold-k 1024   experimental wide fold for large linked batches
+             verify SUITE PUBLIC_RECORDS RECEIPT [--sample-blocks FILE] [--profile PROFILE]
+             Concatenate public key and 32-byte message per record, plus the
+             u32 LE index for leanXMSS. ML-DSA-44 uses one sample block per
+             record unless FILE supplies a nonzero count byte per record.
   rv64im     fibonacci | sha256 | chacha20 | ipv4 | mul_chain50 | mul_chain88 | ram_pointer_chase
              image --input IMAGE --rows N   flat RV64IM binary linked at 0x10000
              verify-image N IMAGE STATEMENT RECEIPT   derive the key by re-execution
@@ -55,6 +62,11 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
   solana     482653434 | 482658242    --input SOLCAP_DIR [--full-trace FILE]
              Prove the signed ledger, certificate, bank and one sBPF transfer.
              --full-trace replaces the bundled transfer selection.
+             verify SLOT RELATION.srel STATEMENT RECEIPT --pre-lattice-digest HEX
+             (--vk-digest HEX | --input SOLCAP_DIR [--full-trace FILE])
+             [--require-finality] [--profile PROFILE]
+             Supply independent trusted digests. Only 482658242 has same-slot finality.
+             A slot --replay also requires --pre-lattice-digest HEX.
   solana-vm  spl-transfer (default) | system-transfer | arithmetic
              text-v3 | text-v2   --input RAW_TEXT [--rows STEP_LIMIT]
              SLOT --input SOLCAP_DIR --full-trace FILE
@@ -113,7 +125,8 @@ Options
   --statement FILE   save the public statement
   --out FILE    save a verified receipt
   --replay FILE   check a saved receipt against the same workload on CPU
-spliff verify RELATION.srel STATEMENT RECEIPT [--profile PROFILE]
+spliff verify RELATION.srel STATEMENT RECEIPT [--profile PROFILE] [--vk-digest HEX]
+             Solana captures require solana verify. Solana VM keys require --vk-digest.
              Pin compact, zero-abort, stat-lhl, stat-lhl-72 or co-spliff.
              Direct three-party receipts require explicit co-spliff selection."#;
 
@@ -425,6 +438,14 @@ fn prove(
     outputs.publish(&proof)
 }
 
+fn check_chain_profile(profile: TerminalProfile) -> Result<()> {
+    if matches!(profile, TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk) {
+        Ok(())
+    } else {
+        Err("choose compact or zero-abort for the product demo".into())
+    }
+}
+
 fn recursive_witness(
     backend: &dyn FusedTableEngine,
     children: usize,
@@ -432,6 +453,7 @@ fn recursive_witness(
     product: recursion::SlotProduct,
     privacy: PrivacyMode,
 ) -> Result<Witness> {
+    check_chain_profile(profile)?;
     let receipts = recursion::batch_with_privacy(backend, children, profile, privacy)?;
     let w = recursion::aggregate_proofs(&receipts, profile, product)?;
     let wires: u128 = w
@@ -520,15 +542,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let srel = args.next().ok_or(HELP)?;
         let statement = args.next().ok_or(HELP)?;
         let receipt = args.next().ok_or(HELP)?;
-        let profile = match args.next().as_deref() {
-            None => None,
-            Some("--profile") => Some(parse_verify_profile(&option_value(&mut args, "--profile")?)?),
-            _ => return Err(HELP.into()),
-        };
-        if args.next().is_some() {
-            return Err(HELP.into());
+        let (mut profile, mut expected) = (None, None);
+        while let Some(k) = args.next() {
+            match k.as_str() {
+                "--profile" if profile.is_none() => profile = Some(parse_verify_profile(&option_value(&mut args, &k)?)?),
+                "--vk-digest" if expected.is_none() => expected = Some(solana::digest(&option_value(&mut args, &k)?)?),
+                _ => return Err(HELP.into()),
+            }
         }
         let key = recursion::key::decode(&fs::read(srel)?).ok_or("invalid .srel")?;
+        if key.srel.name.starts_with("solana/") || key.srel.tables.iter().any(|t| t.name == "solana_block") {
+            return Err("use spliff solana verify with an expected slot and pre-lattice digest".into());
+        }
+        if key.srel.name.starts_with("solana-vm/") && expected.is_none() {
+            return Err("Solana VM verification requires a trusted --vk-digest HEX".into());
+        }
+        if expected.is_some_and(|digest| digest != key.vk_digest) {
+            return Err("unexpected verification key".into());
+        }
         return verify(&key, &fs::read(statement)?, &fs::read(receipt)?, None, profile);
     }
     let mut args = args.peekable();
@@ -539,6 +570,34 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         args.next().ok_or(HELP)?
     };
+    if suite == "solana" && name == "verify" {
+        return solana::run(args);
+    }
+    if suite == "pq" && name == "verify" {
+        let algorithm = args.next().ok_or(HELP)?;
+        let records = fs::read(args.next().ok_or(HELP)?)?;
+        let receipt = fs::read(args.next().ok_or(HELP)?)?;
+        let mut blocks = None;
+        let mut profile = None;
+        while let Some(k) = args.next() {
+            match k.as_str() {
+                "--sample-blocks" if algorithm == "ml-dsa-44" && blocks.is_none() => {
+                    blocks = Some(fs::read(option_value(&mut args, &k)?)?);
+                }
+                "--profile" if profile.is_none() => {
+                    profile = Some(parse_verify_profile(&option_value(&mut args, &k)?)?);
+                }
+                _ => return Err(HELP.into()),
+            }
+        }
+        let (srel, statement) = match (algorithm.as_str(), blocks) {
+            ("ml-dsa-44", Some(counts)) => pq_sigs::ml_dsa44_relation(&records, &counts)?,
+            ("ml-dsa-44", None) => pq_sigs::ml_dsa44_preprocess(&records)?,
+            _ => pq_sigs::tree_relation(&algorithm, &records)?,
+        };
+        let vk = VerifierKey::from_srel(srel);
+        return verify(&vk, &statement, &receipt, None, profile);
+    }
     if suite == "recursion" && name == "chain" {
         return chain::run(args);
     }
@@ -576,6 +635,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut blocks = None;
     let mut wide = false;
     let mut full_trace = None;
+    let mut pre_lattice = None;
     let vm_capture = suite == "solana-vm" && name.parse::<u64>().is_ok();
     let mut product = recursion::SlotProduct::default();
     let mut profile = None;
@@ -623,6 +683,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 blocks = Some(val()?.parse::<usize>()?)
             }
             "--rows" => rows = Some(val()?.parse::<usize>()?),
+            "--pre-lattice-digest" if suite == "solana" => pre_lattice = Some(solana::digest(&val()?)?),
             "--full-trace" if suite == "solana" || vm_capture => {
                 full_trace = Some(PathBuf::from(val()?))
             }
@@ -669,6 +730,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return prove(w, digest, backend, privacy, profile, outputs, Some(prepared));
     }
     let shielded = suite == "contract" && name == "shielded-transfer";
+    if suite == "solana" && replay.is_some() != pre_lattice.is_some() {
+        return Err("Solana --replay requires --pre-lattice-digest HEX and vice versa".into());
+    }
     if (trace || sample || stage1 || replay.is_some()) && profile.is_some() {
         return Err("--profile applies to proof generation only".into());
     }
@@ -761,9 +825,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             if count.is_some_and(|n| n != chain.transfers.len()) {
                 return Err("input block count differs from requested count".into());
             }
+            let blocks = chain.transfers.len();
             let run = rv64im::rollup::execute(chain)?;
             println!("  {} retirements", run.retirements);
-            for block in run.witness.statement.chunks_exact(100) {
+            for block in run.witness.statement[..blocks * 100].chunks_exact(100) {
                 let digest =
                     |i: usize| blake3::Hash::from_bytes(block[i..i + 32].try_into().unwrap());
                 println!(
@@ -924,6 +989,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if let Some(path) = replay {
         let proof = std::fs::read(path)?;
+        if let Some(pre_lattice_digest) = pre_lattice {
+            let slot = name.parse()?;
+            let expected = solana_slot::CaptureExpectation { slot, pre_lattice_digest, vk_digest: digest.into() };
+            let vk = solana_slot::capture_verifier(w.srel, &w.statement, expected)?;
+            verify(&vk, &w.statement, &proof, None, None)?;
+            solana::report(slot, solana_slot::certificate_target(slot)?);
+            return outputs.publish(&[]);
+        }
         let vk = if receipt_header(&proof, None)?.1 == 0 {
             let parsed = SpliffProof::from_bytes(&proof).ok_or("malformed SPLF60 receipt")?;
             if !parsed.needs_replay() || parsed.vk_digest != *digest.as_bytes()
@@ -1115,6 +1188,9 @@ mod tests {
             &["recursion", "chain", "--steps", "1", "--steps", "2"],
             &["recursion", "chain", "--steps"],
             &["recursion", "chain", "--rows", "2"],
+            &["recursion", "chain", "--expect-head", "aa"],
+            &["recursion", "chain", "--expect-tags", "1,3"],
+            &["recursion", "chain", "--expect-tags", "256", "--replay", "."],
             &["recursion", "chain", "--profile", "stat-lhl"],
             &["recursion", "chain", "--replay", ".", "--tip", "x"],
             &["recursion", "chain", "--replay", ".", "--engine", "metal"],

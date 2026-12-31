@@ -266,11 +266,10 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn put(&mut self, value: u64, bits: usize) {
-        debug_assert!(bits <= 64 && (bits == 64 || value >> bits == 0));
+        assert!(bits <= 64 && (bits == 64 || value >> bits == 0));
         if bits == 0 {
             return;
         }
-        let value = value & (u64::MAX >> (64 - bits));
         let (word, shift) = (self.pos / 64, self.pos % 64);
         self.data[word] |= value << shift;
         if shift + bits > 64 {
@@ -295,13 +294,13 @@ impl Row<'_> {
         for shift in (0..bits).step_by(2) {
             let width = 1 << (bits - shift).min(2);
             self.select(addr as usize & (width - 1), width);
-            addr >>= 2;
+            addr >>= (bits - shift).min(2);
         }
-        debug_assert_eq!(addr, 0);
+        assert_eq!(addr, 0);
     }
 
     fn select(&mut self, index: usize, width: usize) {
-        debug_assert!(index < width);
+        assert!(index < width);
         let bit = self.pos + index;
         self.data[bit / 64] |= 1 << (bit % 64);
         self.pos += width;

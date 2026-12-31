@@ -1,21 +1,10 @@
-//! A hash chain of product receipts, extended by one child at a time.
-//!
-//! One extension is the two-proof split verifier for exactly one direct
-//! product child. The previous value of each digest chain is a public
-//! input in place of the pinned zero of a batch. The step proof also
-//! computes one transition of a 32-byte application state,
-//! `next = BLAKE3(state || input)` with a private 32-byte input.
-//!
-//! An extension proof does not verify the proof of the extension before
-//! it. A verifier of one extension learns that its head follows from
-//! the head it was given. To learn that a head follows from the genesis
-//! head, a verifier checks every extension of the history, one after
-//! the other. Prover work per extension is constant. Verifier work for a
-//! history is linear in its length.
+//! Incremental verification of a sequence of direct receipts. Both
+//! halves enforce genesis and the depth increment. The state accumulates
+//! the statement digests, the two proof chains also bind each opening.
+//! Replay from genesis checks two folded proofs per extension.
 use super::*;
 
-/// The two folded proofs of one extension with the two values that the
-/// verifier cannot derive from the previous head and the tag.
+/// The two folded proofs, their common link and the derived state.
 #[derive(Clone)]
 pub struct Extension {
     pub step_proof: Vec<u8>,
@@ -26,30 +15,44 @@ pub struct Extension {
     pub state: Digest,
 }
 
-// Both witnesses of one extension of `head`. Without a child the
-// zero-filled shape gives the relations alone. The caller supplies the
-// published next state, which the step relation ties to its own hash.
-fn extend(
-    profile: TerminalProfile,
+// Bind depth in each half. With d=0, the nonnegative slack forces
+// every previous bit to zero. For d>0 it permits the entire input.
+// The exact integer increment has no outgoing carry.
+fn depth_stage(g: &mut Graph, heights: Digest, prev: &[u32]) -> (Bits, Digest) {
+    let id = g.stage("chain-depth", 1, |k| {
+        let pair = k.input(256);
+        let bits = k.input(prev.len());
+        let mut increment = vec![(1, 1)];
+        unsigned(&mut increment, &pair[..64], 1);
+        unsigned(&mut increment, &pair[64..128], -1);
+        k.zero(increment);
+        k.equal(&pair[128..], &[0; 128]);
+        let mut base: Form = pair[..64]
+            .iter()
+            .map(|&w| (w, prev.len() as i128))
+            .collect();
+        base.extend(bits.into_iter().map(|w| (w, -1)));
+        k.nonnegative(base, 16);
+    });
+    let pair = g.data(&heights);
+    g.call(id, pair.iter().chain(prev).copied());
+    (pair, heights)
+}
+
+fn extend<S: AsRef<[u8]>>(
+    setup: &DirectCircuit,
     head: &Head,
-    private: Option<(&Child, Digest)>,
-    state: Digest,
+    private: Option<&Child<S>>,
 ) -> Result<([Witness; 2], Digest)> {
-    dimensions(1, profile)?;
-    let setup = Setup::new(profile)?;
-    let (p, statement) = setup.child(profile, private.map(|x| x.0))?;
+    let heights = head.heights().ok_or("chain depth overflow")?;
+    let (p, statement) = setup.child(private)?;
     let mut g = Graph::new(true, SlotProduct::Ntt16);
     let mut s = Step::new(true, head.step);
-    let (iv, out) = graph(
-        &mut g,
-        &p,
-        statement,
-        &setup.key,
-        head.matrix,
-        Some(&mut s),
-    )?;
-    let input = private.map_or([0; 32], |x| x.1);
-    let [before, after] = s.transition(head.state, input);
+    let (iv, out) = graph(&mut g, &p, statement, setup, head.matrix, Some(&mut s))?;
+    let [before, after] = s.transition(head.state);
+    let state = digest(&s.g, &after);
+    let step_depth = depth_stage(&mut s.g, heights, &[s.iv.clone(), before.clone()].concat());
+    let matrix_depth = depth_stage(&mut g, heights, &iv);
     let link = s.link.joint;
     let (mut step, mut matrix) = (Component::default(), Component::default());
     step.append(s.g, s.iv, s.out, private.is_some());
@@ -61,7 +64,7 @@ fn extend(
         Output::Extension {
             name: "splf60-chain-step",
             previous: head.step,
-            extra: vec![(before, head.state), (after, state)],
+            extra: vec![(before, head.state), (after, state), step_depth],
         },
     )?;
     let matrix = matrix.lower(
@@ -70,7 +73,7 @@ fn extend(
         Output::Extension {
             name: "splf60-chain-matrix",
             previous: head.matrix,
-            extra: vec![],
+            extra: vec![matrix_depth],
         },
     )?;
     Ok(([step, matrix], link))
@@ -82,15 +85,21 @@ pub struct ChainKey {
     step: VerifierKey,
     matrix: VerifierKey,
     profile: TerminalProfile,
+    child_key: Digest,
 }
 
 impl ChainKey {
     pub fn new(profile: TerminalProfile) -> Result<Self> {
-        let ([step, matrix], _) = extend(profile, &Head::GENESIS, None, [0; 32])?;
+        Self::for_circuit(&DirectCircuit::product(profile)?)
+    }
+
+    pub fn for_circuit(setup: &DirectCircuit) -> Result<Self> {
+        let ([step, matrix], _) = extend::<Vec<u8>>(setup, &Head::GENESIS, None)?;
         Ok(Self {
             step: VerifierKey::from_srel(step.srel),
             matrix: VerifierKey::from_srel(matrix.srel),
-            profile,
+            profile: setup.profile,
+            child_key: setup.vk.vk_digest,
         })
     }
 
@@ -98,27 +107,48 @@ impl ChainKey {
         [self.step, self.matrix]
     }
 
-    /// Check one extension: two proof verifications, whatever the length
-    /// of the chain. `Some(next)` means: if `previous` is the head of a
-    /// chain, then `next` is the head of that chain extended by a valid
-    /// child with this tag and by one state transition. It does not mean
-    /// that `previous` is the head of any chain.
+    /// Single-byte tag convenience for the product fixture.
     pub fn verify_extension(
         &self,
         previous: &Head,
         tag: u8,
         extension: &Extension,
     ) -> Option<Head> {
+        self.verify_statement(previous, &[tag], extension)
+    }
+
+    pub fn verify_statement(
+        &self,
+        previous: &Head,
+        statement: &[u8],
+        extension: &Extension,
+    ) -> Option<Head> {
         wire::verify_extension(
             [&self.step, &self.matrix],
             self.profile,
-            child_relation().vk_digest(),
+            self.child_key,
             previous,
-            tag,
+            statement,
             extension.link,
             extension.state,
             [&extension.step_proof, &extension.matrix_proof],
         )
+    }
+
+    pub fn verify_statements<S: AsRef<[u8]>>(
+        &self,
+        statements: &[S],
+        extensions: &[Extension],
+    ) -> Option<Head> {
+        if statements.len() != extensions.len() {
+            return None;
+        }
+        statements
+            .iter()
+            .zip(extensions)
+            .try_fold(Head::GENESIS, |head, (statement, e)| {
+                self.verify_statement(&head, statement.as_ref(), e)
+            })
     }
 
     /// Check a whole history from the genesis head. This verifies every
@@ -137,10 +167,9 @@ impl ChainKey {
     }
 }
 
-/// The prover's end of a chain. It keeps the head and nothing else:
-/// earlier children are not needed and are not proved again.
+/// The prover retains the circuit parameters and the current cursor.
 pub struct Chain {
-    profile: TerminalProfile,
+    setup: DirectCircuit,
     head: Head,
 }
 
@@ -149,52 +178,56 @@ impl Chain {
         Self::resume(profile, Head::GENESIS)
     }
 
-    /// Continue from a head that the caller has verified.
     pub fn resume(profile: TerminalProfile, head: Head) -> Result<Self> {
-        dimensions(1, profile)?;
-        Ok(Self { profile, head })
+        Self::with_circuit(DirectCircuit::product(profile)?, head)
+    }
+
+    pub fn with_circuit(setup: DirectCircuit, head: Head) -> Result<Self> {
+        if head != Head::GENESIS
+            && (head.depth == 0
+                || head.program != Some(ChainKey::for_circuit(&setup)?.step.vk_digest))
+        {
+            return Err("invalid head for this circuit".into());
+        }
+        Ok(Self { setup, head })
     }
 
     pub fn head(&self) -> &Head {
         &self.head
     }
 
-    /// Verify the child natively, then prove one extension of the head
-    /// with this child and state input. The head is retained on failure.
-    pub fn advance(
+    pub fn advance<S: AsRef<[u8]>>(
         &mut self,
         engine: &dyn FusedTableEngine,
-        child: &Child,
-        input: Digest,
+        child: &Child<S>,
     ) -> Result<Extension> {
-        self.advance_with_privacy(engine, child, input, PrivacyMode::default())
+        self.advance_with_privacy(engine, child, PrivacyMode::default())
     }
 
-    /// Use the same local privacy policy for both proofs of this extension.
-    pub fn advance_with_privacy(
+    pub fn advance_with_privacy<S: AsRef<[u8]>>(
         &mut self,
         engine: &dyn FusedTableEngine,
-        child: &Child,
-        input: Digest,
+        child: &Child<S>,
         privacy: PrivacyMode,
     ) -> Result<Extension> {
-        let state = wire::combine(self.head.state, input);
-        let ([step, matrix], link) = extend(self.profile, &self.head, Some((child, input)), state)?;
+        let ([step, matrix], link) = extend(&self.setup, &self.head, Some(child))?;
         let (expected, next) = wire::extension(
-            child_relation().vk_digest(),
+            self.setup.vk.vk_digest,
             &self.head,
-            child.statement[0],
+            child.statement.as_ref(),
             link,
-            state,
-        );
-        if [&step.statement, &matrix.statement] != [&expected[0], &expected[1]] {
+            step.srel.vk_digest(),
+        )
+        .ok_or("invalid chain predecessor")?;
+        if !step.statement.starts_with(&expected[0]) || !matrix.statement.starts_with(&expected[1])
+        {
             return Err("extension statement differs from its derivation".into());
         }
         let extension = Extension {
-            step_proof: prove_one(engine, step, self.profile, privacy)?,
-            matrix_proof: prove_one(engine, matrix, self.profile, privacy)?,
+            step_proof: prove_one(engine, step, self.setup.profile, privacy)?,
+            matrix_proof: prove_one(engine, matrix, self.setup.profile, privacy)?,
             link,
-            state,
+            state: next.state,
         };
         self.head = next;
         Ok(extension)

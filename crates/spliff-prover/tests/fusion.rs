@@ -183,7 +183,7 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
         reader_table: 1,
         log_entries: 0,
         virtual_out_id: 3,
-        value_cols: vec![vec![42], vec![-1]],
+        value_cols: vec![],
         addr_chunks: vec![],
     });
     let rows = |base, n| Rows {

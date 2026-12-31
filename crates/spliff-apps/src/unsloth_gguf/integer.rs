@@ -97,7 +97,7 @@ impl IntegerBank {
         for chunk in weights.as_chunks::<1024>().0 {
             h.update(&chunk.map(|x| x as u8));
         }
-        debug_assert!(weights.len().is_multiple_of(1024));
+        assert!(weights.len().is_multiple_of(1024));
         h.finalize().into()
     }
 }

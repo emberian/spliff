@@ -529,4 +529,131 @@ theorem dead_cone_elimination_iff (d : Dag α) (roots : List Nat) (wanted : List
     obtain ⟨ok,eq⟩ := extend_live d roots v hv
     exact ⟨run d,ok,(List.map_congr_left fun i hi => eq i (.root hi)).trans h⟩
 
+/-- Inverted parity uses +dst - 1 for the low digit. -/
+def invertedParityRow (xs : List Wire) (r : Wire) (p : List Wire) : SparseRow :=
+  ⟨((xs.map fun i => (i,1)) ++ (r,1) :: (1,-1) :: negativeDigits 1 p).toArray,.linear⟩
+
+theorem check_inverted_parity_iff (w : Array Bool) (one : w[1]! = true)
+    (xs p : List Wire) (r : Wire) (hp : p.length ≤ 4)
+    (bounds : TermsInBounds w (invertedParityRow xs r p).terms.toList false) :
+    let bs := xs.map fun i => w[i]!
+    checkRow w (invertedParityRow xs r p) = true ↔
+      w[r]! = !(bs.foldr Bool.xor false) ∧
+      countValue (p.map fun i => w[i]!) = (bs.map Bool.toNat).sum / 2 := by
+  dsimp only
+  have h := parity_mod (xs.map fun i => w[i]!)
+  simp only [invertedParityRow] at bounds
+  rw [invertedParityRow, PositiveConeGram.Gates.Srel.linear_row_iff,
+    PositiveConeGram.Gates.Srel.linear_iff, and_iff_right bounds, List.toList_toArray, input_eval]
+  simp only [evalTermsInt, negativeDigits_eval w p 1 (by omega)]
+  cases e : (xs.map fun i => w[i]!).foldr Bool.xor false <;> rw [e] at h <;>
+    cases er : w[r]! <;> simp [er, one] at h ⊢ <;> omega
+
+/-- A fused ADD/SUB tree has a single carry between the 32-bit limbs.
+The second equation consumes exactly the first one's quotient. -/
+theorem chained_add_sub (t : AddTree 64) (lo hi carry out : Nat)
+    (low : lo < 2^32) (high : hi < 2^32)
+    (first : let x := t.collect false
+             (x.1.map (· % 2^32)).sum + x.2 = lo + 2^32 * carry)
+    (last : ((t.collect false).1.map (· / 2^32)).sum + carry = hi + 2^32 * out) :
+    t.eval.toNat = lo + 2^32 * hi := by
+  have limbs (xs : List Nat) :
+      xs.sum = (xs.map (· % 2^32)).sum + 2^32 * (xs.map (· / 2^32)).sum := by
+    induction xs with
+    | nil => rfl
+    | cons a as ih =>
+      simp only [List.map_cons, List.sum_cons]
+      omega
+  have h := congrArg BitVec.toNat (collect_add_tree t false)
+  simp only [BitVec.toNat_ofNat, Bool.false_eq_true, ↓reduceIte] at h
+  dsimp only at first
+  have := limbs (t.collect false).1
+  omega
+
+/-- One limb of a packed ADD/SUB. The wiring condition identifies just
+the signed source columns, independently of all output and carry bits. -/
+structure Limb (w : Array Bool) (cin cout : List Wire) (xs : List Column)
+    (inputs : List Nat) : Prop where
+  width : xs.length = 32
+  sources : columnValue w xs = (inputs.sum : Int)
+  bounds : ∀ x ∈ windowColumns cin xs cout, x.1 ≤ Weighted.MAX_SHIFT ∧
+    ∀ t ∈ x.2, t.1 < 2^24 ∧ t.1 < w.size
+  row : checkRow w ⟨(Weighted.packColumns (windowColumns cin xs cout)).toArray,.weighted⟩ = true
+
+def limbValue (w : Array Bool) (xs : List Column) :=
+  countValue (readWord w (xs.map Prod.snd))
+
+theorem Limb.exact {w : Array Bool} {a b : List Wire} {xs : List Column} {inputs : List Nat}
+    (h : Limb w a b xs inputs) (zero : w[0]! = false) :
+    limbValue w xs < 2^32 ∧
+    inputs.sum + countValue (readWord w a) =
+      limbValue w xs + 2^32 * countValue (readWord w b) := by
+  have eq := (check_window_eq w a b xs zero h.bounds).mp h.row
+  rw [h.width,h.sources] at eq
+  have lo := digits_lt (readWord w (xs.map Prod.snd))
+  simp only [readWord, List.length_map, h.width] at lo
+  unfold limbValue
+  exact ⟨lo,by omega⟩
+
+/-- Decode both actual weighted rows with one shared middle carry.
+Even with a complemented input at every negative leaf, all legal arities
+fit the count plane and both rows have folded headroom. -/
+theorem checked_add_sub (t : AddTree 64) (w : Array Bool) (zero : w[0]! = false)
+    (cin mid cout : List Wire) (lo hi : List Column) (k m K : Nat)
+    (arity : k = (t.collect false).1.length) (hk : 2 ≤ k ∧ k ≤ 16)
+    (width : m = (k-1).log2 + 1) (hK : K ≤ 1024)
+    (carry : countValue (readWord w cin) = (t.collect false).2)
+    (low : Limb w cin mid lo ((t.collect false).1.map (· % 2^32)))
+    (high : Limb w mid cout hi ((t.collect false).1.map (· / 2^32))) :
+    t.eval.toNat = limbValue w lo + 2^32 * limbValue w hi ∧
+    (t.collect false).1.length ≤ 2^m ∧ k + (2^m - 1) ≤ 31 ∧
+    windowNorm 32 k m * (127*K) < p60 / 2 := by
+  obtain ⟨cap,hm,count,_⟩ := column_capacity k m 0 0 hk width (by omega) (by omega)
+  obtain ⟨hl,e⟩ := low.exact zero
+  obtain ⟨hh,f⟩ := high.exact zero
+  rw [carry] at e
+  exact ⟨chained_add_sub t _ _ _ _ hl hh e f, arity ▸ cap, count,
+    multi_add_folded_headroom_ok _ _ _ _ (by decide) hk.2 hm hK⟩
+
+/-- Active-bit demand for arithmetic, bitwise operations and bitwise mux.
+The selector is another bit mask. Shifts and addressing require their own
+backwards demand and cannot silently be treated as low-bit operations. -/
+inductive Consumer where
+  | input (i : Nat)
+  | add (a b : Consumer)
+  | sub (a b : Consumer)
+  | xor (a b : Consumer)
+  | and (a b : Consumer)
+  | or (a b : Consumer)
+  | inv (a : Consumer)
+  | mux (mask a b : Consumer)
+
+def Consumer.eval (v : Nat → BitVec 64) : Consumer → BitVec 64
+  | .input i => v i
+  | .add a b => a.eval v + b.eval v
+  | .sub a b => a.eval v - b.eval v
+  | .xor a b => a.eval v ^^^ b.eval v
+  | .and a b => a.eval v &&& b.eval v
+  | .or a b => a.eval v ||| b.eval v
+  | .inv a => ~~~a.eval v
+  | .mux m a b => (m.eval v &&& a.eval v) ||| (~~~m.eval v &&& b.eval v)
+
+theorem Consumer.demand {d : Nat} (hd : d ≤ 64) (v w : Nat → BitVec 64)
+    (eq : ∀ i, (v i).setWidth d = (w i).setWidth d) (c : Consumer) :
+    (c.eval v).setWidth d = (c.eval w).setWidth d := by
+  induction c <;> simp only [Consumer.eval, BitVec.sub_eq_add_neg, BitVec.neg_eq_not_add,
+    BitVec.setWidth_add _ _ hd, BitVec.setWidth_xor, BitVec.setWidth_and,
+    BitVec.setWidth_or, BitVec.setWidth_not hd, *]
+
+theorem truncate_producers (v : Nat → BitVec 64) (stop : Nat → Nat)
+    (c : Consumer) {d : Nat} (hd : d ≤ 64) (live : ∀ i, d ≤ stop i) :
+    (c.eval (fun i => ((v i).setWidth (stop i)).setWidth 64)).toNat % 2^d =
+    (c.eval v).toNat % 2^d := by
+  rw [← BitVec.toNat_setWidth, ← BitVec.toNat_setWidth]
+  apply congrArg BitVec.toNat
+  apply Consumer.demand hd
+  intro i
+  have := live i
+  rw [BitVec.setWidth_setWidth (by omega), BitVec.setWidth_setWidth (by omega)]
+
 end Spliff.Srel.SsaFusion

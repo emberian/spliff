@@ -448,7 +448,7 @@ fn shared(
     }
     let mut parties = states();
     let mut channel = ChannelStats::default();
-    let bit = predicate.check(parties.each_mut(), c, &mut channel);
+    let bit = predicate.check(parties.each_mut(), c, &mut channel).unwrap();
     assert!(channel.bytes_per_party >= predicate.and_gates() * rings / 8);
     (bit, channel)
 }

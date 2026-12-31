@@ -3,73 +3,57 @@
 ```sh
 cargo build --locked --release -p spliff-cli --bin spliff
 target/release/spliff recursion chain --steps 3 --tip history.bin
-target/release/spliff recursion chain --steps 3 --replay history.bin
+target/release/spliff recursion chain --steps 3 --replay history.bin --expect-tags 1,3,5
 ```
 
 [The chain](../../crates/spliff-apps/src/recursion/split/chain.rs) extends
-a pair of BLAKE3 digest chains and a 32-byte application state by one
-step at a time. One extension consists of two folded proofs. Together
-they verify one direct one-column product receipt in the circuit, the
-same way the [split verifier](#private-split-of-the-product-verifier)
-does for a batch, and the step proof also computes
-`state_after = BLAKE3(state_before || input)` for a private 32-byte
-input.
+a pair of BLAKE3 digest chains and a 32-byte state. The CLI demonstrates
+one-byte product statements. The library accepts arbitrary statement
+bytes for a fixed direct circuit. One extension carries two folded proofs,
+their common link and the resulting state.
 
-## What is public
+## Public values
 
-A head is three 32-byte values: the step chain, the matrix chain and the
-state. The genesis head is all zero. The statement of each proof is
-exactly the public row of its relation, with no trailer.
-
-| Proof | Statement bytes |
-| --- | --- |
-| step | child key digest, step chain before, step chain after, state before, state after |
-| matrix | child key digest, matrix chain before, matrix chain after |
-
-An extension carries the two proofs, the link digest that joins them and
-the state after. The verifier holds the head before and the child's
-statement tag and derives the rest:
+The verifier starts at depth zero with all three digests zero. At depth
+`d` it computes the following values from the authenticated head, the
+expected statement and the link.
 
 ```text
-step_after   = BLAKE3(BLAKE3(step_before || BLAKE3(tag)) || link)
+msg          = BLAKE3(statement)
+step_after   = BLAKE3(BLAKE3(step_before || msg) || link)
 matrix_after = BLAKE3(matrix_before || link)
+state_after  = BLAKE3(state_before || msg)
+heights      = LE64(d) || LE64(d + 1) || zero[16]
 ```
 
-The child key digest is pinned by 256 rows of the public table. The
-chain values before are copied to the first chaining input of the
-circuit, where a batch pins zero. The chain values after are copied from
-the last hash of the circuit. The two states are copied from the input
-block and the output of one BLAKE3 compression in the step circuit. The
-position in the chain is not a public value. Both chains start at zero
-and every link hashes its predecessor, so the chain value already fixes
-the length.
+| Proof | Public row, in order |
+| --- | --- |
+| Step, 192 bytes | child key digest, step before, step after, state before, state after, heights |
+| Matrix, 128 bytes | child key digest, matrix before, matrix after, heights |
+
+The complete statement appends a `SPLIFF-APP` trailer to each row.
+The verifier derives each table count from its last-row pin in the key.
+The chain values are copied to and from the hash stages. Both circuits
+check the non-wrapping increment. At depth zero the depth rows force all
+previous digest bits to zero. The same statement digest feeds the child
+transcript, step chain and state update. The verifier checks the supplied
+state and both proofs before advancing its cursor. The cursor also records
+the step key identity.
 
 ## What a verifier learns
 
-**From one extension**, with `verify_extension(previous, tag, extension)`:
-if `previous` is the head of a chain, then the returned head is the head
-of that chain extended by one valid product receipt with this tag and by
-one state transition with an input the prover knows. It learns nothing
-about how `previous` came to be. This costs two proof verifications, at
-any position.
+`verify_extension` checks one product extension against an authenticated
+head. For a general circuit use `verify_statement`. Establishing the
+history from genesis takes two folded proof verifications per extension.
+The outer folded proofs are verified by the relying party. They remain
+outside the direct child circuit.
 
-**From a history**, with `verify_history(tags, extensions)`: the returned
-head follows from the genesis head through these tags in this order. The
-verifier checks every extension, two proof verifications each. The work
-is linear in the length of the history and there is no shorter check.
+The version 2 history format rejects version 1 histories. Use `--steps`
+to fix a length, `--expect-tags` to pin the ordered product statements or
+`--expect-head` to pin a trusted step digest in hexadecimal. Without an
+expected sequence or digest, replay checks the history supplied by the file.
 
-An extension proof does not verify the proofs of the extension before it.
-The outer proofs are folded proofs and no circuit here verifies that
-format. This is not incrementally verifiable computation, and no single
-receipt stands for a whole history. The prover's work per extension is
-constant: it proves one child and never proves an earlier one again.
-
-The earlier version of this chain proved all `n` children again at depth
-`n` and published the digest of a norm-reset fold that no verifier
-checked. Both are gone. The matrix check `[A I](z, e) = u` runs in the
-matrix circuit for every child, as it does for a batch.
-
-## Measurements
+## Measurements before the depth and state changes
 
 One run of 16 consecutive extensions under CompactZk with 16 Rayon
 workers on a shared 48-vCPU AMD EPYC Milan Linux VM (one-minute load
@@ -106,15 +90,17 @@ cargo test --locked --release -p spliff-apps --lib \
 cargo test --locked --release -p spliff-apps --lib recursion::split::chain::tests
 ```
 
-* `state_transition_is_blake3_of_state_and_input` compares the wires of
+* `state_transition_uses_statement_digest` compares the wires of
   the compression table with the `blake3` crate.
+* `depth_rows_check_genesis_increment_and_overflow` evaluates the generated
+  rows with malformed genesis digests, increments and padding.
 * `every_public_field_is_tied_to_the_statement` presents, for each field
   of both statements, a receipt whose statement digest matches a claim
   that differs from the witness in one public bit. The verifier rejects
   each through the public tie of that wire.
 * `public_values_are_copied_from_the_circuit` gives the public row and
   the statement a value that the circuit does not hold, including a next
-  state for another input. The relation's interpreter finds exactly the
+  state for another statement digest. The relation's interpreter finds exactly the
   copy of that field broken and the prover refuses in its link sumcheck.
   No such receipt reaches the verifier in this test.
 * `chain_of_three` checks each extension and the history, then other

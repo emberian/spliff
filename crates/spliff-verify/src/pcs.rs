@@ -48,6 +48,8 @@ pub struct PcsMatrix {
 /// layer needs the complete row-major matrix or its native spectra.
 pub struct PcsKey {
     matrix: PcsMatrix,
+    prefix_bytes: u64,
+    projections: crate::ProjectionCache<alloc::collections::VecDeque<Projection>>,
     seed: [u8; 32],
     wide: crate::LazyKey<Vec<Ring60>>,
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -67,6 +69,7 @@ impl core::ops::Deref for PcsKey {
 impl core::ops::DerefMut for PcsKey {
     fn deref_mut(&mut self) -> &mut PcsMatrix {
         self.wide.take();
+        self.clear_projections();
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
         {
             self.wide_freqs.take();
@@ -80,12 +83,11 @@ impl core::ops::DerefMut for PcsKey {
 // Both dense and prefix rows use contract_e4's lazy reduction blocks.
 // Combine row contractions before the four inverse transforms. Keeping
 // partial sums on workers avoids a heap buffer of twelve full rows.
-fn finish_contraction(
+fn contract_rows(
     work: usize,
     threshold: usize,
     eval_row: impl Fn(usize) -> [Ring60; 4] + Sync + Send,
-    kernel: &[E4; PM60_D],
-) -> E4 {
+) -> [Ring60; 4] {
     let merge = |mut a: [Ring60; 4], b: [Ring60; 4]| {
         for (x, y) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
             *x = add60(*x, *y);
@@ -112,6 +114,10 @@ fn finish_contraction(
     for ring in &mut slots {
         transform_ring60(ring, true);
     }
+    slots
+}
+
+fn apply_kernel(slots: &[Ring60; 4], kernel: &[E4; PM60_D]) -> E4 {
     E4::sum_products(
         kernel
             .iter()
@@ -128,6 +134,10 @@ impl crate::VerifierKey {
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
         if let Some(full) = key.freq_cell.get() {
             return (full, PCS_BLOCK);
+        }
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        if let Some(full) = key.wide_freqs.get() {
+            return (full, layers::MAX_WIDTH);
         }
         #[cfg(feature = "std")]
         let cell = {
@@ -150,10 +160,13 @@ impl PcsKey {
     }
 
     pub fn expand(seed: &[u8; 32]) -> Self {
-        let inner =
-            crate::terminal::expand_matrix(seed, b"spliff/pm60/pcs-inner/v2", PCS_RANK, PCS_BLOCK);
+        let (inner, prefix_bytes) = crate::terminal::expand_matrix(
+            seed, b"spliff/pm60/pcs-inner/v2", PCS_RANK, PCS_BLOCK, &[], 0,
+        );
         Self {
             matrix: PcsMatrix { inner },
+            prefix_bytes,
+            projections: Default::default(),
             seed: *seed,
             wide: crate::LazyKey::new(),
             #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -181,19 +194,14 @@ impl PcsKey {
         }
         assert!(cols <= layers::MAX_WIDTH);
         let wide = self.wide.get_or_init(|| {
-            let mut slots = crate::terminal::expand_matrix(
+            crate::terminal::expand_matrix(
                 &self.seed,
                 b"spliff/pm60/pcs-inner/v2",
                 PCS_RANK,
                 layers::MAX_WIDTH,
-            );
-            for (row, prefix) in slots
-                .chunks_exact_mut(layers::MAX_WIDTH)
-                .zip(self.inner.chunks_exact(PCS_BLOCK))
-            {
-                row[..PCS_BLOCK].copy_from_slice(prefix);
-            }
-            slots
+                &self.inner,
+                self.prefix_bytes,
+            ).0
         });
         (wide, layers::MAX_WIDTH)
     }
@@ -313,7 +321,12 @@ impl PcsKey {
         if blocks.is_empty() {
             return [[0; PM60_D]; PCS_RANK];
         }
-        let (freqs, stride) = self.freqs_for_width(cols);
+        // The accelerator API promises a particular stride. Here dot
+        // accepts either stride, so an existing wide cache suffices.
+        let (freqs, stride) = match self.wide_freqs.get() {
+            Some(full) => (full.as_slice(), layers::MAX_WIDTH),
+            None => self.freqs_for_width(cols),
+        };
         let product = |r: usize| {
             let row = &freqs[r * stride..][..cols];
             let mut y = ntt16::dot(
@@ -354,7 +367,7 @@ impl PcsKey {
             contract_e4(row, wrow)
         };
 
-        finish_contraction(cols, 256, eval_row, w_ker)
+        apply_kernel(&contract_rows(cols, 256, eval_row), w_ker)
     }
 
     /// Contract row-major extension weights with the inner matrix.
@@ -392,6 +405,7 @@ impl PcsKey {
 }
 
 /// Group contractions with the same column count before reading the key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PrefixBatch {
     buckets: Vec<(usize, [E4; PCS_RANK])>,
     extras: Vec<(usize, [E4; PCS_RANK], Vec<E4>)>,
@@ -465,7 +479,20 @@ impl PrefixBatch {
     }
 }
 
+// A projection is the four coefficient planes of A contracted against
+// public row/column weights. No kernel, response, or acceptance decision
+// is stored. Compare the complete query (including ragged extras) on reuse.
+struct Projection {
+    point: Vec<E4>,
+    batch: PrefixBatch,
+    planes: [Ring60; 4],
+}
+
 impl PcsKey {
+    pub(crate) fn clear_projections(&self) {
+        self.projections.with(|recent| recent.clear());
+    }
+
     /// Contract disjoint prefix segments and any separately weighted rows.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn eval_prefix_batched(
@@ -478,6 +505,23 @@ impl PcsKey {
         if batch.buckets.is_empty() && batch.extras.is_empty() {
             return E4::ZERO;
         }
+        // Bound both the number of entries and the storage per query.
+        // A large custom batch can still use the uncached contraction.
+        const KEEP: usize = 12;
+        let cacheable = r_nr.len() <= usize::BITS as usize
+            && batch.buckets.len() <= 32
+            && batch.extras.len() <= 4
+            && batch.extras.iter().all(|(_, _, w)| w.len() <= layers::MAX_WIDTH);
+        if cacheable {
+            let hit = self.projections.with(|recent| {
+                recent.iter().rev().find(|p| p.point == r_nr && p.batch == *batch)
+                    .map(|p| p.planes)
+            });
+            if let Some(planes) = hit {
+                return apply_kernel(&planes, w_ker);
+            }
+        }
+        let _miss = crate::profile::Span::new("prefix_contract");
         let mut bounds: Vec<usize> = batch.buckets.iter().map(|&(c, _)| c).collect();
         // Tiny insertion sort avoids pulling `core::slice::sort` (~3.7 KiB) into Wasm!
         for i in 1..bounds.len() {
@@ -573,7 +617,17 @@ impl PcsKey {
             out
         };
         let max_work = cols.max(overlap);
-        finish_contraction(max_work, 64, eval_row, w_ker)
+        let planes = contract_rows(max_work, 64, eval_row);
+        if cacheable {
+            let projection = Projection { point: r_nr.to_vec(), batch: batch.clone(), planes };
+            self.projections.with(|recent| {
+                if recent.len() == KEEP {
+                    recent.pop_front();
+                }
+                recent.push_back(projection);
+            });
+        }
+        apply_kernel(&planes, w_ker)
     }
 }
 
@@ -1240,6 +1294,43 @@ impl AlignedLayerLayout {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn prefix_projections_bind_all_weights_and_follow_matrix_edits() {
+        let mut tr = Transcript::cascade();
+        let mut key = PcsKey::expand(&[33; 32]);
+        let mut batch = PrefixBatch::new();
+        let mut r = draw_e4_vec(&mut tr, b"point", 6);
+        let eta = core::array::from_fn(|_| tr.draw_e4(b"eta"));
+        batch.add_prefix(64, E4::ONE, &eta);
+        batch.add_extra(17, eta, draw_e4_vec(&mut tr, b"extras", 17));
+        for i in 0..7 {
+            match i {
+                2 => batch.extras[0].2[16] = E4::ONE,
+                3 => batch.extras[0].1[0] = E4::ZERO,
+                4 => batch.buckets[0].1[1] = E4::ZERO,
+                5 => r[5] = E4::ZERO,
+                6 => key.inner[0][0] = 0,
+                _ => (),
+            }
+            let kernel = core::array::from_fn(|_| tr.draw_e4(b"kernel"));
+            let mut dense = vec![E4::ZERO; PCS_RANK * 64];
+            let eq = eq_e4(&r);
+            for (k, row) in dense.chunks_exact_mut(64).enumerate() {
+                for (x, &w) in row.iter_mut().zip(&eq) {
+                    *x = batch.buckets[0].1[k].mul(w);
+                }
+                for (x, &w) in row.iter_mut().zip(&batch.extras[0].2) {
+                    *x = x.add(batch.extras[0].1[k].mul(w));
+                }
+            }
+            assert_eq!(
+                key.eval_prefix_batched(&batch, &r, &kernel),
+                key.eval_batched_with_kernel(64, &dense, &kernel)
+            );
+            assert_eq!(key.projections.with(|p| p.len()), [1, 1, 2, 3, 4, 5, 1][i]);
+        }
+    }
 
     #[test]
     fn prefix_segments_and_overlapping_extras_match_dense_weights() {

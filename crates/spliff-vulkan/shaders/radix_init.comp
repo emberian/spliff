@@ -3,11 +3,6 @@
 #extension GL_GOOGLE_include_directive : require
 #include "radix4.glsl"
 layout(std430,binding=0) readonly buffer Digits { uint d[]; };
-uint four(uint x) {
-    // Each byte is in -2..1. Bias in its own two low bits.
-    x^=0x02020202u;
-    return (x&3)|((x>>6)&12)|((x>>12)&48)|((x>>18)&192);
-}
 void main() {
     uint j=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*128;
     if(p.step==1) {

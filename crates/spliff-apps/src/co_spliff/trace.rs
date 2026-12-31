@@ -455,7 +455,7 @@ pub(super) fn run(
     parties: &mut Three<Circuit>,
     rows: usize,
     channel: &mut ChannelStats,
-) {
+) -> Result<()> {
     let size = plan.nodes() * rows.div_ceil(64);
     let max = plan.layers.iter().map(|l| l.products.len()).max().unwrap();
     let bytes = (max * rows).div_ceil(8);
@@ -484,7 +484,30 @@ pub(super) fn run(
         map_parties(jobs, parallel, |(nodes, msg)| {
             Circuit::finish_layer(nodes, layer, rows, msg)
         });
+        // In-process consistency check. Matching replicas alone would
+        // accept a corrupted AND sent identically to both holders. The
+        // XOR of the three local residuals must cancel the edge pads.
+        let pitch = rows.div_ceil(64);
+        for &[dst, a, b] in &layer.products {
+            for j in 0..pitch {
+                let mut residual = 0;
+                for i in 0..3 {
+                    let nodes = &parties[i].nodes;
+                    let [x, u] = nodes[a * pitch + j];
+                    let [y, v] = nodes[b * pitch + j];
+                    let [z, next] = nodes[dst * pitch + j];
+                    if next != parties[(i + 1) % 3].nodes[dst * pitch + j][0] {
+                        return Err("REP3 cheating: inconsistent AND replicas".into());
+                    }
+                    residual ^= z ^ (x & (y ^ v)) ^ (u & y);
+                }
+                if residual != 0 {
+                    return Err("REP3 cheating: invalid AND contribution".into());
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 pub(super) struct Binary {
@@ -509,6 +532,11 @@ pub(super) fn evaluate(
             .any(|h| h.rows != rows || h.bits.iter().any(|b| b.len() != len))
     {
         return Err("invalid REP3 input layout".into());
+    }
+    for i in 0..3 {
+        if hints[i].bits[1] != hints[(i + 1) % 3].bits[0] {
+            return Err("REP3 cheating: inconsistent input replicas".into());
+        }
     }
     let plan = Plan::compile(t, (rows == 1).then_some(statement))?;
     let pitch = rows.div_ceil(64);
@@ -543,7 +571,7 @@ pub(super) fn evaluate(
         &mut parties,
         rows,
         &mut traffic.gates,
-    );
+    )?;
     Ok(states.map(|state| {
         let nodes = &parties[state.id].nodes;
         let shares = array::from_fn(|h| {
@@ -576,32 +604,34 @@ pub(super) struct Arithmetic {
     pub bits: Pair<Vec<u8>>,
 }
 
-/// The Boolean components are replicated, the field component additive.
-/// Only conversion of the witness needs a second copy of the field words.
+/// Party i holds components i and i+1 in both domains.
 #[derive(Zeroize)]
 pub(super) struct DaBits {
     pub bits: Pair<Vec<u8>>,
-    first: Vec<u8>,
     pub field: Vec<u8>,
+    replica: Vec<u8>,
 }
 
 impl DaBits {
     pub fn new(n: usize) -> Zeroizing<Three<Self>> {
         Zeroizing::new(array::from_fn(|_| Self {
             bits: array::from_fn(|_| vec![0; n.div_ceil(8)]),
-            first: vec![0; 8 * n],
             field: vec![0; 8 * n],
+            replica: vec![0; 8 * n],
         }))
     }
 }
 
-// First share r0 XOR r1. Party 1 uses a1+a2 and party 2 uses a0 to
-// compute the product with r2. For a bit c, x*c is a word mask.
+// For S = r0+r1+r2 and Q = r0*r1+r1*r2+r2*r0, the parity is
+// S - 2Q + 4*r0*r1*r2. Compute the triple product as Q*(S-2)/3
+// with one replicated multiplication. Every party contributes one
+// adjacent pair and fresh edge pads at both steps.
 pub(super) fn dabits(
     mut states: Three<&mut PartyState>,
     d: &mut Three<DaBits>,
     channel: &mut ChannelStats,
-) {
+) -> Result<()> {
+    const FOUR_THIRDS: u64 = mul60(4, pow60(3, P60 - 2));
     let n = d[0].field.len() / 8;
     let parallel = n >= 4096;
     let jobs = zip_parties(states.each_mut(), d.each_mut());
@@ -610,59 +640,93 @@ pub(super) fn dabits(
             rng.fill(dst);
         }
         let [a, b] = &d.bits;
-        let own = u8::from(s.id == 0);
         s.mask_into(
-            &mut d.first,
-            (0..n).map(|i| u64::from((bit(a, i) ^ bit(b, i)) & own)),
+            &mut d.replica,
+            (0..n).map(|i| u64::from(bit(a, i) & bit(b, i))),
         );
     });
+    for i in 0..3 {
+        if d[i].bits[1] != d[(i + 1) % 3].bits[0] {
+            return Err("REP3 cheating: inconsistent daBit replicas".into());
+        }
+    }
     let [a, b, c] = d;
-    let first = [a.first.as_slice(), b.first.as_slice(), c.first.as_slice()];
-    let incoming = channel.exchange(first);
+    let pairs = [a.replica.as_slice(), b.replica.as_slice(), c.replica.as_slice()];
+    let incoming = channel.exchange(pairs);
     let dst = [
         (&a.bits, &mut a.field),
         (&b.bits, &mut b.field),
         (&c.bits, &mut c.field),
     ];
-    let jobs = zip_parties(states, dst);
-    map_parties(jobs, parallel, |(s, (r, dst))| {
-        let id = s.id;
-        let pairs = fields(first[id]).zip(fields(incoming[id]));
-        s.mask_into(
-            dst,
-            pairs.enumerate().map(|(i, (a, b))| {
-                let (x, c) = match id {
-                    0 => return 0,
-                    1 => (add60(a, b), u64::from(bit(&r[1], i))),
-                    _ => (b, u64::from(bit(&r[0], i))),
-                };
-                let product = x & 0u64.wrapping_sub(c);
-                sub60(
-                    add60(x, if id == 1 { c } else { 0 }),
-                    add60(product, product),
-                )
-            }),
-        );
+    map_parties(zip_parties(states, dst), parallel, |(s, (r, dst))| {
+        let q = fields(pairs[s.id]).zip(fields(incoming[s.id]));
+        s.mask_into(dst, q.enumerate().map(|(i, (p, next))| {
+            let x = u64::from(bit(&r[0], i));
+            let y = u64::from(bit(&r[1], i));
+            let twice = add60(p, p);
+            let product = add60(mul60(p, x + y), mul60(next, x));
+            add60(sub60(x, twice), mul60(FOUR_THIRDS, sub60(product, twice)))
+        }));
     });
+    #[cfg(test)]
+    if tests::FAULT.get() == tests::Fault::Half {
+        // Inject a non-bit immediately before the replication exchange.
+        d[0].field[..8].copy_from_slice(&((P60 + 1) / 2).to_le_bytes());
+    }
+    let [a, b, c] = d;
+    let incoming = channel.exchange([&a.field, &b.field, &c.field]);
+    for (dst, src) in [&mut a.replica, &mut b.replica, &mut c.replica].into_iter().zip(incoming) {
+        dst.copy_from_slice(src);
+    }
+    check_dabits(d)
 }
 
-/// Replicate the field words, then send the missing masked Boolean
+// The simulator checks only zero residuals, without opening either mask.
+// a(1-a) checks bitness. For S in 0..=3 the independent equation
+// S(S-2) + a(3-2S) = 0 selects precisely a = S mod 2. Expand products
+// into the three local REP3 contributions before summing.
+fn check_dabits(d: &Three<DaBits>) -> Result<()> {
+    for i in 0..3 {
+        if d[i].replica != d[(i + 1) % 3].field {
+            return Err("REP3 cheating: inconsistent field replicas".into());
+        }
+    }
+    let mut shares = d.each_ref().map(|p| fields(&p.field).zip(fields(&p.replica)));
+    for i in 0..d[0].field.len() / 8 {
+        let (mut bitness, mut parity) = (0, 0);
+        for (p, words) in d.iter().zip(&mut shares) {
+            let (a, b) = words.next().unwrap();
+            if a >= P60 || b >= P60 {
+                return Err("REP3 cheating: noncanonical daBit".into());
+            }
+            let x = u64::from(bit(&p.bits[0], i));
+            let y = u64::from(bit(&p.bits[1], i));
+            bitness = add60(bitness, mul60(a, sub60(1, add60(a, add60(b, b)))));
+            let cross = add60(mul60(a, x + y), mul60(b, x));
+            let local = add60(sub60(2 * x * y, x), mul60(3, a));
+            parity = add60(parity, sub60(local, add60(cross, cross)));
+        }
+        if bitness != 0 || parity != 0 {
+            return Err("REP3 cheating: daBit bitness or parity mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+/// Send the missing masked Boolean
 /// component cyclically. The incoming buffer becomes the clear XOR mask.
 pub(super) fn convert(
     mut parties: Three<Binary>,
     n: usize,
     traffic: &mut Traffic,
-) -> Three<Arithmetic> {
+) -> Result<Three<Arithmetic>> {
     let len = n.div_ceil(8);
     let mut d = DaBits::new(n);
     dabits(
         parties.each_mut().map(|p| &mut p.state),
         &mut d,
         &mut traffic.setup,
-    );
-    let replicas = traffic
-        .setup
-        .exchange(d.each_ref().map(|p| p.field.as_slice()));
+    )?;
     let mut received = traffic
         .conversion
         .exchange(array::from_fn(|id| {
@@ -671,13 +735,13 @@ pub(super) fn convert(
                 .collect::<Vec<_>>()
         }))
         .into_iter();
-    parties.map(|p| {
+    Ok(parties.map(|p| {
         let id = p.state.id;
         let mut clear = Zeroizing::new(received.next().unwrap());
         for (i, dst) in clear.iter_mut().enumerate() {
             *dst ^= p.shares[0][i] ^ d[id].bits[0][i] ^ p.shares[1][i] ^ d[id].bits[1][i];
         }
-        let components = [d[id].field.as_slice(), replicas[id]];
+        let components = [d[id].field.as_slice(), d[id].replica.as_slice()];
         let x = array::from_fn(|h| {
             let one = u64::from((id + h).is_multiple_of(3));
             fields(components[h])
@@ -694,5 +758,5 @@ pub(super) fn convert(
             x,
             bits: p.shares,
         }
-    })
+    }))
 }

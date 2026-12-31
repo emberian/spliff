@@ -23,7 +23,8 @@ fn main() -> Result<()> {
     if rows == 0 || trials == 0 || args.next().is_some() {
         return Err("expected BASE CANDIDATE [ROWS] [TRIALS] [--privacy MODE]".into());
     }
-    let w = batch(Hash::Sha256, rows, false)?;
+    let hash = std::env::var("SPLIFF_COMPOSITE_HASH").unwrap_or_else(|_| "sha256".into());
+    let w = batch(Hash::parse(&hash)?, rows, false)?;
     let vk = VerifierKey::from_srel(w.srel.clone());
     let engines = [Fleet::open(&names[0])?, Fleet::open(&names[1])?];
     let [input] = w.streams()[..] else {
@@ -31,15 +32,13 @@ fn main() -> Result<()> {
     };
     let spec = &w.srel.tables[0];
     let seed = replay_seed(&vk.vk_digest, blake3::hash(&w.statement).as_bytes(), 0);
-    let run = |e: &dyn FusedTableEngine| {
-        e.prove_table_fused(0, spec, input, &seed, privacy)
-    };
+    let run = |e: &dyn FusedTableEngine| e.prove_table_fused(0, spec, input, &seed, privacy);
     let reference = run(&CpuEngine::new());
     let digest = blake3::Hash::from(reference.panel_commitments_digest);
     let binding = cascade::replay_binding(&vk, &w.statement, std::slice::from_ref(&reference))
         .map_err(|e| format!("CPU reference: {e:?}"))?;
     println!(
-        "sha256 rows={rows} wires={} panels={} digest={digest} privacy={privacy:?} transcript=unmasked",
+        "{hash} rows={rows} wires={} panels={} digest={digest} privacy={privacy:?} transcript=unmasked",
         spec.num_wires, reference.num_panels
     );
     let mut times = [vec![], vec![]];
@@ -49,6 +48,19 @@ fn main() -> Result<()> {
     for trial in 0..=trials {
         for i in [trial % 2, 1 - trial % 2] {
             let fleet = &engines[i];
+            #[cfg(target_os = "linux")]
+            let load = {
+                let uptime = std::process::Command::new("uptime").output()?;
+                assert!(uptime.status.success());
+                eprint!("{}", String::from_utf8_lossy(&uptime.stdout));
+                std::fs::read_to_string("/proc/loadavg")?
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let load = f64::NAN;
             let start = Instant::now();
             let state = run(fleet.backend());
             let stage_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -69,6 +81,8 @@ fn main() -> Result<()> {
             assert!(vk.verify_folded(&w.statement, &proof, &binding));
             assert!(!vk.masks_transcript(&proof));
             assert!(!vk.verify_folded(&changed, &proof, &binding));
+            let parsed = spliff_core::SpliffProof::from_bytes(&proof).unwrap();
+            assert!(parsed.needs_replay());
             let pos = proof.len() / 2;
             proof[pos] ^= 1;
             assert!(!vk.verify_folded(&w.statement, &proof, &binding));
@@ -76,7 +90,7 @@ fn main() -> Result<()> {
             assert!(
                 counts.is_empty() || counts.values().sum::<usize>() == state.num_panels as usize
             );
-            println!("trial={trial} engine={} stage1_ms={stage_ms:.3} total_ms={total_ms:.3} bytes={} panels={counts:?}",names[i],proof.len());
+            println!("trial={trial} engine={} stage1_ms={stage_ms:.3} total_ms={total_ms:.3} bytes={} load1={load} profile={:?} columns={} panels={counts:?}",names[i],proof.len(),parsed.profile,parsed.columns);
             if trial != 0 {
                 times[i].push(total_ms);
                 stages[i].push(stage_ms);

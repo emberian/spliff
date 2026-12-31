@@ -50,7 +50,7 @@ fn shielded_membership_receipt() -> Result<()> {
 fn threshold_delegation_receipt() -> Result<()> {
     let w = threshold_delegation(1, Threshold::new(16, 24)?)?;
     // Change a bit of the final worker response in the last hop.
-    round_trip(w, 16 * (3 + 2 * 24) * 60 / 8 - 1);
+    round_trip(w, 16 * (5 + 2 * 24) * 60 / 8 - 1);
     Ok(())
 }
 

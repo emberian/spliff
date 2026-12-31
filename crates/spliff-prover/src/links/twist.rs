@@ -45,26 +45,43 @@ impl Twist for Matrix<'_> {
     fn twist_address(&self, t: usize, u: usize, chunks: &[Chunk]) -> Option<u64> {
         self.address(t, u, chunks)
     }
-    fn twist_bit(&self, t: usize, u: usize, w: usize) -> u8 {
-        self.wire_bit(t, u, w)
+    fn twist_word(&self, t: usize, u: usize, w: usize, bits: usize) -> u64 {
+        word_slice(&self.w[u % self.l.k], self.index(t,u)+w,bits)
     }
 }
 
 /// The matrix and packed folded witness use the same memory and sumcheck order.
-pub(crate) trait Twist {
+pub(crate) trait Twist: Sync {
     fn twist_spec(&self, id: usize) -> (&Layout, &TwistMemSpec);
     fn twist_address(&self, t: usize, u: usize, chunks: &[Chunk]) -> Option<u64>;
-    fn twist_bit(&self, t: usize, u: usize, w: usize) -> u8;
+    fn twist_word(&self, t: usize, u: usize, w: usize, bits: usize) -> u64;
 
-    fn delta(&self, id: usize, u: usize) -> u64 {
-        let (_, mem) = self.twist_spec(id);
+    fn deltas(&self, id: usize) -> Vec<u64> {
+        let (layout, mem) = self.twist_spec(id);
         let t = mem.accessor_table as usize;
-        let sum = mem
-            .delta_wires
-            .iter()
-            .map(|&(i, k)| i128::from(k) * i128::from(self.twist_bit(t, u, i as usize)))
-            .sum::<i128>();
-        signed60(sum)
+        // Old and new bits can be interleaved. Group the signed integer
+        // coefficients once, without assuming any particular wire order.
+        let mut wires = mem.delta_wires.clone();
+        wires.sort_unstable_by_key(|&(i,_)| i);
+        let mut limbs = Vec::new();
+        for group in wires.chunk_by(|&(i,k), &(j,l)| {
+            i.checked_add(1) == Some(j) && k.checked_mul(2) == Some(l)
+        }) {
+            for limb in group.chunks(64) {
+                let (w,k) = limb[0];
+                if k != 0 {
+                    limbs.push((w as usize,limb.len(),i128::from(k)));
+                }
+            }
+        }
+        let mut result = vec![0; layout.n[t]];
+        fill_link_rows(&mut result, |(u,dst)| {
+            let sum = limbs.iter().map(|&(w,bits,c)| {
+                c * i128::from(self.twist_word(t,u,w,bits))
+            }).sum();
+            *dst = signed60(sum);
+        });
+        result
     }
 
     // Event IDs sort by time, with all reads before the write at that time.
@@ -79,11 +96,25 @@ pub(crate) trait Twist {
             }
             events.push((addr, events.len()));
         }
-        events.sort_unstable();
+        if events.len() >= 16384 {
+            events.par_sort_unstable();
+        } else {
+            events.sort_unstable();
+        }
         Some(events)
     }
 
     fn memory(&self, id: usize, offset: usize) -> Option<Vec<u64>> {
+        let mut deltas = self.deltas(id);
+        if offset == 0 && self.twist_spec(id).1.addr_chunks.is_empty() {
+            let mut prefix = 0;
+            for v in &mut deltas {
+                let next = add60(prefix, *v);
+                *v = prefix;
+                prefix = next;
+            }
+            return Some(deltas);
+        }
         let events = self.events(id, &[offset])?;
         let mut values = vec![0; events.len() / 2];
         for run in events.chunk_by(|a, b| a.0 == b.0) {
@@ -92,7 +123,7 @@ pub(crate) trait Twist {
                 if i & 1 == 0 {
                     values[i / 2] = prefix;
                 } else {
-                    prefix = add60(prefix, self.delta(id, i / 2));
+                    prefix = add60(prefix, deltas[i / 2]);
                 }
             }
         }
@@ -103,18 +134,36 @@ pub(crate) trait Twist {
         let (layout, mem) = self.twist_spec(id);
         let t = mem.accessor_table as usize;
         let offsets: Vec<_> = reads.iter().map(|r| r.offset).collect();
-        let events = self.events(id, &offsets)?;
         let lanes = reads.len() + 1;
-        let mut values = vec![F::ZERO; events.len()];
+        let n = 1 << row_log(layout,t);
+        let single = mem.addr_chunks.is_empty() && offsets.iter().all(|&v| v == 0);
+        let events = if single { Vec::new() } else { self.events(id, &offsets)? };
+        let mut values = vec![F::ZERO; layout.n[t].checked_mul(lanes)?];
         for (j, read) in reads.iter().enumerate() {
-            for (row, y) in values.chunks_exact_mut(lanes).zip(eq_table(&read.pt)) {
-                row[j] = read.coeff.mul(y);
+            // Fold the coefficient into the high equality weights. Each
+            // live row requires only one product and no padded write.
+            let (lo,hi) = read.pt.split_at(read.pt.len().min(8));
+            let low = eq_table(lo);
+            let high = eq_table(hi);
+            let stride = low.len()*lanes;
+            let fill = |(i,block): (usize, &mut [F])| {
+                let weight = read.coeff.mul(high[i]);
+                for (row,&x) in block.chunks_exact_mut(lanes).zip(&low) {
+                    row[j] = weight.mul(x);
+                }
+            };
+            if layout.n[t] >= 16384 {
+                values.par_chunks_mut(stride).enumerate().for_each(fill);
+            } else {
+                values.chunks_mut(stride).enumerate().for_each(fill);
             }
         }
-        for (u, row) in values.chunks_exact_mut(lanes).enumerate() {
-            row[lanes - 1] = F::from_scalar(self.delta(id, u));
+        for (row,delta) in values.chunks_exact_mut(lanes).zip(self.deltas(id)) {
+            row[lanes-1] = F::from_scalar(delta);
         }
-        Some(Sparse::new(events, values, lanes, 1 << row_log(layout, t)))
+        // Width zero goes straight to the time reduction, which reads
+        // values in original order and needs no sorted event streams.
+        Some(Sparse::new(events, values, lanes, n))
     }
 }
 

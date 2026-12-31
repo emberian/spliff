@@ -1,6 +1,6 @@
 use std::{env, fs, io, path::PathBuf, process::Command};
 
-const KERNELS: [&str; 20] = [
+const KERNELS: [&str; 29] = [
     "trace_bitslice",
     "trace_window",
     "trace_sha256",
@@ -21,6 +21,15 @@ const KERNELS: [&str; 20] = [
     "radix_init",
     "radix_bind",
     "radix_grid",
+    "digit_encode",
+    "digit_dot",
+    "digit_partial",
+    "digit_fold",
+    "digit_init",
+    "digit_hist",
+    "digit_bins",
+    "digit_grid",
+    "digit_bind",
 ];
 
 fn main() {

@@ -11,6 +11,7 @@ struct Pair {
     index: usize,
 }
 
+#[derive(Clone)]
 struct Product {
     a: Pair,
     b: Pair,
@@ -18,6 +19,7 @@ struct Product {
     shifts: Vec<(usize, i8)>,
 }
 
+#[derive(Clone)]
 pub(super) struct Products {
     inputs: Vec<Pair>,
     sums: Vec<(Pair, Pair, Pair)>,

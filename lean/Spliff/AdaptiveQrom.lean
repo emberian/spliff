@@ -45,7 +45,7 @@ private theorem plus {a b c d : Rat} (ab : a ≤ b) (cd : c ≤ d) :
     a + c ≤ b + d :=
   Rat.le_trans (Rat.add_le_add_right.mpr ab) (Rat.add_le_add_left.mpr cd)
 
-private theorem rsum_le (l : List α) (f g : α → Rat) (h : ∀ x ∈ l, f x ≤ g x) :
+theorem rsum_le (l : List α) (f g : α → Rat) (h : ∀ x ∈ l, f x ≤ g x) :
     (l.map f).sum ≤ (l.map g).sum := by
   induction l with
   | nil => exact Rat.le_refl
@@ -67,7 +67,7 @@ private theorem rsum_mul (l : List α) (a : Rat) (f : α → Rat) :
   | nil => exact (Rat.mul_zero _).symm
   | cons x l ih => simp only [List.map_cons, List.sum_cons, ih, Rat.mul_add]
 
-private theorem rsum_const (l : List α) (a : Rat) :
+theorem rsum_const (l : List α) (a : Rat) :
     (l.map fun _ => a).sum = l.length * a := by
   induction l with
   | nil => simp
@@ -101,14 +101,14 @@ private theorem indicator_sum (l : List α) (f : α → Bool) :
 
 def avg (l : List α) (f : α → Rat) : Rat := (l.map f).sum / l.length
 
-private theorem avg_mono {l : List α} (pos : 0 < l.length) {f g : α → Rat}
+theorem avg_mono {l : List α} (pos : 0 < l.length) {f g : α → Rat}
     (h : ∀ x ∈ l, f x ≤ g x) : avg l f ≤ avg l g := by
   unfold avg
   rw [Rat.div_def, Rat.div_def]
   exact Rat.mul_le_mul_of_nonneg_right (rsum_le l f g h)
     (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.natCast_pos.mpr pos)))
 
-private theorem avg_const {l : List α} (pos : 0 < l.length) (a : Rat) :
+theorem avg_const {l : List α} (pos : 0 < l.length) (a : Rat) :
     avg l (fun _ => a) = a := by
   rw [avg, rsum_const, Rat.mul_comm, Rat.mul_div_cancel (Rat.ne_of_gt (Rat.natCast_pos.mpr pos))]
 
@@ -1305,7 +1305,7 @@ private theorem sum_nn (l : List α) (f : α → Rat) (h : ∀ x, 0 ≤ f x) :
   simpa only [rsum_const, Rat.mul_zero] using
     rsum_le l (fun _ => 0) f (fun x _ => h x)
 
-private theorem term_le (l : List α) (f : α → Rat) (h : ∀ x, 0 ≤ f x) (x : α) (hx : x ∈ l) :
+theorem term_le (l : List α) (f : α → Rat) (h : ∀ x, 0 ≤ f x) (x : α) (hx : x ∈ l) :
     f x ≤ (l.map f).sum := by
   induction l with
   | nil => contradiction
@@ -1319,13 +1319,13 @@ private theorem avg_mul (l : List α) (c : Rat) (f : α → Rat) :
     avg l (fun x => c * f x) = c * avg l f := by
   rw [avg, rsum_mul, avg, Rat.div_def, Rat.div_def, Rat.mul_assoc]
 
-private theorem avg_sum (l : List α) (t : List β) (f : α → β → Rat) :
+theorem avg_sum (l : List α) (t : List β) (f : α → β → Rat) :
     avg l (fun x => (t.map (f x)).sum) = (t.map fun y => avg l (fun x => f x y)).sum := by
   induction t with
   | nil => simp [avg, rsum_const, Rat.div_def]
   | cons y t ih => simp only [List.map_cons, List.sum_cons, avg_add, ih]
 
-private theorem avg_swap (l : List α) (t : List β) (f : α → β → Rat) :
+theorem avg_swap (l : List α) (t : List β) (f : α → β → Rat) :
     avg l (fun x => avg t (f x)) = avg t (fun y => avg l (fun x => f x y)) := by
   simp only [avg, Rat.div_def, Rat.mul_comm _ (_ : Rat)⁻¹, rsum_mul]
   rw [swap l t f, ← Rat.mul_assoc, Rat.mul_comm _ (_ : Rat)⁻¹, Rat.mul_assoc]

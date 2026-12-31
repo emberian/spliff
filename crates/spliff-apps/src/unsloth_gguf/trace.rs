@@ -235,9 +235,9 @@ fn encode<const B: usize>(
             outputs[start + 4..start + 8].copy_from_slice(&min.to_le_bytes());
         }
     }
-    debug_assert_eq!(fields.pos, fields.data.len() * 64);
+    assert_eq!(fields.pos, fields.data.len() * 64);
     if activation.is_some() {
-        debug_assert_eq!(mul.pos, aux * 64);
+        assert_eq!(mul.pos, aux * 64);
         mul.data[n / 8..prefix].copy_from_slice(fields.data);
         return mul.pos + hints.pos;
     }
@@ -326,7 +326,7 @@ pub(super) fn project(
                         let pos = emit(i, f, &mut out[j * bytes..][..bytes], h);
                         let mut r = Row { data: h, pos };
                         r.pointer(i as u64, bits);
-                        debug_assert_eq!(r.pos, width);
+                        assert_eq!(r.pos, width);
                     }
                     transpose_tile(batch, words, dst, half * 32);
                 }
@@ -387,7 +387,7 @@ fn check_activation(blocks: &[Activation], input: &[f32], shared: bool) -> Resul
             0.
         } else if shared {
             let d = peak.abs() / 127.;
-            let step = 2f32.powi(((d.to_bits() >> 23) as i32 - 127 - 10).max(-24));
+            let step = 2f32.powi((i32::try_from(d.to_bits() >> 23).expect("float exponent") - 127 - 10).max(-24));
             (d / step).round_ties_even() * step
         } else {
             1. / inv

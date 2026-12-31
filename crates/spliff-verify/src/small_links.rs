@@ -165,7 +165,8 @@ pub fn tie(
     Some(())
 }
 
-pub(crate) fn verify(
+/// Verify and consume the link prefix, leaving the direct matrix rounds.
+pub fn verify(
     sys: &mut System,
     s: &SrelBundle,
     l: &Layout,

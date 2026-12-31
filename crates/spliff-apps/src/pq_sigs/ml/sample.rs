@@ -169,7 +169,7 @@ fn draw_spec() -> TableSpec {
         slots[a] = lo;
         slots[b] = hi;
     });
-    debug_assert_eq!(next, t.num_wires);
+    assert_eq!(next, t.num_wires);
     for k in 0..TAU {
         let off = 7 + 8 * k as u32;
         let mut terms = vec![(AFTER + off, 8, -1), (BEFORE + off, 8, 1)];
@@ -296,7 +296,7 @@ fn write_shuffle(row: &mut Row, sample: &Sample, c: &Poly) {
 
 pub(super) fn attach(
     w: &mut Witness,
-    records: &[Record],
+    records: &Arc<Vec<Record>>,
     params: &[Parameters],
     ntt: u16,
     links: &mut Vec<WireLink>,
@@ -306,28 +306,29 @@ pub(super) fn attach(
     for rec in params {
         offsets.push(offsets.last().unwrap() + rec.blocks as usize);
     }
-    let trial = packed_rows(
+    let starts = offsets.clone();
+    let trial = record_rows(
         w,
         draw_spec(),
         *offsets.last().unwrap(),
         None,
-        !records.is_empty(),
-        |i, row| {
+        records,
+        move |records, i, row| {
             let index = if uniform {
-                i / offsets[1]
+                i / starts[1]
             } else {
-                offsets.partition_point(|&start| start <= i) - 1
+                starts.partition_point(|&start| start <= i) - 1
             };
-            write_draw(row, &records[index].sample.blocks[i - offsets[index]]);
+            write_draw(row, &records[index].sample.blocks[i - starts[index]]);
         },
     );
-    let shuffle = packed_rows(
+    let shuffle = record_rows(
         w,
         shuffle_spec(),
         params.len(),
         None,
-        !records.is_empty(),
-        |i, row| write_shuffle(row, &records[i].sample, &records[i].polys[4]),
+        records,
+        move |records, i, row| write_shuffle(row, &records[i].sample, &records[i].polys[4]),
     );
     let first_link = links.len();
     for (i, rec) in params.iter().enumerate() {

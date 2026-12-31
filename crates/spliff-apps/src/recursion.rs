@@ -1,11 +1,8 @@
-//! Private verification of one-column SPLF60 product receipts.
+//! Private verification of single-table one-column SPLF60 receipts.
 //!
-//! The outer relation specializes to the fixed six-equation matrix in
-//! `child_relation`. It binds the profile, batch length and the child
-//! key. Only the two 32-byte digests are public. The enclosing proof
-//! uses folded PCS. Verifying that format inside this circuit would
-//! additionally require the folded Gram, links, PCS and hop transcript.
-//! Derive the outer key independently with `relation`.
+//! Derive the folded outer key with `DirectCircuit::relation`. The batch
+//! publishes the child key digest and the ordered statement commitment.
+//! The product helpers are a small fixture for the CLI and benchmarks.
 //! Like the parent protocol this is experimental. The witness builder
 //! performs data-dependent work and has no constant-time guarantee.
 //!
@@ -30,6 +27,8 @@ use spliff_verify::{terminal, VerifierKey};
 use std::array::from_fn;
 use zeroize::Zeroizing;
 
+mod direct;
+pub use direct::DirectCircuit;
 pub mod key;
 mod lattice;
 pub mod split;
@@ -98,6 +97,10 @@ impl Graph {
         w.iter()
             .enumerate()
             .fold(0, |x, (i, &b)| x | ((self.values[b as usize] as u64) << i))
+    }
+    fn signed_value(&self, word: &[u32]) -> i64 {
+        let shift = 64 - word.len();
+        (self.value(word) as i64) << shift >> shift
     }
     fn stage(&mut self, name: &'static str, lanes: usize, build: impl Fn(&mut Kernel)) -> usize {
         if !self.record {
@@ -207,8 +210,8 @@ impl Kernel {
     }
     // Reserve the biased sign in place, so the unsigned high limb
     // is contiguous. Only the original sign comes from the opening.
-    fn signed_input32(&mut self) -> (Bits, Bits) {
-        let mut x = self.input(31);
+    fn signed_input(&mut self, width: usize) -> (Bits, Bits) {
+        let mut x = self.input(width - 1);
         let mut biased = x.clone();
         let dst = self.allocate(1)[0];
         let sign = self.input(1)[0];
@@ -971,12 +974,30 @@ fn lower(
         }
     }
 
+    // Fix each table extent in the key independently of witness data.
+    // The verifier reads this suffix to construct its SPLIFF-APP trailer.
+    for (t, rows) in stage_counts
+        .iter()
+        .map(|n| n * num_children)
+        .chain([1])
+        .enumerate()
+    {
+        bindings.push(WireLink::Pin(
+            Port(t.try_into()?, (rows - 1).try_into()?, 0),
+            1,
+            0,
+        ));
+    }
     w.srel.hotwire = Some(HotwireLinkSpec {
         regions: vec![(out_id, vec![], vec![], vec![])],
         virtual_reads: vec![],
         bindings,
     });
-    w.statement = statement;
+    let framed = key::framed_statement(&w.srel, &statement).ok_or("invalid table extents")?;
+    if matches!(assignments, Assignments::Private(_)) && framed != w.statement {
+        return Err("stage counts differ from the generated key".into());
+    }
+    w.statement = framed;
     #[cfg(test)]
     if matches!(assignments, Assignments::Private(_))
         && std::env::var_os("SPLIFF_RECURSION_PROFILE").is_some()
@@ -1063,6 +1084,21 @@ impl Hashes {
         }
         result
     }
+    fn hash(&self, g: &mut Graph, input: &[u32]) -> Bits {
+        if input.len() <= 512 {
+            return self.short_hash(g, input);
+        }
+        let key: Bits = IV.iter().flat_map(|&x| constant(x.into(), 32)).collect();
+        let mut tree = Framed {
+            cv: key.clone(),
+            key,
+            buf: input.to_vec(),
+            blocks: 0,
+            chunks: 0,
+            stack: vec![],
+        };
+        tree.finish(g, self, 0)
+    }
     fn short_hash(&self, g: &mut Graph, input: &[u32]) -> Bits {
         assert!(input.len() <= 512);
         let cv: Bits = IV.iter().flat_map(|&x| constant(x.into(), 32)).collect();
@@ -1114,9 +1150,12 @@ impl Framed {
     }
     // Keep the last block pending, even when full. It might be the root.
     fn flush(&mut self, g: &mut Graph, h: &Hashes) {
+        self.flush_mode(g, h, 16);
+    }
+    fn flush_mode(&mut self, g: &mut Graph, h: &Hashes, mode: u32) {
         let consumed = (self.buf.len() - 1) / 512 * 512;
         for b in self.buf[..consumed].chunks_exact(512) {
-            let flags = 16 + u32::from(self.blocks == 0) + 2 * u32::from(self.blocks == 15);
+            let flags = mode + u32::from(self.blocks == 0) + 2 * u32::from(self.blocks == 15);
             self.cv = h.compress(g, &self.cv, b, self.chunks, flags, false);
             self.blocks += 1;
             if self.blocks == 16 {
@@ -1129,7 +1168,7 @@ impl Framed {
                         &self.key,
                         &[self.stack.pop().unwrap(), v].concat(),
                         0,
-                        20,
+                        mode + 4,
                         false,
                     );
                 }
@@ -1138,10 +1177,9 @@ impl Framed {
         }
         self.buf.drain(..consumed);
     }
-    fn squeeze(&mut self, g: &mut Graph, h: &Hashes, label: &[u8]) -> Bits {
-        self.frame(5, label, 32);
-        self.flush(g, h);
-        let flags = 18 + u32::from(self.blocks == 0) + 8 * u32::from(self.stack.is_empty());
+    fn finish(&mut self, g: &mut Graph, h: &Hashes, mode: u32) -> Bits {
+        self.flush_mode(g, h, mode);
+        let flags = mode + 2 + u32::from(self.blocks == 0) + 8 * u32::from(self.stack.is_empty());
         let mut d = h.compress(g, &self.cv, &self.buf, self.chunks, flags, false);
         for (i, left) in self.stack.iter().enumerate().rev() {
             d = h.compress(
@@ -1149,10 +1187,15 @@ impl Framed {
                 &self.key,
                 &[left.clone(), d].concat(),
                 0,
-                20 + 8 * u32::from(i == 0),
+                mode + 4 + 8 * u32::from(i == 0),
                 false,
             );
         }
+        d
+    }
+    fn squeeze(&mut self, g: &mut Graph, h: &Hashes, label: &[u8]) -> Bits {
+        self.frame(5, label, 32);
+        let d = self.finish(g, h, 16);
         self.add(6, &[], &d);
         d
     }
@@ -1374,15 +1417,8 @@ impl Arithmetic {
     }
 }
 
-const ROUNDS: usize = 3;
-const PADS: usize = ROUNDS + 1;
-const MASKS: usize = 12;
-// Response rings of a direct child: the witness ring, then the bank of
-// tie masks, sumcheck pads and Gaussian rings. `tie_image` and
-// `linear_rows` index the bank through MASKS and PADS.
-fn columns(profile: TerminalProfile) -> usize {
-    1 + spliff_verify::sumcheck::bank_width(profile, ROUNDS, false)
-}
+const MASKS: usize = spliff_verify::sumcheck::MASK_RINGS;
+
 struct Projection {
     data: Vec<Bits>,
     pads: Vec<Bits>,
@@ -1394,7 +1430,11 @@ fn linear_rows(
     f: &Arithmetic,
     tr: &mut Framed,
     p: &SpliffProof,
+    circuit: &DirectCircuit,
+    msg: &[u32],
 ) -> Result<[Projection; 3]> {
+    let rounds = circuit.rounds;
+
     let zero = scalar(0);
     let one = scalar(1);
     let gamma = f.draw(g, h, tr, b"rows")?;
@@ -1413,7 +1453,7 @@ fn linear_rows(
             x
         })
     };
-    for j in 0..ROUNDS {
+    for j in 0..rounds {
         let [a, b] = pair(g, tr, j);
         let x = f.draw(g, h, tr, b"quadratic")?;
         let at_one = f.sum(g, &claim, &zero, &a);
@@ -1428,71 +1468,133 @@ fn linear_rows(
         claim = f.sum(g, &a, &v, &zero);
         point.push(x);
     }
-    let [a, b] = pair(g, tr, ROUNDS);
+    let [a, b] = pair(g, tr, rounds);
     let c = f.mul(g, &a, &b);
     let c = f.sum(g, &c, &zero, &claim);
-    let mut eq = vec![one.clone()];
     let mut pad = vec![];
     for (i, x) in point.iter().enumerate() {
-        let n = eq.len();
-        for j in 0..n {
-            let hi = f.mul(g, &eq[j], x);
-            eq[j] = f.sum(g, &eq[j], &zero, &hi);
-            eq.push(hi);
-        }
         let two_x = f.sum(g, x, x, &zero);
         let xm = f.sum(g, x, &zero, &one);
         for mut v in [f.sum(g, &one, &zero, &two_x), f.mul(g, x, &xm)] {
-            for _ in i + 1..ROUNDS {
+            for _ in i + 1..rounds {
                 v = f.halve(g, &v);
             }
             pad.push(v);
         }
     }
-    let mut pow = one.clone();
-    let weighted: Vec<_> = eq[..6]
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            if i != 0 {
-                pow = f.mul(g, &pow, &gamma);
+    // Factor the equality tensor at a low-bit boundary. As in the
+    // native projector, transpose the high factor onto each mix once
+    // per block. Both gamma powers and the endpoint pads are wires.
+    let cube = |g: &mut Graph, xs: &[Ext]| {
+        let mut eq = vec![one.clone()];
+        for x in xs {
+            for i in 0..eq.len() {
+                let hi = f.mul(g, &eq[i], x);
+                eq[i] = f.sum(g, &eq[i], &zero, &hi);
+                eq.push(hi);
             }
-            f.mul(g, v, &pow)
+        }
+        eq
+    };
+    let split = (rounds / 2 + 2).min(rounds);
+    let low = cube(g, &point[..split]);
+    let high = cube(g, &point[split..]);
+    let n = low.len();
+    let endpoints = [n - 2, n - 1].map(|i| f.mul(g, high.last().unwrap(), &low[i]));
+    let mut stride = one.clone();
+    let weighted: Vec<_> = low
+        .iter()
+        .map(|x| {
+            let v = f.mul(g, x, &stride);
+            stride = f.mul(g, &stride, &gamma);
+            v
         })
         .collect();
+    let mut power = one.clone();
+    let blocks = circuit.system.equations.chunks(n);
+    let top: Vec<_> = high
+        .iter()
+        .take(blocks.len())
+        .map(|x| {
+            let v = f.mul(g, x, &power);
+            power = f.mul(g, &power, &stride);
+            v
+        })
+        .collect();
+    let scale = g.stage("projection-scale", 4, |k| {
+        let a = k.input(60);
+        let b = k.input(60);
+        let y = k.input(60);
+        k.dot60(&[a], &[b], &y);
+    });
+    let scaled = |g: &mut Graph, x: &Bits, k: Bits| {
+        let y = g.bits(mul60(g.value(x), g.value(&k)), 60);
+        g.call(scale, [x, &k, &y].into_iter().flatten().copied());
+        y
+    };
     let mut result = vec![];
     for _ in 0..3 {
         let l = f.draw(g, h, tr, b"project")?;
         let r = f.draw(g, h, tr, b"project")?;
         let o = f.draw(g, h, tr, b"project")?;
-        // Transpose the six direct matrix rows: w0=0, w1=1,
-        // Boolean w2,w3, public w2=1 and w2*w3=w1.
-        let left: Vec<_> = weighted.iter().map(|x| f.dot(g, &l, x)).collect();
-        let right: Vec<_> = eq[..6].iter().map(|x| f.dot(g, &r, x)).collect();
-        let output = [1, 4, 5].map(|i| f.dot(g, &o, &weighted[i]));
-        let mut data = vec![left[0].clone(), f.plus(g, &left[1], &output[2], &fixed(0))];
-        let xy = f.plus(g, &left[2], &right[2], &fixed(0));
-        let uv = f.plus(g, &left[4], &left[5], &fixed(0));
-        data.push(f.plus(g, &xy, &uv, &fixed(0)));
-        let z = f.plus(g, &left[3], &right[3], &fixed(0));
-        data.push(f.plus(g, &z, &right[5], &fixed(0)));
+        let mut data = vec![fixed(0); circuit.system.coords];
         let mut rhs = f.dot(g, &l, &a);
         for (m, v) in [(&r, &b), (&o, &c)] {
             let d = f.dot(g, m, v);
             rhs = f.plus(g, &rhs, &d, &fixed(0));
         }
-        for v in [&right[0], &right[1], &output[0], &right[4], &output[1]] {
-            rhs = f.plus(g, &rhs, &fixed(0), v);
-        }
-        for v in &left[2..4] {
-            rhs = f.plus(g, &rhs, v, &fixed(0));
+        for (i, rows) in blocks.clone().enumerate() {
+            let [left, right, output] =
+                [(&l, &top[i]), (&r, &high[i]), (&o, &top[i])].map(|(mix, weight)| {
+                    let mut rev = mix.clone();
+                    rev.reverse();
+                    let mut v = f.mul(g, &rev, weight);
+                    v.reverse();
+                    v
+                });
+            for (j, row) in rows.iter().enumerate() {
+                let public = circuit.public[i * n + j];
+                for (side, (form, mix, weight)) in [
+                    (&row.0, &left, &weighted[j]),
+                    (&row.1, &right, &low[j]),
+                    (&row.2, &output, &weighted[j]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bit = public.filter(|_| side == 2);
+                    if form.is_zero() && bit.is_none() {
+                        continue;
+                    }
+                    let w = f.dot(g, mix, weight);
+                    let add = |g: &mut Graph, x: &Bits, coeff: u64| match coeff {
+                        0 => x.clone(),
+                        1 => f.plus(g, x, &w, &fixed(0)),
+                        k if k == P60 - 1 => f.plus(g, x, &fixed(0), &w),
+                        k => {
+                            let v = scaled(g, &w, fixed(k));
+                            f.plus(g, x, &v, &fixed(0))
+                        }
+                    };
+                    for (at, k) in form.terms() {
+                        data[at] = add(g, &data[at], k);
+                    }
+                    rhs = add(g, &rhs, sub60(0, form.constant));
+                    if let Some(index) = bit {
+                        let mut k = fixed(0);
+                        k[0] = msg[index];
+                        let v = scaled(g, &w, k);
+                        rhs = f.plus(g, &rhs, &fixed(0), &v);
+                    }
+                }
+            }
         }
         let neg = f.sum(g, &zero, &zero, &o);
         let mut pads = vec![];
         for (weight, mix) in pad
             .iter()
             .map(|v| (v, &neg))
-            .chain([(&eq[6], &l), (&eq[7], &r)])
+            .chain([(&endpoints[0], &l), (&endpoints[1], &r)])
         {
             let mut m = mix.clone();
             m.reverse();
@@ -1530,7 +1632,7 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
         let mut e = vec![];
         unsigned(&mut e, &t.input(72), 1);
         let bound = t.input(6);
-        let words: [_; BLOCK] = from_fn(|_| t.signed_input32());
+        let words: [_; BLOCK] = from_fn(|_| t.signed_input(err[0].len()));
         for (x, biased) in words {
             // x = hi * 2^k + lo. Both bounds are multiples of 2^k.
             // 32*hi + popcount(lo) <= 32*B enforces the inclusive
@@ -1557,7 +1659,7 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
         assert!(v.len().is_multiple_of(BLOCK));
         for block in v.chunks_exact(BLOCK) {
             for x in block {
-                let v = g.value(x) as i32;
+                let v = g.signed_value(x);
                 sum += i128::from(v).pow(2) as u128;
             }
             let next = g.append((0..72).map(|i| ((sum >> i) & 1) as u8));
@@ -1565,7 +1667,13 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
                 id,
                 prev.into_iter()
                     .chain((0..6).map(|i| (bound >> i) & 1))
-                    .chain(block.iter().flatten().chain(&next).copied()),
+                    .chain(block.iter().flat_map(|x| {
+                        x.iter().copied().chain(std::iter::repeat_n(
+                            *x.last().unwrap(),
+                            err[0].len() - x.len(),
+                        ))
+                    }))
+                    .chain(next.iter().copied()),
             );
             prev = next;
         }
@@ -1784,19 +1892,12 @@ fn call_slot_mul<const N: usize>(
 // dot products U=<a0,b0>, V=<a4,b4>, W=<a0+a4,b0+b4>. The two
 // output coordinates are U+tV and W-U-V.
 struct PadProducts {
-    dot: usize,
     fold: usize,
     inputs: Vec<[Vec<Bits>; 3]>,
 }
 
 impl PadProducts {
     fn new(g: &mut Graph, f: &Arithmetic, slots: &[Vec<Bits>]) -> Self {
-        let dot = g.stage("pad-dot", 1, |k| {
-            let a: [Bits; PADS] = from_fn(|_| k.input(60));
-            let b: [Bits; PADS] = from_fn(|_| k.input(60));
-            let y = k.input(60);
-            k.dot60(&a, &b, &y);
-        });
         let fold = g.stage("pad-fold", 1, |k| {
             for t in TWISTS {
                 let [u, v, w, lo, hi] = from_fn(|_| k.input(60));
@@ -1825,7 +1926,7 @@ impl PadProducts {
                 [lo, hi, sum]
             })
             .collect();
-        Self { dot, fold, inputs }
+        Self { fold, inputs }
     }
 
     fn apply(&self, g: &mut Graph, f: &Arithmetic, rev: &[([Bits; 8], [Bits; 8])]) -> Vec<Bits> {
@@ -1845,9 +1946,14 @@ impl PadProducts {
                 let [u, v, w] = from_fn(|r: usize| {
                     let a = &self.inputs[4 * s + j][r];
                     let b = &rhs[r];
-                    let val = dot_value(g, a, b);
-                    let out = g.bits(val, 60);
-                    g.call(self.dot, a.iter().chain(b).flatten().chain(&out).copied());
+                    let mut out = fixed(0);
+                    for (x, y) in a.chunks(8).zip(b.chunks(8)) {
+                        let padded =
+                            |v: &[Bits]| from_fn(|i| v.get(i).cloned().unwrap_or_else(|| fixed(0)));
+                        let d = f.dot(g, &padded(x), &padded(y));
+                        out = f.plus(g, &out, &d, &fixed(0));
+                    }
+                    let val = g.value(&out);
                     args.extend(&out);
                     val
                 });
@@ -1869,7 +1975,7 @@ fn tie_image(
     f: &Arithmetic,
     proj: &[Projection; 3],
     z: &[Bits],
-    z0_slots: &[Bits],
+    z_slots: &[Bits],
     c_slots: &[Bits],
     ties: &[Bits],
 ) -> Vec<Bits> {
@@ -1899,8 +2005,10 @@ fn tie_image(
             }
         })
     });
-    let mut combined = Vec::with_capacity(PADS * 64);
-    for ring in z[(1 + MASKS) * 64..(1 + MASKS + PADS) * 64].chunks_exact(64) {
+    let width = proj[0].data.len().div_ceil(64);
+    let pad_count = proj[0].pads.len() / 16;
+    let mut combined = Vec::with_capacity(pad_count * 64);
+    for ring in z[(width + MASKS) * 64..(width + MASKS + pad_count) * 64].chunks_exact(64) {
         for start in (0..64).step_by(WINDOW) {
             let mut args = Vec::with_capacity((WINDOW + 3) * 32 + WINDOW * 60);
             for i in start..start + WINDOW + 3 {
@@ -1919,7 +2027,7 @@ fn tie_image(
             g.call(pack[usize::from(start + WINDOW == 64)], args);
         }
     }
-    let combined_slots: Vec<Vec<Bits>> = (0..PADS)
+    let combined_slots: Vec<Vec<Bits>> = (0..pad_count)
         .map(|p| call_ring_transform(g, tr_u60, &combined[p * 64..(p + 1) * 64], false, 0))
         .collect();
     // Negated-index linear transforms for data_rev and pad_rev.
@@ -1937,22 +2045,6 @@ fn tie_image(
             }
             unsigned(&mut e, v, -1);
             k.residue(e);
-        }
-    });
-    let data_rev_stage = g.stage("tie-data-rev", 1, |k| {
-        let a1 = k.input(60);
-        let a2 = k.input(60);
-        let a3 = k.input(60);
-        let outs: [[Bits; 3]; 8] = from_fn(|_| from_fn(|_| k.input(60)));
-        for (s, &t) in TWISTS.iter().enumerate() {
-            let w = sub60(0, pow60(t, 7));
-            let cw = i128::from(codec::centered(w));
-            for (src, dst) in [(&a3, &outs[s][0]), (&a2, &outs[s][1]), (&a1, &outs[s][2])] {
-                let mut e = vec![];
-                unsigned(&mut e, src, cw);
-                unsigned(&mut e, dst, -1);
-                k.residue(e);
-            }
         }
     });
     let pad_rev_stage = g.stage("tie-pad-rev", 1, |k| {
@@ -2004,7 +2096,7 @@ fn tie_image(
         let mut mask_vals: Ring60 = from_fn(|i| {
             let mut sum = 0i128;
             for d in 0..4 {
-                let v = g.value(&z[(1 + 4 * r + d) * 64 + i]) as i32 as i128;
+                let v = g.value(&z[(width + 4 * r + d) * 64 + i]) as i32 as i128;
                 sum += v << (15 * d);
             }
             signed60(sum)
@@ -2015,7 +2107,7 @@ fn tie_image(
             let mut args = vec![];
             for d in 0..4 {
                 for j in (i..64).step_by(8) {
-                    args.extend(&z[(1 + 4 * r + d) * 64 + j]);
+                    args.extend(&z[(width + 4 * r + d) * 64 + j]);
                 }
             }
             for j in (i..64).step_by(8) {
@@ -2024,30 +2116,22 @@ fn tie_image(
             g.call(mask_stage, args);
         }
 
-        // 2. data_rev_slots: [a0, 0, 0, 0, 0, -a3*t^7, -a2*t^7, -a1*t^7] per slot s
-        let data_rev_hi: [[Bits; 3]; 8] = from_fn(|s| {
-            let w = sub60(0, pow60(TWISTS[s], 7));
-            [
-                g.bits(mul60(g.value(&row.data[3]), w), 60),
-                g.bits(mul60(g.value(&row.data[2]), w), 60),
-                g.bits(mul60(g.value(&row.data[1]), w), 60),
-            ]
-        });
-        {
-            let mut args = Vec::new();
-            args.extend(&row.data[1]);
-            args.extend(&row.data[2]);
-            args.extend(&row.data[3]);
-            for s in 0..8 {
-                for x in &data_rev_hi[s] {
-                    args.extend(x);
+        // adjoint_ring([a0,...]) = transform(a0 - sum_j a_j X^(64-j)).
+        let data_slots: Vec<_> = row
+            .data
+            .chunks(64)
+            .map(|chunk| {
+                let mut rev = vec![zero60.clone(); 64];
+                rev[0] = chunk[0].clone();
+                for (j, x) in chunk.iter().enumerate().skip(1) {
+                    rev[64 - j] = f.plus(g, &zero60, &zero60, x);
                 }
-            }
-            g.call(data_rev_stage, args);
-        }
+                call_ring_transform(g, tr_u60, &rev, false, 0)
+            })
+            .collect();
 
         // 3. pad_rev_slots[p]: only coeff 0 and coeff 4 nonzero per slot s
-        let pad_rev: Vec<([Bits; 8], [Bits; 8])> = (0..PADS)
+        let pad_rev: Vec<([Bits; 8], [Bits; 8])> = (0..pad_count)
             .map(|p| {
                 let a = &row.pads[p * 16..(p + 1) * 16];
                 let out0: [Bits; 8] = from_fn(|s| {
@@ -2082,26 +2166,25 @@ fn tie_image(
 
         let t_pads = pads.apply(g, f, &pad_rev);
         for s in 0..8 {
-            let data_slot: Ext = [
-                row.data[0].clone(),
-                zero60.clone(),
-                zero60.clone(),
-                zero60.clone(),
-                zero60.clone(),
-                data_rev_hi[s][0].clone(),
-                data_rev_hi[s][1].clone(),
-                data_rev_hi[s][2].clone(),
-            ];
             let slot = 8 * s..8 * (s + 1);
-            let delta = call_slot_mul(
+            let mut delta = call_slot_mul(
                 g,
                 &mul_stages,
                 s,
                 [
-                    (&z0_slots[slot.clone()], &data_slot),
+                    (&z_slots[slot.clone()], &data_slots[0][slot.clone()]),
                     (&c_slots[slot.clone()], &ring[slot.clone()]),
                 ],
             );
+            for (zs, ds) in z_slots.chunks_exact(64).zip(&data_slots).skip(1) {
+                let v = call_slot_mul(
+                    g,
+                    &f.mul_twisted,
+                    s,
+                    [(&zs[slot.clone()], &ds[slot.clone()])],
+                );
+                delta = f.sum(g, &delta, &v, &scalar(0));
+            }
             for (j, d) in slot.zip(&delta) {
                 let (m, pad) = (&mask_slots[j], &t_pads[j]);
                 let val = add60(add60(g.value(m), g.value(d)), g.value(pad));
@@ -2118,8 +2201,8 @@ fn tie_image(
 }
 
 #[derive(Clone)]
-pub struct Child {
-    pub statement: [u8; 1],
+pub struct Child<S = [u8; 1]> {
+    pub statement: S,
     pub proof: Vec<u8>,
 }
 
@@ -2196,43 +2279,29 @@ pub fn batch_with_privacy(
         .collect()
 }
 
-fn shape(p: &SpliffProof, child: &Child, profile: TerminalProfile, vk: &[u8; 32]) -> bool {
-    p.vk_digest == *vk
-        && p.statement_digest == *blake3::hash(&child.statement).as_bytes()
-        && p.profile == profile
-        && p.columns == 1
-        && p.tables.len() == 1
-        && p.tables[0].active_rows == 1
-        && p.tables[0].num_panels == 1
-        && p.tables[0].pack_rows == 1
-        && p.tables[0].stage1_digest == [0; 32]
-        && p.sumcheck_rounds.len() == ROUNDS + 1
-        && p.cascade_commitments.is_empty()
-        && child.proof.len() < 42000
-}
-
 fn graph(
     g: &mut Graph,
     p: &SpliffProof,
-    stmt: [u8; 1],
-    key: &[Ring60],
+    stmt: &[u8],
+    circuit: &DirectCircuit,
     prev: [u8; 32],
     mut step: Option<&mut split::Step>,
 ) -> Result<(Bits, Bits)> {
     let profile = p.profile;
     let rank = profile.rank();
-    let cols = columns(profile);
+    let cols = circuit.columns();
+    let key = circuit.key.as_slice();
     let k = profile.rice(1);
     let h = Hashes::new(g);
     let f = Arithmetic::new(g);
     let initial = g.data(&prev);
-    let msg = g.data(&stmt);
-    let statement = h.short_hash(g, &msg);
+    let msg = g.data(stmt);
+    let statement = h.hash(g, &msg);
 
     let mut tr = Framed::new(&BEGIN_DOMAIN, bytes(&p.vk_digest));
     tr.add(1, b"profile", &bytes(&[profile as u8, 1]));
     tr.add(1, b"statement", &statement);
-    for x in [1, 0, 1, 1, 1] {
+    for x in [1, 0, circuit.rows as u64, 1, 1] {
         tr.number(x);
     }
     tr.add(1, b"stage1", &[0; 256]);
@@ -2243,9 +2312,10 @@ fn graph(
         .map(|&x| g.bits(x, 42))
         .collect();
     tr.rings(b"root", &roots);
+    circuit.bind(g, &msg, &roots, &mut tr);
     let proj = match &mut step {
-        Some(s) => s.project(g, &h, &statement, &mut tr, p)?,
-        None => linear_rows(g, &h, &f, &mut tr, p)?,
+        Some(s) => s.project(g, &h, &statement, &mut tr, p, circuit, &msg)?,
+        None => linear_rows(g, &h, &f, &mut tr, p, circuit, &msg)?,
     };
     let ties: Vec<_> = p
         .linear_tie_rings
@@ -2276,11 +2346,13 @@ fn graph(
     let old = base.clone();
     codec::use_hint(&mut base, hint, k + 2).ok_or("noncanonical hint")?;
     let z: Vec<_> = z.into_iter().map(|x| g.bits(x as u64, 32)).collect();
+    // 56 * 2^26 needs a 33-bit signed residual in the statistical profiles.
+    let err_bits = if k == 26 { 33 } else { 32 };
     let err: Vec<_> = old
         .iter()
         .flatten()
         .zip(base.iter().flatten())
-        .map(|(&x, &y)| g.bits(codec::centered(sub60(y << (k + 2), x)) as u64, 32))
+        .map(|(&x, &y)| g.bits(codec::centered(sub60(y << (k + 2), x)) as u64, err_bits))
         .collect();
     let high: Vec<_> = base
         .iter()
@@ -2289,7 +2361,7 @@ fn graph(
         .collect();
     operator(g, &c, profile);
     norm(g, &z, &err, k);
-    let (image, z0_slots) = lattice(g, profile, key, &z, &err);
+    let (image, z_slots) = lattice(g, profile, key, &z, &err);
     let batch = match step {
         Some(s) => {
             let joint = s.finish(g, &h, p, &z, &err);
@@ -2300,35 +2372,32 @@ fn graph(
     lattice::nonce(g, &c, &roots, &high, &image, k + 2);
     let tr_c = ring_transform_stage(g, "ring-tr-s6", 6, true, 0);
     let c_slots = call_ring_transform(g, tr_c, &c, true, 0);
-    let tie = tie_image(g, &f, &proj, &z, &z0_slots, &c_slots, &ties);
+    let tie = tie_image(g, &f, &proj, &z, &z_slots, &c_slots, &ties);
     let mut nonce = Framed::new(&NONCE_DOMAIN, anchor);
     nonce.rings(b"schnorr-high", &high);
     nonce.rings(b"schnorr-tie", &tie);
     let d = nonce.squeeze(g, &h, b"challenge");
     let check = g.stage("digest", 1, |k| {
-        let w = k.input(513);
-        k.equal(&w[..256], &w[256..512]);
-        k.equal(&w[512..], &[1]);
+        // Loaded verbatim from Spliff.Recursion.Direct.digestBundle.
+        let raw = include_bytes!("../../../srel/direct-digest.srel");
+        let mut bundle = SrelBundle::decode(raw).expect("Lean digest table");
+        k.spec = bundle.tables.remove(0);
+        k.inputs = (2..514).collect();
     });
-    g.call(check, [d, digest, vec![msg[0]]].concat());
+    g.call(check, [d, digest].concat());
     Ok((initial, batch))
 }
 
 /// Ordered chain H(previous || H(statement)), starting at 32 zero bytes.
-pub fn statements_digest(children: &[Child]) -> [u8; 32] {
+pub fn statements_digest<S: AsRef<[u8]>>(children: &[Child<S>]) -> [u8; 32] {
     children.iter().fold([0; 32], |prev, c| {
-        wire::combine(prev, *blake3::hash(&c.statement).as_bytes())
+        wire::combine(prev, *blake3::hash(c.statement.as_ref()).as_bytes())
     })
 }
 
 fn dimensions(count: usize, profile: TerminalProfile) -> Result<()> {
-    if !(1..=64).contains(&count)
-        || !matches!(
-            profile,
-            TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk
-        )
-    {
-        return Err("expected 1..=64 children and compact or zero-abort".into());
+    if !(1..=64).contains(&count) || profile == TerminalProfile::CoSpliffZk {
+        return Err("expected 1..=64 children and an ordinary direct profile".into());
     }
     Ok(())
 }
@@ -2337,94 +2406,21 @@ fn dimensions(count: usize, profile: TerminalProfile) -> Result<()> {
 /// The zero-filled assignments only determine allocation and wiring.
 /// No proof generation, proof parsing or native acceptance is involved.
 pub fn relation(n: usize, profile: TerminalProfile, product: SlotProduct) -> Result<SrelBundle> {
-    dimensions(n, profile)?;
-    let shape = empty_child(profile)?;
-    let key = terminal::expand(&shape.vk_digest, columns(profile));
-    let mut g = Graph::new(true, product);
-    let (iv, out) = graph(&mut g, &shape, [1], &key, [0; 32], None)?;
-    Ok(lower(
-        g.stages,
-        Assignments::KeyOnly(n),
-        shape.vk_digest,
-        iv,
-        out,
-        [0; 32],
-        Output::Batch,
-    )?
-    .srel)
+    DirectCircuit::product(profile)?.relation(n, product)
 }
 
-fn empty_child(profile: TerminalProfile) -> Result<SpliffProof> {
-    let vk = child_relation().vk_digest();
-    let width = columns(profile);
-    let mut rice_response = vec![0; 32 + profile.rank() * 8 + 2];
-    rice_response
-        .extend(codec::rice_pack(&vec![0; width * 64], profile.rice(1)).ok_or("response shape")?);
-    let shape = SpliffProof {
-        vk_digest: vk,
-        statement_digest: [0; 32],
-        columns: 1,
-        profile,
-        tables: vec![],
-        root_commitment: vec![[0; 64]; profile.rank()],
-        sumcheck_rounds: vec![(Slot8::ZERO, Slot8::ZERO); ROUNDS + 1],
-        cascade_commitments: vec![],
-        linear_tie_rings: [[0; 64]; 3],
-        schnorr_digest: [0; 32],
-        rice_response,
-    };
-    Ok(shape)
-}
-
-/// Verify every supplied leaf natively before constructing the private
-/// trace. Prove this witness with `try_prove_relation_with_profile`.
+/// Convenience entry point for the product fixture.
 pub fn aggregate_proofs(
     children: &[Child],
     profile: TerminalProfile,
     product: SlotProduct,
 ) -> Result<Witness> {
-    dimensions(children.len(), profile)?;
-    let vk = VerifierKey::from_srel(child_relation());
-    for (i, c) in children.iter().enumerate() {
-        if !vk.verify_with_profile(&c.statement, &c.proof, profile) {
-            return Err(format!("child {i} failed verification").into());
-        }
-    }
-    compile(children, profile, product)
+    DirectCircuit::product(profile)?.aggregate(children, product)
 }
 
+#[cfg(test)]
 fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -> Result<Witness> {
-    let vk = child_relation().vk_digest();
-    let key = terminal::expand(&vk, columns(profile));
-    let mut stages = vec![];
-    let mut iv = vec![];
-    let mut out = vec![];
-    let mut values = vec![];
-    let mut prev = [0; 32];
-    for (i, c) in children.iter().enumerate() {
-        let p = SpliffProof::from_bytes(&c.proof).ok_or("invalid SPLF60")?;
-        if !shape(&p, c, profile, &vk) {
-            return Err("expected the direct product receipt shape".into());
-        }
-        let mut g = Graph::new(i == 0, product);
-        let (initial, final_digest) = graph(&mut g, &p, c.statement, &key, prev, None)?;
-        if i == 0 {
-            iv = initial;
-            out = final_digest;
-            stages = g.stages;
-        }
-        prev = wire::combine(prev, p.statement_digest);
-        values.push(g.values);
-    }
-    lower(
-        stages,
-        Assignments::Private(values),
-        vk,
-        iv,
-        out,
-        prev,
-        Output::Batch,
-    )
+    DirectCircuit::product(profile)?.compile(children, product, false)
 }
 
 #[cfg(test)]
@@ -2629,6 +2625,32 @@ mod tests {
                 let expected = (value as u64) & ((1 << width) - 1);
                 assert_eq!(read_bits(&bits, 3, width as u8), expected);
             }
+        }
+    }
+
+    #[test]
+    fn canonical_edges() {
+        let mut g = Graph::new(true, SlotProduct::Ntt16);
+        let id = g.stage("canonical", 1, |k| {
+            let word = k.input(60);
+            k.canonical(&word);
+        });
+        let cases = [0, P60 - 1, P60, P60 + 397, (1 << 60) - 1];
+        for x in cases {
+            let b = g.bits(x, 60);
+            g.call(id, b);
+        }
+        let mut w = Witness::new("canonical", &[]);
+        g.stages
+            .pop()
+            .unwrap()
+            .emit(&mut w, &Assignments::Private(vec![g.values]));
+        let t = &w.srel.tables[0];
+        for (i, x) in cases.into_iter().enumerate() {
+            let mut h = vec![0; t.num_hints as usize];
+            w.streams()[0].fill_batch(i as u64, 1, &mut [], &mut h);
+            let bits: Vec<_> = h.into_iter().map(|v| v == 1).collect();
+            assert_eq!(t.checked_row(&[], &bits).is_some(), x < P60);
         }
     }
 
@@ -2843,11 +2865,11 @@ mod tests {
         let (vk, mut children) = leaves(2, profile)?;
         let w = aggregate_proofs(&children, profile, SlotProduct::Ntt16)?;
         assert_eq!(
-            w.statement,
+            w.statement[..64],
             [vk.vk_digest, statements_digest(&children)].concat()
         );
         children.swap(0, 1);
-        assert_ne!(&w.statement[32..], statements_digest(&children));
+        assert_ne!(&w.statement[32..64], statements_digest(&children));
         let wires = check_witness_and_bindings(&w);
         eprintln!(
             "direct (2 children) {wires} wires, {} WireLink bindings",
@@ -2870,15 +2892,18 @@ mod tests {
         let p = SpliffProof::from_bytes(&children[0].proof).unwrap();
         let k = profile.rice(1);
         let (hint, rice) = codec::split_hint(&p.rice_response[32..], profile.rank()).unwrap();
-        let count = columns(profile) * 64;
+        let count = DirectCircuit::product(profile)?.columns() * 64;
         let z = codec::rice_unpack(rice, count, k, 12 << k, u128::MAX).unwrap();
         for change in [
             "digest", "label", "root", "tie", "response", "norm", "infinity", "lift", "operator",
+            "round", "endpoint",
         ] {
             let mut bad = p.clone();
             match change {
                 "digest" => bad.schnorr_digest[31] ^= 128,
                 "label" => bad.schnorr_digest[0] ^= 1,
+                "round" => bad.sumcheck_rounds[0].0 .0[1] ^= 1,
+                "endpoint" => bad.sumcheck_rounds.last_mut().unwrap().1 .0[7] ^= 1,
                 "root" => bad.root_commitment[0][0] ^= 1,
                 "tie" => bad.linear_tie_rings[0][0] ^= 1,
                 "lift" => {

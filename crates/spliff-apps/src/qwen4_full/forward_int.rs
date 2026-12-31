@@ -103,7 +103,8 @@ impl FullQwen4IntModel {
         }
         Ok(())
     }
-    fn load(&self, name: &str, page: usize) -> Result<Vec<u8>> {
+    // Only pass raw bytes to catalog methods that authenticate before decoding.
+    pub(super) fn load(&self, name: &str, page: usize) -> Result<Vec<u8>> {
         let t = self.catalog.tensor(name)?;
         let (offset, n) = t.page_range(page)?;
         let mut f = File::open(&self.paths[t.shard])?;
@@ -112,6 +113,16 @@ impl FullQwen4IntModel {
         f.read_exact(&mut bytes)?;
         Ok(bytes)
     }
+    pub(super) fn cached_shifts(
+        &self,
+        name: &str,
+        first: usize,
+        rows: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        let cache = self.cache.lock().unwrap();
+        Some(cache.get(&(name.to_owned(), first, rows))?.shifts.clone())
+    }
+
     pub fn page(&self, name: &str, page: usize) -> Result<Vec<u8>> {
         let bytes = self.load(name, page)?;
         self.catalog.verify_page(name, page, &bytes)?;
@@ -433,7 +444,7 @@ impl Graph<f64> for Float<'_> {
             .chunks_exact(t.row_bytes())
             .zip(out.chunks_exact_mut(t.dims[0]))
         {
-            weights::float_row(t, b, row);
+            weights::float_row(t, b, row)?;
         }
         Ok(out)
     }
@@ -448,13 +459,14 @@ impl Graph<f64> for Float<'_> {
             chunk
                 .par_iter_mut()
                 .zip(raw.par_chunks_exact(t.row_bytes()))
-                .for_each_init(
+                .try_for_each_init(
                     || vec![0.; x.len()],
-                    |row, (z, b)| {
-                        weights::float_row(t, b, row);
+                    |row, (z, b)| -> Result<()> {
+                        weights::float_row(t, b, row)?;
                         *z = self.dot(x, row);
+                        Ok(())
                     },
-                );
+                )?;
         }
         Ok(out)
     }

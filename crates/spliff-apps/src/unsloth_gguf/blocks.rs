@@ -140,7 +140,7 @@ impl Fields {
     #[inline]
     pub fn decode(kind: Kind, b: &[u8]) -> Self {
         use Kind::*;
-        debug_assert_eq!(b.len(), kind.layout().1);
+        assert_eq!(b.len(), kind.layout().1);
         let mut q = [0u8; 256];
         let mut scales = [0u8; 16];
         let mut min = [0; 8];

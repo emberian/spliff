@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Arena { uint a[]; };
+layout(std430,binding=1) writeonly buffer Digits { uvec2 digits[]; };
+layout(push_constant) uniform Params { uint offset,narrow,count; } p;
+
+// Four independent two-bit digits, biased into signed bytes.
+uint expand4(uint v) {
+    uint x=(v&3u)|((v&12u)<<6)|((v&48u)<<12)|((v&192u)<<18);
+    return (x^0x02020202u)|(((x&0x02020202u)^0x02020202u)*126u);
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x+128u*gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    if(i>=p.count) return;
+    int x=bitfieldExtract(int(a[i/2]),int(16*(i&1)),16);
+    // In the narrow case the top plane is unsigned. Flipping bit
+    // 15 before expansion adds two to just that digit.
+    uint code=uint(x)+(p.narrow!=0 ? 49152u : 32768u);
+    digits[p.offset+i]=uvec2(expand4(code),expand4(code>>8));
+}

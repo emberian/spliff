@@ -979,6 +979,11 @@ impl Layout {
             } else {
                 None
             };
+            // The last occurrence in an SSA batch may have no outgoing
+            // data flow. Bind the active-row extent even for that case.
+            let id = u16::try_from(w.srel.tables.len())?;
+            let last = u32::try_from(batch.rows - 1)?;
+            links(w).push(WireLink::Pin(Port(id, last, 1), 1, 1));
             batch.install(w, self, &data, output);
         }
         Ok(())

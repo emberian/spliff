@@ -12,6 +12,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 // A head that no chain reaches, so that no public field is zero.
 const HEAD: Head = Head {
+    depth: 7,
+    program: Some([0x44; 32]),
     step: [0x11; 32],
     matrix: [0x22; 32],
     state: [0x33; 32],
@@ -38,7 +40,7 @@ struct Run {
 
 // Extend the genesis head once per child, verifying each extension as it
 // arrives, and print one line of measurements per position.
-fn run(key: &ChainKey, children: &[Child], input: impl Fn(usize) -> Digest) -> Result<Run> {
+fn run(key: &ChainKey, children: &[Child]) -> Result<Run> {
     let cpu = CpuEngine::new();
     let mut chain = Chain::new(PROFILE)?;
     let mut out = Run {
@@ -50,13 +52,16 @@ fn run(key: &ChainKey, children: &[Child], input: impl Fn(usize) -> Digest) -> R
     for (i, child) in children.iter().enumerate() {
         let before = *chain.head();
         let t = Instant::now();
-        let e = chain.advance(&cpu, child, input(i))?;
+        let e = chain.advance(&cpu, child)?;
         let prove_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let next = key.verify_extension(&before, child.statement[0], &e);
         let verify_ms = t.elapsed().as_secs_f64() * 1e3;
         assert_eq!(next, Some(*chain.head()), "extension {}", i + 1);
-        assert_eq!(e.state, wire::combine(before.state, input(i)));
+        assert_eq!(
+            e.state,
+            wire::combine(before.state, *blake3::hash(&child.statement).as_bytes())
+        );
         let wires = [
             active_wires(&key.step, &e.step_proof),
             active_wires(&key.matrix, &e.matrix_proof),
@@ -91,7 +96,7 @@ fn bytes_of(wires: &[bool], ports: &[u32]) -> Vec<u8> {
 }
 
 #[test]
-fn state_transition_is_blake3_of_state_and_input() -> Result<()> {
+fn state_transition_uses_statement_digest() -> Result<()> {
     let cases: [(Digest, Digest); 5] = [
         ([0; 32], [0; 32]),
         ([0xff; 32], [0xff; 32]),
@@ -101,7 +106,8 @@ fn state_transition_is_blake3_of_state_and_input() -> Result<()> {
     ];
     let mut s = Step::new(true, [0; 32]);
     for &(state, input) in &cases {
-        let [before, after] = s.transition(state, input);
+        s.statement = s.g.data(&input);
+        let [before, after] = s.transition(state);
         assert_eq!(digest(&s.g, &before), state);
         assert_eq!(
             digest(&s.g, &after),
@@ -130,19 +136,21 @@ fn state_transition_is_blake3_of_state_and_input() -> Result<()> {
 fn extension_witness_satisfies_its_generated_relation() -> Result<()> {
     let _lock = lock();
     let child = batch(&CpuEngine::new(), 1, PROFILE)?.pop().unwrap();
-    let input = [7; 32];
-    let state = wire::combine(HEAD.state, input);
-    let ([step, matrix], link) = extend(PROFILE, &HEAD, Some((&child, input)), state)?;
+    let setup = DirectCircuit::product(PROFILE)?;
+    let ([step, matrix], link) = extend(&setup, &HEAD, Some(&child))?;
     let (statements, next) = wire::extension(
         child_relation().vk_digest(),
         &HEAD,
-        child.statement[0],
+        &child.statement,
         link,
-        state,
+        HEAD.program.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        [&step.statement[..192], &matrix.statement[..128]],
+        [statements[0].as_slice(), statements[1].as_slice()]
     );
-    assert_eq!([&step.statement, &matrix.statement], [&statements[0], &statements[1]]);
-    assert_eq!(step.statement.len(), 160);
-    assert_eq!(matrix.statement.len(), 96);
+
     assert_eq!(step.statement[64..96], next.step);
     assert_eq!(matrix.statement[64..96], next.matrix);
     let key = ChainKey::new(PROFILE)?;
@@ -155,7 +163,11 @@ fn extension_witness_satisfies_its_generated_relation() -> Result<()> {
         assert_eq!(w.srel.vk_digest(), key.vk_digest, "{name}");
         assert_ne!(key.vk_digest, batch.vk_digest, "{name}");
         let t = w.srel.tables.last().unwrap();
-        assert_eq!(t.public_ties as usize, 8 * w.statement.len(), "{name}");
+        assert_eq!(
+            t.public_ties as usize,
+            8 * (if name == "step" { 192 } else { 128 }),
+            "{name}"
+        );
         let wires = super::super::super::tests::check_witness_and_bindings(w);
         let links = &w.srel.hotwire.as_ref().unwrap().bindings;
         eprintln!("extension {name}: {wires} wires, {} bindings", links.len());
@@ -177,7 +189,9 @@ fn extension_witness_satisfies_its_generated_relation() -> Result<()> {
 
 // One public bit in each 32-byte field of a statement.
 fn one_bit_per_field(statement: &[u8]) -> Vec<usize> {
-    (0..statement.len() / 32).map(|f| 256 * f + 37 * f + 5).collect()
+    (0..statement.len() / 32)
+        .map(|f| 256 * f + 37 * f + 5)
+        .collect()
 }
 
 /// For every public field of both statements: the witness holds the
@@ -190,11 +204,10 @@ fn one_bit_per_field(statement: &[u8]) -> Vec<usize> {
 fn every_public_field_is_tied_to_the_statement() -> Result<()> {
     let _lock = lock();
     let child = batch(&CpuEngine::new(), 1, PROFILE)?.pop().unwrap();
-    let input = [7; 32];
-    let state = wire::combine(HEAD.state, input);
-    let ([step, matrix], _) = extend(PROFILE, &HEAD, Some((&child, input)), state)?;
-    for (w, fields) in [(step, 5), (matrix, 3)] {
-        let bits = one_bit_per_field(&w.statement);
+    let setup = DirectCircuit::product(PROFILE)?;
+    let ([step, matrix], _) = extend(&setup, &HEAD, Some(&child))?;
+    for (w, fields) in [(step, 6), (matrix, 4)] {
+        let bits = one_bit_per_field(&w.statement[..32 * fields]);
         assert_eq!(bits.len(), fields);
         reprove::assert_public_ties_bind(&w.srel, &w.statement, &w.streams(), &bits);
     }
@@ -288,10 +301,9 @@ fn public_values_are_copied_from_the_circuit() -> Result<()> {
     let _lock = lock();
     let cpu = CpuEngine::new();
     let child = batch(&cpu, 1, PROFILE)?.pop().unwrap();
-    let input = [7; 32];
-    let state = wire::combine(HEAD.state, input);
-    let ([step, matrix], _) = extend(PROFILE, &HEAD, Some((&child, input)), state)?;
-    for (name, w, fields) in [("step", step, 5), ("matrix", matrix, 3)] {
+    let setup = DirectCircuit::product(PROFILE)?;
+    let ([step, matrix], _) = extend(&setup, &HEAD, Some(&child))?;
+    for (name, w, fields) in [("step", step, 6), ("matrix", matrix, 4)] {
         let out = w.srel.tables.len() - 1;
         let table = &w.srel.tables[out];
         let mut rows = rows(&w);
@@ -300,7 +312,7 @@ fn public_values_are_copied_from_the_circuit() -> Result<()> {
         let prove = |statement: &[u8]| {
             let last = Republish {
                 inner: inner[out],
-                words: statement
+                words: statement[..fields * 32]
                     .chunks_exact(4)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                     .collect(),
@@ -321,12 +333,12 @@ fn public_values_are_copied_from_the_circuit() -> Result<()> {
         for f in 1..fields {
             let mut statement = w.statement.clone();
             if (name, f) == ("step", 4) {
-                statement[128..].copy_from_slice(&wire::combine(HEAD.state, [8; 32]));
+                statement[128..160].copy_from_slice(&wire::combine(HEAD.state, [8; 32]));
             } else {
                 statement[32 * f + 3] ^= 0x10;
             }
             // The public row with the changed value satisfies its own table.
-            let public: Vec<_> = (0..8 * statement.len())
+            let public: Vec<_> = (0..table.public_ties as usize)
                 .map(|i| statement[i / 8] >> (i % 8) & 1 != 0)
                 .collect();
             rows[out][0] = table.checked_row(&public, &[]).expect("public row");
@@ -340,13 +352,19 @@ fn public_values_are_copied_from_the_circuit() -> Result<()> {
                 })
                 .collect();
             assert!(!broken.is_empty(), "{name} field {f}");
-            assert!(broken.iter().all(|i| of_field.contains(i)), "{name} field {f}");
+            assert!(
+                broken.iter().all(|i| of_field.contains(i)),
+                "{name} field {f}"
+            );
             let refused = prove(&statement).err();
             eprintln!(
                 "{name} field {f}: copies {broken:?} of {of_field:?} broken, prover: {refused:?}"
             );
             // Not InvalidRow, which would be a row or a public bit.
-            assert!(matches!(refused, Some(ProveError::Sumcheck)), "{name} field {f}");
+            assert!(
+                matches!(refused, Some(ProveError::Sumcheck)),
+                "{name} field {f}"
+            );
         }
     }
     Ok(())
@@ -358,8 +376,34 @@ fn chain_of_three() -> Result<()> {
     let cpu = CpuEngine::new();
     let key = ChainKey::new(PROFILE)?;
     let children = batch(&cpu, 3, PROFILE)?;
-    let a = run(&key, &children, |i| [i as u8 + 1; 32])?;
+    let a = run(&key, &children)?;
     let tip = *a.heads.last().unwrap();
+    assert_eq!(tip.depth(), 3);
+    let mut wrong = a.heads[1];
+    wrong.depth += 1;
+    assert_eq!(
+        key.verify_extension(&wrong, a.tags[1], &a.extensions[1]),
+        None
+    );
+    assert!(wire::extension(
+        key.child_key,
+        &Head { depth: 0, ..HEAD },
+        &[1],
+        [0; 32],
+        [0; 32]
+    )
+    .is_none());
+    assert!(wire::extension(
+        key.child_key,
+        &Head {
+            depth: u64::MAX,
+            ..HEAD
+        },
+        &[1],
+        [0; 32],
+        [0x44; 32]
+    )
+    .is_none());
     assert_eq!(key.verify_history(&a.tags, &a.extensions), Some(tip));
 
     // One relation at every position, hence the same active wires.
@@ -374,7 +418,10 @@ fn chain_of_three() -> Result<()> {
     // so the receipts of extension 2 do not apply. The two tests above
     // show that the fields of that statement bind the circuit.
     let e = &a.extensions[1];
-    assert_eq!(key.verify_extension(&a.heads[1], a.tags[1], e), Some(a.heads[2]));
+    assert_eq!(
+        key.verify_extension(&a.heads[1], a.tags[1], e),
+        Some(a.heads[2])
+    );
     for other in [a.heads[0], a.heads[2], HEAD] {
         assert_eq!(key.verify_extension(&other, a.tags[1], e), None);
     }
@@ -392,7 +439,11 @@ fn chain_of_three() -> Result<()> {
             &mut bad.link,
             &mut bad.state,
         ][field] = [0xAA; 32];
-        assert_eq!(key.verify_extension(&head, a.tags[1], &bad), None, "field {field}");
+        assert_eq!(
+            key.verify_extension(&head, a.tags[1], &bad),
+            None,
+            "field {field}"
+        );
         if field >= 3 {
             let history = [a.extensions[0].clone(), bad, a.extensions[2].clone()];
             assert_eq!(key.verify_history(&a.tags, &history), None);
@@ -413,14 +464,22 @@ fn chain_of_three() -> Result<()> {
     };
     assert_eq!(pick(&[0, 1]), Some(a.heads[2]));
     assert_eq!(pick(&[]), Some(Head::GENESIS));
-    for order in [&[1, 0, 2][..], &[0, 2, 1], &[0, 2], &[1, 2], &[2], &[0, 0], &[0, 1, 1]] {
+    for order in [
+        &[1, 0, 2][..],
+        &[0, 2, 1],
+        &[0, 2],
+        &[1, 2],
+        &[2],
+        &[0, 0],
+        &[0, 1, 1],
+    ] {
         assert_eq!(pick(order), None, "{order:?}");
     }
     assert_eq!(key.verify_history(&a.tags[..2], &a.extensions), None);
 
     // A second chain over the same children in another order. Each of
     // its extensions verifies in its own history and in no place of the first.
-    let b = run(&key, &[children[1].clone(), children[0].clone()], |i| [i as u8 + 9; 32])?;
+    let b = run(&key, &[children[1].clone(), children[0].clone()])?;
     assert_eq!(key.verify_history(&b.tags, &b.extensions), Some(b.heads[2]));
     assert_ne!(b.heads[2], a.heads[2]);
     for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)] {
@@ -440,7 +499,7 @@ fn chain_of_sixteen() -> Result<()> {
     let _lock = lock();
     let key = ChainKey::new(PROFILE)?;
     let children = batch(&CpuEngine::new(), 16, PROFILE)?;
-    let a = run(&key, &children, |i| [i as u8 + 1; 32])?;
+    let a = run(&key, &children)?;
     assert!(a.wires.iter().all(|w| w == &a.wires[0]));
     let t = Instant::now();
     let tip = key.verify_history(&a.tags, &a.extensions);
@@ -450,4 +509,37 @@ fn chain_of_sixteen() -> Result<()> {
     );
     assert_eq!(tip, a.heads.last().copied());
     Ok(())
+}
+
+#[test]
+fn depth_rows_check_genesis_increment_and_overflow() {
+    for (depth, next, previous, pad, valid) in [
+        (0u64, 1u64, 0, 0, true),
+        (0, 1, 1, 0, false),
+        (1, 2, 255, 0, true),
+        (7, 9, 1, 0, false),
+        (7, 8, 1, 1, false),
+        (u64::MAX, 0, 1, 0, false),
+    ] {
+        let mut g = Graph::new(true, SlotProduct::Ntt16);
+        let mut heights = [pad; 32];
+        heights[..8].copy_from_slice(&depth.to_le_bytes());
+        heights[8..16].copy_from_slice(&next.to_le_bytes());
+        let prev = g.data(&[previous; 64]);
+        depth_stage(&mut g, heights, &prev);
+        let mut w = Witness::new("depth", &[]);
+        g.stages
+            .pop()
+            .unwrap()
+            .emit(&mut w, &Assignments::Private(vec![g.values]));
+        let t = &w.srel.tables[0];
+        let mut hints = vec![0; t.num_hints as usize];
+        w.streams()[0].fill_batch(0, 1, &mut [], &mut hints);
+        let bits: Vec<_> = hints.into_iter().map(|v| v == 1).collect();
+        assert_eq!(
+            t.checked_row(&[], &bits).is_some(),
+            valid,
+            "depth {depth} -> {next}"
+        );
+    }
 }

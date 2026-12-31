@@ -894,10 +894,10 @@ theorem nowrap_of_bounds (m n K : Nat) (W : Matrix Int) (e : Panel) (w x y : Nat
 /-! ## One PM60 model key
 
 A layout decodes the signed and structurally zero weights from a bit-plane
-opening. It is fixed with the key. The extraction hypothesis is the PCS fork
-interface, not an assumption of uniqueness of the opened weight bank. -/
+opening. It is fixed with the key. Two bit openings of the pinned image
+coincide or differ by a named kernel vector of the key. -/
 
-open Spliff.FastHidingPcs (FastPcsChain FastPcsMsisCollision IsBit1Int)
+open Spliff.FastHidingPcs (InnerMsisCollision IsBit1Int)
 open Spliff.PaperProofs (intToRq)
 
 abbrev Bits (blocks width : Nat) := Fin blocks → Fin width → Fin 64 → Int
@@ -907,37 +907,38 @@ def ModelOpens {blocks width : Nat} (A : Fin 12 → Fin width → R60)
   (∀ j i k, IsBit1Int (w j i k)) ∧
   ∀ j r, dotR60 (A r) (fun i => intToRq P60 64 (w j i)) = T j r
 
-abbrev ModelCollision {width rank cols : Nat} (A : Fin 12 → Fin width → R60)
-    (term : Fin rank → Fin cols → R60) (B : Nat) :=
-  FastPcsMsisCollision 12 width rank cols A term
-    (2 * FastHidingPcs.DigitMode.oneBit.foldBound + 256 * FastHidingPcs.DigitMode.oneBit.dMax)
-    (2 * (2 * (B+B) + (64*4)*(64*4)*B))
+/-- On some block, `opened - original` is a nonzero kernel vector of the
+key with entries in `[-2, 2]`. -/
+def ModelCollision {blocks width : Nat} (A : Fin 12 → Fin width → R60)
+    (original opened : Bits blocks width) : Prop :=
+  ∃ j, ∃ col : InnerMsisCollision 12 width A 2,
+    col.v = fun i k => opened j i k - original j i k
 
-/-- A single opening of the model fixes the entire vector V at once, for
-all epochs and all 18 equations, or yields the PCS collision witness. -/
+/-- A second bit opening of the pinned image is the model's own, so that it
+fixes the entire vector V for all epochs and all 18 equations, or it differs
+from the model by the kernel vector of `ModelCollision`. -/
 theorem pm60_single_weight_opening
-    {blocks width rank cols data B depth : Nat}
-    {A : Fin 12 → Fin width → R60} {T : Fin blocks → Fin 12 → R60}
-    {term : Fin rank → Fin cols → R60} {root : Fin rank → R60}
-    (chain : FastPcsChain .oneBit 12 blocks width rank cols data B A term root depth)
-    (pinned : chain.rootBlocks = some T)
-    (decode : Bits blocks width → Matrix Int) {original opened : Bits blocks width}
+    {blocks width : Nat} {A : Fin 12 → Fin width → R60} {T : Fin blocks → Fin 12 → R60}
+    {original opened : Bits blocks width}
     (model : ModelOpens A T original) (proof : ModelOpens A T opened) :
-    (∀ (n : Nat) (zs : List Panel) (γ : E4) (r : List E4),
-      checkOpening n (weightOpening (decode opened) r) zs γ r =
-        verify n (decode original) zs γ r) ∨
-    Nonempty (ModelCollision A term B) := by
-  obtain ⟨w,_,_,bind⟩ :=
-    (FastHidingPcs.fast_hiding_pcs_bottom_up_extraction chain).2 T pinned
-  by_cases col : Nonempty (ModelCollision A term B)
-  · exact .inr col
-  left
-  have unique (v : Bits blocks width) (hv : ModelOpens A T v) : v = w := by
-    funext j i k
-    exact Classical.byContradiction fun ne => col
-      (bind j (v j) (hv.1 j) (hv.2 j) ⟨i,k,ne⟩)
-  rw [(unique opened proof).trans (unique original model).symm]
-  exact fun _ _ _ _ => rfl
+    opened = original ∨ ModelCollision A original opened := by
+  by_cases same : opened = original
+  · exact .inl same
+  right
+  have ne : ∃ j i k, opened j i k ≠ original j i k :=
+    Classical.byContradiction fun none => same (funext fun j => funext fun i => funext fun k =>
+      Classical.byContradiction fun h => none ⟨j, i, k, h⟩)
+  obtain ⟨j, i, k, h⟩ := ne
+  exact ⟨j, FastHidingPcs.digit_openings_collide (mode := .oneBit) (model.1 j) (proof.1 j)
+    (model.2 j) (proof.2 j) ⟨i, k, h⟩⟩
+
+/-- Equal openings never collide, whatever the key. -/
+theorem not_modelCollision_self {blocks width : Nat} (A : Fin 12 → Fin width → R60)
+    (w : Bits blocks width) : ¬ ModelCollision A w w := by
+  rintro ⟨j, col, h⟩
+  obtain ⟨i, k, ne⟩ := col.nonzero
+  rw [h] at ne
+  exact ne (Int.sub_self _)
 
 
 private theorem map_sum_mono {A : Type} (L : List A) (f g : A → Nat) (h : ∀ a, f a ≤ g a) :
@@ -973,16 +974,64 @@ def checkModel {blocks width : Nat} (decode : Bits blocks width → Matrix Int)
   | none => false
   | some w => checkOpening n (weightOpening (decode w) r) (logFolds K play tape) γ r
 
-/-- Reduction for the pinned PM60 image. The collision alternative is
-separate from the information-theoretic error of the interactive test.
-As in the underlying extraction theorem the caller supplies a PCS chain
-and the opened views, not a byte-level extractor. -/
+/-- The opening submitted at these coins is not the model's. -/
+noncomputable def strays {blocks width : Nat} (original : Bits blocks width)
+    (submit : List Alpha → E4 → List E4 → Option (Bits blocks width))
+    (tape : List Alpha) (γ : E4) (r : List E4) : Bool :=
+  match submit tape γ r with
+  | none => false
+  | some w => @decide (w ≠ original) (Classical.propDecidable _)
+
+private theorem filter_or_le {A : Type} (L : List A) (p q : A → Bool) :
+    (L.filter fun x => p x || q x).length ≤ (L.filter p).length + (L.filter q).length := by
+  induction L with
+  | nil => simp
+  | cons a l ih =>
+    simp only [List.filter_cons]
+    cases p a <;> cases q a <;> simp <;> omega
+
+private theorem map_sum_le_add {A : Type} (L : List A) (f g h : A → Nat)
+    (le : ∀ a, f a ≤ g a + h a) : (L.map f).sum ≤ (L.map g).sum + (L.map h).sum := by
+  induction L with
+  | nil => simp
+  | cons a l ih =>
+    simp only [List.map_cons, List.sum_cons]
+    have := le a
+    omega
+
+private theorem ofDiv_le_add {x y z d : Nat} (h : x ≤ y + z) :
+    Frac.ofDiv x d ≤ Frac.ofDiv y d + Frac.ofDiv z d := by
+  rw [Frac.le_def]
+  by_cases hd : 0 < d
+  · simp only [Frac.ofDiv, dite_eq_left hd]
+    change x * (d * d) ≤ (y * d + z * d) * d
+    calc x * (d * d) ≤ (y + z) * (d * d) := Nat.mul_le_mul_right _ h
+      _ = (y * d + z * d) * d := by simp only [Nat.add_mul, Nat.mul_assoc]
+  · simp only [Frac.ofDiv, dite_eq_right hd]
+    decide
+
+/-- A union of two acceptance events fails at most as often as both together. -/
+private theorem failure_union (S : List E4) (m n K P : Nat) (W : Matrix Int) (play : Play)
+    (f g : List Alpha → E4 → List E4 → Bool) :
+    failureFor S m n K P W play (fun tape γ r => f tape γ r || g tape γ r) ≤
+      failureFor S m n K P W play f + failureFor S m n K P W play g := by
+  apply ofDiv_le_add
+  apply map_sum_le_add
+  intro tape
+  split
+  · apply map_sum_le_add
+    intro γ
+    exact filter_or_le _ _ _
+  · exact Nat.le_refl _
+
+/-- Session bound for the pinned PM60 image. The opening can depend on every
+challenge. Acceptance together with a false token has probability at most the
+error of the interactive test plus the probability, over the same coins, that
+the submitted opening is not the model's. Every such opening differs from the
+model by the kernel vector of `ModelCollision`. The caller supplies the opened
+views, not a byte-level extractor. -/
 theorem pm60_session_sound
-    {blocks width rank cols data B depth : Nat}
-    {A : Fin 12 → Fin width → R60} {T : Fin blocks → Fin 12 → R60}
-    {term : Fin rank → Fin cols → R60} {root : Fin rank → R60}
-    (chain : FastPcsChain .oneBit 12 blocks width rank cols data B A term root depth)
-    (pinned : chain.rootBlocks = some T)
+    {blocks width : Nat} {A : Fin 12 → Fin width → R60} {T : Fin blocks → Fin 12 → R60}
     (decode : Bits blocks width → Matrix Int) {original : Bits blocks width}
     (model : ModelOpens A T original)
     (submit : List Alpha → E4 → List E4 → Option (Bits blocks width))
@@ -990,22 +1039,27 @@ theorem pm60_session_sound
     (m n K P : Nat) (play : Play)
     (safe : ∀ history, NoWrap m n K (decode original) (play history)) :
     failureFor field m n K P (decode original) play (checkModel decode submit n K play) ≤
-        Frac.ofDiv P (255^18) + Frac.ofDiv ((P-1)+m) (P60^4) ∨
-    Nonempty (ModelCollision A term B) := by
-  by_cases col : Nonempty (ModelCollision A term B)
-  · exact .inr col
-  left
-  apply Frac.le_trans _ (streaming_coinference_two_sided_collapse_sound _ _ _ P _ _ safe)
-  refine failure_mono field m n K P (decode original) play (checkModel decode submit n K play)
-    (fun tape => verify n (decode original) (logFolds K play tape)) ?_
+        Frac.ofDiv P (255^18) + Frac.ofDiv ((P-1)+m) (P60^4) +
+          failureFor field m n K P (decode original) play (strays original submit) ∧
+    ∀ tape γ r w, submit tape γ r = some w → w ≠ original → ModelCollision A original w := by
+  refine ⟨?_, fun tape γ r w sent ne =>
+    (pm60_single_weight_opening model (opened tape γ r w sent)).resolve_left ne⟩
+  apply Frac.le_trans _ (Frac.add_le_add
+    (streaming_coinference_two_sided_collapse_sound _ _ _ P _ _ safe) (Frac.le_refl _))
+  apply Frac.le_trans _ (failure_union field m n K P (decode original) play
+    (fun tape => verify n (decode original) (logFolds K play tape)) (strays original submit))
+  apply failure_mono
   intro tape γ r
-  unfold checkModel
+  unfold checkModel strays
   cases h : submit tape γ r with
   | none => simp
   | some w =>
-    have eq := (pm60_single_weight_opening chain pinned decode model
-      (opened tape γ r w h)).resolve_right col
-    exact fun pass => (eq n _ γ r).symm.trans pass
+    simp only [Bool.or_eq_true]
+    intro pass
+    by_cases same : w = original
+    · rw [same] at pass
+      exact .inl pass
+    · exact .inr (@decide_eq_true _ (Classical.propDecidable _) same)
 
 /-! ## Top-k routing, including deterministic tie breaking -/
 

@@ -4,9 +4,7 @@ Measured 2026-12-30 on the v0.3.0 CPU prover.
 
 The 65,536-row SHA-256 acceptance test produced three-column ZeroAbortZk
 proofs on both builds. Mean linear sumcheck time went from
-3,820.1 ms to 1,091.7 ms (3.50×). The
-[earlier four-column measurements](l1_blocks_and_gpu_folded.md)
-use another schedule and different processors.
+3,820.1 ms to 1,091.7 ms (3.50×).
 
 | Run | Build | Load at start | Linear ms | PCS layers ms | Proving s | Peak MiB | Proof bytes |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -51,8 +49,7 @@ The relation had `log_j = 36`, 2,191,970 live projection rings and
 493,990,648 rings in W₀. Its J coefficient buffer held 65,536 rows
 (256 MiB). The linear sumcheck took 21,369.543 ms. The 291,145-byte
 standalone proof verified. This run used the same thread count and
-build settings as the SHA comparison. The [earlier six-table receipt](l1_blocks_and_gpu_folded.csv)
-covers a different relation.
+build settings as the SHA comparison.
 
 ## Reproduce SHA-64K
 

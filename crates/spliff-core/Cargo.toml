@@ -6,10 +6,13 @@ license.workspace = true
 
 [features]
 default = ["std"]
-std = ["blake3/std", "blake3/zeroize"]
+std = ["blake3/std", "blake3/zeroize", "dep:rayon"]
 # Opt in on Apple CPUs where the paired kernel beats scalar mul/umulh.
 neon-pairs = []
 
 [dependencies]
 blake3 = { workspace = true }
 zeroize = { version = "1", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon = { workspace = true, optional = true }

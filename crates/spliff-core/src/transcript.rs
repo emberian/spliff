@@ -9,6 +9,8 @@ pub const CASCADE_DOMAIN: [u8; 32] = *b"spliff/pm60/cascade/v2..........";
 #[derive(Clone)]
 pub struct Transcript {
     hasher: blake3::Hasher,
+    #[cfg(feature = "std")]
+    frames: Option<alloc::vec::Vec<u8>>,
 }
 
 impl Transcript {
@@ -16,7 +18,33 @@ impl Transcript {
         let mut hasher = blake3::Hasher::new_keyed(domain);
         hasher.update(b"SPLIFF-PM60-V2");
         hasher.update(vk_digest);
-        Self { hasher }
+        Self {
+            hasher,
+            #[cfg(feature = "std")]
+            frames: None,
+        }
+    }
+
+    /// Capture the exact framed suffix for a fixed, public link transcript.
+    /// The caller starts recording after absorbing the direct commitment.
+    #[cfg(feature = "std")]
+    pub fn record_suffix(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<alloc::vec::Vec<u8>> {
+        self.frames = Some(alloc::vec::Vec::new());
+        let result = f(self);
+        let frames = self.frames.take();
+        result.and(frames)
+    }
+
+    #[inline]
+    fn write(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+        #[cfg(feature = "std")]
+        if let Some(bytes) = self.frames.as_mut() {
+            bytes.extend_from_slice(data);
+        }
     }
 
     pub fn cascade() -> Self {
@@ -35,24 +63,24 @@ impl Transcript {
             let end = 9 + label.len();
             header[9..end].copy_from_slice(label);
             header[end..end + 8].copy_from_slice(&count);
-            self.hasher.update(&header[..end + 8]);
+            self.write(&header[..end + 8]);
         } else {
-            self.hasher.update(&header[..9]);
-            self.hasher.update(label);
-            self.hasher.update(&count);
+            self.write(&header[..9]);
+            self.write(label);
+            self.write(&count);
         }
     }
 
     #[inline]
     pub fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
         self.frame(1, label, data.len());
-        self.hasher.update(data);
+        self.write(data);
     }
 
     #[inline]
     pub fn absorb_u64(&mut self, v: u64) {
         self.frame(2, &[], 8);
-        self.hasher.update(&v.to_le_bytes());
+        self.write(&v.to_le_bytes());
     }
 
     #[inline]
@@ -73,7 +101,7 @@ impl Transcript {
         self.frame(5, tag, 32);
         let d = *self.hasher.finalize().as_bytes();
         self.frame(6, &[], d.len());
-        self.hasher.update(&d);
+        self.write(&d);
         d
     }
 
@@ -152,11 +180,11 @@ impl Transcript {
             // SAFETY: u64s have no padding and this view borrows exactly
             // the initialized bytes of words for the duration of update.
             let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
-            self.hasher.update(bytes);
+            self.write(bytes);
         }
         #[cfg(target_endian = "big")]
         for w in words {
-            self.hasher.update(&w.to_le_bytes());
+            self.write(&w.to_le_bytes());
         }
     }
 }
@@ -186,7 +214,9 @@ mod tests {
             reference.hasher.update(&[kind]);
             reference.hasher.update(&(label.len() as u64).to_le_bytes());
             reference.hasher.update(label);
-            reference.hasher.update(&(8 * words.len() as u64).to_le_bytes());
+            reference
+                .hasher
+                .update(&(8 * words.len() as u64).to_le_bytes());
             for x in words {
                 reference.hasher.update(&x.to_le_bytes());
             }

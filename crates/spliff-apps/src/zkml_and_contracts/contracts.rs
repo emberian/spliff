@@ -217,7 +217,7 @@ impl FieldEquation {
     fn write(&self, words: &[u64], r: &mut Row) {
         let out = self.output.map_or(0, |i| words[i]);
         let total = self.sum(words) - i128::from(out);
-        debug_assert_eq!(signed60(total), 0);
+        assert_eq!(signed60(total), 0);
         let q = (total / i128::from(P60)) as i64;
         let low = |v: u64| v as i64 & (LIMB - 1);
         let sum = self
@@ -228,10 +228,54 @@ impl FieldEquation {
         let carry = (sum - low(out) + 399 * q) / LIMB;
         for (value, bits) in [q, carry].into_iter().zip(self.widths()) {
             let bias = if self.order == 0 { 0 } else { 1 << (bits - 1) };
-            debug_assert!((0..1 << bits).contains(&(value + bias)));
+            assert!((0..1 << bits).contains(&(value + bias)));
             r.put(value as u64 & ((1 << bits) - 1), bits);
         }
     }
+}
+
+// Bind the scalar example to a public roster, independently of the
+// witness writer. The image polynomials have degree < t. Their values
+// at zero and t-1 other points uniquely fix BOTH images at every worker,
+// even for errors that cancel in the Lagrange combination.
+fn delegation_links(
+    instances: usize,
+    t: usize,
+    factors: &[(u64, u64)],
+) -> Result<HotwireLinkSpec> {
+    use spliff_core::{
+        field::{add60, mul60, sub60},
+        srel::{Port, WireLink},
+    };
+    let port = |row: usize, word: usize| Port(0, row as u32, 2 + (word * FIELD_BITS) as u32);
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(instances * (1 + 32 * t))?;
+    for i in 0..instances {
+        let mut x = i as u64;
+        bindings.push(WireLink::Pin(port(16 * i, 0), 60, x));
+        for hop in 0..16 {
+            let row = 16 * i + hop;
+            let idx = row as u64;
+            let y = i as u64 + 1 + 13 * hop as u64;
+            let c = add60(add60(x, y), idx + 41);
+            let projection = sub60(x, y);
+            let mut pin = |k: usize, c, y| {
+                bindings.push(WireLink::Pin(port(row, 3 + 2 * k), 60, c));
+                bindings.push(WireLink::Pin(port(row, 4 + 2 * k), 60, y));
+            };
+            pin(0, c, projection);
+            for (j, &(sum, weighted)) in factors[..t - 1].iter().enumerate() {
+                // Sum and difference of the public polynomial coefficients.
+                let shift = add60(mul60(155 + 3 * idx, sum), mul60(3, weighted));
+                pin(j + 1, add60(c, shift), sub60(projection, mul60(17, sum)));
+            }
+            x = add60(x, y);
+        }
+    }
+    for hop in 0..15 {
+        copy_rows(&mut bindings, port(hop, 2), port(hop + 1, 0), 60, instances, 16);
+    }
+    Ok(HotwireLinkSpec { regions: vec![], virtual_reads: vec![], bindings })
 }
 
 /// Check t-th forward differences at consecutive PM60 points, including
@@ -245,9 +289,9 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
     if n > 524288 / (5 * (FIELD_BITS + SLACK)) {
         return Err("committee exceeds single-row SREL layout".into());
     }
-    // Public x(0), y(0), z(0), then (C_i, Y_i). Private x,y,m on
+    // Public x(0), y(0), z(0), then (C_i, Y_i) for i=0..N. Private x,y,m on
     // points 1..N, m(0), intermediate differences, slacks and carries.
-    let public = 3 + 2 * n;
+    let public = 5 + 2 * n;
     let initial = public + 3 * n + 1;
     let word = move |line: usize, point: usize| {
         if point > 0 {
@@ -293,10 +337,13 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         }
     }
     equations.push(FieldEquation::add(&[0, 1], 2));
-    for k in 1..=n {
+    // Including point zero in the same degree constraints enforces
+    // interpolation there for every t-subset, with no large field weights
+    // in the integer matrix.
+    for k in 0..=n {
         // Substitute z_i = x_i + y_i mod p directly into the commitment.
         let [x, y, m] = std::array::from_fn(|line| word(line, k));
-        let c = 3 + 2 * (k - 1);
+        let c = 3 + 2 * k;
         equations.push(FieldEquation::add(&[x, y, m], c));
         equations.push(FieldEquation::add(&[y, c + 1], x));
     }
@@ -316,8 +363,8 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         equation.constrain(&mut spec, aux);
         aux += equation.aux() as u32;
     }
-    debug_assert_eq!(aux, spec.num_wires);
-    // Every nonconstant coefficient is (29 + 17*line + idx) + 11*a.
+    assert_eq!(aux, spec.num_wires);
+    // The three coefficient bases are 29, 46 and 80, plus idx + 11*a.
     // Evaluate the two common polynomials once per roster position.
     let factors: Vec<_> = (1..=n)
         .map(|k| {
@@ -330,6 +377,8 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
             (sum, weighted)
         })
         .collect();
+    let links = delegation_links(instances, t, &factors)?;
+    let weights = threshold.interpolation(&(0..t).collect::<Vec<_>>())?;
     let fields = move |idx: usize, words: &mut [u64]| {
         let (i, hop) = ((idx / 16) as u64, (idx % 16) as u64);
         let x = i + hop * (i + 1) + 13 * hop * (hop.saturating_sub(1)) / 2;
@@ -344,9 +393,14 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         }
         for k in 1..=n {
             let [x, y, m] = std::array::from_fn(|line| word(line, k));
-            let c = 3 + 2 * (k - 1);
+            let c = 3 + 2 * k;
             words[c] = add60(add60(words[x], words[y]), words[m]);
             words[c + 1] = sub60(words[x], words[y]);
+        }
+        for j in [3, 4] {
+            words[j] = weights.iter().enumerate().fold(0, |acc, (k, &lambda)| {
+                add60(acc, mul60(lambda, words[j + 2 * (k + 1)]))
+            });
         }
     };
     let emit = move |words: &mut [u64], r: &mut Row| {
@@ -365,7 +419,7 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
             eq.write(words, r);
         }
     };
-    let mut domain = Vec::with_capacity(24 + 32 * instances);
+    let mut domain = Vec::with_capacity(24);
     for x in [instances, t, n] {
         domain.extend((x as u64).to_le_bytes());
     }
@@ -382,8 +436,7 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
     // Reuse the shares already evaluated for the public chain. Bound
     // retained memory for large committees and stream those by tile.
     let pitch = hints.div_ceil(64);
-    let chain_root = |words: &mut Vec<u64>, i: usize, chain: &mut [u8], private: &mut [u64]| {
-        let mut root = blake3::derive_key("spliff/delegation/pm60/v3", &(i as u64).to_le_bytes());
+    let write_chain = |words: &mut Vec<u64>, i: usize, chain: &mut [u8], private: &mut [u64]| {
         for (hop, row) in chain.chunks_exact_mut(stride).enumerate() {
             fields(16 * i + hop, words);
             if !private.is_empty() {
@@ -399,38 +452,28 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
                 dst.copy_from_slice(&both.to_le_bytes()[..15]);
             }
             row[pairs.len() * 15..][..8].copy_from_slice(&tail[0].to_le_bytes());
-            root = *blake3::Hasher::new()
-                .update(&root)
-                .update(&(hop as u32).to_le_bytes())
-                .update(row)
-                .finalize()
-                .as_bytes();
         }
-        root
     };
     let chains = rows.par_chunks_exact_mut(16 * stride).enumerate();
     let cache = (instances * 16)
         .checked_mul(pitch)
         .filter(|&n| n <= (64 << 20) / 8);
     let mut saved = cache.map(|len| Zeroizing::new(vec![0u64; len]));
-    let roots: Vec<_> = if let Some(data) = &mut saved {
+    if let Some(data) = &mut saved {
         chains
             .zip_eq(data.par_chunks_exact_mut(16 * pitch))
-            .map_init(
+            .for_each_init(
                 || vec![0; count],
-                |words, ((i, chain), dst)| chain_root(words, i, chain, dst),
-            )
-            .collect()
+                |words, ((i, chain), dst)| write_chain(words, i, chain, dst),
+            );
     } else {
-        chains
-            .map_init(
-                || vec![0; initial],
-                |words, (i, chain)| chain_root(words, i, chain, &mut []),
-            )
-            .collect()
-    };
-    domain.extend_from_slice(roots.as_flattened());
+        chains.for_each_init(
+            || vec![0; initial],
+            |words, (i, chain)| write_chain(words, i, chain, &mut []),
+        );
+    }
     let mut w = Witness::new("homomorphic-delegation", &domain);
+    w.srel.hotwire = Some(links);
     if let Some(data) = saved {
         w.prepacked_table(spec, instances * 16, rows, data);
     } else {
@@ -549,14 +592,115 @@ mod tests {
                 .collect();
             let h: Vec<_> = hints.iter().map(|&b| b != 0).collect();
             assert!(table.check_forward_satisfies_matrix(&p, &h));
-            assert_eq!(p.len(), (3 + 2 * n) * FIELD_BITS);
-            for k in 0..2 * n.min(24) {
+            assert_eq!(p.len(), (5 + 2 * n) * FIELD_BITS);
+            for k in 0..2 * (1 + n.min(24)) {
                 let bit = (3 + k) * FIELD_BITS + k % FIELD_BITS;
                 p[bit] ^= true;
                 assert!(!table.check_forward_satisfies_matrix(&p, &h));
                 p[bit] ^= true;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_rejects_unbound_response_and_broken_hop() -> Result<()> {
+        use spliff_core::{srel::WireLink, PrivacyMode};
+        use spliff_verify::VerifierKey;
+
+        let w = threshold_delegation(1, Threshold::new(2, 3)?)?;
+        let vk = VerifierKey::from_srel(w.srel.clone());
+        let engine = spliff_cpu::CpuEngine::new();
+        let proof = spliff_prover::try_prove_relation(
+            &engine,
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            PrivacyMode::ZkConstantTime,
+        )
+        .unwrap();
+        assert!(vk.verify(&w.statement, &proof));
+
+        // Construct the exact locally-consistent forged row on hop 0:
+        // m' = (43; 133, 223, 313) => C' = (44; 231, 418, 605).
+        let table = &w.srel.tables[0];
+        let mut pwords = vec![0u32; table.public_ties.div_ceil(32) as usize];
+        let mut hwords = vec![0u32; table.num_hints as usize];
+        w.streams()[0].fill_batch(0, 1, &mut pwords, &mut hwords);
+        let mut p: Vec<bool> = (0..table.public_ties as usize)
+            .map(|i| pwords[i / 32] >> (i % 32) & 1 != 0)
+            .collect();
+        let mut h: Vec<bool> = hwords.iter().map(|&b| b != 0).collect();
+        let write_bits = |bits: &mut [bool], offset: usize, val: u64, width: usize| {
+            for j in 0..width {
+                bits[offset + j] = (val >> j) & 1 != 0;
+            }
+        };
+        let public = 5 + 2 * 3; // 11 public words: x0,y0,z0, C0,Y0, C1,Y1, C2,Y2, C3,Y3
+        let count = public + 3 * 3 + 1; // 21 words total (m1=13, m2=16, m3=19, m0=20)
+        // Update public C0=44 (word 3), C1=231 (word 5), C3=605 (word 9) and private m0..m3.
+        for (word_idx, val) in [(3, 44u64), (5, 231), (9, 605)] {
+            write_bits(&mut p, word_idx * FIELD_BITS, val, FIELD_BITS);
+        }
+        for (word_idx, val) in [(13, 133u64), (16, 223), (19, 313), (20, 43)] {
+            write_bits(&mut h, (word_idx - public) * FIELD_BITS, val, FIELD_BITS);
+        }
+        let slack_base = (count - public) * FIELD_BITS;
+        for (word_idx, val) in [
+            (3, 44u64),
+            (5, 231),
+            (9, 605),
+            (13, 133),
+            (16, 223),
+            (19, 313),
+            (20, 43),
+        ] {
+            write_bits(&mut h, slack_base + word_idx * SLACK, slack(val), SLACK);
+        }
+        // Every local row equation still holds for the forged mask line!
+        assert!(table.check_forward_satisfies_matrix(&p, &h));
+        let row0 = table.checked_row(&p, &h).expect("locally valid forged row");
+        // Key-side Pin links on C0 and C1 reject the forged worker responses.
+        let hw = w.srel.hotwire.as_ref().expect("delegation hotwire links");
+        let pin_violated = hw.bindings.iter().any(|link| match *link {
+            WireLink::Pin(spliff_core::srel::Port(0, 0, base), bits, expected) => {
+                let got: u64 = (0..bits as usize)
+                    .map(|j| u64::from(row0[base as usize + j]) << j)
+                    .sum();
+                got != expected
+            }
+            _ => false,
+        });
+        assert!(pin_violated, "key Pin links must reject forged C'");
+        // Key-side Copy links bind hop h's z(0) to hop h+1's x(0).
+        let hop_linked = (0..15u32).all(|hop| {
+            hw.bindings.iter().any(|link| {
+                matches!(
+                    *link,
+                    WireLink::Copy(
+                        spliff_core::srel::Port(0, r0, 122),
+                        spliff_core::srel::Port(0, r1, 2),
+                        60,
+                    ) if r0 == hop && r1 == hop + 1
+                )
+            })
+        });
+        assert!(hop_linked, "key Copy links must bind all 15 hop transitions");
+        // Real verifier rejects the forged public statement (C0/C1/C3 replaced).
+        let mut forged_stmt = w.statement.clone();
+        for (i, &bit) in p.iter().enumerate() {
+            if bit {
+                forged_stmt[i / 8] |= 1 << (i % 8);
+            } else {
+                forged_stmt[i / 8] &= !(1 << (i % 8));
+            }
+        }
+        assert!(!crate::reprove::claim(
+            &w.srel,
+            &w.statement,
+            &forged_stmt,
+            &w.streams()
+        ));
         Ok(())
     }
 

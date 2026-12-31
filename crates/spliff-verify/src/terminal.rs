@@ -17,31 +17,64 @@ pub const BLIND: usize = 128 + PM60_RANK;
 /// Expand the non-identity columns in column order, stored by row.
 /// Smaller widths use a prefix of each row. The error block is implicit.
 pub fn expand(digest: &[u8; 32], cols: usize) -> Vec<Ring60> {
-    expand_matrix(digest, b"spliff/pm60/terminal-key/v2", PM60_RANK, cols)
+    expand_matrix(digest, b"spliff/pm60/terminal-key/v2", PM60_RANK, cols, &[], 0).0
 }
 
+/// Resume after a previously expanded column prefix. The cursor counts all
+/// XOF bytes consumed, including rejected candidates. Edited prefix slots
+/// are copied verbatim and never change the suffix's position in the stream.
 pub(crate) fn expand_matrix(
     digest: &[u8; 32],
     domain: &[u8],
     rank: usize,
     cols: usize,
-) -> Vec<Ring60> {
+    prefix: &[Ring60],
+    mut offset: u64,
+) -> (Vec<Ring60>, u64) {
+    let _span = crate::profile::Span::new("expand_slots");
     let mut reader = blake3::Hasher::new_keyed(digest).update(domain).finalize_xof();
-    let mut buf = [0; 8192];
-    let mut pos = buf.len();
+    reader.set_position(offset);
     let len = cols.checked_mul(rank).expect("matrix size overflow");
     let mut key = alloc::vec![[0; PM60_D]; len];
-    for c in 0..cols {
+    let start = prefix.len() / rank;
+    if start != 0 {
+        for (row, src) in key.chunks_exact_mut(cols).zip(prefix.chunks_exact(start)) {
+            row[..start].copy_from_slice(src);
+        }
+    }
+    let mut buf = [0; 8192];
+    let mut pos = buf.len();
+    for c in start..cols {
         for row in 0..rank {
-            for x in &mut key[row * cols + c] {
+            let dst = &mut key[row * cols + c];
+            if pos == buf.len() {
+                reader.fill(&mut buf);
+                pos = 0;
+            }
+            // A full ring almost always passes. Decode regular chunks
+            // together, falling back at the original cursor on rejection.
+            if let Some(bytes) = buf.get(pos..pos + 8 * PM60_D) {
+                let mut rejected = false;
+                for (x, &b) in dst.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                    *x = u64::from_le_bytes(b) & ((1 << 60) - 1);
+                    rejected |= *x >= P60;
+                }
+                if !rejected {
+                    pos += 8 * PM60_D;
+                    offset += 8 * PM60_D as u64;
+                    continue;
+                }
+            }
+            for x in dst {
                 loop {
                     if pos == buf.len() {
                         reader.fill(&mut buf);
                         pos = 0;
                     }
-                    let v =
-                        u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) & ((1 << 60) - 1);
+                    let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap())
+                        & ((1 << 60) - 1);
                     pos += 8;
+                    offset += 8;
                     if v < P60 {
                         *x = v;
                         break;
@@ -50,7 +83,19 @@ pub(crate) fn expand_matrix(
             }
         }
     }
-    key
+    (key, offset)
+}
+
+#[test]
+fn resumed_expansion_preserves_prefix_edits_and_stream_position() {
+    let expand = |width, prefix: &[Ring60], pos| {
+        expand_matrix(&[27; 32], b"test", 3, width, prefix, pos)
+    };
+    let (mut full, end) = expand(43, &[], 0);
+    let (mut prefix, pos) = expand(7, &[], 0);
+    prefix[7 + 2] = [42; PM60_D];
+    full[43 + 2] = [42; PM60_D];
+    assert_eq!(expand(43, &prefix, pos), (full, end));
 }
 
 /// The terminal matrix owns its optional spectra. Reading slots costs
@@ -186,6 +231,15 @@ pub fn compact_operator_bound(c: &[i8; PM60_D]) -> bool {
 /// Operator bound on the lift for the three-party tag. Its parties retry
 /// in public above it, and their rejection widths rely on it.
 pub const CO_SPLIFF_OPERATOR: i128 = 24;
+
+pub const CO_SPLIFF_DATA_BITS: usize = 26;
+pub const CO_SPLIFF_BETA: i64 = 2 * PM60_D as i64;
+
+/// The predicate covers every coefficient of the data rings, including padding.
+pub fn co_spliff_in_box(data: &[i64]) -> bool {
+    let radius = (1i64 << (CO_SPLIFF_DATA_BITS - 1)) - CO_SPLIFF_BETA;
+    data.iter().all(|&v| (-radius..radius).contains(&v))
+}
 
 pub fn profile_operator_bound(profile: TerminalProfile, c: &[i8; PM60_D]) -> bool {
     operator_bound(
@@ -421,6 +475,7 @@ pub(crate) fn verify_and_summarize<'a>(
     }
     tr.absorb_rings(b"linear", tie);
     let anchor = tr.squeeze_digest(b"terminal");
+    let mut timer = crate::profile::Span::new("terminal_decode");
     let (lift, bytes) = unpack_lift(profile, &p.schnorr_digest, &p.rice_response)?;
     if !profile_operator_bound(profile, &lift) {
         return None;
@@ -435,15 +490,26 @@ pub(crate) fn verify_and_summarize<'a>(
         1u64.checked_shl(2 * k)?,
     );
     let (z, norm) = spliff_core::codec::rice_unpack_with_norm(bytes, count, k, 12i64 << k, bound)?;
+    if profile == TerminalProfile::CoSpliffZk {
+        let rounds = p.sumcheck_rounds.len().checked_sub(1)?;
+        let bank = crate::sumcheck::bank_width(profile, rounds, false);
+        let data = width.checked_sub(bank)?.checked_mul(PM60_D)?;
+        if data == 0 || !co_spliff_in_box(z.get(..data)?) {
+            return None;
+        }
+    }
+    timer.next("terminal_transform");
     let v: Vec<_> = z.chunks_exact(PM60_D).map(slots60).collect();
     let c = slots60(&lift.map(i64::from));
     let products = key.products(&v, rank)?;
+    timer.next("terminal_matrix");
     let mut high = recover_rows(&products, width, root, &c);
     let base = summary.as_ref().map(|_| high.clone());
     let norm_sq = norm + use_hint(&mut high, hint, k + 2)?;
     if norm_sq > bound {
         return None;
     }
+    timer.next("terminal_leaf");
     // Compute the factored leaf contribution once for all three ties.
     let extra_y: Option<[Ring60; crate::pcs::PCS_RANK]> = extra.map(|ex| {
         let prepared = match &products {
@@ -474,6 +540,7 @@ pub(crate) fn verify_and_summarize<'a>(
         }
         core::array::from_fn(compute_row)
     });
+    timer.next("terminal_ties");
     // The public projection can leave a long suffix of the mask bank
     // unused. Trim only identically zero rings, independent of the response.
     let tie = core::array::from_fn(|j| {

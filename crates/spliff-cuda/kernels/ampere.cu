@@ -944,44 +944,6 @@ D L signed_dot60(long long lo,long long hi) {
     return splf_reduce(L(x)+MOD);
 }
 
-// Fused evaluation of a signed digit ring at the 8 twists and 16
-// frequencies used by the native prepared key. Each half accumulator
-// is bounded by 64 * 2^15 * 2^32, so signed 64-bit sums are exact.
-extern "C" __global__ void splf_spectrum(const void *digits,const L *basis,L *freq,
-                                        unsigned char *active,U byte_rings,U width,const U *ids) {
-    U ring=blockIdx.x, point=threadIdx.x;
-    __shared__ short coeff[64];
-    // C/Z supply whole i16 blocks. The hiding tree supplies unpadded
-    // i8 rings, including the signed representation of logical zero.
-    short digit=0;
-    if (point<64) {
-        U i=ring*64+point;
-        if (!byte_rings) digit=static_cast<const short *>(digits)[i];
-        else {
-            U pitch=width<2048?2048:width;
-            U j=ring>>(__ffs(pitch)-1), off=ring&(pitch-1);
-            U src=(ids?ids[j]:j)*width+off;
-            if (off<width && src<byte_rings)
-                digit=static_cast<const signed char *>(digits)[L(src)*64+point];
-        }
-    }
-    if (point<64) coeff[point]=digit;
-    if (active) {
-        bool empty=__syncthreads_and(digit==0);
-        if (!point) active[ring]=!empty;
-        if (empty) return;
-    } else __syncthreads();
-    long long low=0, high=0;
-#pragma unroll 8
-    for (U c=0;c<64;++c) {
-        long long v=coeff[c];
-        L a=basis[c*128+point];
-        low+=v*U(a);
-        high+=v*U(a>>32);
-    }
-    freq[ring*128+point]=signed_dot60(low,high);
-}
-
 // One warp per signed ring. Each lane reads two adjacent i16s and
 // contracts all four E4 limbs. The weights are laid out [limb][coeff].
 // For each half, 64 * 2^15 * 2^32 < 2^54, including all shuffle sums.
@@ -1007,42 +969,6 @@ extern "C" __global__ void splf_contract_w0(const short2 *digits,const ulonglong
         }
         if (lane==0) out[4*ring+i]=signed_dot60(lo,hi);
     }
-}
-
-D void tree_product(const L *freq,const L *key,U j,L &lo,L &hi) {
-    L a=freq[j*128], b=key[j*128], product=a*b;
-    lo+=product;
-    hi+=__umul64hi(a,b)+(lo<product);
-}
-
-// 64 products of canonical PM60 elements sum to less than 2^126.
-// Fold the upper limb using 2^64 = 6384 (mod P), including its carry.
-extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out,
-                                        const unsigned char *active,U key_stride,U tiles) {
-    U block=blockIdx.x, rank=blockIdx.y, point=threadIdx.x;
-    freq+=block*2048*128+point;
-    key+=(rank*key_stride+(block&(tiles-1))*2048)*128+point;
-    L total=0;
-    for (U group=0;group<2048;group+=64) {
-        L lo=0,hi=0;
-#pragma unroll
-        for (U base=group;base<group+64;base+=32) {
-            // Every rank uses the same flags. Empty spectra are never written.
-            U mask=active ? __ballot_sync(FULL,active[block*2048+base+(point&31)]) : FULL;
-            if (mask==FULL) {
-#pragma unroll 8
-                for (U j=0;j<32;++j) tree_product(freq,key,base+j,lo,hi);
-            } else {
-                while (mask) {
-                    tree_product(freq,key,base+__ffs(mask)-1,lo,hi);
-                    mask&=mask-1;
-                }
-            }
-        }
-        L v=lo+RADIX64*hi, carry=__umul64hi(hi,RADIX64)+(v<lo);
-        total=add60(total,splf_reduce((v&((1ull<<60)-1))+((v>>60)+(carry<<4))*399));
-    }
-    out[(block*gridDim.y+rank)*128+point]=total;
 }
 
 // x is a global *word* index. The two high axes can cross panel and
@@ -1131,7 +1057,127 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short2 *out,
 #include "moe.cuh"
 #include "qwen4.cuh"
 #include "radix4.cuh"
+
+// Bit-reversed roots and floor(2^64 * root / MOD), as in Twiddle60.
+// The approximate quotient is at most one low, so the low limb alone
+// gives the residue in [0,2P), even for a lazy input.
+namespace tree {
+struct Root {
+    L w, quotient;
+    D L mul(L x) const { return x*w-__umul64hi(x,quotient)*MOD; }
+};
+
+// One warp produces two adjacent slots. Lane i and i+16 initially
+// evaluate the same split at X^16 = v (v^2 = u, v^3 = w).
+struct Split {
+    L u,v,w;
+    Root twist, four, two, one;
+    D Split(const Root *roots,U t) {
+        U pair=t/32;
+        u=pair<2 ? roots[1].w : MOD-roots[1].w;
+        v=roots[2+pair/2].w;
+        w=roots[3-pair/2].w;
+        if (pair&1) { v=MOD-v; w=MOD-w; }
+        twist=roots[4+pair];
+        four=roots[(t&15)/8];
+        two=roots[(t&15)/4];
+        one=roots[(t&15)/2];
+    }
+
+    template<bool Small>
+    D L first(int a,int b,int c,int d) const {
+        if (Small) {
+            // Each product has magnitude < 2P. Unsigned wrapping adds
+            // the bias to the signed sum, leaving the result below 14P.
+            return 7*MOD+L(a)+L(b)*v+L(c)*u+L(d)*w;
+        }
+        // C/Z and the general byte interface accept full signed limbs.
+        // Three 32-by-16 products per half fit in a signed 64-bit sum.
+        long long lo=a+(long long)b*U(v)+(long long)c*U(u)+(long long)d*U(w);
+        long long hi=(long long)b*U(v>>32)+(long long)c*U(u>>32)+(long long)d*U(w>>32);
+        return signed_dot60(lo,hi);
+    }
+
+    // Use two shuffles so both outputs read the same input pair.
+    // Each stage adds less than 2P to the upper bound.
+    D L butterfly(L x,U bit,Root root) const {
+        U lane=threadIdx.x&31;
+        L a=__shfl_sync(FULL,x,lane&~bit);
+        L b=root.mul(__shfl_sync(FULL,x,lane|bit));
+        return a+((lane&bit) ? 2*MOD-b : b);
+    }
+
+    D L finish(L x) const {
+        U lane=threadIdx.x&31;
+        L a=__shfl_sync(FULL,x,lane&7);
+        L b=twist.mul(__shfl_sync(FULL,x,(lane&7)+8));
+        // The third negacyclic split produces degree-seven slots.
+        // The width-eight cyclic butterfly against zero simply copies
+        // each slot into both halves of its 16-point transform.
+        x=splf_reduce(a+((lane&16) ? 2*MOD-b : b));
+        x=butterfly(x,4,four);
+        x=butterfly(x,2,two);
+        x=butterfly(x,1,one);
+        return splf_reduce(x);
+    }
+};
+
+// Grid x varies the logical block first so adjacent CTAs reuse the
+// same key columns. Each thread keeps one frequency and all 12 rank
+// accumulators in registers. Only reduced dot products leave the CTA.
+template<bool Small>
+D void contract(const void *digits,const L *key,L *out,U rings,U width,U stride,
+                const U *ids,U sparse,U shorts) {
+    U t=threadIdx.x, i=t&15, block=blockIdx.x;
+    U base=(ids ? ids[block] : block)*width;
+    U count=min(width,rings-base);
+    U step=width/gridDim.y, first=blockIdx.y*step;
+    const Split split(reinterpret_cast<const Root *>(key+12*stride*128),t);
+    radix4::Wide sums[12]={};
+    // At most 256 canonical products, strictly less than 2^128.
+#pragma unroll 1
+    for (U j=first;j<min(first+step,count);j++) {
+        L offset=L(base+j)*64+i;
+        int a,b,c,d;
+        if (Small && !ids) {
+            const auto *p=static_cast<const unsigned char *>(digits)+offset/4;
+            U shift=2*(i&3);
+            a=int((p[0]>>shift)&3)-2;
+            b=int((p[4]>>shift)&3)-2;
+            c=int((p[8]>>shift)&3)-2;
+            d=int((p[12]>>shift)&3)-2;
+        } else if (!Small && shorts) {
+            const auto *p=static_cast<const short *>(digits)+offset;
+            a=p[0]; b=p[16]; c=p[32]; d=p[48];
+        } else {
+            const auto *p=static_cast<const signed char *>(digits)+offset;
+            a=p[0]; b=p[16]; c=p[32]; d=p[48];
+        }
+        // Each warp covers all 64 coefficients. Only literal zero can
+        // skip the dot. The biased encoding of logical zero is nonzero.
+        if (sparse && __all_sync(FULL,(a|b|c|d)==0)) continue;
+        L x=split.finish(split.first<Small>(a,b,c,d));
+#pragma unroll
+        for (U k=0;k<12;k++) sums[k].mac(x,key[(k*stride+j)*128+t]);
+    }
+#pragma unroll
+    for (U k=0;k<12;k++)
+        out[(((block*gridDim.y+blockIdx.y)*12+k)*128)+t]=sums[k].reduce();
+}
+} // namespace tree
+
+extern "C" __global__ void splf_tree(const void *digits,const L *key,L *out,
+                                     U rings,U sparse,U shorts) {
+    tree::contract<false>(digits,key,out,rings,2048,2048,nullptr,sparse,shorts);
+}
+
+extern "C" __global__ void digit_tree(const void *digits,const L *key,L *out,
+                                      U rings,U width,U stride,const U *ids) {
+    tree::contract<true>(digits,key,out,rings,width,stride,ids,1,0);
+}
+
 #include "digits.cuh"
+#include "stage2.cuh"
 
 #include "compact.cuh"
 #include "srel.cuh"

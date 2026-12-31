@@ -458,7 +458,7 @@ impl<'a> Planes<'a> {
                     let mut bytes = [0; 8];
                     for (i, byte) in bytes.iter_mut().take(live - first).enumerate() {
                         let v = load(start + offset + first + i);
-                        debug_assert!(v >> width == 0);
+                        assert!(v >> width == 0);
                         *byte = v as u8;
                     }
                     let masks = transpose_byte(u64::from_le_bytes(bytes)).to_le_bytes();
@@ -469,7 +469,7 @@ impl<'a> Planes<'a> {
             } else if width <= 32 {
                 for (i, dst) in lo[..live].iter_mut().enumerate() {
                     let v = load(start + offset + i);
-                    debug_assert!(v >> width == 0);
+                    assert!(v >> width == 0);
                     *dst = v as u32;
                 }
                 transpose(&mut lo);
@@ -477,7 +477,7 @@ impl<'a> Planes<'a> {
                 let mut tile = [0; 32];
                 for (i, dst) in tile[..live].iter_mut().enumerate() {
                     *dst = load(start + offset + i);
-                    debug_assert!(width == 64 || *dst >> width == 0);
+                    assert!(width == 64 || *dst >> width == 0);
                 }
                 if !pointer {
                     store_pair(tile, field, pitch, k);

@@ -26,15 +26,34 @@ The demo total includes device initialization. Use `--profile compact`,
 Demos, co-inference and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
-`recursion::split` verifies an ordered batch of private product proofs in
-two circuits. `spliff recursion chain --steps 3` extends a
-[hash chain of product receipts](../../benchmarks/e2e/recursion_chain.md):
-each extension is a pair of folded proofs for one child, with the previous
-chain values and a BLAKE3 state step as public inputs. Its prover work is
-constant per extension. `verify_extension` checks one step against the
-head before it, and `verify_history` checks every extension from the
-genesis head, which is linear work. No path verifies a folded PCS proof
-in a circuit.
+Use `recursion::DirectCircuit::new(vk, rows, profile, &statement)` for a
+single-table, one-column receipt. The verifier key owns the child bundle.
+The public bit positions are variable. Key generation fixes the table,
+active row count, profile, padding and trailer. Derive the outer verifier
+key from `plan.relation(count, SlotProduct::Ntt16)?`. The prover calls
+`plan.aggregate(&children, SlotProduct::Ntt16)?`. The expected public
+row is the child key digest followed by `statements_digest(&children)`,
+computed with the expected ordered statements. Use
+`recursion::key::framed_statement(&outer.srel, &row)` to append the
+application trailer and the table counts fixed by the outer key. The
+two-row SPL transfer test exercises both steps with a key derived
+independently of the child proof.
+
+For nonlinear E4 links, `with_link_prefix` specializes the key to a public
+root, statement and verified prefix. This exposes the prefix and requires
+a fresh key when it changes. The circuit requires first-block challenge
+draws and limits signed residuals to 14 bins.
+Regenerate the digest stage from the Lean directory with
+`lake env lean --run EmitDirect.lean ../srel`.
+
+`recursion::split::SplitKey::for_circuit` and `prove_batch_for` divide the
+same work between two proofs. For [incremental verification](../../benchmarks/e2e/recursion_chain.md),
+use `Chain::with_circuit`, `ChainKey::for_circuit` and `verify_statement`.
+The authenticated head carries the depth, circuit identity, state and both
+digest chains. Each step binds the previous state to the verified statement,
+checks the depth increment and enforces the zero head at depth zero.
+`verify_statements` replays both proofs per extension from genesis. History
+verification is linear. The child verifier accepts direct receipts only.
 
 For `spliff recursion aggregate`, `--srel` writes a generated product key.
 `spliff verify` and `recursion::key::decode` reconstruct the tables from

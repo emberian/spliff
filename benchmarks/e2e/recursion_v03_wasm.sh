@@ -40,4 +40,4 @@ rustc --edition 2021 --crate-type cdylib --target wasm32-unknown-unknown \
     -C linker="$out/adapter-ld" -C linker-flavor=wasm-ld -L "dependency=$target/release/deps" \
     -C codegen-units=1 -C strip=symbols -L "dependency=$(dirname "$core")" \
     --extern "spliff_apps=$(rlib spliff_apps)" --extern "spliff_core=$core" --extern "spliff_verify=$(rlib spliff_verify)" \
-    --extern "blake3=$(rlib blake3)" benchmarks/e2e/recursion_v03_wasm.rs -o "$out/verify.wasm"
+    --extern "blake3=$(rlib blake3)" "${2:-benchmarks/e2e/recursion_v03_wasm.rs}" -o "$out/verify.wasm"

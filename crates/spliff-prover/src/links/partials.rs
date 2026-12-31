@@ -57,7 +57,7 @@ pub(super) fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
         columns.len(),
         weights,
         |a, i| bit(&columns[a], i),
-        |a, i, bits| word_slice(&columns[a], i, bits) as u8,
+        |a, i, bits| word_slice(&columns[a], i, bits),
     )
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
                     count * l.k,
                     &weights,
                     |a, i| bit(panel, a * stride * 64 + i),
-                    |a, i, bits| word_slice(panel, a * stride * 64 + i, bits) as u8,
+                    |a, i, bits| word_slice(panel, a * stride * 64 + i, bits),
                 );
                 if count == 1 && high[block * batch] == F::ONE {
                     return part;
@@ -116,37 +116,78 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
     sums
 }
 
-fn contract_rows(
+/// Each limb is a little-endian run with independent field weight.
+/// Reduce once per 16 terms even for a full 64-bit input word
+/// (16 * 2^64 * P60 < 2^128).
+#[inline]
+pub(crate) fn limb_dot(limbs: &[(usize, usize, F)], read: impl Fn(usize, usize) -> u64) -> F {
+    if let &[(i, bits, c)] = limbs {
+        let x = read(i, bits);
+        return if c == F::ONE && bits < 60 { F::from_scalar(x) } else { c.scale(x) };
+    }
+    let mut sum = F::ZERO;
+    for group in limbs.chunks(16) {
+        let mut acc = [0u128; 4];
+        for &(i, bits, c) in group {
+            let x = u128::from(read(i,bits));
+            for (dst, v) in acc.iter_mut().zip(c.0) {
+                *dst += x * u128::from(v);
+            }
+        }
+        sum = sum.add(F(acc.map(spliff_core::field::red128_p60)));
+    }
+    sum
+}
+
+pub(crate) fn contract_rows(
     k: usize,
     weights: &[(usize, F)],
     bit: impl Fn(usize, usize) -> u8 + Sync,
-    byte: impl Fn(usize, usize, usize) -> u8 + Sync,
+    read: impl Fn(usize, usize, usize) -> u64 + Sync,
 ) -> Vec<F> {
-    // The small matrix opening has just one column. A subset table
-    // would cost more than the entire direct sum in that case.
-    if k < 16 || weights.len() < 4 {
-        return (0..k)
-            .map(|a| {
-                weights.iter().fold(
-                    F::ZERO,
-                    |s, &(i, x)| if bit(a, i) != 0 { s.add(x) } else { s },
-                )
-            })
-            .collect();
-    }
-    // Split the *rows*. A worker builds each 8 KiB table just once
-    // for all K columns, then Rayon combines K-element partial sums.
-    let block = |rows: &[(usize, F)]| {
+    // Find actual doubling runs after all overlapping ports have been
+    // combined. Stop at an independent coin even for adjacent copy limbs.
+    let block = |mut rows: &[(usize, F)]| {
+        let mut limbs = Vec::new();
+        let mut rest = Vec::new();
+        while let Some(&(i, c)) = rows.first() {
+            let mut n = 1;
+            while n < rows.len().min(64) && rows[n].0 == i+n
+                && rows[n].1 == rows[n-1].1.add(rows[n-1].1) {
+                n += 1;
+            }
+            if n >= 8 {
+                limbs.push((i,n,c));
+            } else {
+                rest.extend_from_slice(&rows[..n]);
+            }
+            rows = &rows[n..];
+        }
         let mut sums = vec![F::ZERO; k];
+        if !limbs.is_empty() {
+            for (a, dst) in sums.iter_mut().enumerate() {
+                *dst = limb_dot(&limbs, |i,bits| read(a,i,bits));
+            }
+        }
+        if k < 16 || rest.len() < 4 {
+            for (a, dst) in sums.iter_mut().enumerate() {
+                for &(i, x) in &rest {
+                    if bit(a,i) != 0 {
+                        *dst = dst.add(x);
+                    }
+                }
+            }
+            return sums;
+        }
         let mut table = [F::ZERO; 256];
         // Use a smaller table when fewer columns
         // share its construction cost.
         let width = if k >= 256 { 8 } else { 4 };
-        for group in rows.chunks(width) {
+        for group in rest.chunks(width) {
             let start = group[0].0;
             if group.iter().enumerate().all(|(j, &(i, _))| i == start + j) {
                 accumulate(&mut table, group, &mut sums, |a| {
-                    byte(a, start, group.len())
+                    read(a, start, group.len()) as u8
                 });
             } else if group.len() == 8 {
                 let ids: [usize; 8] = std::array::from_fn(|i| group[i].0);
@@ -164,7 +205,7 @@ fn contract_rows(
         }
         sums
     };
-    if weights.len() <= 256 || rayon::current_num_threads() == 1 {
+    if weights.len() <= 256 || k < 16 || rayon::current_num_threads() == 1 {
         block(weights)
     } else {
         weights
@@ -185,6 +226,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn independent_limbs_cross_word_and_reduction_boundaries() {
+        let mut tr = Transcript::new(&[5;32], &[23;32]);
+        let max = F([spliff_core::field::P60-1;4]);
+        let limbs = vec![(0,64,max); 17];
+        assert_eq!(limb_dot(&limbs,|_,_| u64::MAX), max.scale(u64::MAX).scale(17));
+
+        let mut weights=Vec::new();
+        for width in [32,32,32,32,32,32,32,32,64,7,1] {
+            let mut w=tr.draw_e4(b"limb");
+            for _ in 0..width {
+                weights.push((61+weights.len(),w));
+                w=w.add(w);
+            }
+        }
+        let columns: Vec<_> = (0..257).map(|_| (0..7).map(|_| tr.draw_u64_p60(b"word") | (15<<60)).collect()).collect();
+        let sums=contract(&columns,&weights);
+        for (col,value) in columns.iter().zip(sums) {
+            let expected=weights.iter().fold(F::ZERO,|acc,&(i,w)| {
+                if bit(col,i)!=0 {acc.add(w)} else {acc}
+            });
+            assert_eq!(value,expected);
+        }
+    }
+
+    #[test]
     fn packed_panels_match_the_verifier_opening() {
         let s = SrelBundle {
             name: "partial columns".into(),
@@ -203,7 +269,7 @@ mod tests {
             twist_memories: vec![],
             hotwire: None,
         };
-        let l = Layout::new(&s, vec![257, 77], &[]).unwrap();
+        let l = crate::links::test_layout(&s, &[257, 77], &[]);
         let mut tr = Transcript::new(&[17; 32], &[99; 32]);
         let mut columns = vec![vec![0; l.m]; l.k];
         let mut tables = vec![];

@@ -21,6 +21,19 @@ pub(crate) mod twist;
 use poly::Product;
 use twist::Twist;
 
+#[cfg(test)]
+pub(crate) fn test_layout(s: &SrelBundle, rows: &[usize], public: &[u8]) -> Layout {
+    let mut stmt = public.to_vec();
+    stmt.extend_from_slice(b"SPLIFF-APP\x01");
+    stmt.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+    stmt.extend_from_slice(s.name.as_bytes());
+    stmt.extend_from_slice(&0u64.to_le_bytes());
+    for &n in rows {
+        stmt.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    Layout::new(s, rows.to_vec(), &stmt).unwrap()
+}
+
 #[inline]
 fn bit(col: &[u64], index: usize) -> u8 {
     ((col[index / 64] >> (index % 64)) & 1) as u8
@@ -40,6 +53,7 @@ pub(crate) fn word_slice(col: &[u64], index: usize, bits: usize) -> u64 {
 
 /// Each physical row is written once into a zero-initialized column.
 /// Keep both neighbours intact when rows share the same word.
+#[cfg(test)]
 fn write_row(col: &mut [u64], mut start: usize, mut bits: &[bool]) {
     while !bits.is_empty() {
         let shift = start % 64;
@@ -51,9 +65,93 @@ fn write_row(col: &mut [u64], mut start: usize, mut bits: &[bool]) {
     }
 }
 
-struct Matrix<'a> {
+/// Tensor eq(x,u) eq(y,u) directly. Each coordinate contributes a
+/// low and a high multiplier, so no second dense table is needed.
+pub(crate) fn paired_eq(x: &[F], y: &[F]) -> Vec<F> {
+    debug_assert_eq!(x.len(), y.len());
+    let mut out = vec![F::ZERO; 1 << x.len()];
+    out[0] = F::ONE;
+    for (j, (&a, &b)) in x.iter().zip(y).enumerate() {
+        let lo = F::ONE.sub(a).mul(F::ONE.sub(b));
+        let hi = a.mul(b);
+        let (left,right) = out.split_at_mut(1 << j);
+        for (v,w) in left.iter_mut().zip(right) {
+            *w = v.mul(hi);
+            *v = v.mul(lo);
+        }
+    }
+    out
+}
+
+/// Evaluate a base-field column without materializing a row-sized eq
+/// table. Reuse the same low weights across all blocks, including the tail.
+pub(crate) fn eq_dot(
+    point: &[F], rows: usize, read: impl Fn(usize) -> Option<u64> + Sync,
+) -> Option<F> {
+    let (low, high) = point.split_at(point.len().min(8));
+    let weights = eq_table(low);
+    let block = |i: usize| {
+        let start = i * weights.len();
+        let mut sums = [0u128; 4];
+        for (u, w) in (start..rows).zip(&weights) {
+            let x = read(u)?;
+            if x != 0 {
+                // At most 256 canonical products per residue.
+                for (dst, k) in sums.iter_mut().zip(w.0) {
+                    *dst += u128::from(x) * u128::from(k);
+                }
+            }
+        }
+        Some(F(sums.map(spliff_core::field::red128_p60)))
+    };
+    if high.is_empty() {
+        return block(0);
+    }
+    let mut parts = vec![F::ZERO; rows.div_ceil(weights.len())];
+    if rows >= 8192 {
+        parts.par_iter_mut().enumerate().try_for_each(|(i,dst)| {
+            *dst = block(i)?;
+            Some(())
+        })?;
+    } else {
+        for (i,dst) in parts.iter_mut().enumerate() {
+            *dst = block(i)?;
+        }
+    }
+    Some(F::sum_products(parts.into_iter().zip(eq_table(high))))
+}
+
+#[test]
+fn factored_weights_match_literal_tables() {
+    let mut tr=Transcript::new(&[93;32],&[9;32]);
+    for rows in [1usize, 39, 256, 257, 9001] {
+        let bits=rows.next_power_of_two().ilog2();
+        let x: Vec<_>=(0..bits).map(|_| tr.draw_e4(b"x")).collect();
+        let y: Vec<_>=(0..bits).map(|_| tr.draw_e4(b"y")).collect();
+        let weights=eq_table(&x);
+        let pair: Vec<_>=weights.iter().zip(eq_table(&y)).map(|(&a,b)| a.mul(b)).collect();
+        assert_eq!(paired_eq(&x,&y),pair);
+        let read=|u| signed60(-(u as i128));
+        let dot=weights[..rows].iter().enumerate().fold(F::ZERO,|acc,(i,&a)|acc.add(a.scale(read(i))));
+        assert_eq!(eq_dot(&x,rows,|u|Some(read(u))),Some(dot));
+        assert_eq!(eq_dot(&x,rows,|u|(u+1<rows).then(||read(u))),None);
+    }
+}
+
+pub(crate) fn fill_link_rows<T: Send>(rows: &mut [T], fill: impl Fn((usize, &mut T)) + Send + Sync) {
+    if rows.len() >= 16384 && rayon::current_num_threads() > 1 {
+        rows.par_iter_mut()
+            .enumerate()
+            .with_min_len(1024)
+            .for_each(fill);
+    } else {
+        rows.iter_mut().enumerate().for_each(fill);
+    }
+}
+
+pub(crate) struct Matrix<'a> {
     s: &'a SrelBundle,
-    l: &'a Layout,
+    pub(crate) l: &'a Layout,
     // K columns of M bits. Only the end of the whole column has padding.
     w: Vec<Vec<u64>>,
 }
@@ -102,20 +200,6 @@ impl<'a> Matrix<'a> {
         }
         Some(addr)
     }
-    fn check_digits(&self, t: usize) -> Option<()> {
-        for u in 0..self.l.n[t] {
-            for c in &self.l.chunks[t] {
-                self.digit(t, u, c)?;
-            }
-            for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
-                if self.digit(t, u, &c)? >= limit {
-                    return None;
-                }
-            }
-        }
-        Some(())
-    }
-
     fn check_hotwire(&self) -> Option<()> {
         if let Some(hw) = &self.s.hotwire {
             let mut order = vec![None; self.l.total];
@@ -172,18 +256,8 @@ impl<'a> Matrix<'a> {
                     Err(e) => return Err(e),
                 }
             }
-            crate::stage1::checked_rows(spec, *stream, self.l.n[t], |u, bits| {
-                for &bit in &bits[2..2 + spec.public_ties as usize] {
-                    if bit != (statement[public / 8] >> (public % 8) & 1 != 0) {
-                        return Err(ProveError::InvalidRow);
-                    }
-                    public += 1;
-                }
-                let b = self.index(t, u);
-                write_row(&mut self.w[u % self.l.k], b, bits);
-                Ok(())
-            })?;
-            self.check_digits(t).ok_or(ProveError::InvalidRow)?;
+            self.host_trace(t, *stream, statement, public)?;
+            public += self.l.n[t] * spec.public_ties as usize;
         }
         self.check_hotwire().ok_or(ProveError::InvalidRow)
     }
@@ -224,17 +298,15 @@ impl Channel for Sender<'_> {
             Query::Rom(id, j, pt) => {
                 let rom = &m.s.shout_roms[id];
                 let t = rom.reader_table as usize;
-                let mut sum = F::ZERO;
-                for (u, y) in eq_table(pt).into_iter().take(m.l.n[t]).enumerate() {
+                eq_dot(pt, m.l.n[t], |u| {
                     let addr = m.address(t, u, &rom.addr_chunks)? as usize;
-                    sum = sum.add(y.scale(signed60(rom.value_cols[j][addr].into())));
-                }
-                sum
+                    Some(signed60(rom.value_cols[j][addr].into()))
+                })?
             }
-            Query::Memory(id, offset, pt) => eq_table(pt)
-                .iter()
-                .zip(m.memory(id, offset)?)
-                .fold(F::ZERO, |a, (&x, y)| a.add(x.scale(y))),
+            Query::Memory(id, offset, pt) => {
+                let values = m.memory(id, offset)?;
+                eq_dot(pt, values.len(), |u| Some(values[u]))?
+            }
             Query::Virtual(i, pt) => {
                 let hw = m.s.hotwire.as_ref()?;
                 // The shared protocol reuses this evaluation for the source
@@ -243,11 +315,7 @@ impl Channel for Sender<'_> {
                 let t = v.source_table as usize;
                 let ptr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
                 let values = m.memory(v.target_space as usize, *m.l.shifts.get(i)?)?;
-                let mut sum = F::ZERO;
-                for (u, y) in eq_table(pt).into_iter().take(m.l.n[t]).enumerate() {
-                    sum = sum.add(y.scale(*values.get(m.address(t, u, ptr)? as usize)?));
-                }
-                sum
+                eq_dot(pt, m.l.n[t], |u| values.get(m.address(t, u, ptr)? as usize).copied())?
             }
             Query::At(i, j) => *self.polys.get(i)?.cols.get(j)?.first()?,
             Query::Partial(op, a) => {
@@ -308,15 +376,15 @@ impl Channel for Sender<'_> {
         Some(())
     }
     fn round(&mut self, d: usize) -> Option<Vec<F>> {
-        self.round_reusing(d, Vec::new())
+        self.round_with_claim(d, Vec::new(), None)
     }
-    fn round_reusing(&mut self, d: usize, mut grid: Vec<F>) -> Option<Vec<F>> {
+    fn round_with_claim(&mut self, d: usize, mut grid: Vec<F>, claim: Option<F>) -> Option<Vec<F>> {
         let y = if let Some(st) = &mut self.sparse {
             grid.clear();
             grid.extend(st.round());
             grid
         } else {
-            self.rounds.evaluate(&mut grid, d, &self.polys, &())?;
+            self.rounds.evaluate(&mut grid, d, claim, &self.polys, &())?;
             grid
         };
         if let Some(wire) = &mut self.messages {
@@ -484,35 +552,40 @@ fn pad_values(coords: &[i64]) -> Vec<F> {
         .collect()
 }
 
+/// Commit the direct witness from the same checked column that will
+/// answer the link queries after the first transcript barrier.
+pub(crate) fn direct_matrix<'a>(
+    s: &'a SrelBundle,
+    l: &'a Layout,
+    streams: &[&dyn TableInputStream],
+    statement: &[u8],
+    x: &mut Vec<i64>,
+) -> Result<Matrix<'a>, ProveError> {
+    if l.k != 1 {
+        return Err(ProveError::Layout);
+    }
+    let mut m = Matrix::new(s, l);
+    m.fill(None, streams, statement, PrivacyMode::default())?;
+    for (i, &word) in m.w[0].iter().enumerate() {
+        x.extend((0..(l.m - i * 64).min(64)).map(|j| ((word >> j) & 1) as i64));
+    }
+    Ok(m)
+}
+
 pub(crate) fn direct(
     sys: &mut spliff_verify::relation::System,
-    s: &SrelBundle,
-    l: &Layout,
+    m: &Matrix<'_>,
     tr: &mut Transcript,
     x: &[i64],
     pads: usize,
 ) -> Option<Vec<(Slot8, Slot8)>> {
-    // The direct layout is a single column, followed in x by the link
-    // pads, then padding and the terminal bank.
-    if l.k != 1 || l.m != sys.coords {
+    let (s, l) = (m.s, m.l);
+    if l.m != sys.coords {
         return None;
     }
-    let mut m = Matrix::new(s, l);
-    for (word, values) in m.w[0].iter_mut().zip(x.get(..l.m)?.chunks(64)) {
-        for (i, &value) in values.iter().enumerate() {
-            if !(0..=1).contains(&value) {
-                return None;
-            }
-            *word |= (value as u64) << i;
-        }
-    }
-    for t in 0..l.n.len() {
-        m.check_digits(t)?;
-    }
-    m.check_hotwire()?;
     let end = l.m + pads * spliff_verify::small_links::PAD_COORDS;
     let pads = pad_values(x.get(l.m..end)?);
-    let mut io = Sender::new(&m, false);
+    let mut io = Sender::new(m, false);
     let mut sess = protocol::Session::prove(&mut io, &pads);
     spliff_verify::small_links::tie(sys, s, l, tr, &mut sess)?;
     if sess.pads() != pads.len() || sys.coords != end {

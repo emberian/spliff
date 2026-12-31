@@ -510,15 +510,24 @@ def ValidRv64CycleCone (rom : Rv64Rom) (c : Rv64CycleWitness) : Prop :=
     rvRegister c.conePub 2 = (c.pre.regs rs3).toNat ∧
     c.post = c.pre.stepReg (c.pre.pc + 4#64) rd (BitVec.ofNat 64 (pack c.coneOut 64).data)
   | .lwu rd rs1 imm =>
-    let addr := c.pre.regs rs1 + imm
-    c.post = c.pre.stepReg (c.pre.pc + 4#64) rd (BitVec.ofNat 64 (c.pre.mem addr).toNat)
+    ∃ addr : BitVec 64, addr.toNat = ((c.pre.regs rs1).toNat + imm.toNat) % 2^64 ∧
+      (∀ j, j < 64 → c.coneOut j = (c.pre.mem addr).toNat.testBit j) ∧
+      c.post.pc.toNat = (c.pre.pc.toNat + 4) % 2^64 ∧
+      (∀ r, c.post.regs r = if r.val = 0 then 0#64 else if r = rd then
+        BitVec.ofNat 64 (pack c.coneOut 64).data else c.pre.regs r) ∧
+      ∀ a, c.post.mem a = c.pre.mem a
   | .sw rs1 rs2 imm =>
-    let addr := c.pre.regs rs1 + imm
-    let w32  := BitVec.ofNat 32 ((c.pre.regs rs2).toNat % 2 ^ 32)
-    c.post = c.pre.stepStore32 (c.pre.pc + 4#64) addr w32
+    ∃ addr : BitVec 64, addr.toNat = ((c.pre.regs rs1).toNat + imm.toNat) % 2^64 ∧
+      c.post.pc.toNat = (c.pre.pc.toNat + 4) % 2^64 ∧
+      (∀ r, c.post.regs r = c.pre.regs r) ∧
+      (c.post.mem addr).toNat = (c.pre.regs rs2).toNat % 2^32 ∧
+      ∀ a, a ≠ addr → c.post.mem a = c.pre.mem a
   | .beq rs1 rs2 offset =>
-    let nextPc := if c.pre.regs rs1 == c.pre.regs rs2 then c.pre.pc + offset else c.pre.pc + 4#64
-    c.post = { c.pre with pc := nextPc }
+    let take := c.coneOut 0
+    (take = true ↔ ∀ j, j < 64 →
+      (c.pre.regs rs1).getLsbD j = (c.pre.regs rs2).getLsbD j) ∧
+    c.post.pc.toNat = (c.pre.pc.toNat + if take then offset.toNat else 4) % 2^64 ∧
+    (∀ r, c.post.regs r = c.pre.regs r) ∧ ∀ a, c.post.mem a = c.pre.mem a
 
 /-- Inductive state-bus linking across `N` consecutive cycles from `initState` to `finalState`. -/
 def LinkedRv64CycleChain (rom : Rv64Rom) :
@@ -559,7 +568,13 @@ private theorem pack_eq_of_testBit_eq (f : Nat → Bool) (v : Nat) (hv : v < 2 ^
     rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt le),
         Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv le)]
 
-private theorem validRv64CycleCone_step (rom : Rv64Rom) (c : Rv64CycleWitness)
+private theorem state_ext (s t : Rv64ArchState) (pc : s.pc.toNat = t.pc.toNat)
+    (regs : ∀ r, s.regs r = t.regs r) (mem : ∀ a, s.mem a = t.mem a) : s = t := by
+  cases s; cases t
+  rw [Rv64ArchState.mk.injEq]
+  exact ⟨BitVec.eq_of_toNat_eq pc, funext regs, funext mem⟩
+
+theorem validRv64CycleCone_step (rom : Rv64Rom) (c : Rv64CycleWitness)
     (hCone : ValidRv64CycleCone rom c) :
     rv64Step rom c.pre = some c.post := by
   obtain ⟨hRom, hBody⟩ := hCone
@@ -577,16 +592,44 @@ private theorem validRv64CycleCone_step (rom : Rv64Rom) (c : Rv64CycleWitness)
     rw [hPost, hPack]
   | lwu rd rs1 imm =>
     rw [hInsn] at hBody
-    dsimp only at hBody
-    rw [hBody]
+    obtain ⟨addr,ha,hbits,pc,regs,mem⟩ := hBody
+    have eq : addr = c.pre.regs rs1 + imm := BitVec.eq_of_toNat_eq (ha.trans (BitVec.toNat_add ..).symm)
+    subst addr
+    have packed := pack_eq_of_testBit_eq c.coneOut _
+      (BitVec.toNat_lt_twoPow_of_le (by decide : 32 ≤ 64)) hbits
+    rw [packed] at regs
+    exact congrArg some (state_ext _ _ (by dsimp only [Rv64ArchState.stepReg]; rw [BitVec.toNat_add]; exact pc.symm)
+      (fun r => (regs r).symm) (fun a => (mem a).symm))
   | sw rs1 rs2 imm =>
     rw [hInsn] at hBody
-    dsimp only at hBody
-    rw [hBody]
+    obtain ⟨addr,ha,pc,regs,val,mem⟩ := hBody
+    have eq : addr = c.pre.regs rs1 + imm := BitVec.eq_of_toNat_eq (ha.trans (BitVec.toNat_add ..).symm)
+    subst addr
+    apply congrArg some
+    apply state_ext
+    · dsimp only [Rv64ArchState.stepStore32]
+      rw [BitVec.toNat_add]; exact pc.symm
+    · exact fun r => (regs r).symm
+    · intro a
+      simp only [Rv64ArchState.stepStore32]
+      split
+      · next e =>
+        subst a
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_ofNat, Nat.mod_mod, val]
+      · next ne => exact (mem a ne).symm
   | beq rs1 rs2 offset =>
     rw [hInsn] at hBody
-    dsimp only at hBody
-    rw [hBody]
+    obtain ⟨cmp,pc,regs,mem⟩ := hBody
+    have take : c.coneOut 0 = true ↔ c.pre.regs rs1 = c.pre.regs rs2 :=
+      ⟨fun h => BitVec.eq_of_getLsbD_eq (cmp.mp h), fun e => cmp.mpr (by simp [e])⟩
+    simp only [take] at pc
+    apply congrArg some
+    apply state_ext
+    · simp only [beq_iff_eq]
+      split <;> rename_i h <;> simp only [h, ↓reduceIte, BitVec.toNat_add] at pc ⊢ <;> exact pc.symm
+    · exact fun r => (regs r).symm
+    · exact fun a => (mem a).symm
 
 private theorem bitsToInt_nonneg_of_all_bool :
     ∀ (bs : List Int), (∀ b ∈ bs, b = 0 ∨ b = 1) → 0 ≤ bitsToInt bs
@@ -634,7 +677,49 @@ def rv64TraceTouchesAddr (addr : BitVec 64) : List Rv64CycleWitness → Bool
       | _ => false
     hit || rv64TraceTouchesAddr addr cs
 
-/-- **Whole-Guest Multi-Cycle RV64IM zkVM Soundness Theorem
+/-- Only the access payload is permuted. Scan-local difference bits
+are absent from the execution-order bus. -/
+structure Rv64Access where
+  addr : BitVec 64
+  clk : Nat
+  write : Bool
+  before : BitVec 32
+  after : BitVec 32
+
+def Rv64MemScanRow.access (m : Rv64MemScanRow) : Rv64Access :=
+  ⟨m.addr,m.clk,m.isWrite,m.valPrev,m.valNext⟩
+
+def rv64Accesses : Nat → List Rv64CycleWitness → List Rv64Access
+  | _, [] => []
+  | clk, c :: cs =>
+    let tail := rv64Accesses (clk+1) cs
+    match c.insn with
+    | .lwu _ r imm =>
+      let a := c.pre.regs r + imm
+      ⟨a,clk,false,c.pre.mem a,c.post.mem a⟩ :: tail
+    | .sw r _ imm =>
+      let a := c.pre.regs r + imm
+      ⟨a,clk,true,c.pre.mem a,c.post.mem a⟩ :: tail
+    | _ => tail
+
+private theorem stores_on_bus (addr : BitVec 64) (clk : Nat) (cs : List Rv64CycleWitness)
+    (none : ∀ e ∈ rv64Accesses clk cs, e.addr = addr → e.write = false) :
+    rv64TraceTouchesAddr addr cs = false := by
+  induction cs generalizing clk with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [rv64TraceTouchesAddr, Bool.or_eq_false_iff]
+    rw [rv64Accesses] at none
+    cases h : c.insn <;> rw [h] at none
+    · exact ⟨rfl,ih _ none⟩
+    · exact ⟨rfl,ih (clk+1) fun e he => none e (.tail _ he)⟩
+    · refine ⟨?_,ih (clk+1) fun e he => none e (.tail _ he)⟩
+      apply beq_eq_false_iff_ne.mpr
+      intro eq
+      exact Bool.noConfusion (none _ (.head _) eq)
+    · exact ⟨rfl,ih _ none⟩
+
+/-- **Multi-cycle soundness for the four modeled operations
     (`rv64_zkvm_whole_execution_soundness`)**:
     Composes per-cycle `rv64im.cone` integer verification (`rv64im_sound_over_Z`), state-bus
     register/PC linking (`LinkedRv64CycleChain`), and `MemCheck` sorted RAM scan soundness
@@ -650,6 +735,7 @@ theorem rv64_zkvm_whole_execution_soundness
     (trace : List Rv64CycleWitness) (memScan : List Rv64MemScanRow)
     (hInitX0 : initState.wfX0)
     (hChain : LinkedRv64CycleChain rom initState trace finalState)
+    (bus : (rv64Accesses 0 trace).Perm (memScan.map Rv64MemScanRow.access))
     (hMem : ValidRv64MemScan memScan) :
     rv64ExecN rom trace.length initState = some finalState ∧
     finalState.wfX0 ∧
@@ -658,6 +744,8 @@ theorem rv64_zkvm_whole_execution_soundness
       let m1 := memScan[k + 1]'hk
       (m0.addr.toNat < m1.addr.toNat) ∨
       (m0.addr = m1.addr ∧ m0.clk < m1.clk ∧ m1.valPrev = m0.valNext)) ∧
+    (∀ addr : BitVec 64, (∀ m ∈ memScan, m.addr = addr → m.isWrite = false) →
+        finalState.mem addr = initState.mem addr) ∧
     (∀ addr : BitVec 64,
       rv64TraceTouchesAddr addr trace = false → finalState.mem addr = initState.mem addr) := by
   have hExecAndFrame :
@@ -687,25 +775,22 @@ theorem rv64_zkvm_whole_execution_soundness
       · intro addr hUnt
         simp only [rv64TraceTouchesAddr, Bool.or_eq_false_iff] at hUnt
         rw [hRestFrame addr hUnt.2]
-        obtain ⟨_, hBody⟩ := hCone
-        cases hInsn : c.insn with
-        | mulAddXor rd rs1 rs2 rs3 =>
-          rw [hInsn] at hBody
-          rw [hBody.2.2.2.2]; rfl
-        | lwu rd rs1 imm =>
-          rw [hInsn] at hBody; dsimp only at hBody
-          rw [hBody]; rfl
-        | sw rs1 rs2 imm =>
-          rw [hInsn] at hBody hUnt; dsimp only at hBody hUnt
-          have hne : addr ≠ c.pre.regs rs1 + imm := fun heq => by
-            have hb : (c.pre.regs rs1 + imm == addr) = true := beq_iff_eq.mpr heq.symm
-            rw [hb] at hUnt; exact Bool.noConfusion hUnt.1
-          rw [hBody]; simp [Rv64ArchState.stepStore32, hne]
-        | beq rs1 rs2 offset =>
-          rw [hInsn] at hBody; dsimp only at hBody
-          rw [hBody]
+        unfold rv64Step at hStep
+        rw [hCone.1] at hStep
+        cases hi : c.insn <;> rw [hi] at hStep hUnt <;>
+          simp only [Option.some.injEq] at hStep <;> rw [← hStep]
+        · rfl
+        · rfl
+        · simp only [beq_eq_false_iff_ne] at hUnt
+          simp [Rv64ArchState.stepStore32, Ne.symm hUnt.1]
   obtain ⟨hEx, hWfF, hFr⟩ := hExecAndFrame initState trace hInitX0 hChain
-  exact ⟨hEx, hWfF, validRv64MemScan_no_teleport memScan hMem, hFr⟩
+  refine ⟨hEx, hWfF, validRv64MemScan_no_teleport memScan hMem, ?_, hFr⟩
+  intro addr quiet
+  apply hFr addr
+  apply stores_on_bus addr 0
+  intro e he
+  obtain ⟨m,hm,rfl⟩ := List.mem_map.mp (bus.mem_iff.mp he)
+  exact quiet m hm
 
 /-- Kernel-checked 4-instruction RV64IM guest execution vector exercising `.mulAddXor`, `.sw`,
     `.lwu`, and `.beq` (including `x0 = 0` hardwiring). -/

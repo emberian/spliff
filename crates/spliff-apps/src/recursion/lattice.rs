@@ -45,7 +45,7 @@ pub(super) fn lattice(
             .collect();
         g.stages.extend(dots);
     }
-    let mut zs: Vec<_> = z
+    let zs: Vec<_> = z
         .chunks_exact(64)
         .map(|ring| ring_slots(g, ring, true, 0))
         .collect();
@@ -142,7 +142,7 @@ pub(super) fn lattice(
             let mut y = inner60(row, &inputs);
             transform_ring60(&mut y, true);
             for (v, b) in y.into_iter().zip(e) {
-                let value = add60(v, signed60(i128::from(g.value(b) as i32)));
+                let value = add60(v, signed60(i128::from(g.signed_value(b))));
                 u.push(g.bits(value, 60));
             }
         }
@@ -166,7 +166,7 @@ pub(super) fn lattice(
                         *x += u128::from(a(s, r, j)) * u128::from(val);
                     }
                 }
-                // Fewer than 512 products of a 60-bit weight and a
+                // Fewer than 4096 products of a 60-bit weight and a
                 // 20-bit digit fit exactly in one u128 accumulator.
                 for (r, &x) in acc.iter().enumerate() {
                     let b = g.bits((x % u128::from(P60)) as u64, 60);
@@ -181,7 +181,7 @@ pub(super) fn lattice(
     // nonce check needs the coefficient order.
     let combine = g.stage("matrix-image", 1, |k| {
         let u = k.ext();
-        let e: [Bits; 8] = from_fn(|_| k.input(32));
+        let e: [Bits; 8] = from_fn(|_| k.input(err[0].len()));
         for t in TWISTS {
             let mut f = vec![];
             for j in 0..8 {
@@ -203,7 +203,7 @@ pub(super) fn lattice(
             g.call(combine, row.flatten().copied());
         }
     }
-    (image, zs.swap_remove(0))
+    (image, zs.into_iter().flatten().collect())
 }
 
 // Four pairwise coprime primes, each with a primitive 128th root.

@@ -893,6 +893,7 @@ name = "spliff-core"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "rayon",
  "zeroize",
 ]
 
@@ -927,6 +928,7 @@ name = "spliff-metal"
 version = "0.3.0"
 dependencies = [
  "rayon",
+ "spliff-apps",
  "spliff-core",
  "spliff-cpu",
  "spliff-prover",

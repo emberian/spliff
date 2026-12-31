@@ -2,7 +2,10 @@
 //! The certificate in a slot's own footer targets an earlier slot.
 use super::*;
 use hashes::{sha_chain, Block, Hash, IV};
+mod bindings;
 mod journal;
+mod verify;
+pub use verify::{capture_verifier, certificate_target, CaptureExpectation};
 use spliff_core::TwistMemSpec;
 use std::{fs, path::Path};
 
@@ -288,7 +291,7 @@ fn bank(
     bank_hash: Digest,
     w: Option<&mut Witness>,
     trace: &mut sbpf_vm::FullTrace,
-) -> Result<()> {
+) -> Result<Digest> {
     if take(&mut p, 8)? != b"SBNK\x01\0\0\0" || num(&mut p)? != slot {
         return Err("wrong bank journal".into());
     }
@@ -307,6 +310,7 @@ fn bank(
     }
     let mut state: [u16; 1024] =
         std::array::from_fn(|i| u16::from_le_bytes([pre[2 * i], pre[2 * i + 1]]));
+    let pre_digest = pre_lattice_digest(&state);
     trace.start(parent, poh, sigs, state)?;
     let mut changes = w.as_ref().map(|w| journal::Journal::new(w, state));
     let mut blake = Vec::new();
@@ -340,7 +344,7 @@ fn bank(
     if let (Some(j), Some(w)) = (changes, w) {
         j.emit(w, blake)?;
     }
-    Ok(())
+    Ok(pre_digest)
 }
 
 fn registry() -> Vec<(u64, &'static [u8])> {
@@ -430,64 +434,6 @@ pub fn pre_lattice_digest(pre: &[u16; 1024]) -> [u8; 32] {
     Sha256::digest(pre.map(u16::to_le_bytes).as_flattened()).into()
 }
 
-/// Check a capture statement against the expected starting lattice digest.
-/// The caller supplies a trusted relation and must verify the proof against
-/// this same statement. The returned key alone does not fix the digest.
-pub fn capture_verifier(
-    srel: SrelBundle,
-    statement: &[u8],
-    expected_pre_lattice_digest: [u8; 32],
-) -> Result<spliff_verify::VerifierKey> {
-    let n_tables = srel.tables.len();
-    let count_bytes = n_tables
-        .checked_mul(8)
-        .ok_or("too many tables in relation")?;
-    if statement.len() < count_bytes {
-        return Err("truncated capture statement".into());
-    }
-    let (mut prefix, mut counts) = statement.split_at(statement.len() - count_bytes);
-    let mut offset = None;
-    let mut bits = 0usize;
-    for table in &srel.tables {
-        let rows = usize::try_from(num(&mut counts)?)?;
-        if table.name == "bank_pre_lattice" {
-            if table.public_ties != 256 || rows != 1 || offset.is_some() {
-                return Err("unexpected bank_pre_lattice layout".into());
-            }
-            offset = Some(bits);
-        }
-        bits = rows
-            .checked_mul(table.public_ties as usize)
-            .and_then(|n| bits.checked_add(n))
-            .ok_or("statement bit offset overflow")?;
-    }
-    let bit_offset = offset.ok_or("relation missing bank_pre_lattice table")?;
-    let public = take(&mut prefix, bits.div_ceil(8))?;
-    if bits % 8 != 0 && public[bits / 8] >> (bits % 8) != 0 {
-        return Err("nonzero public padding".into());
-    }
-    if take(&mut prefix, APP_DOMAIN.len())? != APP_DOMAIN {
-        return Err("wrong capture statement domain".into());
-    }
-    let name_len = u32::from_le_bytes(get(&mut prefix)?) as usize;
-    if take(&mut prefix, name_len)? != srel.name.as_bytes()
-        || num(&mut prefix)? != prefix.len() as u64
-    {
-        return Err("invalid capture statement trailer".into());
-    }
-    let mut got = [0u8; 32];
-    for bit in 0..256 {
-        let pos = bit_offset + bit;
-        if (public[pos / 8] >> (pos % 8)) & 1 != 0 {
-            got[bit / 8] |= 1 << (bit % 8);
-        }
-    }
-    if got != expected_pre_lattice_digest {
-        return Err("starting lattice digest mismatch".into());
-    }
-    Ok(spliff_verify::VerifierKey::from_srel(srel))
-}
-
 pub fn capture(root: &Path, slot: u64) -> Result<Witness> {
     capture_with_trace(root, slot, None)
 }
@@ -522,7 +468,8 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
     }
     let fec = opened.signatures.len();
     let mut leaders = opened.signatures;
-    let certificate = if slot == 482658242 {
+    let expected_target = certificate_target(slot)?;
+    let certificate = if expected_target == slot {
         let next = ledger(root, slot + 1, &mut sha)?;
         leaders.extend(next.signatures);
         let c = cert(&next.footer)?;
@@ -533,7 +480,6 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
     } else {
         cert(&opened.footer)?
     };
-    let expected_target = if slot == 482658242 { slot } else { 482653432 };
     if certificate.target != expected_target {
         return Err("unexpected certificate target".into());
     }
@@ -551,9 +497,11 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
     );
     let voters = registry();
     quorum(&mut w, &certificate.selected, &voters)?;
-    bank(&journal, slot, bank_hash, Some(&mut w), &mut trace)?;
+    let pre = bank(&journal, slot, bank_hash, Some(&mut w), &mut trace)?;
+    drop(journal);
     w = trace.attach(w, bank_hash)?;
     crypto::signatures(&mut w, &claim, &leaders, &certificate, &voters, sha)?;
+    verify::check_capture(&w.srel, &w.statement, slot, pre)?;
     Ok(w)
 }
 
@@ -571,25 +519,6 @@ fn account_tree() {
         assert!(x.into_iter().flat_map(u16::to_le_bytes).eq(expected));
         assert_eq!(rows.len(), n.div_ceil(64) + (n - 1) / 1024 + 31);
     }
-}
-
-#[test]
-fn capture_statement_framing() -> Result<()> {
-    let mut w = Witness::new("capture", &[42; 32]);
-    quorum(&mut w, &[true; 644], &registry())?;
-    let digest = pre_lattice_digest(&[0x1234; 1024]);
-    let mut t = public_table("bank_pre_lattice", 256, 0);
-    linear(&mut t, [(2, 1), (1, -((digest[0] & 1) as i8))]);
-    w.output_table(t, 1, Some(digest.to_vec()), 1, |_, _| {});
-    capture_verifier(w.srel.clone(), &w.statement, digest)?;
-    let mut bad = w.statement.clone();
-    bad[900usize.div_ceil(8)] ^= 1;
-    assert!(capture_verifier(w.srel.clone(), &bad, digest).is_err());
-    let counts = bad.len() - 16;
-    bad.copy_from_slice(&w.statement);
-    bad[counts..counts + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(capture_verifier(w.srel, &bad, digest).is_err());
-    Ok(())
 }
 
 #[test]

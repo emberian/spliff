@@ -60,7 +60,7 @@ fn assignments(w: &Witness) -> Rows {
 fn signature_record() -> Result<()> {
     let w = batch(None, 1)?;
     assert_eq!(w.streams()[0].total_rows(), 8);
-    let (key, statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
+    let (key, statement) = ml_dsa44_preprocess(&w.statement[..PUBLIC])?;
     assert_eq!(statement, w.statement);
     assert!(key == w.srel);
     let rows = assignments(&w);
@@ -395,7 +395,7 @@ fn verifier_shape_and_extra_squeeze() -> Result<()> {
 fn one_signature_receipts() -> Result<()> {
     use spliff_prover::{folded::prove_folded_standalone, ProveError};
     let w = batch(None, 1)?;
-    let (key, statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
+    let (key, statement) = ml_dsa44_preprocess(&w.statement[..PUBLIC])?;
     assert!(key == w.srel);
     assert_eq!(statement, w.statement);
     let streams = w.streams();

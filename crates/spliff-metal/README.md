@@ -1,4 +1,4 @@
-# Metal Stage 1
+# Metal 4 replay and recursive PCS
 
 `MetalAmxEngine::try_new()` requires unified memory, Metal 4 and 32-lane
 SIMD groups. The `metal` engine runs every panel on the GPU, with host
@@ -120,13 +120,36 @@ W resident through 128 columns, 64 panels and 512 rings per row. The
 device transforms packed binary columns or signed 2,048-ring PCS blocks
 and evaluates twelve rank products. Each key load feeds up to four blocks.
 The CPU finishes the inverse transforms and the upper tree levels.
-Both schedules use `radix4_blocks` for full-width bottom blocks of the
-W₀ tree. The shader reads the prover's signed bytes directly, while C
-and Z trees use signed 16-bit digits. The plan reuses its prepared key
-and transform buffers across batches of up to 64 blocks. Page-aligned
-full blocks and eligible Gram, B4, Bin1 and fold outputs use shared
-no-copy storage. Other slices use owned shared buffers. Only the final
-partial block needs zero extension.
+The `radix4_blocks` hook still accepts full-width stripes of signed bytes.
+C and Z trees use signed 16-bit digits.
+
+## Recursive PCS
+
+In `ZkStructuralZeroSkip`, `resident_digits` accepts non-leaf radix-four
+blocks of 1,024, 2,048, 4,096 or 8,192 rings. The host checks the source
+reader and writes biased 16-bit codes into shared storage. Metal expands
+them once. Complete logical zero blocks share one image. The last block
+has literal zero padding. The PM60 transform reads this same expansion
+for W₀ and later layer commitments, respecting the full frequency key
+stride even for shorter blocks. Transform scratch holds at most 128 MiB
+of spectra.
+
+* `DigitRange` builds two 256-entry marginals on the GPU. The prover
+  evaluates the first two small grids and owns all transcript challenges.
+  Metal evaluates the third grid from the histogram, binds the code lookup
+  table, then computes and reduces six evaluations per round. Only live
+  rows and two distinct zero cases need intermediate coefficient storage.
+* `partials` accumulates four 15-bit pieces per field limb and returns 64
+  extension elements per block. The negacyclic fold uses SIMD-group matrix
+  products. Quinary factors and digits are exact in half precision. Even
+  65,536 blocks sum to at most 2²⁴ in absolute magnitude, within the exact
+  integer range of each float accumulator. Metal checks the signed 16-bit
+  response bound before the prover consumes the result.
+
+Page-aligned keys, weights and result slices can be borrowed directly for
+synchronous GPU access. Other slices use owned shared buffers. Small leaves
+and constant-time proofs retain the prover's existing paths. See the
+[Stage 2 measurements and parity tests](measurements/stage2-m2-max.md).
 
 ## Measurements
 
@@ -136,23 +159,9 @@ Use `SPLIFF_FOLDED_TIMINGS=1` for host marks. `SPLIFF_METAL_TIMINGS=1`
 splits command buffers for diagnostic GPU timestamps and reports
 standalone copies. Leave it unset for wall-time comparisons.
 
-The [M2 Max samples](measurements/m2-max.csv) predate batching. They use one warm-up (trial 0)
-and one measured run (trial 1) on an interactive laptop. The proof comparison
-used the earlier composite harness and its dependency snapshot with the
-updated kernels and host dispatch. Its historical SHA-256 file has SHA-256
-`6532dc8b4cca28f1e89bfd108231abfe41222434d9a5f720460dada13302aba9`.
-The harness checked the CPU digest, integer fold, both commitment images,
-proof verification and statement and proof mutations. The current weighted
-SHA-256 table has 20,465 wires and produces a different transcript.
-
-| Profile | Panels | Stage 1 ms | Prover ms |
-| --- | ---: | ---: | ---: |
-| [Archived Metal hybrid](../../benchmarks/composite/sha64k.csv), 64,260 wires | 512 | 14306.588 | 14374.179 |
-| Metal, same descriptor | 512 | 4125.337 | 4169.128 |
-| CPU + Metal, same descriptor | 512 | 5613.852 | 5650.350 |
-| Direct compact SHA-256, 20,272 wires | 171 | 1404.903 | — |
-
-The ratio of the two standalone samples is 3.47. The direct example times
+The [compact Stage 1 run](measurements/m2-max.csv) uses 20,272 wires and
+171 panels. The weighted SHA-256 application uses a different layout.
+The direct example times
 the whole stage with native words ready, then independently recomputes the
 dual-prime image of the integer fold. It generates no receipt.
 

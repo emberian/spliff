@@ -270,7 +270,7 @@ extern "C" __global__ void digit_encode(const short *src,L *dst,U n,U narrow) {
     dst[i]=out;
 }
 
-// Combine physical tiles only after each frequency dot is reduced.
+// Combine the reduced frequency dots for one logical block.
 extern "C" __global__ void digit_join(const L *partial,L *out,U tiles) {
     U pitch=gridDim.y*128;
     U i=blockIdx.y*128+threadIdx.x;

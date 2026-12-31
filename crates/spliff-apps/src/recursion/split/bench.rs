@@ -22,7 +22,13 @@ enum Pair<'a> {
     Extension(&'a Head, &'a Extension),
 }
 
-fn save(name: &str, tags: &[u8], started: Instant, proof: &[u8], split: Option<Pair>) -> Result<()> {
+fn save(
+    name: &str,
+    tags: &[u8],
+    started: Instant,
+    proof: &[u8],
+    split: Option<Pair>,
+) -> Result<()> {
     let ms = started.elapsed().as_secs_f64() * 1e3;
     let dir = output()?.join(name);
     fs::create_dir_all(&dir)?;
@@ -76,7 +82,15 @@ fn save(name: &str, tags: &[u8], started: Instant, proof: &[u8], split: Option<P
                 key.verify_extension(head, tags[0], e).is_some(),
                 "{name} did not verify"
             );
-            let meta = [e.link, e.state, head.step, head.matrix, head.state].concat();
+            let meta = [
+                e.link,
+                e.state,
+                head.step,
+                head.matrix,
+                head.state,
+                head.heights().unwrap(),
+            ]
+            .concat();
             fs::write(dir.join("links"), &meta)?;
             let [step, matrix] = key.into_keys();
             emit(0, &step, proof)?;
@@ -125,7 +139,7 @@ fn fixtures() -> Result<()> {
     for (i, c) in children.iter().enumerate() {
         let head = *chain.head();
         let t = Instant::now();
-        let e = chain.advance(&cpu, c, [i as u8 + 1; 32])?;
+        let e = chain.advance(&cpu, c)?;
         save(
             &format!("extension{}", i + 1),
             &tags[i..=i],
@@ -161,7 +175,8 @@ fn verify_case(dir: &Path) -> Result<()> {
             let d = tags.iter().fold([0; 32], |d, &tag| {
                 wire::combine(d, *blake3::hash(&[tag]).as_bytes())
             });
-            keys[0].verify_with_profile(&[vk, d].concat(), &proofs[0], PROFILE)
+            key::framed_statement(&keys[0].srel, &[vk, d].concat())
+                .is_some_and(|s| keys[0].verify_with_profile(&s, &proofs[0], PROFILE))
         } else {
             let (d, tail) = meta.as_chunks::<32>();
             assert!(tail.is_empty());
@@ -171,16 +186,20 @@ fn verify_case(dir: &Path) -> Result<()> {
                 return wire::verify_split(keys, PROFILE, vk, tags, d, proofs);
             }
             // One extension: link, state after, then the head it extends.
-            let &[link, state, step, matrix, before] = d else {
+            let &[link, state, step, matrix, before, heights] = d else {
                 return false;
             };
+            let depth = u64::from_le_bytes(heights[..8].try_into().unwrap());
             let head = Head {
+                depth,
+                program: (depth != 0).then_some(keys[0].vk_digest),
                 step,
                 matrix,
                 state: before,
             };
-            tags.len() == 1
-                && wire::verify_extension(keys, PROFILE, vk, &head, tags[0], link, state, proofs)
+            head.heights() == Some(heights)
+                && tags.len() == 1
+                && wire::verify_extension(keys, PROFILE, vk, &head, &tags[..1], link, state, proofs)
                     .is_some()
         }
     };

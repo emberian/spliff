@@ -63,3 +63,19 @@ pub extern "C" fn verify(statement_len: usize) -> bool {
             .is_some_and(|(statement, proof)| vk.verify_single_table(statement, proof))
     }
 }
+
+/// The active row count the receipt was checked against, or zero if it
+/// was rejected. An accepted receipt has at least one row.
+#[no_mangle]
+pub extern "C" fn verify_rows(statement_len: usize) -> u64 {
+    unsafe {
+        let Some(vk) = (&*KEY.0.get()).as_ref() else {
+            return 0;
+        };
+        let input = &*INPUT.0.get();
+        input
+            .split_at_checked(statement_len)
+            .and_then(|(statement, proof)| vk.verify_single_table_rows(statement, proof))
+            .unwrap_or(0)
+    }
+}

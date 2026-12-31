@@ -77,13 +77,13 @@ and do not model transcript hashing or the finite-precision terminal sampler.
      `2^{13} = 8,192` (1-bit) and `2^{14} = 16,384` (2-bit, exactly `1,024×` smaller than 12-bit),
      achieving `> 200`-bit quantum Module-SIS (`BKZ ≥ 874`, `≥ 974`, `≥ 1,093`) even at
      `PCS_RANK = 12` (`n = 768`, `q = P60`) (`fast_pcs_rank12_8sigma_and_msis_200bit_certified`),
-     and `> 130`-bit quantum Module-SIS at the direct 1-column `≤ 256`-ring Whiteout terminal
-     leaf (`whiteout_1col_leaf_256_msis_130bit_certified`).
-   - Full bottom-up `L → 0` extraction (`whiteout_1col_leaf_extract`,
-     `recursive_layer_step_extract`, `fast_hiding_pcs_bottom_up_extraction`) extracting either an
-     exact small-digit witness `W_0` opening layer `0` or an explicit non-zero short Module-SIS
-     collision (`InnerMsisCollision` at `PCS_RANK = 12` or `LeafWhiteoutMsisCollision` at the
-     1-column Whiteout leaf).
+     and no-wrap radius bounds at the direct 1-column `≤ 256`-ring Whiteout terminal
+     leaf (`whiteout_1col_leaf_256_radius_bounds`).
+   - Extraction at every node of a fork chain (`whiteout_1col_leaf_extract`,
+     `layer_fork_extract`, `fast_hiding_pcs_bottom_up_extraction`, `Stepped.bottom_up`): the
+     cleared fork response opens the node's commitment with small digits, and a different
+     opening of that commitment differs from the fork responses by a named kernel vector
+     (`LayerFork.gap`, `WhiteoutResponses.gapData`, `WhiteoutResponses.gapError`).
 -/
 
 namespace Spliff.FastHidingPcs
@@ -1058,6 +1058,359 @@ theorem leaf_last_round (L beta sign w q : E4) (mask : E4 → E4)
     simp only [Semiring.left_distrib, Semiring.mul_assoc] at h ⊢
     exact h
 
+/-! ### Batching composed with the degree-nine then degree-five sumcheck -/
+
+/-- Verifier of a layer sumcheck: one degree-nine round, then degree-five
+rounds, ending at the oracle value `targetEval`. -/
+def verifyRadixSumcheck (claim : E4) (first : Fin 10 → E4) (rest : E4 → PolyDStrategy E4 5)
+    (targetEval : E4) : List E4 → Bool
+  | [] => decide (claim = targetEval)
+  | r :: rs =>
+    let q := evalPolyD 9 first
+    decide (q 0 + q 1 = claim) && verifyPolyDSumcheck 5 (q r) (rest r) targetEval rs
+
+private theorem sum_const {α : Type} (l : List α) (c : Nat) :
+    (l.map fun _ => c).sum = l.length * c := by
+  induction l with
+  | nil => simp
+  | cons _ l ih => simp only [List.map_cons, List.sum_cons, ih, List.length_cons, Nat.succ_mul]; omega
+
+/-- A false claim passes the mixed-degree sumcheck on at most
+`(5 m + 9) |S|^m` of the `|S|^(m+1)` points: nine roots in the first
+round and `degreeDSumcheck_sound_count_le` at degree five afterwards. -/
+theorem radixSumcheck_sound_count_le (S : List E4) (nd : S.Nodup) (m : Nat) (claim : E4)
+    (first : Fin 10 → E4) (rest : E4 → PolyDStrategy E4 5) (F : List E4 → E4)
+    (hFirst : ∀ suf : List E4, suf.length = m → Spliff.Degree 9 (fun x => F (x :: suf)))
+    (hRest : ∀ (r : E4) (pre suf : List E4), pre.length + 1 + suf.length = m →
+      Spliff.Degree 5 (fun x => F (r :: (pre ++ x :: suf))))
+    (hc : claim ≠ sumcheckTrueSum (m + 1) F) :
+    ((Spliff.tuples S (m + 1)).filter (fun rs =>
+      verifyRadixSumcheck claim first rest (F rs) rs)).length ≤ (5 * m + 9) * S.length ^ m := by
+  let q := evalPolyD 9 first
+  let cost := fun r => ((Spliff.tuples S m).filter (fun rs =>
+      verifyRadixSumcheck claim first rest (F (r :: rs)) (r :: rs))).length
+  have hexp :
+      ((Spliff.tuples S (m + 1)).filter (fun rs =>
+        verifyRadixSumcheck claim first rest (F rs) rs)).length = (S.map cost).sum := by
+    simp only [Spliff.tuples, List.filter_flatMap, List.length_flatMap, List.filter_map,
+      List.length_map, Function.comp_def, cost]
+  rw [hexp]
+  by_cases check : q 0 + q 1 = claim
+  · let bad := fun r => decide (q r = sumcheckRoundTrue m F r)
+    have hDegRound : Spliff.Degree 9 (sumcheckRoundTrue m F) :=
+      sumcheckTrueSum_degree 9 m F hFirst
+    have roots : (S.filter bad).length ≤ 9 := by
+      apply Spliff.roots_le (Spliff.degree_sub (evalPolyD_degree 9 first) hDegRound) _
+        (nd.filter _)
+      · intro x hx
+        have heq := _root_.of_decide_eq_true (List.mem_filter.mp hx).2
+        grind only
+      · apply Classical.byContradiction
+        intro hn
+        have eq : ∀ x, q x - sumcheckRoundTrue m F x = 0 :=
+          fun x => Classical.byContradiction fun h => hn ⟨x, h⟩
+        have e0 := eq 0; have e1 := eq 1
+        have hsum := sumcheckRoundTrue_sum m F
+        grind only
+    have cap : ∀ r, cost r ≤ if bad r then S.length ^ m else 5 * m * S.length ^ (m - 1) := by
+      intro r
+      split
+      · rw [← Spliff.tuples_size S m]; exact List.length_filter_le ..
+      · next hn =>
+        have hv : (fun rs => verifyRadixSumcheck claim first rest (F (r :: rs)) (r :: rs)) =
+            (fun rs => verifyPolyDSumcheck 5 (q r) (rest r) (F (r :: rs)) rs) := by
+          funext rs
+          simp only [verifyRadixSumcheck, ← show q = evalPolyD 9 first from rfl, check,
+            decide_true, Bool.true_and]
+        dsimp only [cost]
+        rw [hv]
+        exact degreeDSumcheck_sound_count_le S nd 5 m (q r) (rest r) (fun rs => F (r :: rs))
+          (fun pre suf h => hRest r pre suf h) (fun h => hn (decide_eq_true h))
+    apply Nat.le_trans (Spliff.sum_cap S cost bad _ _ cap)
+    have h9 : (S.filter bad).length * S.length ^ m ≤ 9 * S.length ^ m :=
+      Nat.mul_le_mul_right _ roots
+    have h5 : S.length * (5 * m * S.length ^ (m - 1)) ≤ 5 * m * S.length ^ m := by
+      cases m with
+      | zero => simp
+      | succ k =>
+        rw [Nat.add_sub_cancel, Nat.pow_succ]
+        exact Nat.le_of_eq (by ac_rfl)
+    rw [Nat.add_mul]
+    omega
+  · have hz : ∀ r, cost r = 0 := by
+      intro r
+      have hfalse : (fun rs => verifyRadixSumcheck claim first rest (F (r :: rs)) (r :: rs)) =
+          (fun _ => false) := by
+        funext rs
+        simp only [verifyRadixSumcheck, ← show q = evalPolyD 9 first from rfl,
+          decide_eq_false check, Bool.false_and]
+      dsimp only [cost]
+      rw [hfalse]
+      simp
+    rw [show S.map cost = S.map (fun _ => 0) from List.map_congr_left fun r _ => hz r, sum_const]
+    exact Nat.zero_le _
+
+/-- Layer integrand at a point. The endpoint pad `q X₀ (X₀ - 1)` shifts the
+witness in the first variable only and vanishes on the Boolean cube. -/
+def radixIntegrand (L W : Nat → E4) (q : E4) (τ : List E4) (β : E4) (rs : List E4) : E4 :=
+  let w := Spliff.mle W rs + q * (rs.headD 0 * (rs.headD 0 - 1))
+  Spliff.mle L rs * w + β * (Spliff.mle (eqBasisE4 τ) rs * vanish2Bit w)
+
+private theorem total_pairs (N : Nat) (h : Nat → E4) :
+    Spliff.total (N * 2) h =
+      Spliff.total N (fun i => h (2 * i)) + Spliff.total N (fun i => h (2 * i + 1)) := by
+  induction N with
+  | zero => simp only [Spliff.total]; grind only
+  | succ N ih =>
+    have hmul : (N + 1) * 2 = N * 2 + 1 + 1 := by omega
+    rw [hmul, Spliff.total, Spliff.total, ih, Spliff.total, Spliff.total,
+      show N * 2 = 2 * N from Nat.mul_comm N 2]
+    grind only
+
+private theorem cube_sum_of_mle (g : E4 → E4 → E4 → E4) (n : Nat) (L W E : Nat → E4) :
+    sumcheckTrueSum n (fun rs => g (Spliff.mle L rs) (Spliff.mle W rs) (Spliff.mle E rs)) =
+      Spliff.total (2 ^ n) (fun x => g (L x) (W x) (E x)) := by
+  induction n generalizing L W E with
+  | zero =>
+    simp only [sumcheckTrueSum, Spliff.mle, Nat.pow_zero, Spliff.total]
+    grind only
+  | succ n ih =>
+    have r0 (f : Nat → E4) : Spliff.restrictBit 0 f = fun i => f (2 * i) := by
+      funext i; unfold Spliff.restrictBit; grind only
+    have r1 (f : Nat → E4) : Spliff.restrictBit 1 f = fun i => f (2 * i + 1) := by
+      funext i; unfold Spliff.restrictBit; grind only
+    simp only [sumcheckTrueSum, Spliff.mle]
+    rw [ih, ih, Nat.pow_succ, total_pairs]
+    simp only [r0, r1]
+
+/-- The Boolean-cube sum of the fused integrand is the fused table sum. -/
+theorem fusedIntegrand_cube_sum (P : E4 → E4) (L W : Nat → E4) (τ : List E4) (β : E4) :
+    sumcheckTrueSum τ.length (fusedIntegrand P L W τ β) = fusedLinearVanishSum P L W τ β :=
+  cube_sum_of_mle (fun l w e => l * w + β * (e * P w)) τ.length L W (eqBasisE4 τ)
+
+/-- The endpoint pad leaves the Boolean-cube sum unchanged. -/
+theorem radixIntegrand_cube_sum (L W : Nat → E4) (q : E4) (τ : List E4) (β : E4) :
+    sumcheckTrueSum τ.length (radixIntegrand L W q τ β) =
+      fusedLinearVanishSum vanish2Bit L W τ β := by
+  rw [← fusedIntegrand_cube_sum]
+  have pad0 : q * ((0 : E4) * (0 - 1)) = 0 := by grind only
+  have pad1 : q * ((1 : E4) * (1 - 1)) = 0 := by grind only
+  generalize τ.length = n
+  cases n with
+  | zero =>
+    simp only [sumcheckTrueSum, radixIntegrand, fusedIntegrand, List.headD_nil, pad0,
+      Semiring.add_zero]
+  | succ n =>
+    simp only [sumcheckTrueSum, radixIntegrand, fusedIntegrand, List.headD_cons, pad0, pad1,
+      Semiring.add_zero]
+
+private theorem radix_summand (β l w e : E4) :
+    l * w + β * (e * vanish2Bit w) =
+      l * w + (β * e * vanish2Bit w + 0 * vanish1Bit w) + 0 := by
+  rw [Semiring.zero_mul, Semiring.add_zero, Semiring.add_zero, Semiring.mul_assoc]
+
+private theorem degree_of_eq {d : Nat} {f g : E4 → E4} (h : Spliff.Degree d g)
+    (e : ∀ x, f x = g x) : Spliff.Degree d f := by
+  rw [show f = g from funext e]
+  exact h
+
+theorem radixIntegrand_first_degree (L W : Nat → E4) (q : E4) (τ : List E4) (β : E4)
+    (suf : List E4) :
+    Spliff.Degree 9 (fun x => radixIntegrand L W q τ β (x :: suf)) := by
+  have dL : Spliff.Degree 1 (fun x => Spliff.mle L (x :: suf)) :=
+    mle_coord_degree_one L [] suf
+  have dW : Spliff.Degree 1 (fun x => Spliff.mle W (x :: suf)) :=
+    mle_coord_degree_one W [] suf
+  have dE : Spliff.Degree 1 (fun x => Spliff.mle (eqBasisE4 τ) (x :: suf)) :=
+    mle_coord_degree_one (eqBasisE4 τ) [] suf
+  have dx : Spliff.Degree 1 (fun x : E4 => x) := by
+    rw [show (fun x : E4 => x) = fun x => 0 + x * 1 by funext x; grind only]
+    exact Spliff.degree_affine 0 1
+  have dpad : Spliff.Degree 2 (fun x : E4 => q * (x * (x - 1))) :=
+    Spliff.degree_scale (degree_mul dx (Spliff.degree_sub dx (Spliff.degree_const 1 1))) q
+  have dw : Spliff.Degree (radixWitnessDegree false 0)
+      (fun x => Spliff.mle W (x :: suf) + q * (x * (x - 1))) :=
+    degree_add (degree_le_of_le (by decide : 1 ≤ 2) dW) dpad
+  have h := degree_radix_round false 0 (fun x => Spliff.mle L (x :: suf))
+    (fun x => Spliff.mle W (x :: suf) + q * (x * (x - 1)))
+    (fun x => β * Spliff.mle (eqBasisE4 τ) (x :: suf)) (fun _ => 0) (fun _ => 0)
+    dL dw (Spliff.degree_scale dE β) (Spliff.degree_const 1 0) (Spliff.degree_const _ 0)
+  rw [(radix_schedule 0).1] at h
+  refine degree_of_eq h fun x => ?_
+  simp only [radixIntegrand, List.headD_cons]
+  exact radix_summand β _ _ _
+
+theorem radixIntegrand_rest_degree (L W : Nat → E4) (q : E4) (τ : List E4) (β r : E4)
+    (pre suf : List E4) :
+    Spliff.Degree 5 (fun x => radixIntegrand L W q τ β (r :: (pre ++ x :: suf))) := by
+  have dL : Spliff.Degree 1 (fun x => Spliff.mle L (r :: (pre ++ x :: suf))) :=
+    mle_coord_degree_one L (r :: pre) suf
+  have dW : Spliff.Degree 1 (fun x => Spliff.mle W (r :: (pre ++ x :: suf))) :=
+    mle_coord_degree_one W (r :: pre) suf
+  have dE : Spliff.Degree 1 (fun x => Spliff.mle (eqBasisE4 τ) (r :: (pre ++ x :: suf))) :=
+    mle_coord_degree_one (eqBasisE4 τ) (r :: pre) suf
+  have dw : Spliff.Degree (radixWitnessDegree false 1) (fun x =>
+      Spliff.mle W (r :: (pre ++ x :: suf)) + q * (r * (r - 1))) :=
+    degree_add dW (Spliff.degree_const 1 _)
+  have h := degree_radix_round false 1 (fun x => Spliff.mle L (r :: (pre ++ x :: suf)))
+    (fun x => Spliff.mle W (r :: (pre ++ x :: suf)) + q * (r * (r - 1)))
+    (fun x => β * Spliff.mle (eqBasisE4 τ) (r :: (pre ++ x :: suf))) (fun _ => 0) (fun _ => 0)
+    dL dw (Spliff.degree_scale dE β) (Spliff.degree_const 1 0) (Spliff.degree_const _ 0)
+  rw [(radix_schedule 0).2.1] at h
+  refine degree_of_eq h fun x => ?_
+  simp only [radixIntegrand, List.headD_cons]
+  exact radix_summand β _ _ _
+
+/-- Coins of the composed check: the batching pair `(τ, β)`, then the sumcheck point. -/
+def radixCoins (S : List E4) (n : Nat) : List ((List E4 × E4) × List E4) :=
+  ((Spliff.tuples S n).flatMap fun τ => S.map fun β => (τ, β)).flatMap fun p =>
+    (Spliff.tuples S n).map fun rs => (p, rs)
+
+theorem radixCoins_length (S : List E4) (n : Nat) :
+    (radixCoins S n).length = S.length ^ (2 * n + 1) := by
+  have pairs : ((Spliff.tuples S n).flatMap fun τ => S.map fun β => (τ, β)).length =
+      S.length ^ n * S.length := by
+    simp only [List.length_flatMap, List.length_map, sum_const, Spliff.tuples_size]
+  unfold radixCoins
+  rw [List.length_flatMap]
+  simp only [List.length_map, sum_const, Spliff.tuples_size, pairs]
+  rw [Nat.pow_succ, Nat.two_mul, Nat.pow_add]
+  ac_rfl
+
+private theorem sum_cap_mem {α : Type} (s : List α) (cost : α → Nat) (bad : α → Bool)
+    (a b : Nat) (h : ∀ r ∈ s, cost r ≤ if bad r then a else b) :
+    (s.map cost).sum ≤ (s.filter bad).length * a + s.length * b := by
+  induction s with
+  | nil => simp
+  | cons r s ih =>
+    have hr := h r (.head _)
+    have hs := ih fun x hx => h x (.tail _ hx)
+    cases e : bad r <;> simp [e, Nat.succ_mul] at hr ⊢ <;> omega
+
+private theorem tuples_length (S : List E4) (n : Nat) (l : List E4)
+    (h : l ∈ Spliff.tuples S n) : l.length = n := by
+  induction n generalizing l with
+  | zero => simp [Spliff.tuples] at h; simp [h]
+  | succ n ih =>
+    simp only [Spliff.tuples, List.mem_flatMap, List.mem_map] at h
+    obtain ⟨x, _, t, ht, rfl⟩ := h
+    simp [ih t ht]
+
+/-- **Fused range check with its sumcheck (`fusedLinearVanish_sumcheck_total_sound`)**:
+`L`, `W`, the endpoint pad `q` and the target are fixed before the draws, and
+either the linear claim is false or some entry of `W` is outside `{-2,-1,0,1}`.
+The prover's round polynomials may depend on `(τ, β)` and on all earlier
+sumcheck challenges. The verifier's last value is the layer integrand at the
+sumcheck point. Then the degree-nine then degree-five sumcheck of the batched
+claim accepts on at most `(6 n + 5) |S|^(2n)` of the `|S|^(2n+1)` coins
+`(τ, β, r)`: `(n + 1) |S|^n` batching pairs by
+`fusedLinearVanish_joint_sound_count_le`, and `(5 n + 4) |S|^(n-1)` sumcheck
+points for each other pair by `degreeDSumcheck_sound_count_le`. -/
+theorem fusedLinearVanish_sumcheck_total_sound (S : List E4) (nd : S.Nodup) (n : Nat)
+    (L W : Nat → E4) (q target : E4)
+    (hFail : Spliff.total (2 ^ n) (fun x => L x * W x) ≠ target ∨
+             ∃ x0, x0 < 2 ^ n ∧ vanish2Bit (W x0) ≠ 0)
+    (first : List E4 → E4 → Fin 10 → E4)
+    (rest : List E4 → E4 → E4 → PolyDStrategy E4 5) :
+    ((radixCoins S n).filter fun c =>
+      verifyRadixSumcheck target (first c.1.1 c.1.2) (rest c.1.1 c.1.2)
+        (radixIntegrand L W q c.1.1 c.1.2 c.2) c.2).length ≤
+      (6 * n + 5) * S.length ^ (2 * n) := by
+  let pairs := (Spliff.tuples S n).flatMap fun τ => S.map fun β => (τ, β)
+  let cost (p : List E4 × E4) : Nat := ((Spliff.tuples S n).filter fun rs =>
+    verifyRadixSumcheck target (first p.1 p.2) (rest p.1 p.2)
+      (radixIntegrand L W q p.1 p.2 rs) rs).length
+  let bad (p : List E4 × E4) : Bool :=
+    decide (fusedLinearVanishSum vanish2Bit L W p.1 p.2 = target)
+  let c : Nat := if n = 0 then 0 else (5 * n + 4) * S.length ^ (n - 1)
+  have hexp : ((radixCoins S n).filter fun c =>
+      verifyRadixSumcheck target (first c.1.1 c.1.2) (rest c.1.1 c.1.2)
+        (radixIntegrand L W q c.1.1 c.1.2 c.2) c.2).length = (pairs.map cost).sum := by
+    rw [radixCoins, List.filter_flatMap, List.length_flatMap]
+    congr 1
+    apply List.map_congr_left
+    intro p _
+    rw [List.filter_map, List.length_map]
+    rfl
+  have cap : ∀ p ∈ pairs, cost p ≤ if bad p then S.length ^ n else c := by
+    intro p hp
+    have hlen : p.1.length = n := by
+      simp only [pairs, List.mem_flatMap, List.mem_map] at hp
+      obtain ⟨τ, hτ, β, _, rfl⟩ := hp
+      exact tuples_length S n τ hτ
+    split
+    · rw [← Spliff.tuples_size S n]; exact List.length_filter_le ..
+    · next hn =>
+      have false_claim : target ≠ sumcheckTrueSum n (radixIntegrand L W q p.1 p.2) := by
+        rw [← hlen, radixIntegrand_cube_sum]
+        exact fun h => hn (decide_eq_true h.symm)
+      dsimp only [c, cost]
+      cases n with
+      | zero =>
+        simp only [↓reduceIte, Nat.le_zero, List.length_eq_zero_iff, Spliff.tuples,
+          List.filter_eq_nil_iff, List.mem_singleton, forall_eq, verifyRadixSumcheck]
+        exact fun h => false_claim (of_decide_eq_true h)
+      | succ m =>
+        simp only [Nat.succ_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
+        rw [show 5 * (m + 1) + 4 = 5 * m + 9 by omega]
+        exact radixSumcheck_sound_count_le S nd m target (first p.1 p.2) (rest p.1 p.2)
+          (radixIntegrand L W q p.1 p.2)
+          (fun suf _ => radixIntegrand_first_degree L W q p.1 p.2 suf)
+          (fun r pre suf _ => radixIntegrand_rest_degree L W q p.1 p.2 r pre suf) false_claim
+  rw [hexp]
+  apply Nat.le_trans (sum_cap_mem pairs cost bad _ _ cap)
+  have hbad : (pairs.filter bad).length ≤ (n + 1) * S.length ^ n :=
+    fusedLinearVanish_joint_sound_count_le S nd n vanish2Bit L W target hFail
+  have hpairs : pairs.length = S.length ^ n * S.length := by
+    simp only [pairs, List.length_flatMap, List.length_map, sum_const, Spliff.tuples_size]
+  have hc : S.length * c ≤ (5 * n + 4) * S.length ^ n := by
+    dsimp only [c]
+    cases n with
+    | zero => simp
+    | succ m =>
+      simp only [Nat.succ_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
+      rw [Nat.pow_succ]
+      exact Nat.le_of_eq (by ac_rfl)
+  have hsq : S.length ^ (2 * n) = S.length ^ n * S.length ^ n := by
+    rw [Nat.two_mul, Nat.pow_add]
+  rw [hpairs, hsq]
+  calc (pairs.filter bad).length * S.length ^ n + S.length ^ n * S.length * c
+      ≤ (n + 1) * S.length ^ n * S.length ^ n + S.length ^ n * ((5 * n + 4) * S.length ^ n) := by
+        apply Nat.add_le_add (Nat.mul_le_mul_right _ hbad)
+        rw [Nat.mul_assoc]
+        exact Nat.mul_le_mul_left _ hc
+    _ = (6 * n + 5) * (S.length ^ n * S.length ^ n) := by
+        generalize S.length ^ n = X
+        rw [show 6 * n + 5 = (n + 1) + (5 * n + 4) by omega, Nat.add_mul (n + 1) (5 * n + 4)]
+        congr 1 <;> ac_rfl
+
+/-- Over all of `E4` and for at most `2^64` positions per layer, the composed
+check accepts a false claim with probability below `2^-231`. -/
+theorem fusedLinearVanish_sumcheck_total_error (S : List E4) (nd : S.Nodup)
+    (full : S.length = P60 ^ 4) (n : Nat) (hn : n ≤ 64)
+    (L W : Nat → E4) (q target : E4)
+    (hFail : Spliff.total (2 ^ n) (fun x => L x * W x) ≠ target ∨
+             ∃ x0, x0 < 2 ^ n ∧ vanish2Bit (W x0) ≠ 0)
+    (first : List E4 → E4 → Fin 10 → E4)
+    (rest : List E4 → E4 → E4 → PolyDStrategy E4 5) :
+    Frac.ofDiv ((radixCoins S n).filter fun c =>
+      verifyRadixSumcheck target (first c.1.1 c.1.2) (rest c.1.1 c.1.2)
+        (radixIntegrand L W q c.1.1 c.1.2 c.2) c.2).length (radixCoins S n).length <
+      Frac.twoNeg 231 := by
+  have count := fusedLinearVanish_sumcheck_total_sound S nd n L W q target hFail first rest
+  have pos : 0 < S.length := by rw [full]; decide
+  have room : 389 * 2 ^ 231 < S.length := by rw [full]; decide
+  rw [radixCoins_length]
+  have hden : 0 < S.length ^ (2 * n + 1) := Nat.pow_pos pos
+  unfold Frac.ofDiv Frac.twoNeg
+  simp only [hden, ↓reduceDIte, Frac.lt_def, Nat.one_mul]
+  have hpow : 0 < S.length ^ (2 * n) := Nat.pow_pos pos
+  calc _ ≤ (6 * n + 5) * S.length ^ (2 * n) * 2 ^ 231 := Nat.mul_le_mul_right _ count
+    _ ≤ 389 * S.length ^ (2 * n) * 2 ^ 231 :=
+        Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (by omega))
+    _ = S.length ^ (2 * n) * (389 * 2 ^ 231) := by ac_rfl
+    _ < S.length ^ (2 * n) * S.length := Nat.mul_lt_mul_of_pos_left room hpow
+    _ = S.length ^ (2 * n + 1) := (Nat.pow_succ ..).symm
 /-! ### Exact Integer Recomposition Bounds (`Y`, `Z`, `G`, `C`, and Recursive Folds `W_{i+1}`) -/
 
 /-- Unsigned `b`-bit recomposition `∑_{k < b} 2^k · d_k` from `1`-bit digits `d_k ∈ {0, 1}`. -/
@@ -2999,42 +3352,38 @@ theorem fast_pcs_rank12_8sigma_and_msis_200bit_certified :
     25 * 25 * 100000 < 4 * (PCS_RANK_FAST * 64) * 59 * 363 := by
   decide
 
-/-- **Kernel-Verified (`decide`) Direct 1-Column `≤ 256`-Ring Whiteout Terminal Leaf Security
-(`whiteout_1col_leaf_256_msis_130bit_certified`)**:
-For EVERY payload `dataRings ≤ 256` on the direct 1-column Whiteout Mod-4 hiding terminal leaf
-(eliminating the 16-column clear-partial `Columns` tail!), verifies non-wrap `< (P60 / 2)^2` AND
-the exact Chen–Nguyen `> 130`-bit quantum Module-SIS floor (`BKZ ≥ 491`, `0.265 * 491 = 130.12 > 130`,
-`log₂(δ(491)) > 496 / 100000`) for all three Whiteout profiles (`k ∈ {24, 25, 26}`):
-- `CompactZk` (`rank = 22, lSec = 24, k = 24, cOp = 80`): `BKZ = 527.2` (`139.7`-bit Q at `4·cOp`), `491.8` (`130.3`-bit Q at `8·cOp`),
-- `ZeroAbortZk` (`rank = 24, lSec = 26, k = 25, cOp = 160`): `BKZ = 519.0` (`137.5`-bit Q at `4·cOp`),
-- `StatLhlZk` (`rank = 26, lSec = 72, k = 26, cOp = 160`): `BKZ = 539.8` (`143.0`-bit Q at `4·cOp`), `506.2` (`134.1`-bit Q at `8·cOp`)! -/
-theorem whiteout_1col_leaf_256_msis_130bit_certified (dataRings : Nat)
+/-- Radius bounds of the direct 1-column Whiteout terminal for every
+payload of at most 256 data rings, per profile `(rank, bank, k, cOp)`:
+`(22, 24, 24, 80)`, `(24, 26, 25, 160)` and `(26, 78, 26, 160)`. With
+`B = 2 (dataRings + bank + rank) · 64 · 2^(2k)` the squared collision
+radius `(8 cOp)² B` stays below `(P60 / 2)²`, and the squared radii at
+`8 cOp` and `4 cOp` stay below the listed powers of two. Block-size
+estimates at these radii are in `Spliff.HardnessEstimates`. -/
+theorem whiteout_1col_leaf_256_radius_bounds (dataRings : Nat)
     (hRings : dataRings ≤ LEAF_MAX_RINGS_FAST) :
     -- CompactZk (`k = 24`, `rank = 22`, `lSec = 24`, `cOp = 80`)
     (let B := 2 * (dataRings + 24 + 22) * 64 * 2 ^ (2 * 24)
      (8 * 80) * (8 * 80) * B < (P60 / 2) * (P60 / 2) ∧
      (8 * 80) * (8 * 80) * B < 2 ^ 82 ∧
-     (4 * 80) * (4 * 80) * B < 2 ^ 80 ∧
-     40 * 40 * 100000 * 10 < 4 * (22 * 64) * 599 * 496) ∧
+     (4 * 80) * (4 * 80) * B < 2 ^ 80) ∧
     -- ZeroAbortZk (`k = 25`, `rank = 24`, `lSec = 26`, `cOp = 160`)
     (let B := 2 * (dataRings + 26 + 24) * 64 * 2 ^ (2 * 25)
      (8 * 160) * (8 * 160) * B < (P60 / 2) * (P60 / 2) ∧
-     (4 * 160) * (4 * 160) * B < 2 ^ 84 ∧
-     42 * 42 * 100000 * 10 < 4 * (24 * 64) * 599 * 496) ∧
-    -- StatLhlZk (`k = 26`, `rank = 26`, `lSec = 72`, `cOp = 160`)
-    (let B := 2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26)
+     (8 * 160) * (8 * 160) * B < 2 ^ 86 ∧
+     (4 * 160) * (4 * 160) * B < 2 ^ 84) ∧
+    -- StatLhlZk (`k = 26`, `rank = 26`, `lSec = 78`, `cOp = 160`)
+    (let B := 2 * (dataRings + 78 + 26) * 64 * 2 ^ (2 * 26)
      (8 * 160) * (8 * 160) * B < (P60 / 2) * (P60 / 2) ∧
      (8 * 160) * (8 * 160) * B < 2 ^ 89 ∧
-     (4 * 160) * (4 * 160) * B < 2 ^ 87 ∧
-     44 * 44 * 100000 * 10 < 4 * (26 * 64) * 599 * 496) := by
+     (4 * 160) * (4 * 160) * B < 2 ^ 87) := by
   unfold LEAF_MAX_RINGS_FAST at hRings
   dsimp only
   have hB1 : 2 * (dataRings + 24 + 22) * 64 ≤ 2 * (256 + 24 + 22) * 64 :=
     Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 24) 22))
   have hB2 : 2 * (dataRings + 26 + 24) * 64 ≤ 2 * (256 + 26 + 24) * 64 :=
     Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 26) 24))
-  have hB3 : 2 * (dataRings + 72 + 26) * 64 ≤ 2 * (256 + 72 + 26) * 64 :=
-    Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 72) 26))
+  have hB3 : 2 * (dataRings + 78 + 26) * 64 ≤ 2 * (256 + 78 + 26) * 64 :=
+    Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 78) 26))
   have hP60 : 2 ^ 58 < P60 / 2 := by decide
   have hP60Sq : 2 ^ 116 < (P60 / 2) * (P60 / 2) := by
     rw [show (116 : Nat) = 58 + 58 by decide, Nat.pow_add]
@@ -3062,22 +3411,22 @@ theorem whiteout_1col_leaf_256_msis_130bit_certified (dataRings : Nat)
     have hcoeff : (4 * 160) * (4 * 160) * (2 * (dataRings + 26 + 24) * 64) < 2 ^ 34 :=
       Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB2) (by decide)
     exact hpowMul _ 34 50 hcoeff
-  have h3_8 : (8 * 160) * (8 * 160) * (2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 89 := by
+  have h3_8 : (8 * 160) * (8 * 160) * (2 * (dataRings + 78 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 89 := by
     rw [← Nat.mul_assoc, show (2 * 26 : Nat) = 52 by decide, show (89 : Nat) = 37 + 52 by decide]
-    have hcoeff : (8 * 160) * (8 * 160) * (2 * (dataRings + 72 + 26) * 64) < 2 ^ 37 :=
+    have hcoeff : (8 * 160) * (8 * 160) * (2 * (dataRings + 78 + 26) * 64) < 2 ^ 37 :=
       Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
     exact hpowMul _ 37 52 hcoeff
-  have h3_4 : (4 * 160) * (4 * 160) * (2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 87 := by
+  have h3_4 : (4 * 160) * (4 * 160) * (2 * (dataRings + 78 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 87 := by
     rw [← Nat.mul_assoc, show (2 * 26 : Nat) = 52 by decide, show (87 : Nat) = 35 + 52 by decide]
-    have hcoeff : (4 * 160) * (4 * 160) * (2 * (dataRings + 72 + 26) * 64) < 2 ^ 35 :=
+    have hcoeff : (4 * 160) * (4 * 160) * (2 * (dataRings + 78 + 26) * 64) < 2 ^ 35 :=
       Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
     exact hpowMul _ 35 52 hcoeff
   have h82 : 2 ^ 82 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
   have h86 : 2 ^ 86 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
   have h89 : 2 ^ 89 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
-  refine ⟨⟨Nat.lt_trans h1_8 (Nat.lt_of_le_of_lt h82 hP60Sq), h1_8, h1_4, by decide⟩,
-          ⟨Nat.lt_trans h2_8 (Nat.lt_of_le_of_lt h86 hP60Sq), h2_4, by decide⟩,
-          ⟨Nat.lt_trans h3_8 (Nat.lt_of_le_of_lt h89 hP60Sq), h3_8, h3_4, by decide⟩⟩
+  refine ⟨⟨Nat.lt_trans h1_8 (Nat.lt_of_le_of_lt h82 hP60Sq), h1_8, h1_4⟩,
+          ⟨Nat.lt_trans h2_8 (Nat.lt_of_le_of_lt h86 hP60Sq), h2_8, h2_4⟩,
+          ⟨Nat.lt_trans h3_8 (Nat.lt_of_le_of_lt h89 hP60Sq), h3_8, h3_4⟩⟩
 
 /-! ### Bottom-Up `L → 0` Recursive Extraction Theorem (`fast_hiding_pcs_bottom_up_extraction`) -/
 
@@ -3211,6 +3560,17 @@ def error (i : Fin rank) : R60 :=
 
 def signed (i : Fin data) (k : Fin 64) : Int :=
   centeredF60 (fork.witness (i.castLE fork.dataLeWidth) k)
+
+/-- `(z₁ - z₂) - (c₁ - c₂) x'` on the key columns: the two responses minus a
+competing opening scaled by the challenge difference. -/
+def gapData (x' : Fin width → Fin 64 → Int) : Fin width → Fin 64 → Int :=
+  fun c k => (fork.z1_1 c k - fork.z1_2 c k) -
+    mulPoly64Int (fun t => fork.c1 t - fork.c2 t) (x' c) k
+
+/-- The same difference on the identity block. -/
+def gapError (e' : Fin rank → Fin 64 → Int) : Fin rank → Fin 64 → Int :=
+  fun r k => (fork.z2_1 r k - fork.z2_2 r k) -
+    mulPoly64Int (fun t => fork.c1 t - fork.c2 t) (e' r) k
 
 end WhiteoutResponses
 
@@ -3423,8 +3783,9 @@ theorem whiteout_response_extract {termRank termWidth dataRings B_term : Nat}
           T_term r) →
       ((∃ c : Fin termWidth, intToRq P60 64 (x' c) ≠ xExt c) ∨
        (∃ r : Fin termRank, intToRq P60 64 (e' r) ≠ eExt r)) →
-      Nonempty (LeafWhiteoutMsisCollision termRank termWidth A_term
-        (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)))) := by
+      ∃ col : LeafWhiteoutMsisCollision termRank termWidth A_term
+          (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)),
+        col.v1 = fork.gapData x' ∧ col.v2 = fork.gapError e') := by
   dsimp only [WhiteoutResponses.signed, WhiteoutResponses.witness, WhiteoutResponses.error,
     WhiteoutResponses.inverse]
   let δInt : Fin 64 → Int := fun k => fork.c1 k - fork.c2 k
@@ -3555,43 +3916,45 @@ theorem whiteout_response_extract {termRank termWidth dataRings B_term : Nat}
         have hle := Nat.mul_le_mul_left ((64 * 4) * (64 * 4)) hBalt
         omega
       omega
-    exact ⟨⟨v1, v2, hNz, hL2, hKer⟩⟩
+    exact ⟨⟨v1, v2, hNz, hL2, hKer⟩, rfl, rfl⟩
 
-/-- **Direct 1-Column `≤ 256`-Ring Whiteout Terminal Leaf Extraction (`whiteout_1col_leaf_extract`)**:
-Starting from two accepting Mod-4 Whiteout openings `(c_1, z_{1,1}, z_{2,1})` and
-`(c_2, z_{1,2}, z_{2,2})` (`c_1 ≠ c_2`, `‖c_1 - c_2‖_∞ ≤ 4`) plus the terminal vanishing check
-on the `dataRings ≤ 256` data rings:
-1. Extracts `xExt = (c_1 - c_2)^{-1} (z_{1,1} - z_{1,2})` and `eExt = (c_1 - c_2)^{-1} (z_{2,1} - z_{2,2})`
-   opening `T_term` (`A_term · xExt + eExt = T_term` in `R_60^{termRank}`),
-2. Extracts the exact small-digit integer witness `W_L : Fin dataRings → Fin 64 → Int` whose EVERY
-   coordinate satisfies `mode.ValidDigitInt (W_L i k)` (`{0, 1}` or `{-2, -1, 0, 1}`) with ZERO
-   prior `Short` assumption and `intToRq (W_L i) = xExt i`,
-3. Any competing bounded opening `(x', e') ≠ (xExt, eExt)` with `l2Sq x' e' ≤ B_alt` yields an
-   explicit `LeafWhiteoutMsisCollision` with `l2Sq v1 v2 ≤ 2 * (4 * B_term + (64 * 4)^2 * B_alt)`! -/
+/-- What two accepting openings of a leaf of at most 256 data rings give.
+1. The cleared responses `xExt = (c₁ - c₂)⁻¹ (z₁,₁ - z₁,₂)` and
+   `eExt = (c₁ - c₂)⁻¹ (z₂,₁ - z₂,₂)` open the terminal root.
+2. The signed data prefix `W_L` of `xExt` has every digit in `{0, 1}` or
+   `{-2, -1, 0, 1}`, and `W_L` reduces to that prefix.
+3. For a competing opening `(x', e') ≠ (xExt, eExt)` of the same root with
+   `l2Sq x' e' ≤ B_alt`, the pair `(gapData x', gapError e')` is a nonzero
+   kernel vector of `[A_term | I]` within the stated squared norm. -/
+def WhiteoutLeafFork.Opened {mode : DigitMode} {termRank termWidth dataRings B_term : Nat}
+    {A_term : Fin termRank → Fin termWidth → R60} {T_term : Fin termRank → R60}
+    (fork : WhiteoutLeafFork mode termRank termWidth dataRings A_term T_term B_term) : Prop :=
+  let xExt := fork.witness
+  let eExt := fork.error
+  let W_L := fork.signed
+  (∀ r : Fin termRank, (fun k => dotR60 (A_term r) xExt k + eExt r k) = T_term r) ∧
+  (∀ (i : Fin dataRings) (k : Fin 64), mode.ValidDigitInt (W_L i k)) ∧
+  (∀ i : Fin dataRings,
+    intToRq P60 64 (W_L i) = xExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt fork.dataLeWidth⟩) ∧
+  (∀ (x' : Fin termWidth → Fin 64 → Int) (e' : Fin termRank → Fin 64 → Int) (B_alt : Nat),
+    l2Sq x' e' ≤ B_alt →
+    (∀ r : Fin termRank,
+      (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (x' c)) k + intToRq P60 64 (e' r) k) =
+        T_term r) →
+    ((∃ c : Fin termWidth, intToRq P60 64 (x' c) ≠ xExt c) ∨
+     (∃ r : Fin termRank, intToRq P60 64 (e' r) ≠ eExt r)) →
+    ∃ col : LeafWhiteoutMsisCollision termRank termWidth A_term
+        (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)),
+      col.v1 = fork.gapData x' ∧ col.v2 = fork.gapError e')
+
+/-- Leaf extraction from two accepting Mod-4 Whiteout openings with
+`c₁ ≠ c₂`, `‖c₁ - c₂‖∞ ≤ 4` and the vanishing check on the data rings. -/
 theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRings B_term : Nat}
     {A_term : Fin termRank → Fin termWidth → R60} {T_term : Fin termRank → R60}
     (fork : WhiteoutLeafFork mode termRank termWidth dataRings A_term T_term B_term) :
-    let xExt := fork.witness
-    let eExt := fork.error
-    let W_L := fork.signed
-    -- (1) Exact ring opening `A_term · xExt + eExt = T_term`
-    (∀ r : Fin termRank, (fun k => dotR60 (A_term r) xExt k + eExt r k) = T_term r) ∧
-    -- (2) Extracted `W_L` has every digit strictly in `{0, 1}` / `{-2, -1, 0, 1}` and matches `xExt`
-    (∀ (i : Fin dataRings) (k : Fin 64), mode.ValidDigitInt (W_L i k)) ∧
-    (∀ i : Fin dataRings,
-      intToRq P60 64 (W_L i) = xExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt fork.dataLeWidth⟩) ∧
-    -- (3) Any competing opening `(x', e')` with `(intToRq x', intToRq e') ≠ (xExt, eExt)` yields
-    --     an explicit short `[A_term | I]` Module-SIS collision!
-    (∀ (x' : Fin termWidth → Fin 64 → Int) (e' : Fin termRank → Fin 64 → Int) (B_alt : Nat),
-      l2Sq x' e' ≤ B_alt →
-      (∀ r : Fin termRank,
-        (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (x' c)) k + intToRq P60 64 (e' r) k) =
-          T_term r) →
-      ((∃ c : Fin termWidth, intToRq P60 64 (x' c) ≠ xExt c) ∨
-       (∃ r : Fin termRank, intToRq P60 64 (e' r) ≠ eExt r)) →
-      Nonempty (LeafWhiteoutMsisCollision termRank termWidth A_term
-        (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)))) := by
+    fork.Opened := by
   obtain ⟨opened, agrees, binding⟩ := whiteout_response_extract fork.toWhiteoutResponses
+  unfold WhiteoutLeafFork.Opened
   exact ⟨opened, fun i k => (mode.vanish_centeredF60_iff _).mp (fork.vanishOk i k), agrees, binding⟩
 
 /-- Number of small-digit planes encoding a folded coefficient (`14` for 1-bit, `8` for 2-bit). -/
@@ -3654,6 +4017,15 @@ def LayerFork.witness {mode : DigitMode} {pcsRank m rBlk : Nat}
   centeredF60 (mulRq P60 64 (invRq P60 3 ZETA16 δ)
     (fun t => intToRq P60 64 w₁ t - intToRq P60 64 w₂ t) k)
 
+/-- `(w₁ - w₂) - (c₁ - c₂) W_alt` on block `j`: the two folded responses
+minus a competing opening of the block scaled by the challenge difference. -/
+def LayerFork.gap {mode : DigitMode} {pcsRank m rBlk : Nat}
+    {A : Fin pcsRank → Fin rBlk → R60} (step : LayerFork mode pcsRank m rBlk A)
+    (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int) : Fin rBlk → Fin 64 → Int :=
+  fun i k =>
+    (mode.recomposeFold (step.wDigits1 j i k) - mode.recomposeFold (step.wDigits2 j i k)) -
+      mulPoly64Int (fun t => step.cFork1 j t - step.cFork2 j t) (W_alt i) k
+
 structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
     (A_inner : Fin pcsRank → Fin rBlk → R60) extends LayerFork mode pcsRank m rBlk A_inner where
   -- Layer `h + 1`'s vanishing check guarantees every digit plane lies in `{0, 1}` / `{-2, -1, 0, 1}`
@@ -3662,19 +4034,28 @@ structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
   wDigitsValid2 : ∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64) (p : Nat),
     p < mode.foldPlanes → mode.ValidDigitInt (wDigits2 j i k p)
 
+/-- What one layer fork gives. The cleared response of every block has
+small digits and opens the block image. For a different digit-valid opening
+`W_alt` of block `j`, `step.gap j W_alt` is a nonzero kernel vector of the
+key with entries of magnitude at most `2 * mode.foldBound + 256 * mode.dMax`. -/
+def RecursiveLayerStep.Opened {mode : DigitMode} {pcsRank m rBlk : Nat}
+    {A_inner : Fin pcsRank → Fin rBlk → R60}
+    (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) : Prop :=
+  (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (step.witness j i k)) ∧
+  (∀ (j : Fin m) (r : Fin pcsRank),
+    dotR60 (A_inner r) (fun i => intToRq P60 64 (step.witness j i)) = step.T j r) ∧
+  (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
+    (∀ i k, mode.ValidDigitInt (W_alt i k)) →
+    (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
+    (∃ i k, W_alt i k ≠ step.witness j i k) →
+    ∃ col : InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax),
+      col.v = step.gap j W_alt)
+
 /-- Deterministic opening at one layer, used to index the next set of planes. -/
 theorem layer_fork_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
     {A_inner : Fin pcsRank → Fin rBlk → R60}
-    (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) :
-    let W_h := step.witness
-    (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (W_h j i k)) ∧
-    (∀ (j : Fin m) (r : Fin pcsRank),
-      dotR60 (A_inner r) (fun i => intToRq P60 64 (W_h j i)) = step.T j r) ∧
-    (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
-      (∀ i k, mode.ValidDigitInt (W_alt i k)) →
-      (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
-      (∃ i k, W_alt i k ≠ W_h j i k) →
-      Nonempty (InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax))) := by
+    (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) : step.Opened := by
+  unfold RecursiveLayerStep.Opened
   let wFork1 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : Int := mode.recomposeFold (step.wDigits1 j i k)
   let wFork2 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : Int := mode.recomposeFold (step.wDigits2 j i k)
   have hBound1 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : (wFork1 j i k).natAbs ≤ mode.foldBound :=
@@ -3762,26 +4143,37 @@ theorem layer_fork_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
         rw [← centeredF60_intToFq (W_alt i0 k0) hbd]
         exact congrArg centeredF60 (congrFun hm.symm k0)
       exact hne0 hW_eq
-    exact ⟨⟨v, hNz, hInf, hSq, hKer⟩⟩
+    exact ⟨⟨v, hNz, hInf, hSq, hKer⟩, rfl⟩
 
-/-- **Single-Hop Recursive Layer Extraction (`recursive_layer_step_extract`)**:
-Derives `|w_h| ≤ mode.foldBound` bottom-up from layer `h + 1`'s vanishing-checked digits via
-`DigitMode.recomposeFold_bound` (zero `wBound` precondition!), extracts `W_h` strictly in
-`{0, 1}` / `{-2, -1, 0, 1}` opening `T_j`, and proves uniqueness up to an explicit
-`InnerMsisCollision` with `‖v‖_∞ ≤ 2 * mode.foldBound + 256 * mode.dMax` (`≤ 66,048` for the two-bit mode). -/
-theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
-    {A_inner : Fin pcsRank → Fin rBlk → R60}
-    (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) :
-    ∃ W_h : Fin m → Fin rBlk → Fin 64 → Int,
-      (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (W_h j i k)) ∧
-      (∀ (j : Fin m) (r : Fin pcsRank),
-        dotR60 (A_inner r) (fun i => intToRq P60 64 (W_h j i)) = step.T j r) ∧
-      (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
-        (∀ i k, mode.ValidDigitInt (W_alt i k)) →
-        (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
-        (∃ i k, W_alt i k ≠ W_h j i k) →
-        Nonempty (InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax))) :=
-  ⟨step.witness, layer_fork_extract step⟩
+/-- Two digit-valid openings of one block image differ by a nonzero kernel
+vector of the key with entries of magnitude at most `2 * mode.dMax`. -/
+theorem digit_openings_collide {mode : DigitMode} {pcsRank rBlk : Nat}
+    {A_inner : Fin pcsRank → Fin rBlk → R60} {T : Fin pcsRank → R60}
+    {w w' : Fin rBlk → Fin 64 → Int}
+    (valid : ∀ i k, mode.ValidDigitInt (w i k)) (valid' : ∀ i k, mode.ValidDigitInt (w' i k))
+    (opens : ∀ r, dotR60 (A_inner r) (fun i => intToRq P60 64 (w i)) = T r)
+    (opens' : ∀ r, dotR60 (A_inner r) (fun i => intToRq P60 64 (w' i)) = T r)
+    (ne : ∃ i k, w' i k ≠ w i k) :
+    ∃ col : InnerMsisCollision pcsRank rBlk A_inner (2 * mode.dMax),
+      col.v = fun i k => w' i k - w i k := by
+  let v : Fin rBlk → Fin 64 → Int := fun i k => w' i k - w i k
+  have small (i : Fin rBlk) (k : Fin 64) : (v i k).natAbs ≤ 2 * mode.dMax := by
+    have a := mode.validDigit_natAbs_le _ (valid i k)
+    have b := mode.validDigit_natAbs_le _ (valid' i k)
+    have t := Int.natAbs_sub_le (w' i k) (w i k)
+    dsimp only [v]
+    omega
+  have kernel (r : Fin pcsRank) :
+      dotR60 (A_inner r) (fun i => intToRq P60 64 (v i)) = zeroRq P60 64 := by
+    have hrew : (fun i => intToRq P60 64 (v i)) = fun i k =>
+        intToRq P60 64 (w' i) k - intToRq P60 64 (w i) k := funext fun i => intToRq_sub _ _
+    rw [hrew, uprot% dotR60_sub, opens r, opens' r]
+    funext k
+    unfold zeroRq
+    grind only
+  obtain ⟨i, k, h⟩ := ne
+  exact ⟨⟨v, ⟨i, k, by dsimp only [v]; omega⟩, small,
+    uprot% vecSq64_bound_const v _ small, kernel⟩, rfl⟩
 
 /-- The recursive hiding PCS chain runs from layer 0 to a single
 Whiteout terminal column of at most 256 rings at layer L. -/
@@ -3807,17 +4199,25 @@ def FastPcsChain.rootBlocks {mode : DigitMode} {pcsRank m rBlk termRank termWidt
   | 0, .leaf _ => none
   | _ + 1, .layer step _ => some step.T
 
-/-- **Full Bottom-Up `L → 0` Extraction Theorem (`fast_hiding_pcs_bottom_up_extraction`)**:
-Inducts backward from the direct 1-column `≤ 256`-ring Whiteout terminal leaf (`L = 0`) through
-every recursive layer `L → L - 1 → … → 0` (with **zero `Short` / `wBound` preconditions** at
-intermediate layers — bounds are derived bottom-up from vanishing-checked digit recomposition!),
-extracting:
-- For `L = 0` (terminal leaf): exact small-digit `W_L` (`{0, 1}` or `{-2, -1, 0, 1}`) opening `T_term`,
-  unique up to `LeafWhiteoutMsisCollision` (`> 130`-bit quantum MSIS),
-- For `L = depth + 1` (recursive chain): exact small-digit top witness `W_0 : Fin m → Fin rBlk → Fin 64 → Int`
-  (`{0, 1}` or `{-2, -1, 0, 1}`) opening every block `step.T j` AND certifying all intermediate
-  layers `1 .. L` all the way to the Whiteout leaf, unique at EVERY layer up to
-  `InnerMsisCollision` (`‖v‖_∞ ≤ 2 · mode.foldBound + 256 · mode.dMax ≤ 66,048` for the two-bit mode). -/
+/-- The fork data of every node of the chain open that node's commitment. -/
+def FastPcsChain.Extracted {mode : DigitMode}
+    {pcsRank m rBlk termRank termWidth dataRings B_term : Nat}
+    {A_inner : Fin pcsRank → Fin rBlk → R60}
+    {A_term : Fin termRank → Fin termWidth → R60}
+    {T_term : Fin termRank → R60} :
+    {L : Nat} → FastPcsChain mode pcsRank m rBlk termRank termWidth dataRings B_term A_inner A_term T_term L →
+      Prop
+  | 0, .leaf fork => fork.Opened
+  | _ + 1, .layer step next => step.Opened ∧ next.Extracted
+
+/-- At the leaf and at every layer of the chain, the cleared fork response
+has small digits and opens the node's commitment: the terminal root at the
+leaf, every block image `step.T j` at a layer. The leaf digits are the signed
+prefix of the cleared terminal response. A different opening of a node's
+commitment differs from that node's fork responses by a named nonzero kernel
+vector of the node's key (`WhiteoutLeafFork.Opened`, `RecursiveLayerStep.Opened`).
+Each layer carries the digit validity of its own fold planes as fields of
+`RecursiveLayerStep`. `Stepped.bottom_up` derives them from the child nodes. -/
 theorem fast_hiding_pcs_bottom_up_extraction
     {mode : DigitMode} {pcsRank m rBlk termRank termWidth dataRings B_term : Nat}
     {A_inner : Fin pcsRank → Fin rBlk → R60}
@@ -3825,38 +4225,10 @@ theorem fast_hiding_pcs_bottom_up_extraction
     {T_term : Fin termRank → R60} :
     ∀ {L : Nat}
       (chain : FastPcsChain mode pcsRank m rBlk termRank termWidth dataRings B_term A_inner A_term T_term L),
-      -- (1) Terminal 1-column Whiteout leaf extracts exact small-digit `W_L` opening `T_term`
-      (∃ (W_L : Fin dataRings → Fin 64 → Int) (xExt : Fin termWidth → R60) (eExt : Fin termRank → R60),
-        (∀ i k, mode.ValidDigitInt (W_L i k)) ∧
-        (∀ r, (fun k => dotR60 (A_term r) xExt k + eExt r k) = T_term r)) ∧
-      -- (2) If `L ≥ 1`, top layer `0` extracts exact small-digit `W_0` opening `rootBlocks`
-      --     and unique up to a short `InnerMsisCollision` at `PCS_RANK = 12`!
-      (∀ (T0 : Fin m → Fin pcsRank → R60), chain.rootBlocks = some T0 →
-        ∃ W_0 : Fin m → Fin rBlk → Fin 64 → Int,
-          (∀ j i k, mode.ValidDigitInt (W_0 j i k)) ∧
-          (∀ j r, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_0 j i)) = T0 j r) ∧
-          (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
-            (∀ i k, mode.ValidDigitInt (W_alt i k)) →
-            (∀ r, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = T0 j r) →
-            (∃ i k, W_alt i k ≠ W_0 j i k) →
-            Nonempty (FastPcsMsisCollision pcsRank rBlk termRank termWidth A_inner A_term
-              (2 * mode.foldBound + 256 * mode.dMax)
-              (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_term)))))
-  | 0, .leaf fork => by
-    obtain ⟨hOpen, hValid, _, _⟩ := whiteout_1col_leaf_extract fork
-    refine ⟨⟨_, _, _, hValid, hOpen⟩, ?_⟩
-    intro T0 hEq; simp [FastPcsChain.rootBlocks] at hEq
-  | depth + 1, .layer step next => by
-    obtain ⟨hLeaf, _⟩ := fast_hiding_pcs_bottom_up_extraction next
-    obtain ⟨W_0, hValid, hOpen, hUniq⟩ := recursive_layer_step_extract step
-    refine ⟨hLeaf, ?_⟩
-    intro T0 hEq
-    simp only [FastPcsChain.rootBlocks] at hEq
-    injection hEq with hT
-    subst hT
-    refine ⟨W_0, hValid, hOpen, fun j W_alt hAV hAO hAN => ?_⟩
-    obtain ⟨col⟩ := hUniq j W_alt hAV hAO hAN
-    exact ⟨.inner 0 col⟩
+      chain.Extracted
+  | 0, .leaf fork => whiteout_1col_leaf_extract fork
+  | _ + 1, .layer step next =>
+    ⟨layer_fork_extract step, fast_hiding_pcs_bottom_up_extraction next⟩
 
 /-! ## Stepped radix-four openings -/
 
@@ -3907,7 +4279,8 @@ abbrev Matrix := Fin PCS_RANK_FAST → Fin R_BLK_STEPPED → R60
 def keyPrefix (A : Matrix) {r : Nat} (h : r ≤ R_BLK_STEPPED) :=
   fun row (i : Fin r) => A row (i.castLE h)
 
-private def extend {r n : Nat} (v : Fin r → Fin 64 → Int) (i : Fin n) : Fin 64 → Int :=
+/-- A vector on a key prefix, followed by zero rings. -/
+def extend {r n : Nat} (v : Fin r → Fin 64 → Int) (i : Fin n) : Fin 64 → Int :=
   if h : i.val < r then v ⟨i.val, h⟩ else fun _ => 0
 
 private theorem dot_extend {r n : Nat} (h : r ≤ n) (a : Fin n → R60)
@@ -3938,14 +4311,14 @@ private theorem dot_extend {r n : Nat} (h : r ≤ n) (a : Fin n → R60)
 on the original universal matrix, including its full kernel equation. -/
 theorem prefix_collision {A : Matrix} {r b : Nat} (h : r ≤ R_BLK_STEPPED)
     (c : InnerMsisCollision PCS_RANK_FAST r (keyPrefix A h) b) :
-    Nonempty (InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A b) := by
+    ∃ wide : InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A b, wide.v = extend c.v := by
   let v : Fin R_BLK_STEPPED → Fin 64 → Int := extend c.v
   have small (i : Fin R_BLK_STEPPED) (k : Fin 64) : (v i k).natAbs ≤ b := by
     unfold v extend
     split
     · exact c.infBound _ _
     · exact Nat.zero_le _
-  refine ⟨⟨v, ?_, small, uprot% vecSq64_bound_const v b small, ?_⟩⟩
+  refine ⟨⟨v, ?_, small, uprot% vecSq64_bound_const v b small, ?_⟩, rfl⟩
   · obtain ⟨i, k, ne⟩ := c.nonzero
     refine ⟨i.castLE h, k, ?_⟩
     simp only [v, extend, Fin.val_castLE, i.isLt, ↓reduceDIte]
@@ -4036,7 +4409,8 @@ def Leaf.Opened (l : Leaf term B n) (alt budget : Nat) : Prop :=
         intToRq P60 64 (e r) k) = l.root r) →
     ((∃ i, intToRq P60 64 (x i) ≠ f.witness i) ∨
      (∃ r, intToRq P60 64 (e r) ≠ f.error r)) →
-    Nonempty (LeafWhiteoutMsisCollision rank width term budget))
+    ∃ col : LeafWhiteoutMsisCollision rank width term budget,
+      col.v1 = f.gapData x ∧ col.v2 = f.gapError e)
 
 def Opened (s : Shape cap n) (f : Fork A s) : Prop :=
   (∀ j i k, IsDigit2Int (f.witness j i k)) ∧
@@ -4044,7 +4418,8 @@ def Opened (s : Shape cap n) (f : Fork A s) : Prop :=
   (∀ j (v : Fin s.r → Fin 64 → Int), (∀ i k, IsDigit2Int (v i k)) →
     (∀ r, dotR60 (keyPrefix A s.width r) (fun i => intToRq P60 64 (v i)) = f.T j r) →
     (∃ i k, v i k ≠ f.witness j i k) →
-    Nonempty (InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A 66048))
+    ∃ col : InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A 66048,
+      col.v = extend (f.gap j v))
 
 /-- Keep the openings and binding conclusions at every node of the rewind tree. -/
 def Chain.Extracted (alt budget : Nat) :
@@ -4064,8 +4439,9 @@ theorem bottom_up {d : Planes n} (chain : Chain A term B cap depth n d)
     refine ⟨?_, by omega, l.capacity, l.checked, agrees, opened, ?_⟩
     · exact fun i k => (l.planes_exact i k).1
     · intro x e norm eq ne
-      obtain ⟨col⟩ := binding x e alt norm eq ne
-      exact ⟨⟨col.v1, col.v2, col.nonzero, Nat.le_trans col.l2Bound bound, col.kernel⟩⟩
+      obtain ⟨col, data, error⟩ := binding x e alt norm eq ne
+      exact ⟨⟨col.v1, col.v2, col.nonzero, Nat.le_trans col.l2Bound bound, col.kernel⟩,
+        data, error⟩
   | layer s f left right ih₁ ih₂ =>
     let step : RecursiveLayerStep .twoBit PCS_RANK_FAST s.m s.r (keyPrefix A s.width) :=
       ⟨f, fun j => (ih₁ j).1, fun j => (ih₂ j).1⟩
@@ -4075,8 +4451,9 @@ theorem bottom_up {d : Planes n} (chain : Chain A term B cap depth n d)
       unfold readPlanes
       exact digits _ _ _
     · intro j v valid eq ne
-      obtain ⟨col⟩ := bind j v valid eq ne
-      exact prefix_collision s.width col
+      obtain ⟨col, gap⟩ := bind j v valid eq ne
+      obtain ⟨wide, padded⟩ := prefix_collision s.width col
+      exact ⟨wide, padded.trans (congrArg (extend (n := R_BLK_STEPPED)) gap)⟩
 
 end Stepped
 
@@ -4100,6 +4477,9 @@ open PositiveConeGram.AxiomAudit in
   Spliff.FastHidingPcs.eqVanish_soundness_lt_twoNeg233
   Spliff.FastHidingPcs.fusedLinearVanish_beta_sound_count_le
   Spliff.FastHidingPcs.fusedLinearVanish_joint_sound_count_le
+  Spliff.FastHidingPcs.radixSumcheck_sound_count_le
+  Spliff.FastHidingPcs.fusedLinearVanish_sumcheck_total_sound
+  Spliff.FastHidingPcs.fusedLinearVanish_sumcheck_total_error
   Spliff.FastHidingPcs.degree_fused_1bit_round
   Spliff.FastHidingPcs.degree_fused_2bit_round
   Spliff.FastHidingPcs.degree_radix_round
@@ -4154,7 +4534,7 @@ open PositiveConeGram.AxiomAudit in
   Spliff.FastHidingPcs.Stepped.prefix_collision
   Spliff.FastHidingPcs.Stepped.Leaf.planes_exact
   Spliff.FastHidingPcs.Stepped.bottom_up
-  Spliff.FastHidingPcs.whiteout_1col_leaf_256_msis_130bit_certified
+  Spliff.FastHidingPcs.whiteout_1col_leaf_256_radius_bounds
   Spliff.FastHidingPcs.whiteout_1col_leaf_extract
-  Spliff.FastHidingPcs.recursive_layer_step_extract
+  Spliff.FastHidingPcs.digit_openings_collide
   Spliff.FastHidingPcs.fast_hiding_pcs_bottom_up_extraction

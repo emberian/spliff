@@ -3091,6 +3091,36 @@ theorem theorem3_wald_linear_knowledge_soundness_of_clearing
   rw [havgAdd, havgAdd, havgAdd, havgConst] at h1
   simpa only [err, vAdd] using h1
 
+/-- Per-key form with ordinary rational averages over both finite
+challenge spaces. This exposes the same extractor and two reductions to
+a classical random-oracle simulation with the tape fixed. -/
+theorem finite_draw_extraction {num den : Nat} (clear : Clearing p num den)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+    (g : InteractiveResamplingGame p) (A : Mat) :
+    (∀ W, some W ∈ (runExtractor S g A).support → Witness g A W) ∧
+    AdaptiveQrom.avg law.samples (fun J => AdaptiveQrom.avg (matrices S p.K p.tau)
+      (fun M => AdaptiveQrom.bit (gameAnchorAcceptBool p g A J M))) ≤
+    AdaptiveQrom.value ((runExtractor S g A).prob Option.isSome +
+      (Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+        Frac.ofDiv (p.K * num) den) +
+      (runBcons S g A).prob (won p A (betaConsUncond p)) +
+      (runBuniqWald S g A).prob (won p A (betaUniq p))) := by
+  refine ⟨fun _ h => extractor_sound h, ?_⟩
+  have convert (l : List Mat) (pos : 0 < l.length) (f : Mat → Frac) :
+      val ((draw l).eval f) = AdaptiveQrom.avg l (fun x => val (f x)) := by
+    rw [← show (draw l).E f = val ((draw l).eval f) from rfl, drawE, vDiv _ _ pos]
+    simp only [AdaptiveQrom.avg, Rat.div_def, Rat.natCast_ofNat, Rat.one_mul]
+    rw [Rat.mul_comm]
+  have h := valLE.mp (perKeyLinear clear s hs ht g A)
+  have pos : 0 < (matrices S p.K p.tau).length := by
+    rw [matSize]
+    exact Nat.pow_pos (by have := hs.2.1; omega)
+  have hb (b : Bool) : val (hit b) = AdaptiveQrom.bit b := by cases b <;> simp [hit,AdaptiveQrom.bit]
+  unfold acceptance projections challenges Experiment.prob at h
+  rw [convert _ law.nonempty] at h
+  simp only [convert _ pos, hb] at h
+  exact h
+
 end
 
 /-- Independent-entry Bin1 specialization. -/

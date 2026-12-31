@@ -123,65 +123,84 @@ pub fn commit_reserved(
     let budget = blind_budget(profile).checked_sub(reserved).ok_or(ProveError::Size)?;
     let bank = bank_width(profile, rounds, false);
     let n = (bank + profile.rank()) * PM60_D;
-    // The sampled block is redrawn until its norm is within the budget.
-    // The test reads no witness data, so it leaves the commitment's
-    // dependence on the witness unchanged, and the response sampler then
-    // never refuses a direct opening. For Gaussian blocks the budget is
-    // six standard deviations above the mean (CompactZk) or more.
+    let statistical = matches!(
+        profile,
+        TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72
+    );
+    // The LHL source model needs independent salt coordinates. Request
+    // them from the OS: expanding the proof's 256-bit seed here would cap
+    // the source entropy at 256 bits.
+    let salt = |dst: &mut [i64]| {
+        let mut bytes = Zeroizing::new(vec![0; 3 * dst.len()]);
+        getrandom::fill(&mut bytes).map_err(|_| ProveError::Entropy)?;
+        for (v, b) in dst.iter_mut().zip(bytes.chunks_exact(3)) {
+            *v = i64::from(u32::from_le_bytes([b[0], b[1], b[2] & 3, 0])) - (1 << 17);
+        }
+        Ok::<_, ProveError>(())
+    };
+    x.resize(start + n, 0);
+    // The rings whose sums are published are drawn once. Redrawing them
+    // together with the norm test would favour short digits in sums that
+    // must be exactly uniform.
+    let published = if statistical {
+        let bank = &mut x[start..start + bank * PM60_D];
+        salt(bank)?;
+        // The low 15 bits of each limb carry the uniform residue. The
+        // three high bits stay independent and translate the sum.
+        uniform_groups(
+            bank,
+            false,
+            &mut |buf| getrandom::fill(buf).map_err(|_| ProveError::Entropy),
+            |old, digit| (old & !32767) | digit,
+        )?;
+        bank.len()
+    } else {
+        // Mask and pad rings: centered digits of a uniform residue.
+        // Nothing else in the bank or the error block enters a
+        // published relation.
+        let exposed = exposed_rings(rounds, false) * PM60_D;
+        uniform_groups(
+            &mut x[start..start + exposed],
+            false,
+            &mut |buf| {
+                rng.fill(buf);
+                Ok(())
+            },
+            |_, digit| digit - 16384,
+        )?;
+        exposed
+    };
+    // These positions reconstruct the constant coefficient of m_lin.
+    // All mask digits are covered by the root before drawing any row coin.
+    for j in 0..MASK_RINGS {
+        x[start + j * PM60_D] = 0;
+    }
+    let refused = if reserved > 0 { ProveError::Size } else { ProveError::Response };
+    let Some(budget) = budget.checked_sub(norm(&x[start..start + published])) else {
+        return Err(refused);
+    };
+    // Only the secret block is redrawn until its norm is within what the
+    // published rings left of the budget. The test reads no witness data,
+    // so it leaves the commitment's dependence on the witness unchanged,
+    // and the response sampler then never refuses a direct opening. For
+    // Gaussian blocks the budget is six standard deviations above the
+    // mean (CompactZk) or more.
     for _ in 0..16 {
-        x.truncate(start);
-        if matches!(
-            profile,
-            TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72
-        ) {
-            let mut salt = Zeroizing::new(vec![0; 3 * n]);
-            // The LHL source model needs independent salt coordinates.
-            // Request the entire bank from the OS. Expanding the proof's
-            // 256-bit seed here would cap the source entropy at 256 bits.
-            getrandom::fill(&mut salt).map_err(|_| ProveError::Entropy)?;
-            x.extend(
-                salt.chunks_exact(3)
-                    .map(|b| i64::from(u32::from_le_bytes([b[0], b[1], b[2] & 3, 0])) - (1 << 17)),
-            );
-            // The low 15 bits of each limb carry the uniform residue. The
-            // three high bits stay independent and translate the sum.
-            uniform_groups(
-                &mut x[start..start + bank * PM60_D],
-                false,
-                &mut |buf| getrandom::fill(buf).map_err(|_| ProveError::Entropy),
-                |old, digit| (old & !32767) | digit,
-            )?;
+        let secret = &mut x[start + published..];
+        if statistical {
+            salt(secret)?;
         } else {
-            // Mask and pad rings: centered digits of a uniform residue.
-            // Nothing else in the bank or the error block enters a
-            // published relation.
-            let exposed = exposed_rings(rounds, false) * PM60_D;
-            x.resize(start + n, 0);
-            uniform_groups(
-                &mut x[start..start + exposed],
-                false,
-                &mut |buf| {
-                    rng.fill(buf);
-                    Ok(())
-                },
-                |_, digit| digit - 16384,
-            )?;
             let mut g = DiscreteGaussian::new(16, stream(rng)).ok_or(ProveError::Response)?;
-            g.fill_fixed(&mut x[start + exposed..]);
+            g.fill_fixed(secret);
         }
-        // These positions reconstruct the constant coefficient of m_lin.
-        // All mask digits are covered by the root before drawing any row coin.
-        for j in 0..MASK_RINGS {
-            x[start + j * PM60_D] = 0;
-        }
-        if norm(&x[start..]) <= budget {
+        if norm(secret) <= budget {
             let data = slot_buffer(x);
             let exact = Zeroizing::new(key.map(&data, profile.rank()).ok_or(ProveError::Response)?);
             let root = exact.iter().copied().map(compress_root).collect();
             return Ok(Commitment { root, exact });
         }
     }
-    Err(if reserved > 0 { ProveError::Size } else { ProveError::Response })
+    Err(refused)
 }
 
 fn slot_buffer(x: &[i64]) -> Zeroizing<Vec<Ring60>> {
@@ -227,59 +246,111 @@ fn rotate_add(row: &mut [i64], a: &[i64], j: usize, k: i64) {
 // Kernel::new checks ||x||_2 <= sigma/4 and sigma <= 2^30 for
 // every profile, so both signs fit in i32. Each pair of signs occupies one i64,
 // removing two variable-length loops per ring.
-struct Rotations(Zeroizing<Vec<[i32; 2 * PM60_D]>>);
+type Rotation = [i32; 2 * PM60_D];
+struct Rotations {
+    rows: Zeroizing<Vec<Rotation>>,
+    gram: Zeroizing<[i128; PM60_D]>,
+}
 
 impl Rotations {
     fn new(x: &[i64]) -> Self {
-        Self(Zeroizing::new(
-            x.chunks_exact(PM60_D)
-                .map(|a| {
-                    let mut row = [0; 2 * PM60_D];
-                    for i in 0..PM60_D {
-                        row[i] = -a[i] as i32;
-                        row[i + PM60_D] = a[i] as i32;
-                    }
-                    row
-                })
-                .collect(),
-        ))
+        let rows = x.chunks_exact(PM60_D)
+            .map(|a| {
+                let mut row = [0; 2 * PM60_D];
+                for i in 0..PM60_D {
+                    row[i] = -a[i] as i32;
+                    row[i + PM60_D] = a[i] as i32;
+                }
+                row
+            })
+            .collect();
+        let mut rotations = Self {
+            rows: Zeroizing::new(rows),
+            gram: Zeroizing::new([0; PM60_D]),
+        };
+        // Each partial autocorrelation is bounded by ||x||² <= 2^56.
+        rotations.gram = rotations.dot(x, true);
+        rotations
     }
 
-    fn add(&self, dst: &mut [i64], j: usize, scale: i8) {
-        for (row, a) in dst.as_chunks_mut::<PM60_D>().0.iter_mut().zip(self.0.iter()) {
-            let r = &a[PM60_D - j..2 * PM60_D - j];
-            for i in 0..PM60_D {
-                row[i] += i64::from(scale) * i64::from(r[i]);
-            }
+    fn parallel(&self) -> bool {
+        self.rows.len() >= 256 && rayon::current_num_threads() > 1
+    }
+
+    #[inline(always)]
+    fn window(a: &Rotation, j: usize) -> &[i32; PM60_D] {
+        a[PM60_D - j..].first_chunk().unwrap()
+    }
+
+    #[inline(always)]
+    fn add_row(row: &mut [i64; PM60_D], r: &[i32; PM60_D], scale: i8) {
+        for i in 0..PM60_D {
+            row[i] += i64::from(scale) * i64::from(r[i]);
         }
     }
 
-    fn dot(&self, z: &[i64], j: usize, small: bool) -> i128 {
-        let rows = z.as_chunks::<PM60_D>().0.iter().zip(self.0.iter());
+    fn add(&self, dst: &mut [i64], scales: &[i8; PM60_D]) {
+        let rows = dst.as_chunks_mut::<PM60_D>().0;
+        let apply = |(row, a): (&mut [i64; PM60_D], &Rotation)| {
+            for (j, &scale) in scales.iter().enumerate() {
+                Self::add_row(row, Self::window(a, j), scale);
+            }
+        };
+        if self.parallel() {
+            rows.par_iter_mut()
+                .zip(self.rows.par_iter())
+                .with_min_len(32)
+                .for_each(apply);
+        } else {
+            rows.iter_mut().zip(self.rows.iter()).for_each(apply);
+        }
+    }
+
+    #[inline(always)]
+    fn dot_row(row: &[i64; PM60_D], r: &[i32; PM60_D], small: bool) -> i128 {
         if small {
-            // The initial draw has |z_i| < 13 sigma (51 intervals of
-            // sigma/4). Each |delta| <= 3, so the shift adds
-            // <= 3 sqrt(64) ||x||_2 <= 6 sigma per coordinate. For
-            // sigma <= 2^26 and len <= 65536, z fits i32, and by
-            // Cauchy-Schwarz every partial sum is at most
-            // 19 sigma sqrt(len) ||x||_2 < 2^63. Use widening signed MACs.
+            // The initial draw is below 13 sigma. The steps add at most
+            // 3 sqrt(64) ||x||_2 <= 6 sigma. For sigma <= 2^26, z fits
+            // i32 and each ring sums to at most 19 sigma sqrt(64) ||x||_2
+            // in absolute value. Widen between rings for any input length.
             let mut sum = 0i64;
-            for (row, a) in rows {
-                let r = &a[PM60_D - j..2 * PM60_D - j];
-                for i in 0..PM60_D {
-                    sum += i64::from(row[i] as i32) * i64::from(r[i]);
-                }
+            for i in 0..PM60_D {
+                sum += i64::from(row[i] as i32) * i64::from(r[i]);
             }
             i128::from(sum)
         } else {
             let mut sum = 0i128;
-            for (row, a) in rows {
-                let r = &a[PM60_D - j..2 * PM60_D - j];
-                for i in 0..PM60_D {
-                    sum += i128::from(row[i]) * i128::from(r[i]);
-                }
+            for i in 0..PM60_D {
+                sum += i128::from(row[i]) * i128::from(r[i]);
             }
             sum
+        }
+    }
+
+    // Accumulate all rotations while each pair of rings is in cache.
+    fn dot(&self, z: &[i64], small: bool) -> Zeroizing<[i128; PM60_D]> {
+        let rows = z.as_chunks::<PM60_D>().0;
+        let block = |(rows, rotations): (&[[i64; PM60_D]], &[Rotation])| {
+            let mut sums = Zeroizing::new([0i128; PM60_D]);
+            for (row, a) in rows.iter().zip(rotations) {
+                for (j, sum) in sums.iter_mut().enumerate() {
+                    *sum += Self::dot_row(row, Self::window(a, j), small);
+                }
+            }
+            sums
+        };
+        if self.parallel() {
+            rows.par_chunks(32)
+                .zip(self.rows.par_chunks(32))
+                .map(block)
+                .reduce(|| Zeroizing::new([0; PM60_D]), |mut a, b| {
+                    for j in 0..PM60_D {
+                        a[j] += b[j];
+                    }
+                    a
+                })
+        } else {
+            block((rows, &self.rows))
         }
     }
 }
@@ -511,13 +582,21 @@ impl Kernel {
         coins: &mut DiscreteGaussian,
     ) -> Option<()> {
         let sigma_sq = self.denom / self.variance;
-        let small = sigma_sq <= 1 << 52 && z.len() <= 65536;
+        // Signed rotation R is orthogonal. Each earlier update contributes
+        // delta_i <R^i x, R^j x> = delta_i <x, R^(j-i) x> to the next dot.
+        // Decide in order, then apply the 64 updates in a single pass.
+        let dots = x.dot(z, sigma_sq <= 1 << 52);
+        let mut deltas = Zeroizing::new([0i8; PM60_D]);
         for j in 0..PM60_D {
-            let tau = sigma_sq * i128::from(c[j]) + self.variance * x.dot(z, j, small);
-            let delta = self.step(tau, label[j], coins)? as i8;
-            c[j] += delta;
-            x.add(z, j, delta);
+            let mut dot = dots[j];
+            for i in 0..j {
+                dot += i128::from(deltas[i]) * x.gram[j - i];
+            }
+            let tau = sigma_sq * i128::from(c[j]) + self.variance * dot;
+            deltas[j] = self.step(tau, label[j], coins)? as i8;
+            c[j] += deltas[j];
         }
+        x.add(z, &deltas);
         Some(())
     }
 }
@@ -597,9 +676,7 @@ pub fn respond(
         let mut c = initial_lift(kernel.compact, &mut rng);
         g.fill_fixed(&mut z);
         y.copy_from_slice(&z);
-        for (j, &v) in c.iter().enumerate() {
-            rotations.add(&mut y, j, -v);
-        }
+        rotations.add(&mut y, &c.map(|v| -v));
         let mask = slot_buffer(&y);
         let mut base = Zeroizing::new(key.map(&mask, rank)?);
         high.clear();
@@ -651,6 +728,34 @@ pub fn respond(
 mod tests {
     use super::*;
     use TerminalProfile::*;
+
+    /// A failed norm test redraws the secret block and leaves the rings
+    /// with published sums as first drawn.
+    #[test]
+    fn published_rings_survive_a_redraw() {
+        let rounds = 3;
+        let exposed = exposed_rings(rounds, false) * PM60_D;
+        for profile in [CompactZk, ZeroAbortZk] {
+            let key = TerminalKey::from(spliff_verify::terminal::expand(&[7; 32], 64));
+            let run = |reserved| {
+                let mut rng = blake3::Hasher::new_keyed(&[9; 32]).finalize_xof();
+                let mut x = Vec::new();
+                commit_reserved(&key, &mut x, profile, rounds, &mut rng, reserved).map(|_| x)
+            };
+            let first = run(0).unwrap();
+            let (pads, secret) = first.split_at(exposed);
+            // Leave one less than the first secret block needs.
+            let reserved = blind_budget(profile) - norm(pads) - norm(secret) + 1;
+            let second = run(reserved).unwrap();
+            assert_eq!(second[..exposed], *pads);
+            assert_ne!(second[exposed..], *secret);
+            assert!(norm(&second[exposed..]) < norm(secret));
+            // Nothing fits below the published rings alone.
+            let all = blind_budget(profile) - norm(pads) + 1;
+            assert!(matches!(run(all), Err(ProveError::Size)));
+        }
+    }
+
     #[test]
     fn statistical_salt_budget_for_three_ties() {
         use spliff_core::wire::TIES;
@@ -915,6 +1020,40 @@ mod tests {
     }
 
     #[test]
+    fn rotations_match_scalar_across_parallel_threshold() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        pool.install(|| {
+            for n in [255, 256, 257, 1214] {
+                let x: Vec<_> = (0..n * PM60_D).map(|i| (i % 401) as i64 - 200).collect();
+                let rotations = Rotations::new(&x);
+                let mut z: Vec<_> = x.iter().map(|&v| v * 1_000_000).collect();
+                let mut want = z.clone();
+                let scales = core::array::from_fn::<_, PM60_D, _>(|i| (i % 7) as i8 - 3);
+                rotations.add(&mut z, &scales);
+                for (row, a) in want.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
+                    for (j, &scale) in scales.iter().enumerate() {
+                        rotate_add(row, a, j, i64::from(scale));
+                    }
+                }
+                assert_eq!(z, want);
+                let narrow = rotations.dot(&z, true);
+                let wide = rotations.dot(&z, false);
+                for j in [0, 1, 31, 63] {
+                    let mut rotated = vec![0; z.len()];
+                    for (r, a) in rotated.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
+                        rotate_add(r, a, j, 1);
+                    }
+                    let expected = rotated.iter().zip(&z)
+                        .map(|(&a, &b)| i128::from(a) * i128::from(b))
+                        .sum::<i128>();
+                    assert_eq!(narrow[j], expected);
+                    assert_eq!(wide[j], expected);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn transitions_preserve_mask_and_label() {
         for profile in [CompactZk, ZeroAbortZk, StatisticalLhlZk, StatisticalLhlZk72] {
             let mut rng = blake3::Hasher::new_keyed(&[27; 32]).finalize_xof();
@@ -931,6 +1070,8 @@ mod tests {
             };
             let before = mask(&z, &c);
             let rotations = Rotations::new(&x);
+            let narrow = rotations.dot(&z, true);
+            let wide = rotations.dot(&z, false);
             for j in 0..PM60_D {
                 let mut row = vec![0; x.len()];
                 for (dst, src) in row.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
@@ -941,8 +1082,8 @@ mod tests {
                     .zip(&z)
                     .map(|(&a, &b)| i128::from(a) * i128::from(b))
                     .sum();
-                assert_eq!(rotations.dot(&z, j, true), expected);
-                assert_eq!(rotations.dot(&z, j, false), expected);
+                assert_eq!(narrow[j], expected);
+                assert_eq!(wide[j], expected);
             }
             let label = mod4_label(&[0xe4; 32]);
             kernel

@@ -393,6 +393,7 @@ pub(crate) fn prove(
     linear: &Linear<'_>,
     v: &Vanish,
     digits: &[i8],
+    codes: &[[u16; 64]],
     pads: &[E4],
     partial_pads: &[[E4; 64]],
 ) -> Option<(Vec<E4>, E4, E4)> {
@@ -412,10 +413,10 @@ pub(crate) fn prove(
         pads[shape.masks() - 1]
     };
     let mut timer = spliff_verify::profile::Span::new("range_weights");
-    let high = eq_e4(&linear.point[6..]);
+    let high = if codes.is_empty() { eq_e4(&linear.point[6..]) } else { Vec::new() };
     let low = eq_e4(&linear.point[..6]);
     let tau_lo = eq_e4(&v.tau[3..9]);
-    let tau_hi = eq_e4(&v.tau[9..]);
+    let tau_hi = if codes.is_empty() { eq_e4(&v.tau[9..]) } else { Vec::new() };
     let device_range = match resident.filter(|_| engine.is_some() && !leaf).map(|h| {
         h.range(crate::stage1::Radix4Weights {
             linear,
@@ -430,7 +431,7 @@ pub(crate) fn prove(
         _ => return None,
     };
     let mut recovered = zeroize::Zeroizing::new(Vec::new());
-    let digits = if device_range.is_none() && digits.is_empty() {
+    let digits = if device_range.is_none() && digits.is_empty() && codes.is_empty() {
         recovered.resize(shape.size * 64, 0);
         resident?.download(&mut recovered).ok()?;
         &recovered[..]
@@ -441,7 +442,11 @@ pub(crate) fn prove(
     let mut packed = (device_range.is_none()
         && privacy == spliff_core::PrivacyMode::ZkStructuralZeroSkip
         && shape.data >= 4096)
-        .then(|| packed::Packed::new(digits, linear, &high, &tau_hi));
+        .then(|| if codes.is_empty() {
+            packed::Packed::new(digits, linear, &high, &tau_hi)
+        } else {
+            packed::Packed::from_codes(codes, linear, v)
+        });
     let mut items = if device_range.is_some() || packed.is_some() {
         Vec::new()
     } else {
@@ -497,7 +502,7 @@ pub(crate) fn prove(
     };
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
-    if let Some(device) = engine.filter(|_| !leaf && (resident.is_none() || device_range.is_some()))
+    if let Some(device) = engine.filter(|_| codes.is_empty() && !leaf && (resident.is_none() || device_range.is_some()))
     {
         let input = crate::stage1::Radix4Tail {
             digits,
@@ -683,19 +688,20 @@ mod tests {
                 target = target.add(w.scale(signed60(code as i128 - 43690)));
             }
             linear.target = target;
-            let run = |privacy| {
+            let codes: Vec<[u16; 64]> = digits.chunks_exact(512).map(|ring|
+                core::array::from_fn(|i| code(&ring[8*i..8*i+8]) as u16)).collect();
+            let run = |privacy, compact| {
                 let mut tr = tr.clone();
                 let mut sink = E4Sink::default();
                 let end = prove(
-                    None, None, privacy, &mut tr, &mut sink, &linear, &v, &digits, &pads, &partials,
+                    None, None, privacy, &mut tr, &mut sink, &linear, &v, if compact { &[] } else { &digits }, if compact { &codes } else { &[] }, &pads, &partials,
                 )
                 .unwrap();
                 (end, sink.finish(), tr.squeeze_digest(b"next"))
             };
-            assert_eq!(
-                run(PrivacyMode::ZkConstantTime),
-                run(PrivacyMode::ZkStructuralZeroSkip)
-            );
+            let expected = run(PrivacyMode::ZkConstantTime, false);
+            assert_eq!(expected, run(PrivacyMode::ZkStructuralZeroSkip, false));
+            assert_eq!(expected, run(PrivacyMode::ZkStructuralZeroSkip, true));
         }
     }
 

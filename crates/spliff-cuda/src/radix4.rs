@@ -45,10 +45,6 @@ pub(crate) fn blocks(
     }
     let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
     let _ctx = gpu.d.bind().map_err(failure)?;
-    let ptr = gpu
-        .d
-        .alloc(128 << 20)
-        .map_err(|_| ProveError::Unsupported)?;
     gpu.touch(privacy);
     let prior = std::mem::take(&mut gpu.times);
     let mut out = Vec::with_capacity(n);
@@ -59,16 +55,13 @@ pub(crate) fn blocks(
             tree_stripe(
                 &mut gpu,
                 privacy,
-                ptr,
                 (i == 0).then_some(key),
                 Stripe::Byte(d),
                 &mut out,
             )
         });
     gpu.finish_phase("blocks", prior);
-    let retired = gpu.retire_buffers(&[ptr]);
-    let scrub = gpu.scrub();
-    retired.and(scrub).map_err(failure)?;
+    gpu.scrub().map_err(failure)?;
     result.map_err(failure)?;
     Ok(out)
 }
@@ -99,10 +92,11 @@ pub(crate) fn run(
     // before the first callback so allocation failure can use the CPU.
     let params_len = 256 + 18 + 128 + 1 + linear.pads.len() * 64;
     let params_bytes = BYTES * (params_len + input.high.len() + rings);
-    let bytes = params_bytes + input.digits.len() + (n / 2) * 3 * BYTES;
+    let packed_bytes = input.digits.len() / 4;
+    let bytes = params_bytes + packed_bytes + (n / 2) * 3 * BYTES;
     let ptr = gpu.d.alloc(bytes).map_err(|_| ProveError::Unsupported)?;
     let digits = ptr + params_bytes as u64;
-    let rows = digits + input.digits.len() as u64;
+    let rows = digits + packed_bytes as u64;
     let args = Input {
         params: ptr,
         digits,
@@ -132,7 +126,7 @@ pub(crate) fn run(
                 limbs(input.tau_hi),
             ],
         )?;
-        gpu.stage_bytes(digits, input.digits)?;
+        gpu.stage_radix4(digits, input.digits)?;
         let n = n as u32;
         let mut size = n;
         let mut stride = 0u32;
@@ -234,6 +228,7 @@ impl Drop for Allocation<'_> {
 }
 
 struct Digits<'a> {
+    narrow: bool,
     storage: Allocation<'a>,
     width: usize,
     rings: usize,
@@ -258,53 +253,41 @@ pub(crate) fn upload<'a>(
     }
     let rings = source.rings * 8;
     let storage = Allocation::new(engine, rings * 64)?;
-    // Materialize checked i16s before taking the session mutex. Rayon
-    // may schedule another proof on this thread while reading the layer.
-    let coefficients = source.coefficients()?;
     let mut blocks = Vec::with_capacity(rings.div_ceil(width));
+    let mut positions = Vec::with_capacity(rings.div_ceil(width));
     let mut zero = None;
-    let positions = coefficients
-        .chunks(width / 8)
-        .enumerate()
-        .map(|(i, rows)| {
-            let idx = blocks.len();
+    // A whole number of blocks per page preserves the global zero map.
+    // No Rayon worker holds the CUDA session while reading W0.
+    source.stripes((RING_BYTES / 128).min(65536), |first, page| {
+        for rows in page.chunks(width / 8) {
+            let mut idx = blocks.len();
             if rows.len() == width / 8 && rows.iter().all(|r| *r == [0; 64]) {
-                if let Some(shared) = zero {
-                    return shared;
-                }
-                zero = Some(idx);
+                idx = *zero.get_or_insert(idx);
             }
-            blocks.push(i as u32);
-            idx
-        })
-        .collect();
-    storage.phase("digits", |gpu| {
-        let encode = gpu.d.function(c"digit_encode")?;
-        gpu.begin()?;
-        let narrow = u32::from(source.narrow);
-        for (i, chunk) in coefficients
-            .as_flattened()
-            .chunks(RING_BYTES / 2)
-            .enumerate()
-        {
-            if i != 0 {
-                gpu.times.stream_syncs += 1;
-                gpu.d.sync(gpu.compute)?;
+            if idx == blocks.len() {
+                blocks.push(positions.len() as u32);
             }
-            gpu.stage_digits(gpu.ring, chunk)?;
-            let dest = storage.ptr + (i * RING_BYTES * 4) as u64;
-            let n = chunk.len() as u32;
+            positions.push(idx);
+        }
+        storage.phase("digits", |gpu| {
+            let encode = gpu.d.function(c"digit_encode")?;
+            gpu.begin()?;
+            gpu.stage_digits(gpu.ring, page.as_flattened())?;
+            let dest = storage.ptr + (first * 512) as u64;
+            let n = (page.len() * 64) as u32;
+            let narrow = u32::from(source.narrow);
             gpu.start_interval("digit_encode")?;
             launch!(gpu,@encode,[n.div_ceil(256),1,1],256,gpu.ring,dest,n,narrow);
             gpu.end_interval()?;
-        }
-        gpu.times.stream_syncs += 1;
-        gpu.d.sync(gpu.compute)?;
-        gpu.collect_intervals()?;
-        gpu.complete();
-        Ok(())
+            gpu.times.stream_syncs += 1;
+            gpu.d.sync(gpu.compute)?;
+            gpu.collect_intervals()?;
+            gpu.complete();
+            Ok(())
+        })
     })?;
     Ok(Box::new(Digits {
+        narrow: source.narrow,
         storage,
         width,
         rings,
@@ -313,7 +296,42 @@ pub(crate) fn upload<'a>(
     }))
 }
 
+#[path = "stage2.rs"]
+mod stage2;
+use spliff_prover::stage1::{W0Bind, W0Gram, W0Linear, W0Z};
+
 impl DigitsHandle for Digits<'_> {
+    fn gram(&self, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::gram(self, input, bind)
+    }
+
+    fn linear(&self, input: &W0Linear<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::linear(self, input, bind)
+    }
+
+    fn b4_adjoint(&self, shifted: &[[E4; 256]], u: &[E4; 64]) -> Proof<Vec<[E4; 256]>> {
+        stage2::adjoint(self, shifted, u)
+    }
+
+    fn upper_blocks(&self, key: &[[u64; 128]], rings: &[[i32; 64]]) -> Proof<Vec<BlockSpectrum>> {
+        const WIDTH: usize = spliff_verify::pcs::PCS_BLOCK;
+        if rings.is_empty() || !rings.len().is_multiple_of(WIDTH) || key.len() != S1_RANK * WIDTH {
+            return Err(ProveError::Unsupported);
+        }
+        let mut out = Vec::with_capacity(rings.len() / WIDTH);
+        let source = spliff_prover::stage1::DigitSource {
+            rings: rings.len(), narrow: false, read: &|i| rings[i],
+        };
+        source.stripes(64 * WIDTH, |_, page| {
+            self.storage.phase("upper", |gpu| {
+                let ptr = gpu.ring;
+                tree_stripe(gpu, PrivacyMode::ZkStructuralZeroSkip, Some(key),
+                    Stripe::Short(ptr, page), &mut out)
+            })
+        })?;
+        Ok(out)
+    }
+
     fn download(&self, out: &mut [i8]) -> Proof<()> {
         if out.len() != self.rings * 64 {
             return Err(ProveError::Layout);
@@ -333,11 +351,7 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn blocks(&self, key: &[[u64; 128]]) -> Proof<Vec<BlockSpectrum>> {
-        const WORDS: usize = S1_RANK * 256;
-        // Reuse 128 MiB of spectrum scratch across stripes. A logical
-        // block can span up to four physical 2048-ring tiles.
-        const SPECTRUM: usize = 128 << 20;
-        const PAGE: usize = RING_BYTES / (4 * WORDS);
+        const PAGE: usize = RING_BYTES / (4 * TREE_WORDS);
         let stride = key.len() / S1_RANK;
         if key.len() != stride * S1_RANK
             || !matches!(stride, 2048 | 4096 | 8192)
@@ -345,54 +359,43 @@ impl DigitsHandle for Digits<'_> {
         {
             return Err(ProveError::Unsupported);
         }
-        let tiles = self.width.div_ceil(2048);
-        let stripe = 64 / tiles;
-        let bytes = (key.len() + 64) * 128 * 8 + self.blocks.len() * 4;
-        let extra = if bytes > PROJECTION_BYTES { bytes } else { 0 };
-        let scratch = Allocation::new(self.storage.engine, SPECTRUM + extra)?;
+        let splits = self.width / TREE_COLUMNS;
+        let stripe = PLAN_WORDS / (splits * TREE_WORDS);
+        let key_bytes = std::mem::size_of_val(key) + std::mem::size_of_val(&TREE_ROOTS);
+        let bytes = key_bytes + self.blocks.len() * 4;
+        let extra = (bytes > PROJECTION_BYTES)
+            .then(|| Allocation::new(self.storage.engine, bytes))
+            .transpose()?;
         let unique = self.storage.phase("blocks", |gpu| {
-            let spectrum = gpu.d.function(c"splf_spectrum")?;
-            let dot = gpu.d.function(c"splf_tree_dot")?;
+            let dot = gpu.d.function(c"digit_tree")?;
             let join = gpu.d.function(c"digit_join")?;
-            let key_ptr = if extra == 0 {
-                gpu.projection
-            } else {
-                scratch.ptr + SPECTRUM as u64
-            };
-            let basis = key_ptr + (key.len() * 128 * 8) as u64;
-            let ids = basis + 64 * 128 * 8;
+            let key_ptr = extra.as_ref().map_or(gpu.projection, |a| a.ptr);
+            let ids = key_ptr + key_bytes as u64;
             let mut out = Vec::with_capacity(self.blocks.len());
             gpu.begin()?;
             gpu.stage_parts(
                 key_ptr,
                 [
                     Session::as_words(key.as_flattened()),
-                    Session::as_words(SPECTRUM_BASIS.as_flattened()),
+                    Session::as_words(TREE_ROOTS.as_flattened()),
                     &self.blocks,
                 ],
             )?;
             gpu.times.upload_bytes += bytes as u64;
-            let tiles = tiles as u32;
+            let splits = splits as u32;
             for (page, ids_host) in self.blocks.chunks(PAGE).enumerate() {
                 for first in (0..ids_host.len()).step_by(stripe) {
                     let n = (ids_host.len() - first).min(stripe) as u32;
                     let map = ids + ((page * PAGE + first) * 4) as u64;
-                    let dst = gpu.ring + (first * WORDS * 4) as u64;
-                    gpu.start_interval("splf_spectrum")?;
-                    launch!(gpu,@spectrum,[n*tiles*2048,1,1],128,self.storage.ptr,basis,scratch.ptr,
-                            gpu.program,self.rings as u32,self.width as u32,map);
-                    gpu.end_interval()?;
+                    let dst = gpu.ring + (first * TREE_WORDS * 4) as u64;
                     gpu.start_interval("splf_tree_dot")?;
-                    let partial = if tiles == 1 { dst } else { gpu.tile };
-                    launch!(gpu,@dot,[n*tiles,S1_RANK as u32,1],128,scratch.ptr,key_ptr,partial,
-                        gpu.program,stride as u32,tiles);
-                    if tiles > 1 {
-                        launch!(gpu,@join,[n,S1_RANK as u32,1],128,gpu.tile,dst,tiles);
-                    }
+                    launch!(gpu,@dot,[n,splits,1],128,self.storage.ptr,key_ptr,gpu.program,
+                        self.rings as u32,self.width as u32,stride as u32,map);
+                    launch!(gpu,@join,[n,S1_RANK as u32,1],128,gpu.program,dst,splits);
                     gpu.end_interval()?;
                 }
                 // No readback barriers between stripes of this page.
-                out.extend(spectra(gpu.read(gpu.ring, ids_host.len() * WORDS)?));
+                out.extend(spectra(gpu.read(gpu.ring, ids_host.len() * TREE_WORDS)?));
             }
             gpu.complete();
             Ok(out)

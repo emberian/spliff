@@ -1,0 +1,38 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "field.glsl"
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Digits { uint digits[]; };
+layout(push_constant) uniform Params { uint ids,width,rings,dst; } p;
+shared i64vec4 parts[256];
+
+void main() {
+    uint t=gl_LocalInvocationID.x, k=t%64, block=gl_WorkGroupID.x;
+    uint start=a[p.ids+block]*p.width;
+    // Split weights at bit 32. Even 8192 digits of magnitude two
+    // cannot overflow either signed accumulator.
+    i64vec4 lo=i64vec4(0),hi=i64vec4(0);
+    for(uint r=t/64;r<p.width && start+r<p.rings;r+=2) {
+        int x=bitfieldExtract(int(digits[(start+r)*16+k/4]),int((k%4)*8),8);
+        for(uint j=0;j<4;j++) {
+            lo[j]+=int64_t(a[r*8+2*j])*x;
+            hi[j]+=int64_t(a[r*8+2*j+1])*x;
+        }
+    }
+    parts[t]=lo;
+    parts[t+128]=hi;
+    barrier();
+    if(t<64) {
+        lo+=parts[t+64];
+        hi+=parts[t+192];
+        for(uint j=0;j<4;j++) {
+            int64_t x=lo[j]+((hi[j]&0xfffffffl)<<32)+(hi[j]>>28)*399l;
+            uvec2 pair=unpackUint2x32(red60(uint64_t(x)+P));
+            uint off=p.dst+block*512+k*8+j*2;
+            a[off]=pair.x;
+            a[off+1]=pair.y;
+        }
+    }
+}

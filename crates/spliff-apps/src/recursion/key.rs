@@ -44,6 +44,31 @@ impl Program {
     }
 }
 
+/// Complete an expected public row using the row counts fixed by the
+/// generator's final zero-wire pins. No proof metadata is consulted.
+pub fn framed_statement(s: &SrelBundle, row: &[u8]) -> Option<Vec<u8>> {
+    let n = s.tables.len();
+    if s.tables.last()?.public_ties as usize != row.len().checked_mul(8)? {
+        return None;
+    }
+    let bindings = &s.hotwire.as_ref()?.bindings;
+    let mut stmt = row.to_vec();
+    stmt.extend(Witness::new(&s.name, &[]).statement);
+    for (i, link) in bindings[bindings.len().checked_sub(n)?..]
+        .iter()
+        .enumerate()
+    {
+        let WireLink::Pin(Port(t, last, 0), 1, 0) = *link else {
+            return None;
+        };
+        if usize::from(t) != i {
+            return None;
+        }
+        stmt.extend_from_slice(&(u64::from(last) + 1).to_le_bytes());
+    }
+    Some(stmt)
+}
+
 /// Accept a generated product key or an ordinary expanded relation.
 /// Always derive the identity from the expanded tables and bindings.
 pub fn decode(bytes: &[u8]) -> Option<VerifierKey> {
@@ -134,7 +159,9 @@ mod tests {
         let [step, matrix] = split::ChainKey::new(profile)?.into_keys();
         let a = Program::ChainStep.encode(1, profile, step.vk_digest)?;
         let b = Program::ChainMatrix.encode(1, profile, matrix.vk_digest)?;
-        assert!(Program::ChainStep.encode(2, profile, step.vk_digest).is_err());
+        assert!(Program::ChainStep
+            .encode(2, profile, step.vk_digest)
+            .is_err());
         assert_eq!(decode(&a).map(|k| k.vk_digest), Some(step.vk_digest));
         let keys = decode_receipt_keys(&[a.as_slice(), &b].concat()).unwrap();
         assert_eq!(

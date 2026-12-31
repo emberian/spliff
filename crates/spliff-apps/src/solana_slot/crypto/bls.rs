@@ -1,5 +1,6 @@
-//! FastFinal, min-pk POP. The registry is immutable and validated when
-//! compiling its affine ROM. No selected key, aggregate, hash point, line
+//! FastFinal, min-pk POP. The epoch registry supplies keys with assumed
+//! proofs of possession. Compilation checks encoding and subgroup membership.
+//! No selected key, aggregate, hash point, line
 //! coefficient or target-field value is embedded in the verification key.
 use super::*;
 use ark_bls12_381::{g2, Fq, Fq12, Fq2, Fq6, G1Affine, G2Affine};
@@ -78,9 +79,15 @@ fn aggregate<'a>(
         }
         let row = c.words("votor_bls_agg", select, &writer);
         c.copy(Port(quorum, 0, 2 + i as u32), row, 1);
-        for (j, x) in [acc.0, acc.1, sum.0, sum.1].into_iter().enumerate() {
-            c.copy(x.port, at(row, 1 + 384 * j), 384);
+        if i == 0 {
+            c.copy(acc.0.port, at(row, 1), 384);
+            c.copy(acc.1.port, at(row, 385), 384);
+            // Every subsequent G1 input is the preceding mux output.
+            copy_rows(&mut c.edges.borrow_mut(), at(row, 1537), Port(row.0, 1, 3),
+                768, voters.len() - 1, 1);
         }
+        c.copy(sum.0.port, at(row, 769), 384);
+        c.copy(sum.1.port, at(row, 1153), 384);
         // Use the mux output on both paths. Never use a host-selected
         // edge, which would make the key depend on the signer bitmap.
         acc = G1(

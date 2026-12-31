@@ -4,7 +4,7 @@ use super::*;
 use spliff_apps::recursion::split::{Chain, ChainKey, Extension, Head};
 use std::io::{BufRead, BufReader, Read};
 
-const MAGIC: &[u8; 8] = b"SPLFCHN\x01";
+const MAGIC: &[u8; 8] = b"SPLFCHN\x02";
 
 fn write_header(out: &mut impl Write, count: u32) -> Result<()> {
     out.write_all(MAGIC)?;
@@ -73,6 +73,8 @@ fn hex(d: &[u8; 32]) -> String {
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut steps = None;
+    let mut expected_head = None;
+    let mut expected_tags = None;
     let mut profile = TerminalProfile::CompactZk;
     let mut privacy = PrivacyMode::default();
     let mut device = "cpu".to_owned();
@@ -89,22 +91,40 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--profile" => profile = parse_profile(&value()?)?,
             "--privacy" => privacy = parse_privacy(&value()?)?,
             "--tip" => tip = Some(PathBuf::from(value()?)),
+            "--expect-head" => expected_head = Some(blake3::Hash::from_hex(value()?)?),
+            "--expect-tags" => {
+                expected_tags = Some(
+                    value()?
+                        .split(',')
+                        .map(str::parse::<u8>)
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                )
+            }
             "--replay" => replay = Some(PathBuf::from(value()?)),
             _ => return Err(format!("unexpected chain option {k}").into()),
         }
     }
+    check_chain_profile(profile)?;
     if steps == Some(0) {
         return Err("expected a positive number of steps".into());
     }
     if let Some(path) = replay {
         if seen.contains("--engine") || tip.is_some() || seen.contains("--privacy") {
-            return Err("use --replay with just the profile and, to pin the length, --steps".into());
+            return Err(
+                "--replay takes --profile, --steps, --expect-tags and --expect-head".into(),
+            );
         }
         let input = BufReader::new(File::open(path)?);
         let mut head = Head::GENESIS;
         let mut key: Option<ChainKey> = None;
         let start = Instant::now();
         let count = read_history(input, steps, |tag, e| {
+            if expected_tags
+                .as_ref()
+                .is_some_and(|tags| tags.get(head.depth() as usize) != Some(&tag))
+            {
+                return Err("unexpected child tag".into());
+            }
             let key: &ChainKey = match &key {
                 Some(k) => k,
                 None => key.insert(ChainKey::new(profile)?),
@@ -114,14 +134,24 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 .ok_or("chain history rejected")?;
             Ok(())
         })?;
+        if expected_tags
+            .as_ref()
+            .is_some_and(|tags| tags.len() != count as usize)
+            || expected_head.is_some_and(|h| h.as_bytes() != &head.step())
+        {
+            return Err("history does not match the expected head or tags".into());
+        }
         println!(
             "Verified all {count} extensions from the genesis head in {:.3} ms",
             start.elapsed().as_secs_f64() * 1e3
         );
-        println!("  step chain {}", hex(&head.step));
-        println!("  matrix chain {}", hex(&head.matrix));
-        println!("  state {}", hex(&head.state));
+        println!("  step chain {}", hex(&head.step()));
+        println!("  matrix chain {}", hex(&head.matrix()));
+        println!("  state {}", hex(&head.state()));
         return Ok(());
+    }
+    if expected_head.is_some() || expected_tags.is_some() {
+        return Err("expected history parameters require --replay".into());
     }
     let steps = steps.unwrap_or(3);
     let mut tip_file = tip.map(Output::open).transpose()?;
@@ -139,11 +169,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     );
     for i in 0..steps {
         let child = recursion::leaf_with_privacy(engine, (i % 128) as u8, profile, privacy)?;
-        let mut input = [0; 32];
-        input[..8].copy_from_slice(&(i as u64).to_le_bytes());
         let previous = *chain.head();
         let start = Instant::now();
-        let e = chain.advance_with_privacy(engine, &child, input, privacy)?;
+        let e = chain.advance_with_privacy(engine, &child, privacy)?;
         let proved = start.elapsed();
         let start = Instant::now();
         if key.verify_extension(&previous, child.statement[0], &e) != Some(*chain.head()) {
@@ -161,7 +189,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             write_extension(&mut tip.file, child.statement[0], &e)?;
         }
     }
-    println!("  state {}", hex(&chain.head().state));
+    println!("  step chain {}", hex(&chain.head().step()));
+    println!("  state {}", hex(&chain.head().state()));
     println!("  Each extension was checked against the head before it.");
     println!("  A verifier of the history checks all {steps} of them.");
     if let Some(tip) = tip_file {
@@ -211,7 +240,7 @@ mod tests {
         bad[8] = 4;
         assert!(invalid(&bad));
         bad = frame;
-        bad[7] = 2;
+        bad[7] = 1;
         assert!(invalid(&bad));
     }
 }

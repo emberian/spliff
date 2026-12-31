@@ -286,7 +286,30 @@ impl Linear {
         {
             return Err("invalid CUDA weight projection dimensions".into());
         }
-        let nx = weights.len() / r.len();
+        self.project_rows(self.matrix, weights.len() / r.len(), Some(weights), r)
+    }
+
+    pub(crate) fn project_cached(
+        &mut self,
+        name: &str,
+        first: usize,
+        cols: usize,
+        r: &[E4],
+    ) -> Result<Option<Vec<E4>>> {
+        let Some(&ptr) = self.cache.get(&(name.to_owned(), first, cols, r.len())) else {
+            return Ok(None);
+        };
+        // matvec only caches one bounded, fully uploaded panel per key.
+        self.project_rows(ptr, cols, None, r).map(Some)
+    }
+
+    fn project_rows(
+        &mut self,
+        ptr: DevicePtr,
+        nx: usize,
+        weights: Option<&[i16]>,
+        r: &[E4],
+    ) -> Result<Vec<E4>> {
         let s = &mut self.gpu;
         let project = s.d.function(c"q4_rw")?;
         let merge = s.d.function(c"q4_merge")?;
@@ -294,14 +317,15 @@ impl Linear {
         s.d.clear(s.compute, self.output, nx * 32)?;
         for (i, chunk) in r.chunks(MAX_ROWS).enumerate() {
             let ny = chunk.len();
-            let w = &weights[i * MAX_ROWS * nx..][..ny * nx];
-            Self::upload(s, self.matrix, w)?;
+            if let Some(weights) = weights {
+                Self::upload(s, ptr, &weights[i * MAX_ROWS * nx..][..ny * nx])?;
+            }
             // SAFETY: E4 is repr(C), four u64s with no padding.
             let limbs = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u64>(), ny * 4) };
             s.stage_u64s(self.input, [limbs])?;
             let splits = ny.div_ceil(SPLIT) as u32;
             launch!(s,@project,[nx.div_ceil(64) as u32,splits,1],128,
-                self.matrix,self.input,self.partial,nx as u32,ny as u32,SPLIT as u32);
+                ptr,self.input,self.partial,nx as u32,ny as u32,SPLIT as u32);
             launch!(s,@merge,[(nx*4).div_ceil(256) as u32,1,1],256,
                 self.partial,self.output,nx as u32,splits);
             if (i + 1) * MAX_ROWS < r.len() {
@@ -377,6 +401,15 @@ mod tests {
                 engine
                     .with_linear(|s| s.matvec("test", first, Some(chunk), &x, &mut y))
                     .unwrap();
+                let coins = &r[first..first + y.len()];
+                assert_eq!(
+                    engine.project_cached_i16("test", first, nx, coins).unwrap(),
+                    engine.project_i16(chunk, coins).unwrap()
+                );
+                assert!(matches!(
+                    engine.project_cached_i16("absent", first, nx, coins),
+                    Err(spliff_prover::ProveError::Unsupported)
+                ));
                 let reference: Vec<_> = chunk
                     .chunks_exact(nx)
                     .map(|row| {

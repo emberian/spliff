@@ -280,27 +280,27 @@ fn write_mixed(row: &mut Row, rec: &Record, start: usize) {
 
 pub(super) fn attach(
     w: &mut Witness,
-    records: &[Record],
+    records: &Arc<Vec<Record>>,
     params: &[Parameters],
     links: &mut Vec<WireLink>,
 ) -> u16 {
     let n = params.len();
-    let ntt = packed_rows(
+    let ntt = record_rows(
         w,
         transform(),
         n * 9,
         None,
-        !records.is_empty(),
-        |i, row| write_transform(row, &records[i / 9].polys[i % 9]),
+        records,
+        move |records, i, row| write_transform(row, &records[i / 9].polys[i % 9]),
     );
     if params.iter().all(|p| Arc::ptr_eq(&p.key, &params[0].key)) {
-        let product = packed_rows(
+        let product = record_rows(
             w,
             fixed(&params[0].key),
             n,
             None,
-            !records.is_empty(),
-            |i, row| {
+            records,
+            move |records, i, row| {
                 let rec = &records[i];
                 for p in &rec.hat {
                     for &x in p {
@@ -324,7 +324,7 @@ pub(super) fn attach(
         }
         repeat_links(&mut links[first..], n, w);
     } else {
-        let product = packed_rows(w, mixed(), RUNS * n, None, !records.is_empty(), |i, row| {
+        let product = record_rows(w, mixed(), RUNS * n, None, records, move |records, i, row| {
             write_mixed(row, &records[i / RUNS], (i % RUNS) * RUN)
         });
         for d in 0..DOTS {

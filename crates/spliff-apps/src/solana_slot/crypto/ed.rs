@@ -279,9 +279,16 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
             }
             c.copy(at(row, 256 + 4 * i), at(port, 768), 4);
             c.copy(at(h.port, 4 * i), at(port, 772), 4);
-            c.edges
-                .borrow_mut()
-                .push(WireLink::Pin(at(port, 776), 6, i as u64));
+            if row.1 == 0 {
+                for (start, count) in stride_runs(leaders.len()) {
+                    let p = Port(port.0, port.1 + 64 * start, port.2 + 776);
+                    c.edges.borrow_mut().push(if count == 1 {
+                        WireLink::Pin(p, 6, i as u64)
+                    } else {
+                        WireLink::PinStride(p, 6, i as u64, count, 64)
+                    });
+                }
+            }
             let x = f.from_port(port, x_val.clone());
             let y = f.from_port(at(port, 256), y_val.clone());
             let point = Edwards(x, y);

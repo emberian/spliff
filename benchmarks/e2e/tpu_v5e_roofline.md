@@ -2,12 +2,11 @@
 
 For 16,384 SHA-256 compression instances, the fastest replay width was
 K = 256. The two TPU calls took **55.74 ms** together and the full
-reduction took **92.01 ms**. A separate standalone B4 proof for the same
-inputs took **2.65 s**. Rust spent 1.83 s on the B4 range argument in
-that measured proof.
+reduction took **92.01 ms**.
 
-The [CSV](tpu_v5e_roofline.csv) has one row per replay width and one
-per standalone proof shape. SHA-256 and BLAKE3 count compression
+The [CSV](tpu_v5e_roofline.csv) records replay reductions and the PM60
+Keccak measurements. SHA-256, BLAKE3 and SIMON standalone receipts from
+the rank-five, two-column build are excluded. SHA-256 and BLAKE3 count compression
 instances. SIMON counts 128-bit encryptions. Keccak counts full
 24-round permutations using the 103,047-wire, single-row application
 relation with 157,767 cone rows. The linked round fixture in `srel/keccak.srel` uses a different
@@ -80,39 +79,10 @@ so their sum can differ from the combined program.
 | Keccak-f[1600] | 65,536 | 256 | 1887.41 | 2276.34 | 34,723 | 20.50 | 5.87% |
 | Keccak-f[1600] | 65,536 | 1024 | 1521.75 | 1996.97 | 43,066 | 35.87 | 10.26% |
 
-## Standalone SPLF60
+## Standalone PM60
 
-The verifier selects its own column layout. For the first three
-workloads it uses K = 1,024 and B4 rank 5. The trace stays on the TPU.
-For Keccak the width exceeds the B4 limit of 32,768 wires. The standard
-PM60 opening takes packed rows from the TPU and builds C on the host.
-
-The first device call evaluates the trace, Gram and, on the B4 path,
-column images. Rust commits C before drawing the three 1,024-row
-TensorBin1 factors. The device computes Y. Rust commits Y and G before
-drawing the shared K × 18 challenge, then the device computes Z. The
-three device times below are separate medians using real transcript
-inputs. The CSV sums these medians for standalone device throughput.
-This excludes host commitments and transfers. **Prove** is elapsed time
-for a fresh proof from packed device input through serialized receipt,
-including host setup, transfers, challenge generation and closure.
-
-Each shape used one warmup proof and one timed proof on 24 Rayon
-workers. An independent process pinned to one CPU parsed the receipt,
-checked `needs_replay() == false`, warmed the verifier once, then timed
-one `VerifierKey::verify` call. It also rejected separate one-bit
-changes to the receipt and statement. Proof sizes vary with randomness.
-
-| Workload | Instances | Scheme | K | First ms | Tensor ms | Z ms | Prove ms | Verify ms | Bytes |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| SHA-256 | 16,384 | B4 | 1024 | 52.84 | 6.52 | 1.21 | 2,649.24 | 127.82 | 184,191 |
-| SHA-256 | 65,536 | B4 | 1024 | 218.04 | 23.42 | 3.94 | 6,361.93 | 185.03 | 187,100 |
-| BLAKE3 | 16,384 | B4 | 1024 | 42.81 | 3.35 | 0.82 | 1,795.15 | 119.06 | 181,891 |
-| BLAKE3 | 65,536 | B4 | 1024 | 173.26 | 12.20 | 2.55 | 6,022.61 | 171.75 | 186,874 |
-| SIMON-128 | 16,384 | B4 | 1024 | 32.15 | 3.38 | 0.83 | 1,449.82 | 125.78 | 181,944 |
-| SIMON-128 | 65,536 | B4 | 1024 | 128.98 | 12.20 | 2.57 | 6,028.86 | 157.51 | 186,829 |
-| Keccak-f[1600] | 16,384 | PM60 | 128 | 399.36 | 51.12 | 7.37 | 12,211.34 | 62.74 | 147,868 |
-| Keccak-f[1600] | 65,536 | PM60 | 128 | 1,600.09 | 206.25 | 27.81 | 49,893.12 | 103.38 | 148,420 |
+The Keccak rows use PM60 at K = 128. Peak memory in this experiment
+measures device allocation through JAX, separate from host RSS.
 
 ## Memory and operation counts
 

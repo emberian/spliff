@@ -1,6 +1,8 @@
-//! Unified-memory Metal 4 stage-one backend.
+//! Unified-memory Metal 4 replay and recursive PCS backend.
 #[cfg(all(test, target_os = "macos"))]
 mod compact;
+#[cfg(target_os = "macos")]
+mod digits;
 #[cfg(target_os = "macos")]
 mod gpu;
 #[cfg(target_os = "macos")]
@@ -59,6 +61,8 @@ impl MetalAmxEngine {
                         include_str!("sha.metal"),
                         include_str!("keccak.metal"),
                         include_str!("pm60.metal"),
+                        include_str!("digits.metal"),
+                        include_str!("range.metal"),
                     )
                 ))?,
             })
@@ -76,6 +80,16 @@ impl Default for MetalAmxEngine {
 }
 
 impl FusedTableEngine for MetalAmxEngine {
+    #[cfg(target_os = "macos")]
+    fn resident_digits(
+        &self,
+        source: spliff_prover::stage1::DigitSource<'_>,
+        width: usize,
+        privacy: PrivacyMode,
+    ) -> Result<Box<dyn spliff_prover::stage1::DigitsHandle + '_>, spliff_prover::ProveError> {
+        digits::prepare(self.device.job(privacy), source, width)
+    }
+
     #[cfg(target_os = "macos")]
     fn radix4_blocks(
         &self,

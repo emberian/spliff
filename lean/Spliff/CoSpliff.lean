@@ -1478,10 +1478,7 @@ theorem rejection_accepted_mass {R : Type} [Field R] {k : Nat} (D : (Fin k → I
 def clampedAccept {k : Nat} (D : (Fin k → Int) → Rat) (M : Rat) (v z : Fin k → Int) : Rat :=
   if D z ≤ M * D (maskOf v z) then D z / (M * D (maskOf v z)) else 1
 
-/-- **Named residual: the clamp.** The responses on which the test does not clamp. Outside this
-    set the opened mass is `D (z - v)` instead of `D z / M`. `direct.rs::accepts` states that the
-    complement has mass below `2^-100` per attempt once `sigma ≥ ALPHA |v|`; that tail bound is
-    not proved here. -/
+/-- Support on which the likelihood ratio does not exceed one. -/
 def Unclamped {k : Nat} (D : (Fin k → Int) → Rat) (M : Rat) (v z : Fin k → Int) : Prop :=
   D z ≤ M * D (maskOf v z)
 
@@ -1570,7 +1567,7 @@ private theorem coSpliffCouple_onePreimage {p top : Int} (hp : 0 < p) (ht : 0 < 
     witness is binary; `M ≠ 0`; and nonzero mask weights.
 
     Modelling assumptions that remain, none of them proved here:
-    * the test does not clamp (`Unclamped`, `rejection_exact_on_unclamped`);
+    * work on the common unclamped region (see `Clamp.gaussian_clamp_tail` below);
     * the mask is drawn with weight exactly `D` and `accepts` compares exactly (`direct.rs`
       documents `2^-110` and `2^-92`);
     * the rejection mass is not formed, since the weights have infinite support;
@@ -1578,7 +1575,7 @@ private theorem coSpliffCouple_onePreimage {p top : Int} (hp : 0 < p) (ht : 0 < 
     * the root `T = A x` and the mask image of a rejected attempt are covered separately and
       conditionally by `cospliff_rejected_attempt_and_root_lhl_hiding`; the rounding hints are
       public functions of the root, the challenge and the opened response;
-    * rejected attempts as seen by the parties, and the corrupt party's own view. -/
+    * rejected attempts as seen by the parties and hash-dependent interactions. -/
 theorem cospliff_public_transcript_witness_independent
     {p top beta : Int} (hp : 0 < p) (ht : 0 < top) {m n k : Nat} {R : Type} [Field R]
     (D : (Fin k → Int) → R) (M : R) (hM : M ≠ 0)
@@ -1620,6 +1617,188 @@ theorem cospliff_public_transcript_witness_independent
     omega
   · intro z h1 h2
     rw [rejection_accepted_mass D M hM _ z h1, rejection_accepted_mass D M hM _ z h2]
+
+/-! ### Clamp probability at the deployed width
+
+Work with finite partial masses, so the result applies to every finite
+subset of an unbounded lattice. The only distributional inputs are
+normalization and the radial likelihood ratio. A drop of n units of
+2σ² increases Gaussian weight by at least (27/10)^n. This is weaker
+than the ideal exp(n) ratio and does not specify the sampler. -/
+namespace Clamp
+
+abbrev Point (k : Nat) := Fin k → Int
+
+def energy {k : Nat} (y : Point k) := finSum fun i => y i * y i
+
+def inner {k : Nat} (y v : Point k) := finSum fun i => y i * v i
+
+def shift {k : Nat} (v y : Point k) : Point k := fun i => y i + 432 * v i
+
+/-- Negative log threshold before comparison with the random coin.
+The Q100 constant is rounded down exactly as in the integer test. -/
+def clamps {k : Nat} (v y : Point k) : Prop :=
+  (2 * inner y v + energy v) * 2^41 + (865 * 2^100 : Int) / 2592 < 0
+
+theorem energy_drop {k : Nat} {v y : Point k} (cap : 36^2 * energy v ≤ 2^58)
+    (bad : clamps v y) : energy (shift v y) + 72 * 2^59 ≤ energy y := by
+  have eq : energy (shift v y) = energy y + 864 * inner y v + 186624 * energy v := by
+    unfold energy shift inner
+    rw [← finSum_mul_left, ← finSum_mul_left, ← finSum_add, ← finSum_add]
+    apply finSum_congr
+    intro i
+    grind only
+  unfold clamps at bad
+  omega
+
+structure GaussianLaw {k : Nat} (D : Point k → Rat) : Prop where
+  nonneg : ∀ x, 0 ≤ D x
+  normalized : ∀ xs : List (Point k), xs.Nodup → (xs.map D).sum ≤ 1
+  radial : ∀ x y (n : Nat), energy x + n * 2^59 ≤ energy y →
+    (27 / 10 : Rat)^n * D y ≤ D x
+
+/-- Translation by 432 v is injective. We charge each heavy-tail mask to
+a distinct point of lower energy, without a dimension-dependent factor. -/
+theorem gaussian_clamp_tail {k : Nat} {D : Point k → Rat} (law : GaussianLaw D)
+    {v : Point k} (cap : 36^2 * energy v ≤ 2^58)
+    (xs : List (Point k)) (nd : xs.Nodup) (bad : ∀ y ∈ xs, clamps v y) :
+    (xs.map D).sum ≤ 1 / 2^102 := by
+  have inj : ∀ x y, shift v x = shift v y → x = y := by
+    intro x y h
+    funext i
+    have e := congrFun h i
+    unfold shift at e
+    omega
+  have nodup : (xs.map (shift v)).Nodup := by
+    rw [List.Nodup, List.pairwise_map]
+    exact List.Pairwise.imp (fun {a b} ne e => ne (inj a b e)) nd
+  have bound : (2^102 : Rat) * (xs.map D).sum ≤ ((xs.map (shift v)).map D).sum := by
+    clear nd nodup
+    induction xs with
+    | nil => simp
+    | cons y ys ih =>
+      have h := law.radial _ _ 72 (energy_drop cap (bad y (.head _)))
+      have hs := Rat.le_trans (Rat.mul_le_mul_of_nonneg_right
+        (by decide +kernel : (2^102 : Rat) ≤ (27/10)^72) (law.nonneg y)) h
+      simp only [List.map_cons,List.sum_cons,Rat.mul_add]
+      have tail := ih (fun z hz => bad z (.tail _ hz))
+      grind only
+  have h := Rat.le_trans bound (law.normalized _ nodup)
+  apply Rat.le_of_mul_le_mul_left _ (by decide : (0:Rat) < 2^102)
+  exact Rat.le_trans h (by decide +kernel)
+
+/-- Union over the three local tests, with no independence assumption. -/
+theorem attempt_tail {a b c : Rat} (ha : a ≤ 1 / 2^102)
+    (hb : b ≤ 1 / 2^102) (hc : c ≤ 1 / 2^102) : a + b + c < 1 / 2^100 := by
+  have h : (1 / 2^102 + 1 / 2^102 + 1 / 2^102 : Rat) < 1 / 2^100 := by decide +kernel
+  grind only
+
+open Classical in
+noncomputable def tailMass {k : Nat} (D : Point k → Rat) (v : Point k)
+    (xs : List (Point k)) := ((xs.filter fun y => decide (clamps v y)).map D).sum
+
+/-- All three shift vectors may differ. The finite sets need not be
+chosen independently, and may exhaust the lattice in any order. -/
+theorem three_party_attempt {k : Nat} {D : Point k → Rat} (law : GaussianLaw D)
+    (v : Fin 3 → Point k) (cap : ∀ i, 36^2 * energy (v i) ≤ 2^58)
+    (xs : Fin 3 → List (Point k)) (nd : ∀ i, (xs i).Nodup) :
+    tailMass D (v 0) (xs 0) + tailMass D (v 1) (xs 1) + tailMass D (v 2) (xs 2) <
+      1 / 2^100 := by
+  classical
+  have bound (i) : tailMass D (v i) (xs i) ≤ 1 / 2^102 := by
+    unfold tailMass
+    apply gaussian_clamp_tail law (cap i) _ ((nd i).filter _)
+    exact fun _ h => of_decide_eq_true (List.mem_filter.mp h).2
+  exact attempt_tail (bound 0) (bound 1) (bound 2)
+
+end Clamp
+
+/-- One passive party, numbered zero by cyclic rotation. Its two tapes,
+local shares and local randomness are fixed. Each packet uses a fresh
+coordinate of the missing edge tape. The simulator needs only the packet
+totals and this local state. It samples the honest short responses with
+product mass D(z₁)D(z₂)/M² on the common unclamped acceptance set. -/
+theorem passive_joint_view {p : Int} (hp : 0 < p) {n k : Nat}
+    (localShare x₁ x₂ left right totals : Fin n → Residue p)
+    (sums : ∀ i, residue hp ((localShare i).val + (x₁ i).val + (x₂ i).val) = totals i)
+    (D : (Fin k → Int) → Rat) (positive : ∀ x, 0 < D x) (M : Rat) (hm : 0 < M)
+    (v₁ v₂ z₁ z₂ : Fin k → Int)
+    (h₁ : Unclamped D M v₁ z₁) (h₂ : Unclamped D M v₂ z₂) :
+    ∃ φ : (Fin n → Residue p) → Fin n → Residue p, OnePreimage φ ∧
+      ∀ tape,
+        (fun i => rep3BroadcastMod hp (localShare i) (x₁ i) (x₂ i)
+          (left i) (tape i) (right i)) =
+        (fun i => rep3SimBroadcastMod hp (totals i) (localShare i)
+          (left i) (right i) (φ tape i)) ∧
+        (D (maskOf v₁ z₁) * clampedAccept D M v₁ z₁) *
+        (D (maskOf v₂ z₂) * clampedAccept D M v₂ z₂) = (D z₁ / M) * (D z₂ / M) := by
+  let f := fun i (x : Residue p) => residue hp (x.val + (x₁ i).val)
+  have sim i := (rep3_zero_sum_mask_perfect_privacy.2.2 hp
+    (localShare i) (x₁ i) (x₂ i) (left i) (right i)).2.2
+  refine ⟨fun t i => f i (t i), ?_, fun t => ⟨?_, ?_⟩⟩
+  · intro y
+    have ex (i) : ∃ x, f i x = y i ∧ ∀ z, f i z = y i → z = x := (sim i).1 (y i)
+    exact ⟨fun i => Classical.choose (ex i), funext fun i => (Classical.choose_spec (ex i)).1,
+      fun z hz => funext fun i => (Classical.choose_spec (ex i)).2 (z i) (congrFun hz i)⟩
+  · funext i
+    rw [← sums i]
+    exact (sim i).2 (t i)
+  · rw [(rejection_exact_on_unclamped D M hm positive v₁ z₁ h₁).2.2,
+        (rejection_exact_on_unclamped D M hm positive v₂ z₂ h₂).2.2]
+
+/-- Compose the public coupling with the missing-edge bijection. The
+simulator uses zero tie and data shifts. Packet totals can depend on every
+public opening. The passive party's own state and coins are held fixed.
+The two honest parties use independent ideal short masks. -/
+theorem accepted_passive_view {p : Int} (hp : 0 < p) {m n k b : Nat}
+    (f : Fin m → Int) (v : Fin n → Int) (hv : ∀ i, -128 ≤ v i ∧ v i ≤ 128)
+    (D : (Fin k → Int) → Rat) (positive : ∀ x, 0 < D x) (M : Rat) (hm : 0 < M)
+    (v₁ v₂ : CoSpliffCoins p (2^26) m n → Fin k → Int)
+    (localShare left right : Fin b → Residue p)
+    (totals : (Fin m → Residue p) → (Fin n → Int) → (Fin k → Int) → (Fin k → Int) →
+      Fin b → Residue p) :
+    ∃ ψ : CoSpliffCoins p (2^26) m n → CoSpliffCoins p (2^26) m n, OnePreimage ψ ∧
+      ∀ c, let pads := fun j => residue hp (f j + (c.1 j).val)
+           let data := fun i => (c.2 i).val + v i
+           let simData := fun i => ((ψ c).2 i).val
+           pads = (ψ c).1 ∧
+           ((∀ i, boxAccepts 128 (2^26) (v i) (c.2 i).val) ↔
+             (∀ i, boxAccepts 128 (2^26) 0 (simData i))) ∧
+           ((∀ i, boxAccepts 128 (2^26) (v i) (c.2 i).val) →
+           ∀ z₁ z₂, Unclamped D M (v₁ c) z₁ → Unclamped D M (v₂ c) z₂ →
+           ∀ x₁ x₂ : Fin b → Residue p,
+           (∀ i, residue hp ((localShare i).val + (x₁ i).val + (x₂ i).val) =
+             totals pads data z₁ z₂ i) →
+           ∃ φ : (Fin b → Residue p) → Fin b → Residue p, OnePreimage φ ∧
+             ∀ tape, data = simData ∧
+               (fun i => rep3BroadcastMod hp (localShare i) (x₁ i) (x₂ i)
+                 (left i) (tape i) (right i)) =
+               (fun i => rep3SimBroadcastMod hp (totals (ψ c).1 simData z₁ z₂ i)
+                 (localShare i) (left i) (right i) (φ tape i)) ∧
+               (D (maskOf (v₁ c) z₁) * clampedAccept D M (v₁ c) z₁) *
+               (D (maskOf (v₂ c) z₂) * clampedAccept D M (v₂ c) z₂) =
+                 (D z₁ / M) * (D z₂ / M)) := by
+  let ψ := coSpliffCouple hp (by decide : (0:Int) < 2^26) f (fun _ => 0) v (fun _ => 0)
+  obtain ⟨bij,visible⟩ := cospliff_public_transcript_witness_independent hp
+    (by decide : (0:Int) < 2^26) D M (Rat.ne_of_gt hm) (fun _ => fun _ => 0)
+    f (fun _ => 0) v (fun _ => 0) hv (fun _ => by decide)
+  refine ⟨ψ,bij,?_⟩
+  intro c pads data simData
+  obtain ⟨tie,box,opened,_⟩ := visible c
+  have tp : pads = (ψ c).1 := by
+    funext j
+    have h := tie j
+    rw [Int.zero_add] at h
+    exact h.trans (Subtype.ext (Int.emod_eq_of_lt ((ψ c).1 j).property.1 ((ψ c).1 j).property.2))
+  refine ⟨tp,box,?_⟩
+  intro accepted z₁ z₂ h₁ h₂ x₁ x₂ sums
+  have dt : data = simData := by
+    funext i
+    exact (opened accepted i).symm.trans (Int.add_zero _)
+  rw [tp,dt] at sums
+  obtain ⟨φ,perm,sim⟩ := passive_joint_view hp localShare x₁ x₂ left right _ sums
+    D positive M hm _ _ z₁ z₂ h₁ h₂
+  exact ⟨φ,perm,fun tape => ⟨dt,sim tape⟩⟩
 
 /-- **Tag-5 parameters as run (`cospliff_tag5_parameters`)**, mirroring the constants of
     `co_spliff/direct.rs` and its tests: on every nonempty set of CRT slots one party's 13-bit

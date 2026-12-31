@@ -259,9 +259,20 @@ pub fn rice_pack(coords: &[i64], k: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(rice_bytes(coords.len(), k + 2)?).ok()?;
-    let mut acc: u128 = 0;
+    out.try_reserve_exact(rice_bytes(coords.len(), k + 3)?).ok()?;
+    let mut acc = 0u64;
     let mut bits: u32 = 0;
+    // Each append has fewer than 64 bits, so a crossing always leaves
+    // at least one bit of the new code in the word being flushed.
+    let mut append = |code: u64, len: u32| {
+        acc |= code << bits;
+        bits += len;
+        if bits >= 64 {
+            out.extend_from_slice(&acc.to_le_bytes());
+            bits -= 64;
+            acc = code >> (len - bits);
+        }
+    };
     let low_mask: u64 = (1u64 << k) - 1;
     for &x in coords {
         let zz = ((x << 1) ^ (x >> 63)) as u64;
@@ -270,22 +281,19 @@ pub fn rice_pack(coords: &[i64], k: u32) -> Option<Vec<u8>> {
         if q > u64::from(MAX_UNARY_Q) {
             return None;
         }
-        // At most 31 pending bits plus 63 remainder bits, 24 ones and
-        // a zero terminator. Append the entire code before flushing.
-        let code = u128::from(lo) | (((1u128 << q) - 1) << k);
-        acc |= code << bits;
-        bits += k + q as u32 + 1;
-        while bits >= 32 {
-            out.extend_from_slice(&(acc as u32).to_le_bytes());
-            acc >>= 32;
-            bits -= 32;
+        let unary = (1u64 << q) - 1;
+        if k + MAX_UNARY_Q + 1 < 64 {
+            append(lo | (unary << k), k + q as u32 + 1);
+        } else {
+            append(lo, k);
+            append(unary, q as u32 + 1);
         }
     }
-    out.extend_from_slice(&(acc as u32).to_le_bytes()[..bits.div_ceil(8) as usize]);
+    out.extend_from_slice(&acc.to_le_bytes()[..bits.div_ceil(8) as usize]);
     Some(out)
 }
 
-/// Fast `trailing_zeros()` Rice decoder checking exact length, zero padding, `l_inf`, and `l_2^2`.
+/// Word-at-a-time Rice decoder checking exact length, zero padding, `l_inf`, and `l_2^2`.
 pub fn rice_unpack(
     bytes: &[u8],
     count: usize,
@@ -313,45 +321,69 @@ pub fn rice_unpack_with_norm(
     let low_mask = (1u64 << k) - 1;
     let mut norm_sq = 0u128;
 
-    for _ in 0..count {
-        let (lo, q) = if k <= 32 && bytes.len() >= 8 {
-            // One unaligned word covers the entire code even with seven
-            // pending bits: 7 + 32 + MAX_UNARY_Q + 1 = 64.
-            let w = u64::from_le_bytes(bytes[..8].try_into().ok()?) >> skip;
-            (w & low_mask, (!(w >> k)).trailing_zeros())
-        } else {
-            // Larger k or the last few bytes. Zero extension is only for
-            // lookahead: the unary terminator must be in the input.
-            let n = bytes.len().min(12);
-            let mut window = [0; 16];
-            window[..n].copy_from_slice(&bytes[..n]);
-            // The low bits span at most nine bytes. The unary run
-            // starts at bit <= 70 and needs at most 25 further bits.
-            let lo = u64::from_le_bytes(window[..8].try_into().ok()?);
-            let w = if skip == 0 {
-                lo
-            } else {
-                (lo >> skip) | (u64::from(window[8]) << (64 - skip))
-            };
-            let start = (skip + k) as usize;
-            let tail = u32::from_le_bytes(window[start / 8..][..4].try_into().ok()?);
-            let q = (!(tail >> (start & 7))).trailing_zeros();
-            if skip + k + q + 1 > 8 * n as u32 || u64::from(q) > u64::MAX >> k {
-                return None;
-            }
-            (w & low_mask, q)
-        };
-        let used = skip + k + q + 1;
-        let zz = lo | ((q as u64) << k);
+    let mut push = |word: u64, q: u32| {
+        let zz = (word & low_mask) | (u64::from(q) << k);
         let x = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
-        if (q > MAX_UNARY_Q) | (x.unsigned_abs() > max_abs as u64) {
+        let abs = x.unsigned_abs();
+        if (q > MAX_UNARY_Q) | (abs > max_abs as u64) {
             return None;
         }
+        // The usual response bound fits u32. A single i64.mul suffices
+        // on Wasm, where a full widening product needs several multiplies.
+        let square = if max_abs <= i64::from(u32::MAX) {
+            u128::from(abs * abs)
+        } else {
+            crate::field::wide_mul(abs, abs)
+        };
+        norm_sq = norm_sq.checked_add(square)?;
+        out.push(x);
+        Some(())
+    };
+
+    // Load both words before decoding either value. Even at bit offset 7,
+    // the first code ends by bit 64 and the pair by bit 121.
+    let mut left = count;
+    while k <= 32 && left >= 2 && bytes.len() >= 16 {
+        let lo = u64::from_le_bytes(*bytes.first_chunk()?);
+        let hi = u64::from_le_bytes(*bytes[8..].first_chunk()?);
+        let first = lo >> skip;
+        let q = (first >> k).trailing_ones();
+        push(first, q)?;
+        let next = skip + k + q + 1;
+        // 1 <= next <= 64. Split the shift so even next == 64 is valid.
+        let second = ((lo >> 1) >> (next - 1)) | (hi << (64 - next));
+        let q = (second >> k).trailing_ones();
+        push(second, q)?;
+        let used = next + k + q + 1;
         bytes = &bytes[(used / 8) as usize..];
         skip = used & 7;
-        let abs = x.unsigned_abs();
-        norm_sq = norm_sq.checked_add(crate::field::wide_mul(abs, abs))?;
-        out.push(x);
+        left -= 2;
+    }
+
+    // Larger k or the last few bytes. Zero extension is only for
+    // lookahead. The unary terminator must be in the input.
+    for _ in 0..left {
+        let n = bytes.len().min(12);
+        let mut window = [0; 16];
+        window[..n].copy_from_slice(&bytes[..n]);
+        // The low bits span at most nine bytes. The unary run
+        // starts at bit <= 70 and needs at most 25 further bits.
+        let lo = u64::from_le_bytes(*window.first_chunk()?);
+        let word = if skip == 0 {
+            lo
+        } else {
+            (lo >> skip) | (u64::from(window[8]) << (64 - skip))
+        };
+        let start = (skip + k) as usize;
+        let tail = u32::from_le_bytes(*window[start / 8..].first_chunk()?);
+        let q = (tail >> (start & 7)).trailing_ones();
+        let used = skip + k + q + 1;
+        if used > 8 * n as u32 || u64::from(q) > u64::MAX >> k {
+            return None;
+        }
+        push(word, q)?;
+        bytes = &bytes[(used / 8) as usize..];
+        skip = used & 7;
     }
 
     let padded = if skip == 0 {
@@ -376,7 +408,14 @@ pub(crate) mod fixed {
     /// floor(a b / 2^128).
     #[inline(always)]
     pub const fn mulhi(a: u128, b: u128) -> u128 {
-        crate::q100::wide(a, b).0
+        use crate::field::wide_mul;
+        let (al, ah) = (a as u64, (a >> 64) as u64);
+        let (bl, bh) = (b as u64, (b >> 64) as u64);
+        // Fold one carry at a time. A 64-bit product plus a single
+        // 64-bit limb fits in u128, so neither cross term can wrap.
+        let m = wide_mul(ah, bl) + (wide_mul(al, bl) >> 64);
+        let n = wide_mul(al, bh) + (m as u64 as u128);
+        wide_mul(ah, bh) + (m >> 64) + (n >> 64)
     }
 
     /// Precomputed `ceil(2^128 / i)` for divisors `2..=22` (entries 0 and 1 unused).
@@ -390,23 +429,18 @@ pub(crate) mod fixed {
         table
     };
 
-    /// Exact quotient without division for `2 <= i <= 22` and `v < 2^127`.
-    #[inline(always)]
-    const fn div_small(v: u128, i: usize) -> u128 {
-        let q = mulhi(v, RECIP[i]);
-        // `RECIP[i] = ceil(2^128 / i)` yields `floor(v / i)` or `floor(v / i) + 1`;
-        // `v < 2^127` keeps `q * i < 2^128`, so the borrow bit is exact.
-        q - (v.wrapping_sub(q.wrapping_mul(i as u128)) >> 127)
-    }
-
     /// Horner series for exp(-x), 0 <= x <= 3/32 in Q127. The omitted
     /// term (3/32)^23/23! is below 2^-150.
     #[inline(always)]
     pub fn exp_neg(x: u128) -> u128 {
+        debug_assert!(x <= 3 * (ONE >> 5));
         let x2 = x << 1;
         let mut acc = ONE;
-        for i in (2..=22).rev() {
-            acc = ONE - div_small(mulhi(x2, acc), i);
+        for &recip in RECIP[2..].iter().rev() {
+            // v <= x <= 3 * 2^122. With i * recip = 2^128 + e and
+            // e <= 21, e * v < 2^128, so mulhi gives floor(v / i) exactly.
+            let v = mulhi(x2, acc);
+            acc = ONE - mulhi(v, recip);
         }
         ONE - mulhi(x2, acc)
     }
@@ -500,6 +534,32 @@ impl DiscreteGaussian {
     /// Interleave four independent recurrence chains. Consumes the same
     /// three consecutive stream words per draw as repeated sample_fixed().
     pub fn fill_fixed(&mut self, dst: &mut [i64]) {
+        #[cfg(not(target_family = "wasm"))]
+        if dst.len() >= 2048 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            const CHUNK: usize = 512;
+            const BYTES: u64 = 3 * 8;
+            // The keyed XOF is seekable. Partition its output by draw index,
+            // including any unread bytes in the parent's entropy buffer.
+            let start = self.stream.position() - (self.entropy.len() - self.pos) as u64;
+            let end = (dst.len() as u64)
+                .checked_mul(BYTES)
+                .and_then(|n| start.checked_add(n))
+                .expect("Gaussian stream exhausted");
+            let log_sigma = self.bucket.ilog2() + 4;
+            dst.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
+                let mut stream = (*self.stream).clone();
+                stream.set_position(start + (i * CHUNK) as u64 * BYTES);
+                Self::new(log_sigma, stream).unwrap().fill_serial(chunk);
+            });
+            self.stream.set_position(end);
+            self.pos = self.entropy.len();
+            return;
+        }
+        self.fill_serial(dst);
+    }
+
+    fn fill_serial(&mut self, dst: &mut [i64]) {
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
             *group = self.fixed_batch();
@@ -531,6 +591,7 @@ impl DiscreteGaussian {
         let t = inputs.map(|(r, _)| u128::from(r) << (126 - step.ilog2()));
         let mut remaining = inputs.map(|(_, u)| u);
         let mut selected = [0i64; N];
+        // The signs of the secret masks must not affect the work per batch.
         for (offset, direction) in [(t, 1i64), (t.map(|v| (ONE >> 1) - v), -1)] {
             let mut weight = offset.map(|x| exp_neg(mulhi(x << 1, x << 1) >> 4));
             let mut ratio = offset.map(|x| exp_neg((ONE >> 5) + (x >> 3)));
@@ -606,8 +667,29 @@ mod tests {
                     bit += 1;
                 }
                 assert_eq!(rice_pack(&coords, k).unwrap(), expected);
+                if k <= 32 {
+                    let norm = coords.iter().map(|&v| i128::from(v).pow(2) as u128).sum();
+                    let (got, sq) =
+                        rice_unpack_with_norm(&expected, coords.len(), k, i64::MAX, norm).unwrap();
+                    assert_eq!(got, coords);
+                    assert_eq!(sq, norm);
+                }
             }
         }
+    }
+
+    #[test]
+    fn rice_pair_at_bit_64_and_invalid_runs() {
+        // Two codes consume 71 bits. At offset seven the next code
+        // consumes exactly the rest of the first word.
+        let input = [2 << 31, 3 << 31, 24 << 31, -7, 23, -1];
+        let mut bytes = rice_pack(&input, 32).unwrap();
+        assert_eq!(rice_unpack(&bytes, 6, 32, i64::MAX, u128::MAX).unwrap(), input);
+        bytes[15] |= 0x80;
+        assert_eq!(rice_unpack(&bytes, 6, 32, i64::MAX, u128::MAX), None);
+        assert_eq!(rice_unpack(&[255; 16], 2, 32, i64::MAX, u128::MAX), None);
+        let large = rice_pack(&[i64::MAX; 5], 63).unwrap();
+        assert_eq!(rice_unpack(&large, 5, 63, i64::MAX, u128::MAX), None);
     }
 
     #[test]
@@ -652,6 +734,46 @@ mod tests {
         assert_eq!(rice_pack(&[i64::MIN], 0), None);
         assert_eq!(rice_pack(&[0], 64), None);
         assert_eq!(rice_unpack(&[], usize::MAX, 0, 0, 0), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fixed_arithmetic_matches_wide_product_and_division() {
+        use super::fixed::*;
+        let mut g = DiscreteGaussian::new(25, blake3::Hasher::new().finalize_xof()).unwrap();
+        for _ in 0..1024 {
+            let (a, b) = (g.wide(), g.wide());
+            assert_eq!(mulhi(a, b), crate::q100::wide(a, b).0);
+            for x in [0, a % (3 << 122), 3 << 122] {
+                let mut acc = ONE;
+                for i in (2..=22).rev() {
+                    acc = ONE - crate::q100::wide(x << 1, acc).0 / i;
+                }
+                assert_eq!(exp_neg(x), ONE - crate::q100::wide(x << 1, acc).0);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn fixed_chunks_preserve_buffered_stream_and_tail() {
+        let draw = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let mut stream = blake3::Hasher::new_keyed(&[5; 32]).finalize_xof();
+                stream.set_position(17);
+                let mut g = DiscreteGaussian::new(25, stream).unwrap();
+                let mut out = Vec::new();
+                for n in [2047, 2048, 2049, 2563] {
+                    let start = out.len();
+                    out.resize(start + n, 0);
+                    g.fill_fixed(&mut out[start..]);
+                    out.push(g.word() as i64);
+                }
+                out
+            })
+        };
+        assert_eq!(draw(1), draw(3));
     }
 
     #[cfg(feature = "std")]

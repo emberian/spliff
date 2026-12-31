@@ -1387,4 +1387,71 @@ theorem checkTables_sound {vm : SrelBundle} (h : checkTables vm = true) :
       (checkForwardSatisfiesMatrix_sem_iff vm.tables[i] #[] (smokeHints vm.tables[i])).mp ht.1
     exact ⟨⟨w, hrun, hsz, hw0, hw1, hchunks, hrows⟩, ht.2⟩
 
+namespace Ssa.Block
+
+inductive AluPort where
+  | add | sub | mul | logic (op : Logic)
+
+def AluPort.eval (x y : Word) : AluPort → Word
+  | .add => x + y
+  | .sub => x - y
+  | .mul => x * y
+  | .logic op => (op.eval ⟨x⟩ ⟨y⟩).toBitVec
+
+def AluPort.rows (x y z : Word) : AluPort → Prop
+  | .add => AddRows ⟨x⟩ ⟨y⟩ ⟨z⟩ false
+  | .sub => SubRows ⟨x⟩ ⟨y⟩ ⟨z⟩
+  | .mul => Mul.LowMulRows ⟨x⟩ ⟨y⟩ ⟨z⟩
+  | .logic op => LogicRows op ⟨x⟩ ⟨y⟩ ⟨z⟩
+
+theorem AluPort.correct (op : AluPort) (x y z : Word) (ok : op.rows x y z) :
+    z = op.eval x y := by
+  cases op <;> simp only [rows,addRows_iff,subRows_iff,Mul.lowMulRows_iff,logicRows_iff,
+    Bool.toNat_false, show Nat.toUInt64 0 = 0 from rfl, UInt64.add_zero] at ok <;>
+    exact congrArg UInt64.toBitVec ok
+
+/-- An extracted block supplies one fresh ALU output per instruction.
+Register reads and loads consult the most recent matching definition.
+The base case exposes exactly the definitions live at the exit. -/
+inductive BlockRows (s : State) : Definitions → List Instr → State → Prop where
+  | done (p : Definitions) : BlockRows s p [] (retire s p)
+  | alu {p : Definitions} {code stop} (d a b : Reg) (op : AluPort) (z : Word)
+      (row : op.rows (read s.regs p.reg a) (read s.regs p.reg b) z)
+      (tail : BlockRows s (if d = 0 then p else {p with reg := (d,z)::p.reg}) code stop) :
+      BlockRows s p (.alu d a b (fun x y => op.eval x y) :: code) stop
+  | load {p : Definitions} {code stop} (d a : Reg) (k : Word)
+      (tail : BlockRows s (if d = 0 then p else {p with reg :=
+        (d,read s.ram p.mem (read s.regs p.reg a + k)) :: p.reg}) code stop) :
+      BlockRows s p (.load d a k :: code) stop
+  | store {p : Definitions} {code stop} (a b : Reg) (k : Word)
+      (tail : BlockRows s {p with mem :=
+        (read s.regs p.reg a + k,read s.regs p.reg b) :: p.mem} code stop) :
+      BlockRows s p (.store a b k :: code) stop
+
+theorem BlockRows.sound {s stop : State} {p : Definitions} {code : List Instr}
+    (ok : BlockRows s p code stop) : stop = code.foldl step (retire s p) := by
+  rw [← leader_forwarding_eq_sequential]
+  induction ok with
+  | done => rfl
+  | alu d a b op z row _ ih => rw [op.correct _ _ _ row] at ih; exact ih
+  | load _ _ _ _ ih | store _ _ _ _ ih => exact ih
+
+/-- Reset the pending definitions at each leader. The entry state is the
+previous block's exit, including any writes to the same RAM cell. -/
+inductive LeaderRows : State → List (List Instr) → State → Prop where
+  | done (s : State) : LeaderRows s [] s
+  | next {s mid stop code blocks}
+      (block : BlockRows s {} code mid) (rest : LeaderRows mid blocks stop) :
+      LeaderRows s (code :: blocks) stop
+
+theorem leader_rows_sound {s stop : State} {blocks : List (List Instr)}
+    (ok : LeaderRows s blocks stop) : stop = blocks.flatten.foldl step s := by
+  induction ok with
+  | done => rfl
+  | next block _ ih =>
+    rw [List.flatten_cons, List.foldl_append,ih,block.sound]
+    rfl
+
+end Ssa.Block
+
 end Spliff.Srel.Vm

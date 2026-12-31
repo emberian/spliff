@@ -5,7 +5,7 @@ mod wire;
 use spliff_apps::recursion::key;
 use spliff_verify::{TerminalProfile, VerifierKey};
 use std::cell::RefCell;
-use wire::Head;
+pub use wire::Head;
 
 thread_local! {
     static INPUT:RefCell<Vec<u8>>=const {RefCell::new(Vec::new())};
@@ -44,7 +44,11 @@ fn check(keys: &[VerifierKey], b: &[u8], n: usize, extra: usize, first: usize) -
             let d = tags.iter().fold([0; 32], |d, &tag| {
                 wire::combine(d, *blake3::hash(&[tag]).as_bytes())
             });
-            Some(key.verify_with_profile(&[*vk, d].concat(), step, profile))
+            Some(key.verify_with_profile(
+                &key::framed_statement(&key.srel, &[*vk, d].concat())?,
+                step,
+                profile,
+            ))
         }
         [a, c] => {
             let (digests, tail) = meta.as_chunks::<32>();
@@ -53,19 +57,37 @@ fn check(keys: &[VerifierKey], b: &[u8], n: usize, extra: usize, first: usize) -
             }
             if digests.len() == n {
                 let proofs = [step, matrix];
-                return Some(wire::verify_split([a, c], profile, *vk, tags, digests, proofs));
+                return Some(wire::verify_split(
+                    [a, c],
+                    profile,
+                    *vk,
+                    tags,
+                    digests,
+                    proofs,
+                ));
             }
             // One extension: link, state after, then the head it extends.
-            let (&[link, state, step_chain, matrix_chain, before], &[tag]) = (digests, tags) else {
+            let (&[link, state, step_chain, matrix_chain, before, heights], &[tag]) =
+                (digests, tags)
+            else {
                 return None;
             };
+            let depth = u64::from_le_bytes(heights[..8].try_into().unwrap());
             let head = Head {
+                depth,
+                program: (depth != 0).then_some(a.vk_digest),
                 step: step_chain,
                 matrix: matrix_chain,
                 state: before,
             };
+            if head.heights()? != heights {
+                return None;
+            }
             let proofs = [step, matrix];
-            Some(wire::verify_extension([a, c], profile, *vk, &head, tag, link, state, proofs).is_some())
+            Some(
+                wire::verify_extension([a, c], profile, *vk, &head, &[tag], link, state, proofs)
+                    .is_some(),
+            )
         }
         _ => None,
     }

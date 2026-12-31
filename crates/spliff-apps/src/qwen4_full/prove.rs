@@ -1,7 +1,7 @@
 //! Streaming Qwen4 receipts. The application statement contains exactly one
 //! model root and two length-delimited token strings. Commitments and proof
 //! framing live in the receipt.
-use super::{FullQwen4IntModel, FullTrace, VOCAB};
+use super::{circuit::segment_statement, FullQwen4IntModel, FullTrace, VOCAB};
 use crate::Result;
 use spliff_core::{
     field::{P60, PM60_D, PM60_RANK},
@@ -115,7 +115,10 @@ impl Boundary {
     }
 }
 
-use super::{circuit::Setup, FullQwen4Catalog, LAYERS, MODEL_ROOT};
+use super::{
+    circuit::{Setup, Templates},
+    FullQwen4Catalog, LAYERS, MODEL_ROOT,
+};
 use spliff_core::SpliffProof;
 
 fn supported(p: TerminalProfile) -> bool {
@@ -238,19 +241,27 @@ fn run(
     let mut receipt = vec![];
     let mut prefix = initial(&stmt);
     let mut left = None;
+    let mut templates = Templates::default();
     let mut values = Zeroizing::new(vec![]);
     for i in 0..LAYERS + generated.len() {
         let mut right = (i < LAYERS).then(Boundary::fresh).transpose()?;
         let setup = Setup {
+            model: Some(model),
             catalog: model.catalog(),
-            fetch: &|name, page| model.page(name, page),
+            fetch: &|name, page| model.load(name, page),
             engine,
             trace,
             tokens: &ids,
             layer: i,
             head: head(i, prompt.len(), generated),
         };
-        let s = setup.compile(Some(&values), left.as_mut(), right.as_mut(), None)?;
+        let s = setup.compile(
+            Some(&values),
+            left.as_mut(),
+            right.as_mut(),
+            None,
+            &mut templates,
+        )?;
         if inspect || std::env::var_os("SPLIFF_QWEN_LOG").is_some() {
             s.log_geometry(i);
         }
@@ -261,7 +272,7 @@ fn run(
             }
             receipt.extend(&s.route);
             let ctx = context(&prefix, i, &receipt[first..]);
-            let proof = s.prove(&ctx, profile)?;
+            let proof = s.prove(&segment_statement(&ctx), profile)?;
             prefix = blake3::keyed_hash(&ctx, &proof).into();
             receipt.extend(u32::try_from(proof.len())?.to_le_bytes());
             receipt.extend(proof);
@@ -282,7 +293,7 @@ pub fn verify(
 ) -> bool {
     verify_pages(
         model.catalog(),
-        &|s, p| model.page(s, p),
+        &|s, p| model.load(s, p),
         stmt,
         receipt,
         profile,
@@ -333,7 +344,7 @@ fn frames<'a>(
         if proof.profile != profile
             || proof.needs_replay()
             || proof.columns != 3
-            || proof.statement_digest != *blake3::hash(&ctx).as_bytes()
+            || proof.statement_digest != *blake3::hash(&segment_statement(&ctx)).as_bytes()
         {
             return None;
         }
@@ -360,8 +371,10 @@ fn verify_inner(
     let mut ids = prompt.clone();
     ids.extend_from_slice(&generated[..generated.len() - 1]);
     let (frames, mut edges) = frames(stmt, receipt, profile, ids.len(), LAYERS + generated.len())?;
+    let mut templates = Templates::default();
     for (i, (route, ctx, proof)) in frames.into_iter().enumerate().rev() {
         let setup = Setup {
+            model: None,
             catalog,
             fetch,
             engine: None,
@@ -372,9 +385,15 @@ fn verify_inner(
         };
         let (left, right) = edges.split_at_mut(i.min(LAYERS));
         let s = setup
-            .compile(None, left.last_mut(), right.first_mut(), Some(route))
+            .compile(
+                None,
+                left.last_mut(),
+                right.first_mut(),
+                Some(route),
+                &mut templates,
+            )
             .ok()?;
-        if !s.verify(&ctx, proof, profile) {
+        if !s.verify(&segment_statement(&ctx), proof, profile) {
             return None;
         }
     }
@@ -415,6 +434,7 @@ mod tests {
         assert!(matches!(ids.len(), 1 | 2) && out.len() == 1);
         let (parsed, mut edges) =
             frames(&stmt, &bytes, profile, ids.len(), LAYERS + 1).ok_or("invalid frames")?;
+        let mut templates = Templates::default();
         for (i, names) in [
             (
                 0,
@@ -426,6 +446,7 @@ mod tests {
                     "expert product",
                     "down quotient",
                     "down remainder",
+                    "down complement",
                     "expert mixture",
                 ][..],
             ),
@@ -434,8 +455,9 @@ mod tests {
         ] {
             let (route, ctx, proof) = parsed[i];
             let setup = Setup {
+                model: None,
                 catalog: model.catalog(),
-                fetch: &|name, page| model.page(name, page),
+                fetch: &|name, page| model.load(name, page),
                 engine: None,
                 trace: None,
                 tokens: &ids,
@@ -443,8 +465,14 @@ mod tests {
                 head: head(i, ids.len(), &out),
             };
             let (left, right) = edges.split_at_mut(i);
-            let s = setup.compile(None, left.last_mut(), right.first_mut(), Some(route))?;
-            s.check_offsets(&ctx, proof, profile, names);
+            let s = setup.compile(
+                None,
+                left.last_mut(),
+                right.first_mut(),
+                Some(route),
+                &mut templates,
+            )?;
+            s.check_offsets(&segment_statement(&ctx), proof, profile, names);
             if i == 0 {
                 let changed = |name: &str, page| {
                     let mut b = model.page(name, page)?;
@@ -458,7 +486,7 @@ mod tests {
                     ..setup
                 };
                 let error = invalid
-                    .compile(None, None, right.first_mut(), Some(route))
+                    .compile(None, None, right.first_mut(), Some(route), &mut templates)
                     .err()
                     .ok_or("accepted changed taps")?;
                 assert!(error.to_string().contains("ssm_conv1d"));

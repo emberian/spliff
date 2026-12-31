@@ -9,6 +9,39 @@ use spliff_verify::{
 
 mod response;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fault {
+    None,
+    Half,
+    Predicate,
+    Outside,
+}
+
+thread_local! {
+    pub(super) static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::None) };
+    pub(super) static RESPONSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn cheating_aborts_before_response_or_receipt() -> Result<()> {
+    let w = crate::contract("spl", 1)?;
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    for (fault, stage, opened) in [
+        (Fault::Half, "daBit", 0),
+        (Fault::Predicate, "predicate", 0),
+        (Fault::Outside, "inner box", 1),
+    ] {
+        RESPONSES.set(0);
+        FAULT.set(fault);
+        let result = prove_rep3(&vk, &w.statement, share_hints(&w)?);
+        FAULT.set(Fault::None);
+        let error = result.err().expect("receipt on corruption").to_string();
+        assert!(error.contains("cheating") && error.contains(stage), "{error}");
+        assert_eq!(RESPONSES.get(), opened, "{stage}");
+    }
+    Ok(())
+}
+
 const SINGLE_PROVER: [TerminalProfile; 4] = [
     TerminalProfile::CompactZk,
     TerminalProfile::ZeroAbortZk,
@@ -73,11 +106,11 @@ fn rep3_produces_valid_tag_5_receipt_and_rejects_other_tags_and_25_tampers() -> 
     assert!(a.accepts.iter().all(|n| (a.data..=a.local).contains(n)));
     assert_eq!(t.gates, ChannelStats::default());
     // Key exchange, two resharing exchanges for the witness daBits, and
-    // one per attempt for the additive data mask.
-    assert_eq!(t.setup.rounds, 3 + a.masks);
+    // two per attempt for the replicated data mask.
+    assert_eq!(t.setup.rounds, 3 + 2 * a.masks);
     assert_eq!(
         t.setup.bytes_per_party,
-        32 + 16 * n + a.masks * 8 * data * 64 * direct::DATA_BITS
+        32 + 16 * n + a.masks * 16 * data * 64 * direct::DATA_BITS
     );
     assert_eq!(t.conversion.rounds, 1);
     assert_eq!(t.conversion.bytes_per_party, n.div_ceil(8));
@@ -189,7 +222,7 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
         traffic.gates.bytes_per_party,
         (129usize * 9).div_ceil(8) + (129usize * 2).div_ceil(8)
     );
-    let arithmetic = trace::convert(binary, 129 * width, &mut traffic);
+    let arithmetic = trace::convert(binary, 129 * width, &mut traffic)?;
     for p in 0..3 {
         assert_eq!(arithmetic[p].x[1], arithmetic[(p + 1) % 3].x[0]);
     }
@@ -213,7 +246,7 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
     let vk = VerifierKey::from_srel(w.srel.clone());
     let receipt = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
     assert_eq!(traffic.gates, receipt.traffic.gates);
-    assert_eq!(receipt.traffic.setup.rounds, 3 + receipt.attempts.masks);
+    assert_eq!(receipt.traffic.setup.rounds, 3 + 2 * receipt.attempts.masks);
     assert!(vk.verify_co_spliff(&w.statement, &receipt.proof));
     assert!(!vk.verify(&w.statement, &receipt.proof));
     let mut tampered = receipt.proof;

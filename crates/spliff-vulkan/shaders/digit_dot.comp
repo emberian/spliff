@@ -1,0 +1,27 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "field.glsl"
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint64_t a[]; };
+layout(push_constant) uniform Params { uint src,dst,width,stride,ranks; } p;
+
+// Split long dot products at the exact 128-bit accumulator bound.
+// A zero stride joins the reduced stripes of one logical block.
+void main() {
+    uint b=gl_WorkGroupID.x, rank=gl_WorkGroupID.y, t=gl_LocalInvocationID.x;
+    uint stripes=p.width/DOT_CHUNK;
+    if(p.stride==0) {
+        uint64_t sum=0;
+        for(uint s=0;s<stripes;s++)
+            sum=add60(sum,a[p.src/2+((b*stripes+s)*p.ranks+rank)*128+t]);
+        a[p.dst/2+(b*p.ranks+rank)*128+t]=sum;
+        return;
+    }
+    uint src=p.src/2+b*DOT_CHUNK*128+t;
+    uint key=(rank*p.stride+(b%stripes)*DOT_CHUNK)*128+t;
+    Wide acc=Wide(0ul,0ul);
+    for(uint j=0;j<DOT_CHUNK;j++)
+        mac(acc,a[src+j*128],a[key+j*128]);
+    a[p.dst/2+(b*p.ranks+rank)*128+t]=finish60(acc);
+}

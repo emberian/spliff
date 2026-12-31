@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { int a[]; };
+layout(std430,binding=1) readonly buffer Digits { int digits[]; };
+layout(push_constant) uniform Params {
+    uint pass,blocks,width,rings,packedCoins,partial,splits,accumulate;
+} p;
+shared int tile[128];
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(p.pass==0) {
+        // c[k-j] changes sign on wrap modulo X^64+1.
+        uint word=0;
+        for(uint j=0;j<4;j++) {
+            uint k=i-j;
+            int x=bitfieldExtract(a[(i/128)*16+(k&63)/4],int((k&3)*8),8);
+            if((k&64)!=0) x=-x;
+            word|=(uint(x)&255u)<<(8*j);
+        }
+        a[p.packedCoins+i]=int(word);
+        return;
+    }
+    if(p.pass==2) {
+        int sum=0;
+        for(uint j=0;j<p.splits;j++) sum+=a[p.partial+j*p.width*64+i];
+        a[i]=sum;
+        return;
+    }
+    // Eight consecutive rings per group. Each lane reuses a packed
+    // challenge across four rings, with at most 2^24 total magnitude.
+    uint t=gl_LocalInvocationID.x, first=gl_WorkGroupID.x*8, k=t%64;
+    uint dst=p.partial+(gl_WorkGroupID.y*p.width+first+4*(t/64))*64+k;
+    int sum[4]=int[4](0,0,0,0);
+    for(uint b=gl_WorkGroupID.y;b<p.blocks;b+=p.splits) {
+        uint r=b*p.width+first+t/16;
+        tile[t]=r<p.rings ? digits[r*16+t%16] : 0;
+        barrier();
+        for(uint j=0;j<16;j++) {
+            int c=a[p.packedCoins+b*128+((k-4*j)&127)];
+            for(uint m=0;m<4;m++)
+                sum[m]+=dotPacked4x8EXT(tile[(4*(t/64)+m)*16+j],c);
+        }
+        barrier();
+    }
+    for(uint m=0;m<4;m++) {
+        uint at=dst+64*m;
+        a[at]=sum[m]+(p.accumulate!=0 ? a[at] : 0);
+    }
+}

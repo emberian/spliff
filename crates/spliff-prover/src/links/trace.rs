@@ -1,6 +1,6 @@
 //! Import packed device rows without materializing scalar wire assignments.
 use super::{word_slice, Matrix, ProveError};
-use crate::binary::{linear_zero, transpose, virtual_bits};
+use crate::binary::transpose;
 use crate::stage1::{statement_word, trace_stride};
 use rayon::prelude::*;
 use zeroize::Zeroizing;
@@ -35,6 +35,52 @@ fn copy_row(col: &mut [u64], dst: usize, words: &[u32], src: usize, width: usize
 }
 
 impl Matrix<'_> {
+    pub(super) fn host_trace(
+        &mut self, t: usize, stream: &dyn crate::TableInputStream, statement: &[u8], public: usize,
+    ) -> Result<(), ProveError> {
+        let spec = &self.s.tables[t];
+        let trace = crate::stage1::Trace { spec, layout: self.l, table: t, statement, public };
+        let width = spec.num_wires as usize;
+        let stride = width.div_ceil(64);
+        let k = self.l.k;
+        let total = self.l.n[t];
+        let batch = (1_048_576 / stride).clamp(64,4096).next_multiple_of(k).min(total);
+        let mut buffer = Zeroizing::new(vec![0; batch * stride]);
+        for start in (0..total).step_by(batch) {
+            let count = batch.min(total-start);
+            let rows = &mut buffer[..count*stride];
+            trace.evaluate(stream,start,rows)?;
+            // The slab begins on a panel boundary. Every output word,
+            // including shared boundaries, belongs to just one worker.
+            let write = |(a,col): (usize,&mut Vec<u64>)| {
+                for r in (a..count).step_by(k) {
+                    let dst = self.l.offsets[t] + (start+r)/k*width;
+                    let src = &rows[r*stride..][..stride];
+                    let shift = dst%64;
+                    let col = &mut col[dst/64..];
+                    if shift == 0 {
+                        col[..stride].copy_from_slice(src);
+                    } else {
+                        let mut carry=0;
+                        for (slot,&v) in col.iter_mut().zip(src) {
+                            *slot |= carry | (v << shift);
+                            carry=v >> (64-shift);
+                        }
+                        if shift+width > stride*64 {
+                            col[stride] |= carry;
+                        }
+                    }
+                }
+            };
+            if rows.len() >= 8192 {
+                self.w.par_iter_mut().enumerate().for_each(write);
+            } else {
+                self.w.iter_mut().enumerate().for_each(write);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn import_trace(
         &mut self,
         t: usize,
@@ -95,44 +141,7 @@ impl Matrix<'_> {
                     transpose(&mut tile);
                     dst.copy_from_slice(&tile[..dst.len()]);
                 }
-                if planes[0] != 0 || planes[1] != live {
-                    return Err(ProveError::InvalidRow);
-                }
-                for c in &self.l.chunks[t] {
-                    let base = c.base_wire as usize;
-                    let mut seen = 0;
-                    let mut dup = 0;
-                    for &bits in &planes[base..][..1 << c.log_width] {
-                        dup |= seen & bits;
-                        seen |= bits;
-                    }
-                    if seen != live || dup != 0 {
-                        return Err(ProveError::InvalidRow);
-                    }
-                }
-                for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
-                    let base = c.base_wire as usize;
-                    if planes[base..][limit..1 << c.log_width]
-                        .iter()
-                        .any(|&x| x != 0)
-                    {
-                        return Err(ProveError::InvalidRow);
-                    }
-                }
-                let valid = |g: &spliff_core::srel::SparseRow| {
-                    if g.is_linear() {
-                        linear_zero(g, planes)
-                    } else {
-                        virtual_bits(g, planes, |_| {}).is_some()
-                    }
-                };
-                // Small device batches can still contain very wide circuits.
-                let ok = if rows < 256 && spec.constraints.len() >= 4096 {
-                    spec.constraints.par_iter().all(valid)
-                } else {
-                    spec.constraints.iter().all(valid)
-                };
-                ok.then_some(()).ok_or(ProveError::InvalidRow)
+                crate::stage1::check_planes(spec, self.l, t, planes, live, rows < 256)
             },
         )
     }
@@ -140,9 +149,9 @@ impl Matrix<'_> {
 
 #[test]
 fn traced_rows_match_scalar_matrix_at_unaligned_boundaries() {
-    use super::{write_row, Layout};
+    use super::write_row;
     use spliff_core::{srel::SparseRow, OneHotChunkSpec, SrelBundle, TableSpec};
-    const N: usize = 267;
+    const N: usize = 4139;
     const WIDTH: usize = 139;
     const TIES: usize = 67;
     let prefix = TableSpec {
@@ -158,6 +167,16 @@ fn traced_rows_match_scalar_matrix_at_unaligned_boundaries() {
         name: "packed".into(),
         num_wires: WIDTH as u32,
         public_ties: TIES as u32,
+        num_hints: 4,
+        forward_schedule: {
+            use spliff_core::BitSliceOp::*;
+            vec![
+                And { dst: 69, a: 2, b: 3 },
+                Xor { dst: 70, a: 4, b: 0 },
+                Xor { dst: 71, a: 2, b: 69 },
+                Xor { dst: 138, a: 68, b: 0 },
+            ].into_iter().chain((0..4).map(|i| Hint { dst: 72+i, hint_idx:i })).collect()
+        },
         onehot_chunks: vec![OneHotChunkSpec {
             base_wire: 72,
             log_width: 2,
@@ -197,7 +216,7 @@ fn traced_rows_match_scalar_matrix_at_unaligned_boundaries() {
             row
         })
         .collect();
-    let layout = Layout::new(&bundle, vec![1, N], &statement).unwrap();
+    let layout = crate::links::test_layout(&bundle, &[1, N], &statement);
     let mut actual = Matrix::new(&bundle, &layout);
     let mut expected = Matrix::new(&bundle, &layout);
     actual.w[0][0] = 2;
@@ -231,4 +250,27 @@ fn traced_rows_match_scalar_matrix_at_unaligned_boundaries() {
             }
         }
     }
+
+    struct Inputs<'a>(&'a [[bool; WIDTH]]);
+    impl crate::TableInputStream for Inputs<'_> {
+        fn total_rows(&self) -> u64 { N as u64 }
+        fn fill_batch(&self,start:u64,count:usize,public:&mut [u32],hints:&mut [u32]) {
+            for (r, row) in self.0[start as usize..][..count].iter().enumerate() {
+                for i in 0..TIES {
+                    public[r*TIES.div_ceil(32)+i/32] |= u32::from(row[2+i]) << (i%32);
+                }
+                for i in 0..4 {
+                    hints[i*count.div_ceil(32)+r/32] |= u32::from(row[72+i]) << (r%32);
+                }
+            }
+        }
+    }
+    assert!(bundle.tables[1].check_schedule());
+    let mut host=Matrix::new(&bundle,&layout);
+    host.w[0][0]=2;
+    host.host_trace(1,&Inputs(&rows),&statement,0).unwrap();
+    assert_eq!(host.w,expected.w);
+    let mut bad=rows;
+    bad.last_mut().unwrap()[72..76].fill(true);
+    assert!(matches!(Matrix::new(&bundle,&layout).host_trace(1,&Inputs(&bad),&statement,0),Err(ProveError::InvalidRow)));
 }

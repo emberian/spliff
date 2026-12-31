@@ -29,7 +29,7 @@ impl Threshold {
     }
 
     // Zero-based roster index i has evaluation point i+1.
-    fn interpolation(self, indices: &[usize]) -> Result<Vec<u64>> {
+    pub(super) fn interpolation(self, indices: &[usize]) -> Result<Vec<u64>> {
         if indices.len() < self.t || indices.len() > self.n || indices.iter().any(|&i| i >= self.n)
         {
             return Err("invalid threshold committee".into());
@@ -448,6 +448,7 @@ impl DelegationKey {
         Ok(Custody {
             key: self,
             threshold,
+            image_at_zero: self.image(secret)?,
             assigned,
         })
     }
@@ -456,6 +457,7 @@ impl DelegationKey {
 pub struct Custody<'a> {
     key: &'a DelegationKey,
     threshold: Threshold,
+    image_at_zero: ShareImage,
     assigned: Zeroizing<Vec<CustodianShare>>,
 }
 impl Custody<'_> {
@@ -520,22 +522,14 @@ impl Custody<'_> {
                 .filter_map(|entry| check(&mut buf, entry))
                 .collect()
         };
-        // Linearity makes the aggregate exact when every image matches.
-        // With faults we still report whether their weighted sum cancels.
-        if faults.is_empty() {
-            return Ok(Audit {
-                aggregate_matches: true,
-                faults,
-            });
-        }
-        let mut opening = Zeroizing::new(CustodianShare::zero(self.key.mask_width()));
+        // Check the Lagrange combination against the dealer's original
+        // commitment, independently of the individual worker checks.
         let mut sum = ShareImage {
             commitment: [[0; PM60_D]; PM60_RANK],
             projection: [0; PM60_D],
         };
         let mut valid = true;
-        for ((i, y), k) in responses.iter().zip(weights) {
-            opening.add(&self.assigned[*i], k);
+        for ((_, y), k) in responses.iter().zip(weights) {
             if y.commitment.iter().all(canonical) && canonical(&y.projection) {
                 for (row, src) in sum.commitment.iter_mut().zip(&y.commitment) {
                     scaled_add(row, src, k);
@@ -545,7 +539,7 @@ impl Custody<'_> {
                 valid = false;
             }
         }
-        let aggregate_matches = valid && self.key.image(&opening)? == sum;
+        let aggregate_matches = valid && self.image_at_zero == sum;
         Ok(Audit {
             aggregate_matches,
             faults,

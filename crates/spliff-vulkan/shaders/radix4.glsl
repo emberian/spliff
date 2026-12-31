@@ -44,3 +44,8 @@ uint code(uint i) {
 F digit(uint i) {
     return p.step==1 ? a[BOUND+code(i)] : row[(i<<p.step)+2];
 }
+uint four(uint x) {
+    // Each byte is in -2..1. Bias in its own two low bits.
+    x^=0x02020202u;
+    return (x&3)|((x>>6)&12)|((x>>12)&48)|((x>>18)&192);
+}

@@ -4,12 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+stage2-tests = ["dep:spliff-apps", "spliff-prover/folded-profile"]
+
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
 spliff-prover = { workspace = true }
 spliff-cpu = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+spliff-apps = { workspace = true, optional = true }
 rayon.workspace = true
 spliff-verify = { workspace = true, features = ["std"] }
 

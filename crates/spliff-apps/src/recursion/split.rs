@@ -3,8 +3,7 @@
 //! commit to the incoming and outgoing BLAKE3 states and the projected
 //! rows. No response coefficient crosses this boundary.
 //!
-//! A receipt requires both folded proofs. Only the original one-column
-//! product proofs can be children.
+//! A receipt requires both folded proofs. Each child is a direct receipt.
 use super::wire::{self, Digest};
 use super::*;
 mod chain;
@@ -27,7 +26,7 @@ struct Link {
     boundary: Vec<u8>,
 }
 
-fn digest(g: &Graph, bits: &[u32]) -> Digest {
+pub(super) fn digest(g: &Graph, bits: &[u32]) -> Digest {
     from_fn(|i| g.value(&bits[8 * i..8 * i + 8]) as u8)
 }
 
@@ -70,6 +69,7 @@ pub(super) struct Step {
     step_bits: Bits,
     matrix_bits: Bits,
     link: Link,
+    statement: Bits,
 }
 
 impl Step {
@@ -85,15 +85,13 @@ impl Step {
             step_bits: vec![],
             matrix_bits: vec![],
             link: Link::default(),
+            statement: vec![],
         }
     }
 
-    // next = BLAKE3(state || input) by one compression of the 64-byte
-    // block. Returns the bits of both states.
-    fn transition(&mut self, state: Digest, input: Digest) -> [Bits; 2] {
+    fn transition(&mut self, state: Digest) -> [Bits; 2] {
         let state = self.g.data(&state);
-        let input = self.g.data(&input);
-        let block = [state.clone(), input].concat();
+        let block = [state.clone(), self.statement.clone()].concat();
         [state, self.h.short_hash(&mut self.g, &block)]
     }
 
@@ -104,15 +102,19 @@ impl Step {
         stmt: &[u32],
         tr: &mut Framed,
         p: &SpliffProof,
+        setup: &DirectCircuit,
+        msg: &[u32],
     ) -> Result<[Projection; 3]> {
         let (a, b) = (&mut self.step_bits, &mut self.matrix_bits);
         let stmt = transfer(matrix, &mut self.g, b, a, stmt);
+        self.statement = stmt.clone();
+        let msg = transfer(matrix, &mut self.g, b, a, msg);
         self.out = self
             .h
             .short_hash(&mut self.g, &[self.iv.clone(), stmt].concat());
         tr.transfer(matrix, h, &mut self.g, b, a);
         let f = Arithmetic::new(&mut self.g);
-        let mut rows = linear_rows(&mut self.g, &self.h, &f, tr, p)?;
+        let mut rows = linear_rows(&mut self.g, &self.h, &f, tr, p, setup, &msg)?;
         tr.transfer(&mut self.g, &self.h, matrix, a, b);
         for row in &mut rows {
             for w in row
@@ -184,8 +186,8 @@ impl Step {
 }
 
 #[derive(Default)]
-struct Component {
-    prev: Digest,
+pub(super) struct Component {
+    pub(super) prev: Digest,
     stages: Vec<Stage>,
     iv: Bits,
     out: Bits,
@@ -193,7 +195,7 @@ struct Component {
 }
 
 impl Component {
-    fn append(&mut self, g: Graph, iv: Bits, out: Bits, private: bool) {
+    pub(super) fn append(&mut self, g: Graph, iv: Bits, out: Bits, private: bool) {
         self.prev = digest(&g, &out);
         if g.record {
             self.stages = g.stages;
@@ -204,7 +206,7 @@ impl Component {
             self.rows.push(g.values);
         }
     }
-    fn lower(self, count: usize, vk: Digest, output: Output) -> Result<Witness> {
+    pub(super) fn lower(self, count: usize, vk: Digest, output: Output) -> Result<Witness> {
         let data = if self.rows.is_empty() {
             Assignments::KeyOnly(count)
         } else {
@@ -214,58 +216,34 @@ impl Component {
     }
 }
 
-// The fixed child relation and its expanded terminal key.
-struct Setup {
-    vk: VerifierKey,
-    key: Vec<Ring60>,
-}
-
-impl Setup {
-    fn new(profile: TerminalProfile) -> Result<Self> {
-        let vk = VerifierKey::from_srel(child_relation());
-        let key = terminal::expand(&vk.vk_digest, columns(profile));
-        Ok(Self { vk, key })
-    }
-
-    // Verify a supplied child natively. Without one, return the
-    // zero-filled shape that only determines allocation and wiring.
-    fn child(
-        &self,
-        profile: TerminalProfile,
-        child: Option<&Child>,
-    ) -> Result<(SpliffProof, [u8; 1])> {
-        let Some(child) = child else {
-            return Ok((empty_child(profile)?, [1]));
-        };
-        let p = SpliffProof::from_bytes(&child.proof).ok_or("malformed child")?;
-        if !shape(&p, child, profile, &self.vk.vk_digest)
-            || !self
-                .vk
-                .verify_with_profile(&child.statement, &child.proof, profile)
-        {
-            return Err("invalid direct product child".into());
+impl DirectCircuit {
+    fn child<'a, S: AsRef<[u8]>>(
+        &'a self,
+        child: Option<&'a Child<S>>,
+    ) -> Result<(SpliffProof, &'a [u8])> {
+        match child {
+            Some(c) => Ok((self.parse(c, true)?, c.statement.as_ref())),
+            None => Ok((self.empty()?, &self.template)),
         }
-        Ok((p, child.statement))
     }
 }
 
-fn steps(
-    profile: TerminalProfile,
+fn steps<S: AsRef<[u8]>>(
+    setup: &DirectCircuit,
     count: usize,
-    children: Option<&[Child]>,
+    children: Option<&[Child<S>]>,
 ) -> Result<([Witness; 2], Vec<Link>)> {
-    dimensions(count, profile)?;
-    let setup = Setup::new(profile)?;
-    let Setup { vk, key } = &setup;
+    dimensions(count, setup.profile)?;
+    let vk = &setup.vk;
     let (mut step, mut matrix) = (Component::default(), Component::default());
     let mut links = vec![];
     for i in 0..if children.is_some() { count } else { 1 } {
         let (p, statement) = setup
-            .child(profile, children.map(|batch| &batch[i]))
+            .child(children.map(|batch| &batch[i]))
             .map_err(|e| format!("child {i}: {e}"))?;
         let mut g = Graph::new(i == 0, SlotProduct::Ntt16);
         let mut s = Step::new(i == 0, step.prev);
-        let (iv, out) = graph(&mut g, &p, statement, key, matrix.prev, Some(&mut s))?;
+        let (iv, out) = graph(&mut g, &p, statement, setup, matrix.prev, Some(&mut s))?;
         step.append(s.g, s.iv, s.out, children.is_some());
         matrix.append(g, iv, out, children.is_some());
         links.push(s.link);
@@ -285,6 +263,7 @@ pub struct SplitKey {
     matrix: VerifierKey,
     profile: TerminalProfile,
     count: usize,
+    child_key: Digest,
 }
 
 pub struct SplitReceipt {
@@ -311,12 +290,17 @@ impl SplitKey {
     }
 
     pub fn for_batch(count: usize, profile: TerminalProfile) -> Result<Self> {
-        let ([step, matrix], _) = steps(profile, count, None)?;
+        Self::for_circuit(&DirectCircuit::product(profile)?, count)
+    }
+
+    pub fn for_circuit(setup: &DirectCircuit, count: usize) -> Result<Self> {
+        let ([step, matrix], _) = steps::<Vec<u8>>(setup, count, None)?;
         Ok(Self {
             step: VerifierKey::from_srel(step.srel),
             matrix: VerifierKey::from_srel(matrix.srel),
-            profile,
+            profile: setup.profile,
             count,
+            child_key: setup.vk.vk_digest,
         })
     }
 
@@ -325,7 +309,7 @@ impl SplitKey {
             && wire::verify_split(
                 [&self.step, &self.matrix],
                 self.profile,
-                child_relation().vk_digest(),
+                self.child_key,
                 tags,
                 links,
                 proofs,
@@ -336,6 +320,27 @@ impl SplitKey {
         self.check(
             &statement,
             &[receipt.link],
+            [&receipt.step_proof, &receipt.acc_proof],
+        )
+    }
+
+    pub fn verify_statements<S: AsRef<[u8]>>(
+        &self,
+        statements: &[S],
+        receipt: &BatchReceipt,
+    ) -> bool {
+        if statements.len() != self.count || receipt.links.len() != self.count {
+            return false;
+        }
+        let [step, matrix] = wire::statement_rows(
+            self.child_key,
+            statements.iter().map(AsRef::as_ref),
+            &receipt.links,
+        );
+        wire::verify_rows(
+            [&self.step, &self.matrix],
+            self.profile,
+            [step, matrix],
             [&receipt.step_proof, &receipt.acc_proof],
         )
     }
@@ -371,7 +376,16 @@ pub fn prove_batch(
     children: &[Child],
     profile: TerminalProfile,
 ) -> Result<BatchReceipt> {
-    let ([step, matrix], links) = steps(profile, children.len(), Some(children))?;
+    prove_batch_for(engine, children, &DirectCircuit::product(profile)?)
+}
+
+pub fn prove_batch_for<S: AsRef<[u8]>>(
+    engine: &dyn FusedTableEngine,
+    children: &[Child<S>],
+    setup: &DirectCircuit,
+) -> Result<BatchReceipt> {
+    let profile = setup.profile;
+    let ([step, matrix], links) = steps(setup, children.len(), Some(children))?;
     let privacy = PrivacyMode::default();
     Ok(BatchReceipt {
         step_proof: prove_one(engine, step, profile, privacy)?,
@@ -406,7 +420,11 @@ mod tests {
         let profile = TerminalProfile::CompactZk;
         let child = batch(&CpuEngine::new(), 1, profile)?.pop().unwrap();
         let p = SpliffProof::from_bytes(&child.proof).unwrap();
-        let ([w, matrix], links) = steps(profile, 1, Some(std::slice::from_ref(&child)))?;
+        let ([w, matrix], links) = steps(
+            &DirectCircuit::product(profile)?,
+            1,
+            Some(std::slice::from_ref(&child)),
+        )?;
         let private = &links[0];
         let joint = private.joint;
         let mut tr = Transcript::new(&OPENING, &p.vk_digest);
@@ -426,7 +444,10 @@ mod tests {
         assert!(private.boundary.len() < 2048);
         assert_eq!(joint, tr.squeeze_digest(b"link"));
         let batch = combine([0; 32], p.statement_digest);
-        assert_eq!(w.statement, [p.vk_digest, combine(batch, joint)].concat());
+        assert_eq!(
+            w.statement[..64],
+            [p.vk_digest, combine(batch, joint)].concat()
+        );
         assert!(w
             .srel
             .tables
@@ -434,7 +455,10 @@ mod tests {
             .all(|t| !matches!(t.name.as_str(), "matrix-image" | "matrix-dot")));
         for (name, w) in [("step", w), ("matrix", matrix)] {
             if name == "matrix" {
-                assert_eq!(w.statement, [p.vk_digest, combine([0; 32], joint)].concat());
+                assert_eq!(
+                    w.statement[..64],
+                    [p.vk_digest, combine([0; 32], joint)].concat()
+                );
             }
             let wires = super::super::tests::check_witness_and_bindings(&w);
             // The projection and the fused tie stage both constrain every

@@ -1343,6 +1343,7 @@ pub fn execute(text: &[u8], version: Version, limit: usize) -> Result<Witness> {
     let trace = run(&rom, version, &mut ram, limit)?;
     let mut w = begin("text", version, text);
     instructions(&mut w, &rom, trace, version, ram, false)?;
+    bindings::compact(w.srel.hotwire.as_mut().unwrap());
     Ok(w)
 }
 
@@ -1459,7 +1460,7 @@ impl Input {
             guards.push(ops.len());
             ops.push(insn);
         };
-        let [a, b] = starts.map(|i| i as i16);
+        let [a, b] = [i16::try_from(starts[0])?, i16::try_from(starts[1])?];
         if token {
             let authority = Account {
                 key: accounts[0].data[32..64].try_into()?,
@@ -1467,7 +1468,7 @@ impl Input {
                 lamports: 0,
                 data: vec![],
             };
-            let auth = authority.serialized(&mut bytes, true, false) as i16;
+            let auth = i16::try_from(authority.serialized(&mut bytes, true, false))?;
             ops.push((0x71, 2, 1, auth + 1, 0));
             guard(&mut ops, (0x15, 2, 0, 0, 0));
             // Both mints and the signed owner must match on all four limbs.
@@ -1488,13 +1489,14 @@ impl Input {
             bytes.extend(2u32.to_le_bytes());
         }
         let offset = bytes.len();
+        let offset_imm = i16::try_from(offset)?;
         bytes.extend(amount.to_le_bytes());
         bytes.extend(accounts[0].owner);
         let balance = if token { 88 + 64 } else { 72 };
         ops.extend([
             (0x79, 2, 1, a + balance, 0),
             (0x79, 3, 1, b + balance, 0),
-            (0x79, 4, 1, offset as i16, 0),
+            (0x79, 4, 1, offset_imm, 0),
         ]);
         guard(&mut ops, (0xad, 2, 4, 0, 0));
         ops.extend([(0x1f, 2, 4, 0, 0), (0xbf, 5, 3, 0, 0), (0x0f, 3, 4, 0, 0)]);
@@ -1508,7 +1510,7 @@ impl Input {
         let fail = ops.len();
         ops.extend([(0xb7, 0, 0, 0, 1), (0x95, 0, 0, 0, 0)]);
         for i in guards {
-            ops[i].3 = (fail - 1 - i) as i16;
+            ops[i].3 = i16::try_from(fail - 1 - i)?;
         }
         Ok(Self {
             bytes,
@@ -1971,7 +1973,7 @@ fn transfer_in(
     }
     input_links(&mut w, &input, ram_id, &rows, ports, amt);
     let bank_hash = bank_transition(&mut w, bank, &all, ports)?;
-    w.srel.hotwire.as_mut().unwrap().coalesce_bindings();
+    bindings::compact(w.srel.hotwire.as_mut().unwrap());
     Ok(Transfer {
         witness: w,
         after,
@@ -2157,14 +2159,14 @@ impl FullTrace {
         if join_journal {
             let slot = table(&w, "lt_hash_delta")?;
             let last = u32::try_from(w.streams[slot as usize].total_rows())? - 32;
-            for i in 0..32 {
-                tie(
-                    &mut w,
-                    Port(slot, last + i, journal::NEXT),
-                    Port(lattice, i, 2),
-                    512,
-                );
-            }
+            copy_rows(
+                &mut w.srel.hotwire.as_mut().unwrap().bindings,
+                Port(slot, last, journal::NEXT),
+                Port(lattice, 0, 2),
+                512,
+                32,
+                1,
+            );
         } else {
             fixed_bytes(&mut w, Port(head, 0, 578), &expected);
             for i in 0..32 {

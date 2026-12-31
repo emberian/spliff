@@ -248,6 +248,15 @@ impl FusedTableEngine for CudaAmpereEngine {
             })
     }
 
+    fn project_cached_i16(
+        &self, name: &str, first: usize, cols: usize, r: &[spliff_core::E4],
+    ) -> std::result::Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
+        use spliff_prover::ProveError;
+        self.with_linear(|gpu| gpu.project_cached(name, first, cols, r))
+            .map_err(|_| ProveError::Layout)?
+            .ok_or(ProveError::Unsupported)
+    }
+
     fn project_i16(
         &self,
         weights: &[i16],

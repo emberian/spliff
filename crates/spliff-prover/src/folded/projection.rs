@@ -281,7 +281,7 @@ mod tests {
                 twist_memories: vec![],
                 hotwire: None,
             };
-            let layout = Layout::new(&s, vec![129, 128 * panels - 1], &[]).unwrap();
+            let layout = crate::links::test_layout(&s, &[129, 128 * panels - 1], &[]);
             let fl = FoldedLayout::new(&s, &layout).unwrap();
             assert_eq!(fl.log_j, log);
             let j = TensorBin1::new(&mut tr, log).unwrap();

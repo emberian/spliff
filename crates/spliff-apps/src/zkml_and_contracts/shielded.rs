@@ -151,7 +151,32 @@ fn relation(inputs: u32, depth: u32, links: &mut Vec<WireLink>) -> TableSpec {
         }
         blocks.push((key, words, public(i)));
     }
-    blake3_keyed_block(t, blocks)
+    let mut t = blake3_keyed_block(t, blocks);
+    if join {
+        // Hash outputs are tied to the two public nullifiers. Each
+        // half-adder's low bit is their XOR. Majority(a,b,1) is OR.
+        let nf = fee - 2 * DIGEST;
+        let mut differences = [0; DIGEST as usize];
+        for (i, dst) in differences.iter_mut().enumerate() {
+            let a = nf + i as u32;
+            *dst = t.num_wires;
+            t.num_wires += 2;
+            Builder::new(&mut t).count3([a, a + DIGEST, 0], Some(*dst), *dst + 1);
+        }
+        let mut live = differences.len();
+        while live > 1 {
+            for j in 0..live / 2 {
+                let dst = t.num_wires;
+                t.num_wires += 1;
+                let pair = [differences[2 * j], differences[2 * j + 1], 1];
+                Builder::new(&mut t).count3(pair, None, dst);
+                differences[j] = dst;
+            }
+            live /= 2;
+        }
+        linear(&mut t, [(differences[0], 1), (1, -1)]);
+    }
+    t
 }
 
 /// Public row order is spent, payment, change, nullifier (32 bytes each).
@@ -168,6 +193,42 @@ pub fn shielded_transfers_with_paths<const D: usize>(
     batch(&rows, |(r, p)| {
         ([&r.spent], [&r.payment, &r.change], 0, [p])
     })
+}
+
+/// Verifier inputs in public wire order. At depth zero, anchors are
+/// commitments. Otherwise they are Merkle roots, one per input.
+pub struct ShieldedJoinPublic {
+    pub anchors: [[u8; 32]; 2],
+    pub outputs: [[u8; 32]; 2],
+    pub nullifiers: [[u8; 32]; 2],
+    pub fee: u64,
+}
+
+/// Rebuild a join statement without openings or authentication paths.
+/// The ledger must authenticate the anchors and check prior spends.
+pub fn shielded_join_relation(
+    depth: usize,
+    rows: &[ShieldedJoinPublic],
+) -> Result<(SrelBundle, Vec<u8>)> {
+    if !(1..=65536).contains(&rows.len()) || depth > 8 {
+        return Err("invalid shielded join layout".into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(2 * rows.len());
+    let mut public = Vec::with_capacity(200 * rows.len());
+    for row in rows {
+        for digest in &row.nullifiers {
+            if !seen.insert(digest) {
+                return Err("repeated spent-note nullifier".into());
+            }
+        }
+        public.extend_from_slice(row.anchors.as_flattened());
+        public.extend_from_slice(row.outputs.as_flattened());
+        public.extend_from_slice(row.nullifiers.as_flattened());
+        public.extend_from_slice(&row.fee.to_le_bytes());
+    }
+    let (mut w, spec) = setup(2, depth);
+    w.output_table(spec, rows.len(), Some(public), 1, |_, _| unreachable!());
+    Ok((w.srel, w.statement))
 }
 
 /// Public rows contain the two spent commitments, two output commitments,
@@ -200,8 +261,7 @@ fn batch<const I: usize, const D: usize, T: Sync>(
     if !(1..=65536).contains(&rows.len()) || D > 8 {
         return Err("expected 1..=65536 shielded transfers and depth 0..=8".into());
     }
-    let mut links = vec![];
-    let spec = relation(I as u32, D as u32, &mut links);
+    let (mut w, spec) = setup(I, D);
     let stride = spec.public_ties as usize / 8;
     let width = spec.num_hints as usize;
     let words = width.div_ceil(64);
@@ -281,8 +341,15 @@ fn batch<const I: usize, const D: usize, T: Sync>(
             }
         }
     }
+    w.prepacked_table(spec, rows.len(), public, openings);
+    Ok(w)
+}
+
+fn setup(inputs: usize, depth: usize) -> (Witness, TableSpec) {
+    let mut links = vec![];
+    let spec = relation(inputs as u32, depth as u32, &mut links);
     let mut w = Witness::new(
-        if I == 1 {
+        if inputs == 1 {
             "shielded-transfer"
         } else {
             "shielded-join"
@@ -296,8 +363,7 @@ fn batch<const I: usize, const D: usize, T: Sync>(
             bindings: links,
         });
     }
-    w.prepacked_table(spec, rows.len(), public, openings);
-    Ok(w)
+    (w, spec)
 }
 
 pub(super) fn fixture(n: usize) -> Result<Witness> {
@@ -340,6 +406,52 @@ mod tests {
             payment: note(payment, 2),
             change: note(change, 3),
         }
+    }
+
+    #[test]
+    fn join_rejects_same_note_twice() -> Result<()> {
+        let note = |value, id| Note { value, blinding: [id; 32] };
+        let [a, b] = [note(100, 1), note(100, 2)];
+        let outputs = [note(200, 3), note(0, 4)];
+        let join = |second| ShieldedJoin { inputs: [a, second], outputs, fee: 0 };
+        assert!(shielded_joins(vec![join(a)]).is_err());
+
+        // Both leaves use the same trusted anchor. Replace the entire
+        // second opening, including its path, with the first one.
+        let leaves = [a.commitment(), b.commitment()];
+        let root = image(&NODE, leaves.as_flattened().try_into().unwrap());
+        let paths = [[(leaves[1], false)], [(leaves[0], true)]];
+        let w = shielded_joins_with_paths(vec![(join(b), paths)])?;
+        let public = ShieldedJoinPublic {
+            anchors: [root; 2],
+            outputs: outputs.map(|n| n.commitment()),
+            nullifiers: [a.nullifier(), b.nullifier()],
+            fee: 0,
+        };
+        let (key, statement) = shielded_join_relation(1, &[public])?;
+        assert!(key == w.srel);
+        assert_eq!(statement, w.statement);
+        let mut duplicate = statement.clone();
+        duplicate.copy_within(128..160, 160);
+        let t = &key.tables[0];
+        let mut words = vec![0; t.public_ties.div_ceil(32) as usize];
+        let mut h = vec![0; t.num_hints as usize];
+        w.streams[0].fill_batch(0, 1, &mut words, &mut h);
+        let mut hints: Vec<_> = h.iter().map(|&v| v != 0).collect();
+        let width = WIDTH as usize;
+        hints.copy_within(0..width, width);
+        let path = 4 * width + 14;
+        hints.copy_within(path..path + LEVEL as usize, path + LEVEL as usize);
+        let bits: Vec<_> = (0..t.public_ties as usize)
+            .map(|i| duplicate[i / 8] >> (i % 8) & 1 != 0)
+            .collect();
+        assert!(!t.check_forward_satisfies_matrix(&bits, &hints));
+        let mut control = t.clone();
+        control.constraints.pop(); // only the final nonzero equation
+        assert!(control.check_forward_satisfies_matrix(&bits, &hints));
+        assert!(crate::reprove::claim(&key, &statement, &statement, &w.streams()));
+        assert!(!crate::reprove::claim(&key, &statement, &duplicate, &w.streams()));
+        Ok(())
     }
 
     #[test]

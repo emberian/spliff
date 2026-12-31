@@ -665,6 +665,8 @@ pub use contract::contract_e4;
 pub mod ntt16;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::avx2;
 
 #[inline]
 pub(crate) fn accumulate(out: &mut Ring60, slot: usize, p: [W<u128>; 27]) {

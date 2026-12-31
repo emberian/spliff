@@ -27,7 +27,7 @@ Under dedicated wire tag~5 (\code{CoSpliffZk}, with rank~$26$, $109$ free secret
 One honest party's four-limb radix-$2^{15}$ group adds an exactly uniform $\F_p$ pad hiding each opened tie and sumcheck value from the other two parties.
 Each response attempt uses one mask exchange: shared 26-bit uniform masks $u_i\in[0,2^{26})$ undergo an \code{REP3} inner-box test checking $\beta\le u_i+(cW)_i$ and $u_i+(cW)_i<2^{26}-\beta$ at $\beta=128\ge\norm{c}_1$, accepting $2^{26}-256$ masks independently of the binary witness via a 1-to-1 mask bijection.
 In parallel, each party masks its short contribution $s_p$ with a discrete Gaussian of width $\sigma=2^{29}$ ($\sigma\ge 36\cdot 24\norm{s_p}_2$) and runs local rejection sampling, opening $z=z_0+z_1+z_2$ only when all four accept bits equal $1$.
-On the unclamped acceptance set, the public transcript distribution is identical for every witness, while one honest party's 13-bit salt over $109$ free and $26$ error rings drives key-averaged root and rejected-attempt image TV distance below $2^{-128}$ under the slot collision law (\cref{sec:formal}).
+For a fixed challenge on common unclamped acceptance, the public pads and data admit exact couplings and an honest short response has mass $D(z_p)/M$. Under the Gaussian ratio bound, the probability of any local clamp in an attempt is below $2^{-100}$. The key-averaged TV bounds below $2^{-128}$ use 13-bit salt entropy for the root and 30-bit mask entropy for a rejected image, with the slot collision and rejection hypotheses of \cref{sec:formal}.
 
 \subsection{Streaming Two-Sided Co-Inference and Expert Bucketing}
 
@@ -41,8 +41,8 @@ At session close, fresh challenges $(\gamma,r)\in\E_4\times\E_4^m$ accumulate $X
   &\quad= \sum_{i<2^m}\eqw(r,i)\sum_{p<P}\gamma^p\bigl(Y^{(p)}-W X^{(p)}\bigr)_{i,:}\Alpha_p .
  \end{aligned}
 \end{equation}
-Provided each raw integer residual has magnitude below $P_{60}$ (products with $\Alpha_p$ and $\gamma^p$ may wrap freely), any causal strategy emitting a false entry in any epoch passes with probability at most $P/255^{18}+(P-1+m)/P_{60}^4$, which is below $2^{-130}$ at $P=K=1{,}024$ ($1{,}048{,}576$ tokens), and fixed-basis checkpoints close in a single direct hiding receipt below $60$--$90$ KiB.
-For sparse Mixture-of-Experts layers ($k=8$ active experts out of $256$ per token in 40-layer \code{Qwen4-35B-A3B}), deterministic tie-broken top-$k$ routing ($256\cdot\mathrm{score}_e - e \ge \mathrm{cut}$) skips all $248$ unselected experts ($96.875\%$) before touching $X$ or $\Alpha_p$, producing byte-identical folded logs and receipts to dense zero-gated execution while retaining the single-session error bound without a $256\times$ union factor.
+Provided each raw integer residual has magnitude below $P_{60}$ (products with $\Alpha_p$ and $\gamma^p$ may wrap freely), any causal strategy emitting a false entry in any epoch passes with probability at most $P/255^{18}+(P-1+m)/P_{60}^4$, which is below $2^{-130}$ at $P=K=1{,}024$ ($1{,}048{,}576$ tokens). The separate direct receipt size bounds require the dimensions and profiles in \cref{sec:formal}.
+For sparse Mixture-of-Experts layers ($k=8$ active experts out of $256$ per token in 40-layer \code{Qwen4-35B-A3B}), deterministic tie-broken top-$k$ routing ($256\cdot\mathrm{score}_e - e \ge \mathrm{cut}$) skips all $248$ unselected experts ($96.875\%$) before touching $X$ or $\Alpha_p$, giving identical folded values and hence identical bytes under any deterministic encoder while retaining the single-session error bound without a $256\times$ union factor.
 
 \subsection{In-Circuit Verification of Direct Receipts}
 

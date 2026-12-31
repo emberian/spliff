@@ -3,6 +3,7 @@
 
 mod device;
 mod digest;
+mod digits;
 mod panel;
 mod quotient;
 mod radix4;
@@ -132,6 +133,15 @@ impl FusedTableEngine for VulkanRdnaEngine {
 
     fn name(&self) -> &'static str {
         "spliff-vulkan-rdna"
+    }
+
+    fn resident_digits(
+        &self,
+        source: spliff_prover::stage1::DigitSource<'_>,
+        width: usize,
+        privacy: PrivacyMode,
+    ) -> resident::Proof<Box<dyn spliff_prover::stage1::DigitsHandle + '_>> {
+        digits::upload(self, source, width, privacy)
     }
 
     fn radix4_blocks(

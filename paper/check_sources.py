@@ -1,6 +1,7 @@
 """Check the v0.3.0 manuscript, recorded measurements, live Rust constants and Lean proofs.
 
---audit also re-emits the relation files and tests rejection of an extra axiom.
+--audit also re-emits relations, checks live Rust receipts in Lean and tests axiom rejection.
+--audit --lean-only runs those gates and the theorem audit independently of benchmark tables.
 --skip-lean skips invoking `lake` locally when validating TeX, CSVs, and Rust identifiers on a laptop.
 """
 
@@ -231,7 +232,7 @@ def lean_audit(text, full):
     check(run("lean", "--version").startswith("Lean (version 4.37.1,"), "Lean version")
     check(not json.loads((lean / "lake-manifest.json").read_text())["packages"], "external dependency")
     log = run("lake", "build", "PositiveConeGram", "SpliffCore")
-    check("uses 'sorry'" not in log and "sorryAx" not in log, "proof hole")
+    check("uses 'sorry'" not in log and "sorryAx" not in log and "warning:" not in log, "Lean diagnostics")
     code = "import SpliffCore\n#assert_std_axioms\n  " + "\n  ".join(names) + "\n"
     code += "open Lean Elab Command PositiveConeGram.AxiomAudit\nrun_cmd do\n  let env ← getEnv\n"
     code += "  for name in [" + ",".join("`" + n for n in names) + "] do\n"
@@ -262,17 +263,34 @@ def lean_audit(text, full):
             for key in ("sha256", "blake3", "simon128", "keccak", "rv64im"):
                 name = key + ".srel"
                 check((Path(tmp) / name).read_bytes() == (root / "srel" / name).read_bytes(), name)
+            run(
+                "cargo", "run", "--locked", "--release", "-p", "spliff-prover",
+                "--example", "receipt_audit", "--", tmp,
+            )
+            receipts = run("lake", "env", "lean", "--run", "ReceiptAudit.lean", tmp)
+            check("warning:" not in receipts, receipts[-2000:])
+            for tag in range(1, 5):
+                check(f"tag {tag} accepted, 25 mutations rejected" in receipts, receipts[-2000:])
+            print("PASS Rust and Lean agree on 4 direct receipts and 100 single-bit mutations")
     return total, len(names)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true")
-    parser.add_argument("--skip-lean", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--skip-lean", action="store_true")
+    scope.add_argument("--lean-only", action="store_true", help="run the Lean checks independently of benchmark tables")
     args = parser.parse_args()
     text = manuscript()
-    measurements(text)
     arithmetic()
+    if not args.skip_lean:
+        count, names = lean_audit(text, args.audit)
+        if args.audit or args.lean_only:
+            print(f"PASS {names} indexed Lean names and {count:,} audited theorem constants", flush=True)
+        if args.lean_only:
+            sys.exit(0)
+    measurements(text)
     if args.skip_lean:
         names = extract_indexed_names(text)
         print(
@@ -280,7 +298,6 @@ if __name__ == "__main__":
             f"{len(TABLES)} tables, {len(names)} indexed Lean names"
         )
     else:
-        count, names = lean_audit(text, args.audit)
         print(
             f"PASS {m.V}, {len(SECTIONS)} sections, {len(APPENDICES)} appendices, {len(TABLES)} tables, "
             f"{names} Lean names, {count:,} theorem constants, recorded measurements, arithmetic and README links"

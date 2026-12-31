@@ -463,11 +463,87 @@ theorem q20_norm_from_slacks (x : List Int) (n s u v : Nat) (hn : 0 < n)
   unfold q20Norm
   rw [rmsnorm_bracket_unique (inverseScale_spec hd _) b]
 
+def ahead (score : Vec) (a b : Nat) :=
+  decide (score b < score a ∨ (score b = score a ∧ a ≤ b))
+
+def topEight (score : Vec) := ((List.range 256).mergeSort (ahead score)).take 8
+
+def RankRow (score : Vec) (a b : Nat) : Prop :=
+  ∃ slack : Nat, slack < 2^33 ∧
+    score a - score b - (if b < a then 1 else 0) = (slack : Int)
+
+/-- Only adjacent winners and the last winner against each loser. -/
+def RankChain (score : Vec) (losers : List Nat) : List Nat → Prop
+  | [] => True
+  | [a] => ∀ b ∈ losers, RankRow score a b
+  | a :: b :: rest => RankRow score a b ∧ RankChain score losers (b :: rest)
+
+theorem top_eight_from_rows {score : Vec} {ids losers : List Nat}
+    (perm : (ids ++ losers).Perm (List.range 256)) (size : ids.length = 8)
+    (checks : RankChain score losers ids) :
+    ids = topEight score ∧ losers.length = 248 := by
+  let rel := fun a b => ahead score a b = true
+  have trans : ∀ a b c, rel a b → rel b c → rel a c := by
+    simp only [rel, ahead, decide_eq_true_eq]
+    intros; omega
+  have all : ∀ a b, (ahead score a b || ahead score b a) = true := by
+    simp only [Bool.or_eq_true, ahead, decide_eq_true_eq]
+    intros; omega
+  have row : ∀ a b, RankRow score a b → rel a b := by
+    rintro a b ⟨_,_,h⟩
+    simp only [rel,ahead,decide_eq_true_eq]
+    split at h <;> omega
+  have chain (l : List Nat) (ok : RankChain score losers l) :
+      l.Pairwise rel ∧ ∀ a ∈ l, ∀ b ∈ losers, rel a b := by
+    induction l with
+    | nil => simp
+    | cons a l ih =>
+      cases l with
+      | nil =>
+        rw [RankChain] at ok
+        exact ⟨by simp, fun x hx y hy => by
+          obtain rfl := List.mem_singleton.mp hx
+          exact row _ _ (ok _ hy)⟩
+      | cons b rest =>
+        rw [RankChain] at ok
+        obtain ⟨sorted,win⟩ := ih ok.2
+        have h := row a b ok.1
+        refine ⟨List.pairwise_cons.mpr ⟨?_,sorted⟩,?_⟩
+        · intro x hx
+          rcases List.mem_cons.mp hx with rfl | mem
+          · exact h
+          exact trans _ _ _ h ((List.pairwise_cons.mp sorted).1 _ mem)
+        · intro x hx y hy
+          rcases List.mem_cons.mp hx with rfl | mem
+          · exact trans _ _ _ h (win _ (.head _) y hy)
+          exact win x mem y hy
+  have sorted (l : List Nat) : (l.mergeSort (ahead score)).Pairwise rel :=
+    List.pairwise_mergeSort trans all l
+  obtain ⟨ordered,beats⟩ := chain ids checks
+  have tail := List.mergeSort_perm losers (ahead score)
+  have eq : ids ++ losers.mergeSort (ahead score) = (List.range 256).mergeSort (ahead score) := by
+    apply List.Perm.eq_of_pairwise (le := rel) _ _ (sorted _)
+      (((List.Perm.refl ids).append tail).trans (perm.trans (List.mergeSort_perm ..).symm))
+    · simp only [rel,ahead,decide_eq_true_eq]; intros; omega
+    · exact List.pairwise_append.mpr ⟨ordered, sorted _, fun a ha b hb =>
+        beats a ha b (tail.mem_iff.mp hb)⟩
+  have len := perm.length_eq
+  rw [List.length_append, List.length_range] at len
+  exact ⟨by rw [topEight, ← eq, ← size, List.take_left], by omega⟩
+
+/-- The doubled nonnegative residual avoids division by two in the circuit. -/
+theorem softmax_double_row {n : Int} {d y : Nat} (hn : 0 ≤ n)
+    (row : 0 ≤ 2*n + d - 2*(y:Int)*d ∧ 2*n + d - 2*(y:Int)*d < 2*(d:Int)) :
+    ∃ r, r < d ∧ n.natAbs + d/2 = y*d + r := by
+  rw [Int.mul_assoc, ← Int.natCast_mul] at row
+  exact ⟨n.natAbs + d/2 - y*d,by omega,by omega⟩
+
 /-- The continuation may depend on earlier checked values, including
 router decisions. All pure operations are fixed by the graph. -/
 inductive Program (α : Type) where
   | done (out : α)
-  | linear (p : Address) (x : Vec) (next : Rows p → Program α)
+  | route (score : Vec) (next : List Nat → Program α)
+  | linear (p : Address) (count : Nat) (x : Vec) (next : Rows p → Program α)
   | norm (x : List Int) (n : Nat) (next : List Int → Program α)
   | inverse (D S : Nat) (next : Nat → Program α)
   | channel (x gamma : Int) (s k : Nat) (next : Int → Program α)
@@ -477,9 +553,15 @@ inductive Program (α : Type) where
 
 variable {α : Type}
 
+/-- The panel interface uses padded row addresses. Only the requested
+matrix rows are active in a Q20 projection (e.g. 12288, not 16384). -/
+def activeRows {p : Address} (count : Nat) (x : Rows p) : Rows p :=
+  fun i => if i.val < count then x i else 0
+
 def Program.eval (W : Bank) : Program α → α
   | .done y => y
-  | .linear p x f => (f (project W p x)).eval W
+  | .route score f => (f (topEight score)).eval W
+  | .linear p count x f => (f (activeRows (p := p) count (project W p x))).eval W
   | .norm x n f => (f (q20Norm x n)).eval W
   | .inverse D S f => (f (inverseScale D (S^2))).eval W
   | .channel x g s k f => (f (x * g * s / 2^k)).eval W
@@ -492,8 +574,11 @@ def Program.eval (W : Bank) : Program α → α
 uses a sum of dot products, while evaluation maintains a matrix. -/
 inductive Runs (P : Panels) : Program α → α → Prop where
   | done (out : α) : Runs P (.done out) out
-  | linear {p x f y out} (column : Consumes P p x y)
-      (tail : Runs P (f y) out) : Runs P (.linear p x f) out
+  | route {score ids losers f out} (perm : (ids ++ losers).Perm (List.range 256))
+      (size : ids.length = 8) (ok : RankChain score losers ids)
+      (tail : Runs P (f ids) out) : Runs P (.route score f) out
+  | linear {p count x f y out} (column : Consumes P p x y)
+      (tail : Runs P (f (activeRows (p := p) count y)) out) : Runs P (.linear p count x f) out
   | norm {x n f out} (s u v : Nat) (hn : 0 < n)
       (lo : s^2 * rmsDenominator x (n*1099512) + u = n*2^96)
       (hi : n*2^96 + 1 + v = (s+1)^2 * rmsDenominator x (n*1099512))
@@ -522,6 +607,8 @@ theorem runs_sound {W : Bank} {P : Panels} (ok : Accurate W P)
     {p : Program α} {y : α} (h : Runs P p y) : p.eval W = y := by
   induction h with
   | done => rfl
+  | route perm size chain _ ih =>
+    rw [Program.eval, ← (top_eight_from_rows perm size chain).1]; exact ih
   | linear col _ ih => rw [Program.eval, ← projection_of_column ok col]; exact ih
   | norm s u v hn lo hi _ ih => rw [Program.eval, q20_norm_from_slacks _ _ s u v hn lo hi]; exact ih
   | inverse s u v hd lo hi _ ih =>
@@ -705,7 +792,7 @@ private theorem head_sound {M : Model m} {P : Panels} {C : Cone} {tokens : List 
     simp only [logits,roundShift,roundDiv,Int.max_def,Int.min_def]
     split <;> split <;> omega
 
-structure LocalChecks (M : Model m) (s : Statement) (T : Trace m) : Prop where
+structure PanelChecks (M : Model m) (s : Statement) (T : Trace m) : Prop where
   embed : ∀ t, t < s.generated.length →
     T.producer t 0 = token_embd M (context s t)
   capacity : ∀ t, t < s.generated.length → (context s t).length * 8192 ≤ 2^m
@@ -723,16 +810,23 @@ def Agrees (M : Model m) (s : Statement) (T : Trace m) :=
   ∀ t, t < s.generated.length → ∀ l : Fin 41,
     (T.pinned t l).hidden = trajectory M (context s t) l.val
 
-theorem hidden_trajectory_exact {M : Model m} {s : Statement} {T : Trace m}
-    (localRows : LocalChecks M s T) (ok : Accurate M.weights T.panels)
-    (bits : BooleanCone T.cone) (link : Linked s T) : Agrees M s T := by
+/-- Deterministic consequences of the checked arithmetic and wiring. -/
+structure LocalChecks (M : Model m) (s : Statement) (T : Trace m) : Prop where
+  embed : ∀ t, t < s.generated.length → T.producer t 0 = token_embd M (context s t)
+  blocks : ∀ t, t < s.generated.length → ∀ l : Fin 40,
+    (M.block l (context s t) (T.consumer t l.castSucc)).eval M.weights = T.producer t l.succ
+  head : ∀ t (ht : t < s.generated.length),
+    Winner (lm_head M (context s t) (T.consumer t (Fin.last 40))) s.generated[t]
+
+theorem LocalChecks.agrees {M : Model m} {s : Statement} {T : Trace m}
+    (localRows : LocalChecks M s T) (link : Linked s T) : Agrees M s T := by
   have state (t : Nat) (ht : t < s.generated.length) (l : Fin 41) :
       (T.pinned t l).hidden = trajectory M (context s t) l.val := by
     induction l using Fin.induction with
     | zero => exact (link t ht 0).1.symm.trans (localRows.embed t ht)
     | succ i ih =>
       rw [Fin.val_succ, trajectory, dite_eq_left i.isLt, ← (link t ht i.succ).1]
-      have step := runs_sound ok (localRows.blocks t ht i)
+      have step := localRows.blocks t ht i
       rw [(link t ht i.castSucc).2, ih] at step
       exact step.symm
   have generated (t : Nat) (ht : t ≤ s.generated.length) :
@@ -741,11 +835,18 @@ theorem hidden_trajectory_exact {M : Model m} {s : Statement} {T : Trace m}
     | zero => simp [evalFullQwen4]
     | succ t ih =>
       have h : t < s.generated.length := ht
-      have win := head_sound ok bits (localRows.head t h)
+      have win := localRows.head t h
       rw [(link t h _).2, state t h] at win
       rw [evalFullQwen4, ih (by omega), List.take_succ_eq_append_getElem h]
       exact congrArg (fun w => s.generated.take t ++ [w]) (winner_unique (greedy_wins _ _) win)
   exact ⟨(generated _ (Nat.le_refl _)).trans List.take_length, state⟩
+
+theorem hidden_trajectory_exact {M : Model m} {s : Statement} {T : Trace m}
+    (localRows : PanelChecks M s T) (ok : Accurate M.weights T.panels)
+    (bits : BooleanCone T.cone) (link : Linked s T) : Agrees M s T := by
+  exact LocalChecks.agrees ⟨localRows.embed,
+    fun t ht i => runs_sound ok (localRows.blocks t ht i),
+    fun t ht => head_sound ok bits (localRows.head t ht)⟩ link
 
 /-! ## Sealed public-coin experiment
 
@@ -844,7 +945,7 @@ structure Sealed (M : Model m) (k : Commitment) (s : Statement) (T : Trace m)
 
 structure Accepted (M : Model m) (k : Commitment) (s : Statement) (T : Trace m)
     (active : List Address) (d : Draw) (o : Response m) : Prop where
-  rows : LocalChecks M s T
+  panelRows : PanelChecks M s T
   matrices : ∀ p ∈ active, weightTest M.weights T.panels p (d.weights p) = true
   gram : gramZeroBool 1024 18 T.cone.error d.alpha = true
   links : ∀ t, t < s.generated.length → ∀ l,
@@ -1098,7 +1199,7 @@ theorem full_transformer_reduction (uniform : Uniform coins draw m)
   · by_cases bits : BooleanCone T.cone
     · by_cases link : Linked s T
       · exact impossible uniform.live (a := bad) (fun w h => h.1.2
-          (hidden_trajectory_exact (pass w h).rows accurate bits link)) _
+          (hidden_trajectory_exact (pass w h).panelRows accurate bits link)) _
       · exact Frac.le_trans (link_bound uniform frozen link pass (fun _ h => h.2)) (right_le ..)
     · exact Frac.le_trans (gram_bound uniform bits pass)
         (Frac.le_trans (right_le ..) (left_le ..))
@@ -1135,7 +1236,8 @@ softmax probabilities before the value dot product.
 
 def Program.bind {β : Type} (f : α → Program β) : Program α → Program β
   | .done x => f x
-  | .linear p x g => .linear p x fun y => (g y).bind f
+  | .route score g => .route score fun ids => (g ids).bind f
+  | .linear p count x g => .linear p count x fun y => (g y).bind f
   | .norm x n g => .norm x n fun y => (g y).bind f
   | .inverse D S g => .inverse D S fun y => (g y).bind f
   | .channel x a s k g => .channel x a s k fun y => (g y).bind f
@@ -1201,7 +1303,7 @@ private def top (x : Row) (k : Nat) : Array Nat :=
 private def linear (W : Weights) (name : String) (count : Nat) (x : Row) (first := 0) :
     Program Row :=
   let p : Address := ⟨name,first,x.size,⟨min 18 ((count-1).log2+1),by omega⟩⟩
-  .linear p (get x) fun y => .done (row count fun i =>
+  .linear p count (get x) fun y => .done (row count fun i =>
     if hi : i < 2^p.m.val then roundShift (y ⟨i,hi⟩) (W.shift p i) else 0)
 
 private def norm (W : Weights) (name : String) (x : Row) (width : Nat)
@@ -1264,7 +1366,7 @@ private def combine (W : Weights) (x out inject : Row) :=
 
 private def moe (W : Weights) (name : String) (x : Row) : Program Row := do
   let scores ← linear W (name ++ "ffn_gate_inp.weight") 256 x
-  let chosen := top scores 8
+  let chosen := (← Program.route (get scores) .done).toArray
   let ps ← softmax W (chosen.map (get scores))
   let shared ← linear W (name ++ "ffn_gate_inp_shexp.weight") 1 x
   let routes := (chosen.zip ps).push (256,lut W .sigmoid (get shared 0))
@@ -1468,7 +1570,7 @@ theorem q20_projection_nowrap {p : Address} {W : Matrix Int} {e : Panel}
 /-- Specialization to the 30 GDN and 10 GQA decoder blocks with the
 integer tensor tables fixed by W. The hypotheses concern the extracted
 panel and commitment data, not the correctness of any block or output. -/
-theorem qwen4_integer_graph_sound (W : Q20.Weights) (uniform : Uniform coins draw m)
+theorem qwen4_panel_graph_sound (W : Q20.Weights) (uniform : Uniform coins draw m)
     (dims : m ≤ 40) (answer : Ω → Response m)
     (pinned : ∀ t, t < s.generated.length → ∀ l, OpensAt k (s.root t l) (T.pinned t l))
     (ranges : ∀ t, t < s.generated.length → ∀ l,
@@ -1742,7 +1844,7 @@ private theorem matvec_count {m d : Nat} {W : Matrix Int} {x u : Vec}
 One wrong pair forces a nonzero field coefficient before the draw. -/
 theorem quotient_substituted_two_sided_matvec_sound {m d : Nat} {W : Matrix Int} {x : Vec}
     {shift : Nat → Nat} {rows : Nat → QuotientRow}
-    (range : ∀ j, j < m → (dot d (W j) x).natAbs < 2^57)
+    (range : ∀ j, j < m → (dot d (W j) x).natAbs ≤ 2^59)
     (ok : ∀ j, j < m → (rows j).Valid rule (shift j))
     (bad : ∃ j, j < m ∧ ((rows j).y, ((rows j).r : Int)) ≠
       roundRem rule (shift j) (dot d (W j) x)) :
@@ -1753,8 +1855,10 @@ theorem quotient_substituted_two_sided_matvec_sound {m d : Nat} {W : Matrix Int}
   obtain ⟨j,hj,wrong⟩ := bad
   let u := fun i => (rows i).reconstruct (shift i)
   let v := fun i => dot d (W i) x
-  obtain ⟨_,_,_,lift,exactRow⟩ := quotient_substitution_exact (ok j hj) (range j hj)
-  have sep : embedE4 (u j) ≠ embedE4 (v j) := fun e => wrong (exactRow.mp (lift.mp e))
+  have size := QuotientRow.magnitude (ok j hj)
+  have bound := range j hj
+  have sep : embedE4 (u j) ≠ embedE4 (v j) := fun e =>
+    wrong ((QuotientRow.exact_iff (ok j hj) _).mp (small_inj (by unfold P60; omega) e))
   exact matvec_count (m := m) (d := d) (W := W) (x := x) (u := u) ⟨j,hj,sep⟩
 
 /-! ### Signed remainder ports
@@ -2465,5 +2569,495 @@ theorem token_synced_shared_rdown_mixture_sound (L : DownLayer)
     ε < Frac.twoNeg 142 := by
   exact ⟨L.mixture_bound room bad _ (fun _ _ _ pass => pass),
     fun k P => L.bound_opened k P room bad, by decide +kernel⟩
+
+def ceiling (limit : Int) (shift : Nat) : Int :=
+  let d := ((2^shift : Nat) : Int)
+  limit*d + d/2 - (if shift ≠ 0 ∧ 0 ≤ limit then 1 else 0)
+
+theorem ceiling_sound {limit x : Int} {shift : Nat} (lo : -(2^31) ≤ limit)
+    (bound : x ≤ ceiling limit shift) : roundShift x shift ≤ limit := by
+  rw [roundRem_away]
+  suffices (roundRem .away shift x).1 ≤ limit by omega
+  simp only [roundRem, biased, TieRule.adjust, Int.ediv_le_iff_le_mul
+    (show 0 < ((2^shift : Nat) : Int) by exact_mod_cast Nat.two_pow_pos _)]
+  unfold ceiling at bound
+  dsimp only at bound
+  cases shift with
+  | zero => simp at bound ⊢; omega
+  | succ t =>
+    have nonpos (h : limit < 0) : limit * ((2^(t+1) : Nat) : Int) ≤ -((2^(t+1) : Nat) : Int) := by
+      have := Int.mul_le_mul_of_nonneg_right (show limit ≤ -1 by omega)
+        (Int.natCast_nonneg (2^(t+1)))
+      simpa using this
+    simp only [Nat.pow_succ, Int.natCast_mul, Int.cast_ofNat_Int] at nonpos bound ⊢
+    simp only [Nat.succ_ne_zero, ne_eq, not_false_eq_true, true_and, Nat.succ_pos] at bound ⊢
+    by_cases hl : limit < 0
+    · have := nonpos hl
+      simp only [show ¬ 0 ≤ limit by omega, ↓reduceIte] at bound
+      have pow := Nat.two_pow_pos t
+      have hx : x < 0 := by omega
+      simp only [hx, decide_true, Bool.toNat_true]; omega
+    · simp only [show 0 ≤ limit by omega, ↓reduceIte] at bound
+      omega
+
+/-! ## Fixed extracted Q20 wires
+
+Each projected equation uses a uniform field vector. Only its marginal law
+is needed. The checked data, including the routing lists, are fixed before
+that draw. These are equations after separating the batched projections.
+-/
+namespace Circuit
+
+structure Test where
+  arity : Nat
+  check : List E4 → Bool
+
+def Test.mass (t : Test) :=
+  Frac.ofDiv (fieldHits t.arity t.check) (tuples field t.arity).length
+
+def Safe (tests : List Test) :=
+  ∀ t ∈ tests, ¬ t.mass ≤ Frac.ofDiv 1 (P60^4)
+
+def Pass (tests : List Test) (draw : Test → List E4) :=
+  ∀ t ∈ tests, t.check (draw t) = true
+
+structure Draws (coins : List Ω) (draw : Ω → Test → List E4) (tests : List Test) : Prop where
+  live : 0 < coins.length
+  marginal : ∀ t ∈ tests, SameMass (chance coins fun w => t.check (draw w t) = true) t.mass
+
+variable {tests : List Test} {W : Q20.Weights}
+
+def projection (n d : Nat) (A : Matrix Int) (x u : Vec) : Test :=
+  ⟨n, fun R => decide (twoSided n d A x R = rowProject n R u)⟩
+
+private theorem projected {n d : Nat} {A : Matrix Int} {x u : Vec}
+    (safe : Safe tests) (tested : projection n d A x u ∈ tests) (j : Nat) (hj : j < n) :
+    embedE4 (u j) = embedE4 (dot d (A j) x) := by
+  apply Classical.byContradiction
+  intro ne
+  exact safe _ tested (matvec_count (m := n) (W := A) (x := x) (u := u) (d := d)
+    ⟨j,hj,ne⟩).2.1
+
+private theorem dot_bound {d : Nat} {a x : Vec} (width : d ≤ 8192)
+    (hw : ∀ i, i < d → (a i).natAbs ≤ 2^15)
+    (hx : ∀ i, i < d → (x i).natAbs ≤ 2^31) :
+    (dot d a x).natAbs ≤ 2^59 := by
+  apply Nat.le_trans (total_bound _ d (2^15 * 2^31) _)
+  · exact Nat.le_trans (Nat.mul_le_mul_right _ width) (by decide)
+  intro i hi
+  rw [Int.natAbs_mul]
+  exact Nat.mul_le_mul (hw i hi) (hx i hi)
+
+def RoundRow (x : Int) (k : Nat) (z : Int) : Prop :=
+  ∃ y r : Nat, r < 2^k ∧ x.natAbs + (2^k)/2 = y*2^k + r ∧
+    z = (if x < 0 then -(y : Int) else y) ∧ -(2^31) ≤ z ∧ z < 2^31
+
+theorem RoundRow.sound {x z k} (row : RoundRow x k z) : roundShift x k = z := by
+  obtain ⟨y,r,hr,eq,hz,lo,hi⟩ := row
+  rw [roundShift_from_remainder _ _ y r hr eq, ← hz]
+  omega
+
+/-- The scale has two base-2^22 limbs. The high limb of the biased
+product is corrected by 64*s before its signed 36-bit range check. -/
+def RmsRow (x : Int) (s : Nat) (y : Int) : Prop :=
+  ∃ a b p q carry hi r : Int,
+    0 ≤ a ∧ a < 2^22 ∧ 0 ≤ b ∧ b < 2^22 ∧ (s:Int) = a + 2^22*b ∧
+    p = (x + 2^28)*a ∧ q = (x + 2^28)*b ∧
+    0 ≤ p - 2^22*carry ∧ p - 2^22*carry < 2^22 ∧
+    hi = q + carry - 64*s ∧ -(2^35) ≤ hi ∧ hi < 2^35 ∧
+    -(2^31) ≤ y ∧ y < 2^31 ∧ -(2^27) ≤ r ∧ r < 2^27 ∧ (y = 0 → r ≠ -(2^27)) ∧
+    (p - 2^22*carry + hi*2^22) % (P60:Int) = signedRaw 28 y r % (P60:Int)
+
+theorem RmsRow.sound {x y : Int} {s : Nat} (ok : RmsRow x s y) :
+    roundShift (x * s) 28 = y := by
+  obtain ⟨a,b,p,q,c,h,r,_,_,_,_,scale,hp,hq,low,high,he,hl,hh,yl,yh,rl,rh,tie,eq⟩ := ok
+  have num : x * (s:Int) = p - 2^22*c + h*2^22 := by
+    rw [he,hp,hq,scale]
+    grind only
+  have exactNum : x * (s:Int) = signedRaw 28 y r := by
+    unfold P60 at eq
+    unfold signedRaw at eq ⊢
+    simp only [show (2^28:Nat) = 268435456 by decide, show 0 < (28:Nat) by decide,
+      true_and] at eq ⊢
+    split at eq <;> split <;> omega
+  rw [exactNum,roundRem_away]
+  simp only [roundRem,biased,TieRule.adjust,signedRaw,show 0 < (28:Nat) by decide,
+    true_and, show (2^28:Nat) = 268435456 by decide]
+  by_cases neg : y < 0
+  · simp only [neg,↓reduceIte]
+    have hn : y * (((268435456 : Nat)) : Int) + r + 1 < 0 := by omega
+    simp only [hn,decide_true,Bool.toNat_true]
+    omega
+  · simp only [neg,↓reduceIte]
+    by_cases hn : y * (((268435456 : Nat)) : Int) + r + 0 < 0
+    · simp only [hn,decide_true,Bool.toNat_true]; omega
+    · simp only [hn,decide_false,Bool.toNat_false]; omega
+
+/-- Each continuation consumes the values on the preceding wires. The
+matrix port uses the quotient, centered remainder and sign correction.
+There is no private vector of unrounded dot products. -/
+inductive Checked (W : Q20.Weights) (tests : List Test) : Program α → α → Prop where
+  | done (out : α) : Checked W tests (.done out) out
+  | linear {p : Address} {count : Nat} {x : Vec} {f out} (y r : Vec)
+      (width : p.n ≤ 8192) (fits : count ≤ 2^p.m.val)
+      (hw : ∀ j, j < count → ∀ i, i < p.n → (W.matrices p j i).natAbs ≤ 2^15)
+      (hx : ∀ i, i < p.n → (x i).natAbs ≤ 2^31)
+      (ports : ∀ j, j < count → SignedPort (W.shift p j) (y j) (r j))
+      (tested : projection count p.n (W.matrices p) x
+        (fun j => signedRaw (W.shift p j) (y j) (r j)) ∈ tests)
+      (tail : Checked W tests (f (activeRows (p := p) count fun i =>
+        signedRaw (W.shift p i.val) (y i.val) (r i.val))) out) :
+      Checked W tests (.linear p count x f) out
+  | norm {x : List Int} {n f out} (s : Nat) (z : Int → Int)
+      (hn : 0 < n) (hs : 0 < s ∧ s < 2^39) (small : ∀ a ∈ x, -(2^28) ≤ a ∧ a < 2^28)
+      (lo : s^2 * rmsDenominator x (n*1099512) ≤ n*2^96)
+      (hi : n*2^96 < (s+1)^2 * rmsDenominator x (n*1099512))
+      (round : ∀ a ∈ x, RmsRow a s (z a))
+      (tail : Checked W tests (f (x.map z)) out) : Checked W tests (.norm x n f) out
+  | ratio {n : Int} {d : Nat} {f out} (y : Nat) (hn : 0 ≤ n)
+      (sum : 0 < d ∧ d < 2^29) (hy : y < 2^21)
+      (row : 0 ≤ 2*n + d - 2*(y:Int)*d ∧ 2*n + d - 2*(y:Int)*d < 2*(d:Int))
+      (tail : Checked W tests (f (y:Int)) out) : Checked W tests (.ratio n d f) out
+  | route {score ids losers f out} (perm : (ids ++ losers).Perm (List.range 256))
+      (size : ids.length = 8) (chain : RankChain score losers ids)
+      (tail : Checked W tests (f ids) out) : Checked W tests (.route score f) out
+
+theorem Checked.sound {p : Program α} {out : α} (safe : Safe tests)
+    (rows : Checked W tests p out) : p.eval W.matrices = out := by
+  induction rows with
+  | done => rfl
+  | @linear p count x f out y r width _ hw hx ports tested _ ih =>
+    have eq : activeRows (p := p) count (project W.matrices p x) =
+        activeRows (p := p) count (fun i => signedRaw (W.shift p i.val) (y i.val) (r i.val)) := by
+      funext j
+      unfold activeRows
+      split
+      · next hj =>
+        exact (signed_port_exact (ports _ hj) (dot_bound width (hw _ hj) hx)
+          (projected safe tested _ hj)).1.symm
+      · rfl
+    rw [Program.eval, eq]; exact ih
+  | @norm x n f out s z hn _ _ lo hi round _ ih =>
+    have norm : q20Norm x n = x.map z := by
+      rw [q20_norm_from_slacks x n s (n*2^96 - s^2 * rmsDenominator x (n*1099512))
+        ((s+1)^2 * rmsDenominator x (n*1099512) - (n*2^96 + 1)) hn (by omega) (by omega)]
+      exact List.map_congr_left fun a ha => (round a ha).sound
+    rw [Program.eval,norm]; exact ih
+  | @ratio n d f out y hn _ hy row _ ih =>
+    obtain ⟨r,hr,eq⟩ := softmax_double_row hn row
+    have correct : roundDiv n d = (y:Int) := by
+      rw [roundDiv_from_remainder _ _ y r hr eq, ite_eq_right (by omega)]
+      omega
+    rw [Program.eval,correct]; exact ih
+  | route perm size chain _ ih =>
+    rw [Program.eval, ← (top_eight_from_rows perm size chain).1]; exact ih
+
+def output := headAddress "output.weight"
+
+/-- The winner has a signed 59-bit raw port. Each other coordinate is
+reconstructed from one of two thresholds and an unsigned 58-bit slack. -/
+def Head (W : Q20.Weights) (tests : List Test) (tokens : List Token) (h : Hidden m)
+    (w : Token) : Prop :=
+  ∃ x u : Vec, ∃ score : Int,
+    Checked W tests ((Q20.model W m).mixer tokens h) x ∧
+    (∀ j, j < 248320 → ∀ i, i < 2048 → (W.matrices output j i).natAbs ≤ 2^15) ∧
+    (∀ i, i < 2048 → (x i).natAbs ≤ 2^31) ∧
+    (∀ v : Token, W.shift output v.val ≤ 24) ∧
+    (-(2^58) ≤ u w.val ∧ u w.val < 2^58) ∧
+    RoundRow (u w.val) (W.shift output w.val) score ∧ -(2^31) ≤ score - 1 ∧
+    (∀ v : Token, v ≠ w → ∃ slack : Nat, slack < 2^58 ∧
+      u v.val = ceiling (score - if v.val < w.val then 1 else 0) (W.shift output v.val) - slack) ∧
+    projection 248320 2048 (W.matrices output) x u ∈ tests
+
+private theorem threshold_range {b : Int} {s : Nat}
+    (hb : b.natAbs ≤ 2^31) (hs : s ≤ 24) : (ceiling b s).natAbs ≤ 2^56 := by
+  have hd := Nat.pow_le_pow_right (show 0 < 2 by decide) hs
+  have h : (b * ((2^s : Nat) : Int)).natAbs ≤ 2^31 * 2^24 := by
+    rw [Int.natAbs_mul,Int.natAbs_natCast]
+    exact Nat.mul_le_mul hb hd
+  have nonneg := Int.natCast_nonneg (2^s)
+  unfold ceiling
+  dsimp only
+  split <;> omega
+
+theorem Head.sound {tokens : List Token} {h : Hidden m} {w : Token}
+    (safe : Safe tests) (rows : Head W tests tokens h w) :
+    Winner (lm_head (Q20.model W m) tokens h) w := by
+  obtain ⟨x,u,score,mix,hw,hx,hs,win,rounded,lo,slacks,tested⟩ := rows
+  have hi : score < 2^31 := by obtain ⟨_,_,_,_,_,_,hi⟩ := rounded; exact hi
+  have exactDot (v : Token) : u v.val = dot 2048 (W.matrices output v.val) x := by
+    have mag : (u v.val).natAbs ≤ 2^59 := by
+      by_cases eq : v = w
+      · subst v; omega
+      obtain ⟨a,ha,row⟩ := slacks v eq
+      have := threshold_range (b := score - if v.val < w.val then 1 else 0)
+        (by split <;> omega) (hs v)
+      omega
+    have dotMag : (dot 2048 (W.matrices output v.val) x).natAbs ≤ 2048 * (2^15 * 2^31) := by
+      apply total_bound
+      intro i hi
+      rw [Int.natAbs_mul]
+      exact Nat.mul_le_mul (hw _ v.isLt i hi) (hx i hi)
+    exact small_inj (by unfold P60; omega) (projected safe tested _ v.isLt)
+  have eq (v : Token) : lm_head (Q20.model W m) tokens h v =
+      roundShift (u v.val) (W.shift output v.val) := by
+    unfold lm_head
+    rw [show ((Q20.model W m).mixer tokens h).eval (Q20.model W m).weights = x from
+      mix.sound safe, exactDot v]
+    rfl
+  have beats (v : Token) (ne : v ≠ w) :
+      lm_head (Q20.model W m) tokens h v ≤ score - if v.val < w.val then 1 else 0 := by
+    obtain ⟨a,_,row⟩ := slacks v ne
+    rw [eq]
+    exact ceiling_sound (by split <;> omega) (by omega)
+  constructor
+  · intro v
+    by_cases same : v = w
+    · rw [same]; omega
+    have := beats v same
+    rw [eq w,rounded.sound]
+    split at this <;> omega
+  · intro v hv
+    have := beats v (by intro e; subst v; omega)
+    rw [ite_eq_left hv] at this
+    rw [eq w,rounded.sound]
+    omega
+
+/-- The flattened key has one row per coefficient of each of 26 ring
+elements. Its construction from ring keys is external to the experiment. -/
+structure Edges where
+  key : Key
+  root : Fin 40 → Vec
+  left : Fin 40 → Vec
+  right : Fin 40 → Nat → Vec
+
+def masksLen := 144 * 64
+
+def edgeLen (s : Statement) :=
+  masksLen + 2 * ((s.prompt.length + (s.generated.length - 1)) * 8192)
+
+def digitRange (n : Nat) (d : Vec) :=
+  ∀ i, i < n → if i < masksLen then -2048 ≤ d i ∧ d i < 2048
+    else if (i - masksLen) % 2 = 0 then 0 ≤ d i ∧ d i < 65536
+    else -32768 ≤ d i ∧ d i < 32768
+
+private theorem digit_small {n : Nat} {d : Vec} (ok : digitRange n d) :
+    Small n 65535 d := by
+  intro i hi
+  have := ok i hi
+  split at this
+  · omega
+  split at this <;> omega
+
+def edgeRead (m len : Nat) (d : Vec) : Hidden m := fun i =>
+  if i.val < len then d (masksLen + 2*i.val) + 65536*d (masksLen + 2*i.val+1) else 0
+
+def edgeTest (k : Key) (n : Nat) (d root : Vec) : Test :=
+  ⟨26*64, fun R => decide (rowProject (26*64) R (k.apply n d) = rowProject (26*64) R root)⟩
+
+private theorem edge_count (n : Nat) (u v : Vec) (j : Nat) (hj : j < n)
+    (nz : embedE4 (u j - v j) ≠ 0) :
+    Test.mass ⟨n, fun R => decide (rowProject n R u = rowProject n R v)⟩ ≤
+      Frac.ofDiv 1 (P60^4) := by
+  apply project_probability (m := n) (by omega)
+  apply project_count n (fun i => u i - v i) ⟨j,hj,nz⟩
+    (fun R => decide (rowProject n R u = rowProject n R v))
+  intro R pass
+  rw [project_sub,_root_.of_decide_eq_true pass]
+  grind only
+
+private theorem edge_exact {k : Key} {n : Nat} {d root : Vec} (safe : Safe tests)
+    (modulus : k.q = P60) (rank : k.rows = 26*64)
+    (canon : ∀ j, j < 26*64 → 0 ≤ root j ∧ root j < (P60:Int))
+    (tested : edgeTest k n d root ∈ tests) :
+    ∀ j, j < k.rows → k.apply n d j = root j := by
+  intro j hj
+  rw [rank] at hj
+  apply Classical.byContradiction
+  intro ne
+  have nz : embedE4 (k.apply n d j - root j) ≠ 0 := by
+    intro eq
+    apply ne
+    apply small_inj
+    · have := canon j hj
+      unfold Key.apply
+      rw [modulus]
+      have pos : 0 < (P60:Int) := by decide
+      have lo := Int.emod_nonneg (ip n (k.A j) d) (Int.ne_of_gt pos)
+      have hi := Int.emod_lt_of_pos (ip n (k.A j) d) pos
+      omega
+    unfold embedE4 at eq ⊢
+    rw [Ring.intCast_sub] at eq
+    grind only
+  exact safe _ tested (edge_count _ (k.apply n d) root j hj nz)
+
+def Edges.Break (E : Edges) (s : Statement) :=
+  ∃ l t, t < s.generated.length ∧ Collision E.key (edgeLen s) 131070
+    (fun i => E.left l i - E.right l t i)
+
+structure BoundaryRows (E : Edges) (tests : List Test) (s : Statement) (T : Trace m) : Prop where
+  modulus : E.key.q = P60
+  rank : E.key.rows = 26*64
+  canonical : ∀ l j, j < 26*64 → 0 ≤ E.root l j ∧ E.root l j < (P60:Int)
+  start : ∀ t, t < s.generated.length →
+    T.consumer t 0 = T.producer t 0 ∧ (T.pinned t 0).hidden = T.producer t 0
+  left : ∀ l, digitRange (edgeLen s) (E.left l) ∧
+    edgeTest E.key (edgeLen s) (E.left l) (E.root l) ∈ tests
+  right : ∀ l t, t < s.generated.length → digitRange (edgeLen s) (E.right l t) ∧
+    edgeTest E.key (edgeLen s) (E.right l t) (E.root l) ∈ tests
+  wires : ∀ (l : Fin 40) t, t < s.generated.length →
+    let len := (context s t).length * 8192
+    T.producer t l.succ = edgeRead m len (E.left l) ∧
+    (T.pinned t l.succ).hidden = T.producer t l.succ ∧
+    T.consumer t l.succ = edgeRead m len (E.right l t)
+
+theorem BoundaryRows.linked {E : Edges} {s : Statement} {T : Trace m}
+    (rows : BoundaryRows E tests s T) (safe : Safe tests) (bound : ¬ E.Break s) : Linked s T := by
+  intro t ht i
+  cases i using Fin.cases with
+  | zero =>
+    obtain ⟨a,b⟩ := rows.start t ht
+    exact ⟨b.symm,a.trans b.symm⟩
+  | succ l =>
+    obtain ⟨x,xt⟩ := rows.left l
+    obtain ⟨y,yt⟩ := rows.right l t ht
+    have le := edge_exact safe rows.modulus rows.rank (rows.canonical l) xt
+    have re := edge_exact safe rows.modulus rows.rank (rows.canonical l) yt
+    rcases opening_unique_or_msis (k := E.key) (by rw [rows.modulus]; decide)
+        (digit_small x) (digit_small y) (fun j hj => (le j hj).trans (re j hj).symm) with eq | col
+    · obtain ⟨left,pin,right⟩ := rows.wires l t ht
+      refine ⟨pin.symm,?_⟩
+      rw [right,pin,left]
+      funext j
+      unfold edgeRead
+      split
+      · simp only [context, List.length_append, List.length_take] at *
+        unfold edgeLen at eq
+        rw [eq (masksLen + 2*j.val) (by omega),eq (masksLen + 2*j.val + 1) (by omega)]
+      · rfl
+    exact False.elim (bound ⟨l,t,ht,col⟩)
+
+structure Certificate (W : Q20.Weights) (E : Edges) (tests : List Test) (s : Statement)
+    (T : Trace m) : Prop where
+  prompt : 0 < s.prompt.length
+  generated : 0 < s.generated.length
+  capacity : (s.prompt.length + (s.generated.length-1))*8192 ≤ 2^m
+  input : ∀ t, t < s.generated.length → ∀ i, T.producer t 0 i =
+    match (context s t)[i.val / 8192]? with
+    | none => 0
+    | some v => W.tensor "token_embd.weight" (v.val*2048 + i.val%2048)
+  blocks : ∀ t, t < s.generated.length → ∀ l : Fin 40, Checked W tests
+    ((Q20.model W m).block l (context s t) (T.consumer t l.castSucc)) (T.producer t l.succ)
+  heads : ∀ t (ht : t < s.generated.length), Head W tests (context s t)
+    (T.consumer t (Fin.last 40)) s.generated[t]
+  edges : BoundaryRows E tests s T
+
+theorem Certificate.discharge {E : Edges} {s : Statement} {T : Trace m}
+    (rows : Certificate W E tests s T) (safe : Safe tests) :
+    LocalChecks (Q20.model W m) s T :=
+  ⟨fun t ht => funext (rows.input t ht), fun t ht l => (rows.blocks t ht l).sound safe,
+   fun t ht => (rows.heads t ht).sound safe⟩
+
+end Circuit
+
+open Circuit in
+/-- For a fixed certificate, a wrong graph either extracts a short
+difference of two rank-26 openings or forces at least one fixed projection
+to hit a proper hyperplane. No independence across tests is needed. -/
+theorem qwen4_integer_graph_sound {W : Q20.Weights} {s : Statement} {T : Trace m}
+    {E : Edges} {tests : List Test} {sample : Ω → Test → List E4}
+    (law : Draws coins sample tests) (rows : Certificate W E tests s T) :
+    Agrees (Q20.model W m) s T ∨ E.Break s ∨
+    (chance coins (fun w => Pass tests (sample w)) ≤ Frac.ofDiv 1 (P60^4) ∧
+      Frac.ofDiv 1 (P60^4) < Frac.twoNeg 239) := by
+  by_cases safe : Safe tests
+  · by_cases col : E.Break s
+    · exact .inr (.inl col)
+    exact .inl ((rows.discharge safe).agrees (rows.edges.linked safe col))
+  right; right
+  refine ⟨?_,by decide +kernel⟩
+  have bad : ∃ t ∈ tests, t.mass ≤ Frac.ofDiv 1 (P60^4) := by
+    apply Classical.byContradiction
+    exact fun no => safe fun t ht small => no ⟨t,ht,small⟩
+  obtain ⟨t,ht,small⟩ := bad
+  exact Frac.le_trans (subevent law.live fun w pass => pass t ht)
+    (Frac.le_trans (law.marginal t ht).le small)
+
+namespace Circuit
+
+/-- A single field equation, viewed as an affine function of the fresh
+coefficient of any one call. Other calls can share the output-row draw.
+The constant and slope must be independent of the selected coefficient,
+but they need not be independent of each other. -/
+structure Batch (coins : List Ω) (sample : Ω → Test → List E4) (tests : List Test)
+    (accept : Ω → Prop) where
+  slope : Test → Ω → E4
+  other : Test → Ω → E4
+  alpha : Test → Ω → E4
+  zero : ∀ t ∈ tests, ∀ w, slope t w = 0 ↔ t.check (sample w t) = true
+  equation : ∀ t ∈ tests, ∀ w, accept w → other t w + alpha t w * slope t w = 0
+  uniform : ∀ t ∈ tests, ∀ f : E4 → E4 → E4 → Bool, SameMass
+    (chance coins fun w => f (other t w) (slope t w) (alpha t w) = true)
+    (Frac.ofDiv ((coins.map fun w => (field.filter (f (other t w) (slope t w))).length).sum)
+      (coins.length * field.length))
+
+private theorem affine_hits (b a : E4) :
+    (field.filter fun r => decide (a ≠ 0 ∧ b + r*a = 0)).length ≤ 1 := by
+  by_cases ha : a = 0
+  · rw [List.filter_eq_nil_iff.mpr (by intro x _; simp [ha])]
+    decide
+  apply roots_le (degree_affine b a) _ (full_field_draw.1.filter _)
+  · intro r hr
+    exact (_root_.of_decide_eq_true (List.mem_filter.mp hr).2).2
+  by_cases hb : b = 0
+  · exact ⟨1,by grind only⟩
+  exact ⟨0,by grind only⟩
+
+theorem Batch.bound {tests : List Test} {sample : Ω → Test → List E4} {accept : Ω → Prop}
+    (batch : Batch coins sample tests accept) (law : Draws coins sample tests)
+    {t : Test} (ht : t ∈ tests) (rare : t.mass ≤ Frac.ofDiv 1 (P60^4)) :
+    chance coins accept ≤ Frac.ofDiv 1 (P60^4) + Frac.ofDiv 1 (P60^4) := by
+  let f := fun b a r : E4 => decide (a ≠ 0 ∧ b + r*a = 0)
+  have count (xs : List Ω) :
+      ((xs.map fun w => (field.filter (f (batch.other t w) (batch.slope t w))).length).sum)
+      ≤ xs.length := by
+    induction xs with
+    | nil => exact Nat.le_refl _
+    | cons w xs ih =>
+      simp only [List.map_cons,List.sum_cons,List.length_cons]
+      have := affine_hits (batch.other t w) (batch.slope t w)
+      unfold f at ih ⊢
+      omega
+  apply Frac.le_trans (split_event law.live accept (fun w => t.check (sample w t) = true))
+  refine Frac.add_le_add ?_ (Frac.le_trans (law.marginal t ht).le rare)
+  apply Frac.le_trans _ (Frac.le_trans (batch.uniform t ht f).le ?_)
+  · apply subevent law.live
+    intro w h
+    exact decide_eq_true ⟨fun e => h.2 ((batch.zero t ht w).mp e),batch.equation t ht w h.1⟩
+  · have pos : 0 < P60^4 := by decide
+    rw [full_field_draw.2.1, Frac.le_def]
+    simp only [Frac.ofDiv, dite_eq_left pos, dite_eq_left (Nat.mul_pos law.live pos), Nat.one_mul]
+    exact Nat.mul_le_mul_right _ (count coins)
+
+end Circuit
+
+open Circuit in
+/-- One more field draw suffices to separate a selected projection in an
+affine batch. The certificate is fixed before either stage of the test. -/
+theorem qwen4_batched_graph_sound {W : Q20.Weights} {s : Statement} {T : Trace m}
+    {E : Edges} {tests : List Test} {sample : Ω → Test → List E4} {accept : Ω → Prop}
+    (law : Draws coins sample tests) (rows : Certificate W E tests s T)
+    (batch : Batch coins sample tests accept) :
+    Agrees (Q20.model W m) s T ∨ E.Break s ∨ chance coins accept < Frac.twoNeg 238 := by
+  by_cases safe : Safe tests
+  · by_cases col : E.Break s
+    · exact .inr (.inl col)
+    exact .inl ((rows.discharge safe).agrees (rows.edges.linked safe col))
+  right; right
+  have bad : ∃ t ∈ tests, t.mass ≤ Frac.ofDiv 1 (P60^4) := by
+    apply Classical.byContradiction
+    exact fun no => safe fun t ht small => no ⟨t,ht,small⟩
+  obtain ⟨t,ht,small⟩ := bad
+  exact Frac.lt_of_le_of_lt (batch.bound law ht small) (by decide +kernel)
 
 end Spliff.FullTransformer

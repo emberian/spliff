@@ -1,6 +1,7 @@
 //! Run one fresh proving job, or verify an existing fixture in a separate process.
 //! Use --release --features folded-profile and SPLIFF_FOLDED_TIMINGS=1.
 //! Set RAYON_NUM_THREADS for proving. Use one for the verify command.
+//! SPLIFF_FRESH_POINTS=1 clears public matrix projections between samples.
 use spliff_apps::{hashes, pq_sigs, rv64im, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_prover::{folded, prove_b4_standalone_with_engine};
@@ -21,32 +22,49 @@ fn times() -> String {
 fn verify(dir: &Path) -> Result<()> {
     assert_eq!(rayon::current_num_threads(), 1);
     let mut proof = fs::read(dir.join("proof.bin"))?;
-    let stmt = fs::read(dir.join("statement.bin"))?;
-    let vk = VerifierKey::from_srel(
-        SrelBundle::decode(&fs::read(dir.join("relation.srel"))?).ok_or("srel")?,
-    );
+    let mut stmt = fs::read(dir.join("statement.bin"))?;
+    let bytes = fs::read(dir.join("relation.srel"))?;
+    let init = Instant::now();
+    let mut timer = profile::Span::new("decode_srel");
+    let srel = SrelBundle::decode(&bytes).ok_or("srel")?;
+    timer.next("digest_srel");
+    let digest = *blake3::hash(&bytes).as_bytes();
+    timer.next("prepare_key");
+    let vk = VerifierKey::from_srel_with_digest(srel, digest);
+    drop(timer);
+    println!("init_vk_ms={:.3}{}", init.elapsed().as_secs_f64() * 1e3, times());
     let tag = SpliffProof::profile_from_bytes(&proof).ok_or("profile")?;
+    let fresh = env::var_os("SPLIFF_FRESH_POINTS").is_some();
     let mut samples = Vec::new();
     for i in 0..11 {
+        if fresh && i != 0 {
+            vk.clear_folded_projections();
+        }
         let start = Instant::now();
-        assert!(vk.verify_hiding(&stmt, &proof, tag));
+        assert!(vk.verify(&stmt, &proof));
         let elapsed = start.elapsed();
         let stages = times();
         if i == 0 {
-            println!("cold_ms={:.3}", elapsed.as_secs_f64() * 1e3);
+            println!("cold_ms={:.3}{stages}", elapsed.as_secs_f64() * 1e3);
         } else if i >= 2 {
             samples.push((elapsed, stages));
         }
     }
     samples.sort_by_key(|s| s.0);
     let (median, stages) = &samples[samples.len() / 2];
-    println!("verify_ms={:.3}{stages}", median.as_secs_f64() * 1e3);
+    println!("verify_ms={:.3} fresh_points={fresh}{stages}", median.as_secs_f64() * 1e3);
     for i in 0..25 {
         let j = (proof.len() - 1) * i / 24;
         proof[j] ^= 1 << (i % 8);
-        assert!(!vk.verify_hiding(&stmt, &proof, tag));
+        assert!(!vk.verify(&stmt, &proof));
         proof[j] ^= 1 << (i % 8);
     }
+    if !stmt.is_empty() {
+        stmt[0] ^= 1;
+        assert!(!vk.verify(&stmt, &proof));
+        stmt[0] ^= 1;
+    }
+    assert!(vk.verify_hiding(&stmt, &proof, tag));
     let opening = vk
         .verify_folded_opening(&stmt, &proof, tag)
         .ok_or("opening")?;
