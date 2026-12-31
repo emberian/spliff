@@ -176,9 +176,135 @@ fn export(
     );
 }
 
+// PrivateFixture.lean uses two product gates with a single cross-table copy.
+// The public output alternates by row. A zero output admits either (0,1)
+// or (1,0), and the last row ties the first factor across the two tables.
+struct Products {
+    secret: bool,
+    bad_product: bool,
+    bad_copy: bool,
+}
+
+impl Products {
+    fn factors(&self, row: u64) -> [bool; 2] {
+        if row % 2 == 1 || (self.bad_product && row == 0) {
+            [true, true]
+        } else {
+            let x = self.secret ^ (self.bad_copy && row == 128);
+            [x, !x]
+        }
+    }
+}
+
+impl TableInputStream for Products {
+    fn total_rows(&self) -> u64 {
+        129
+    }
+
+    fn fill_batch(&self, start: u64, count: usize, public: &mut [u32], hints: &mut [u32]) {
+        let pitch = count.div_ceil(32);
+        hints.fill(0);
+        for (i, y) in public.iter_mut().enumerate().take(count) {
+            let row = start + i as u64;
+            *y = (row % 2) as u32;
+            for (j, bit) in self.factors(row).into_iter().enumerate() {
+                hints[j * pitch + i / 32] |= u32::from(bit) << (i % 32);
+            }
+        }
+    }
+}
+
+fn private_fixtures(dir: &Path) {
+    use spliff_core::{
+        srel::{HotwireLinkSpec, Port, SparseRow, WireLink},
+        BitSliceOp, TableSpec,
+    };
+    let s = SrelBundle {
+        name: "linked-private-products".into(),
+        tables: ["left", "right"]
+            .map(|name| TableSpec {
+                name: name.into(),
+                num_wires: 5,
+                public_ties: 1,
+                num_hints: 2,
+                onehot_chunks: vec![],
+                constraints: vec![SparseRow::product(vec![(2, 1)], 3, 4)],
+                forward_schedule: vec![
+                    BitSliceOp::Hint {
+                        dst: 3,
+                        hint_idx: 0,
+                    },
+                    BitSliceOp::Hint {
+                        dst: 4,
+                        hint_idx: 1,
+                    },
+                ],
+            })
+            .into(),
+        hotwire: Some(HotwireLinkSpec {
+            regions: vec![],
+            virtual_reads: vec![],
+            bindings: vec![WireLink::Copy(Port(0, 128, 3), Port(1, 128, 3), 1)],
+        }),
+        shout_roms: vec![],
+        twist_memories: vec![],
+    };
+    let mut stmt = vec![0u8; 33];
+    for i in 0..258 {
+        stmt[i / 8] |= (((i % 129) % 2) as u8) << (i % 8);
+    }
+    stmt.extend_from_slice(b"SPLIFF-APP\x01");
+    stmt.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+    stmt.extend_from_slice(s.name.as_bytes());
+    for n in [0u64, 129, 129] {
+        stmt.extend_from_slice(&n.to_le_bytes());
+    }
+    let vk = VerifierKey::from_srel(s.clone());
+    let profile = TerminalProfile::ZeroAbortZk;
+    let a = Products {
+        secret: false,
+        bad_product: false,
+        bad_copy: false,
+    };
+    let b = Products { secret: true, ..a };
+    assert_ne!(a.factors(128), b.factors(128));
+    for (name, input) in [("private0", &a), ("private1", &b)] {
+        export(&dir.join(name), &s, &stmt, &[input, input], 3, false);
+    }
+    for changed in [
+        Products {
+            bad_copy: true,
+            ..a
+        },
+        Products {
+            bad_product: true,
+            ..a
+        },
+    ] {
+        // Both controls have the same public bits and row counts. Exactly
+        // one predicate fails. A layout or resource error is not a pass.
+        let rows_hold = (0..129).all(|r| {
+            let [x, y] = changed.factors(r);
+            (x && y) == (r % 2 == 1)
+        });
+        assert_eq!(rows_hold, !changed.bad_product);
+        assert_eq!(
+            a.factors(128)[0] == changed.factors(128)[0],
+            !changed.bad_copy
+        );
+        match prove::prove_folded_standalone(&vk, &stmt, &[&a, &changed], profile) {
+            Ok(proof) => assert!(!vk.verify_hiding(&stmt, &proof, profile)),
+            Err(spliff_prover::ProveError::InvalidRow | spliff_prover::ProveError::Sumcheck) => {}
+            Err(e) => panic!("unexpected error on invalid witness: {e:?}"),
+        }
+    }
+    println!("Private fixture: invalid product and inconsistent private copy rejected");
+}
+
 fn main() {
     let arg = std::env::args_os().nth(1).expect("output directory");
     let dir = Path::new(&arg);
+    private_fixtures(dir);
     for (job, count, mode) in [("simon128", 128, 3), ("sha256", 1024, 5)] {
         let w = spliff_apps::hashes::batch(
             spliff_apps::hashes::Hash::parse(job).unwrap(),

@@ -81,7 +81,11 @@ Direct acceptance implies \code{Splf60V2Acceptance}. Given a bound statement, sh
 
 In the wide PM60 example, $2{,}049$ and $1{,}025$ rows share a one-bit copy. All input wires are public. \code{public_rows} reconstructs the bundle from a framed statement and this public comparison. In the clear resampling game the port equations fix the entire witness. The loss beyond checked extraction is bounded by $1024/255^{18}+\eG<2^{-133}$ at each key.
 
-\code{opened_rows} uses the tensor and all 18 fold columns replayed from the bytes. It establishes the same bundle and response equations, or a collision, given compatible opening trees, sign, padding, six local image checks per response and field selector checks. The general private-witness result still requires these rewinds and separated link checks. Deriving them from a serialized proof remains open.
+\code{opened_rows} uses the tensor and all 18 fold columns replayed from the bytes. It establishes the same bundle and response equations, or a collision, given compatible opening trees, sign, padding, six local image checks per response and field selector checks.
+
+The private PM60 instance has two tables of 129 products, each exposing only the product bit. A copy ties one factor across their last rows. Two distinct private assignments give the same statement. The clear extractor recovers both factors by row differences and retains the two reduction terms for the same reused key. The statistical term is below $2^{-133}$.
+
+At fixed images, either two checked runs give a short key collision or one exceptional set covers all checked outputs. For a fixed causal link strategy it contains at most $23|S'|^{14}$ of the $|S'|^{15}$ uniform link draws. Outside this set, \code{packed_receipt} uses the replayed link grids, a checked run, one matching packed opening and its ledger identities to recover a linked witness. Deriving those opening and rewind inputs from the serialized proof remains open.
 
 \paragraph{Parameters and estimator convention.}
 \emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring multi-column budget follow from the rank records and the separate \code{LogUp12} layout.
@@ -139,7 +143,7 @@ In the history scheme \code{history_valid} derives a valid chain and an accumula
 \begin{enumerate}
 \item The seven Lean outputs match the distributed \code{.srel} files byte for byte, including \code{osaka_evm} and \code{direct-digest}.
 \item \code{ReceiptAudit.lean} compares four direct Rust receipts and 25 single-bit variants per tag.
-\item \code{FoldedReceiptAudit.lean} compares SIMON PM60, SHA-256 B4 and the wide PM60 copy. Lean checks the public digests, wire fields, draws through Gram, all $42{,}240$ response coefficients, carry hints, full norm and nonce. Rust supplies the public layout, terminal key, terminal anchor and three tie images. There are eight negative controls per receipt.
+\item \code{FoldedReceiptAudit.lean} compares SIMON PM60, SHA-256 B4 and the wide PM60 copy and two private assignments. Lean checks the public digests, wire fields, draws through Gram, all $42{,}240$ response coefficients, carry hints, full norm and nonce. Rust supplies the public layout, terminal key, terminal anchor and three tie images. The five receipts have 42 negative controls in total.
 \item \code{spliff_v03_deployed_parameters} in \code{ConfidenceTheorems.lean} concerns Lean records for modes 1, 3 and 5. A separate source check compares ranks, tensor rows, widths and profile tuples with Rust. Replay dispatch adds mode 0.
 \item \code{heterogeneous_schedule_invariance} uses assembly by panel index. Deleting zero terms preserves the dot product as a function, hence every deterministic output on the same tape.
 \item The sBPFv3 arithmetic compilation and local execution records belong to Sinter~\cite{sinter}.

@@ -10,7 +10,7 @@
   "texlive_engine": "pdflatex",
   "sections": 8,
   "appendices": 2,
-  "pages": 24,
+  "pages": 25,
   "keywords": [
     "interactive proofs",
     "folding schemes",
@@ -52,6 +52,6 @@
     "data/verifier.tex",
     "data/width.tex"
   ],
-  "bundle_bytes": 67416,
-  "bundle_sha256": "89c6b804fcd9f823eade3c4ee243884c4e5e08605a4ccdcdbd177ebdd94f7782"
+  "bundle_bytes": 67748,
+  "bundle_sha256": "31bf921f38bfeddd79bb56f7324d558af72c1943a12a6b4d5c6bf25857ad530a"
 }

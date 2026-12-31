@@ -333,7 +333,9 @@ def lean_audit(text, full):
             check("warning:" not in folded, folded[-2000:])
             for case in ("simon128 columns=3 K=128", "sha256 columns=5 K=1024", "linked columns=3 K=1024"):
                 check(f"{case} response=42240 match, 8 negative controls" in folded, folded[-2000:])
-            print("PASS 3 folded fixtures, prefix replay, terminal response, nonce and 24 negative controls")
+            for case in ("private0", "private1"):
+                check(f"{case} columns=3 K=128 response=42240 match, 9 negative controls" in folded, folded[-2000:])
+            print("PASS 5 folded fixtures, prefix replay, terminal response, nonce and 42 negative controls")
     return total, len(names)
 
 

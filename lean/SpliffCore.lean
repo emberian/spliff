@@ -44,12 +44,25 @@ import Spliff.FoldedComposition
 import Spliff.FoldedBinding
 import Spliff.MixedRewind
 import Spliff.JointCompletion
+import Spliff.PrivateExtraction
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
 
 -- Hand-named declarations plus an exhaustive check for generated proofs.
 #assert_std_axioms
+  Spliff.WholeSystemSecurity.PrivateExtraction.two_bundles
+  Spliff.WholeSystemSecurity.PrivateExtraction.fixed_columns
+  Spliff.WholeSystemSecurity.PrivateExtraction.from_receipts
+  Spliff.WholeSystemSecurity.PrivateExtraction.packed_receipt
+  Spliff.WholeSystemSecurity.PrivateGame.row_values
+  Spliff.WholeSystemSecurity.PrivateGame.single_key_bound
+  Spliff.WholeSystemSecurity.PrivateGame.statistical_error
+  Spliff.WholeSystemSecurity.PrivateFixture.readPrivate_sound
+  Spliff.WholeSystemSecurity.PrivateFixture.PrivateRead.sumcheck
+  Spliff.WholeSystemSecurity.PrivateFixture.private_product
+  Spliff.WholeSystemSecurity.PrivateLayout.paired_basis
+  Spliff.WholeSystemSecurity.PrivateBatch.bad_count
   Spliff.SinterVerifier.Splf60V2.folded_terminal_agreement
   Spliff.FoldedPrefix.replay_exact
   Spliff.FoldedBinding.read_sound

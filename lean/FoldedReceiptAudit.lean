@@ -1,4 +1,5 @@
-import Spliff.FoldedBinding
+import Spliff.PrivateReplay
+import Spliff.PrivateWitness
 
 /-! Compare production Rust fixtures to the executable Lean reader.
 The Rust plan supplies the public K, W0 image count and response width.
@@ -37,7 +38,12 @@ private def audit (dir : System.FilePath) (job : String) : IO Unit := do
   let width := (read64 plan 16).toNat
   let relation ← read "relation"
   let statement ← read "statement"
-  let some view := (if job == "linked" then FoldedBinding.linked relation statement raw
+  let isPrivate := job.startsWith "private"
+  if isPrivate then
+    checkBytes "private statement" statement PrivateFixture.Witness.stmt
+  let some view := (if isPrivate then
+      (PrivateFixture.readPrivate relation statement raw).map (·.view)
+      else if job == "linked" then FoldedBinding.linked relation statement raw
       else FoldedBinding.read relation statement raw k w0 width)
     | throw <| IO.userError s!"{job} binding"
   let receipt := view.receipt
@@ -70,11 +76,19 @@ private def audit (dir : System.FilePath) (job : String) : IO Unit := do
   let changedAnchor := anchor.set! 0 (anchor[0]! ^^^ 1)
   if nonceV2 changedAnchor high tieWords == receipt.schnorrDigest then
     throw <| IO.userError s!"{job} accepted changed anchor"
-  IO.println s!"{job} columns={receipt.columns} K={k} response={t.z.size} match, 8 negative controls"
+  if isPrivate then
+    -- The second quadratic message starts after three 30-byte E4 values.
+    -- Its first sample plus its second must equal the previous evaluation.
+    let bad := flip (FoldedWire.roundCountAt raw + 2 + 3*30)
+    unless (parseFoldedV2 bad).isSome do throw <| IO.userError "expected a canonical changed link"
+    if (PrivateFixture.readPrivate relation statement bad).isSome then
+      throw <| IO.userError s!"{job} accepted an inconsistent masked link grid"
+  let controls := if isPrivate then 9 else 8
+  IO.println s!"{job} columns={receipt.columns} K={k} response={t.z.size} match, {controls} negative controls"
   (← IO.getStdout).flush
 
 #eval show IO Unit from do
   let some dir ← IO.getEnv "SPLIFF_FOLDED_FIXTURES"
     | throw <| IO.userError "set SPLIFF_FOLDED_FIXTURES to the fixture directory"
-  for name in ["simon128","sha256","linked"] do
+  for name in ["private0","private1","simon128","sha256","linked"] do
     audit (System.FilePath.mk dir) name
