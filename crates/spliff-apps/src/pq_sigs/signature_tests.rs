@@ -177,3 +177,38 @@ fn quorum_receipt() -> Result<()> {
     );
     receipt(w, vk, 644 + 9 * 8)
 }
+
+// Inspect the public schedule without generating signatures or running a proof.
+#[test]
+fn aggregation_layouts() -> Result<()> {
+    use spliff_verify::{b4_folded, folded::FoldedLayout};
+    for (name, n, size) in [
+        (shake_slh::NAME, 2, 64),
+        (shake_slh::NAME, 192, 64),
+        ("slh-dsa-64", 64, 64),
+        ("leanxmss-blake3", 1300, 68),
+        ("leanxmss-blake3", 1408, 68),
+        ("leanxmss-sha256", 1300, 68),
+        ("leanxmss-sha256", 1408, 68),
+        ("ml-dsa-44", 64, 1344),
+        ("ml-dsa-44", 256, 1344),
+    ] {
+        let public = vec![0; n * size];
+        let (s, stmt) = if name == "ml-dsa-44" {
+            ml_dsa44_preprocess(&public)?
+        } else {
+            tree_relation(name, &public)?
+        };
+        let rows: Vec<_> = stmt[stmt.len() - 8 * s.tables.len()..].chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+        let links = &s.hotwire.as_ref().unwrap().bindings;
+        let expanded: usize = links.iter().map(|l| usize::from(l.repetitions())).sum();
+        let bits: usize = s.tables.iter().zip(&rows).map(|(t, n)| *n * t.num_wires as usize).sum();
+        let tables: Vec<_> = s.tables.iter().map(|t| (&t.name,t.num_wires,t.num_hints,t.constraints.len(),t.onehot_chunks.len())).collect();
+        eprintln!("{name} {n} {rows:?} {tables:?} links={} expanded={expanded} bits={bits}", links.len());
+        let (layout, shapes) = b4_folded::bundle_layout(&s, rows, &stmt, false).unwrap();
+        let folded = FoldedLayout::with_shapes(&s, &layout, Some(&shapes), 0).unwrap();
+        eprintln!("{name} {n} k={} w0={} panels={:?}", folded.k, folded.w0_total,folded.p_cnt);
+    }
+    Ok(())
+}

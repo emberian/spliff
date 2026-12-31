@@ -1042,7 +1042,7 @@ impl<'a> PackedWitness<'a> {
 }
 
 mod digits;
-use crate::stage1::{W0Gram, W0Linear, W0Projection, W0Source, W0Z};
+use crate::stage1::{W0Gram, W0GramTable, W0Linear, W0Matrix, W0Projection, W0Source, W0TableTensor, W0Z};
 use digits::{c_ring, z_ring, ZDigits};
 
 /// Public link descriptors determine exactly which words the link
@@ -2713,11 +2713,7 @@ fn prove_with_ports(
         w0.resident.is_some(),
     );
     let device = w0.resident.as_deref().filter(|_| host_reason.is_none());
-    let z_layout = || W0Z {
-        start: fl.w0_z_levels[0].0.offset + fl.z_segs[0].offset,
-        panel: fl.w_pad_rings[0],
-        plane: fl.p_pad[0] * fl.w_pad_rings[0],
-    };
+    let planes: Vec<_> = (0..s.tables.len()).map(|t| W0Z::table(&fl, t)).collect();
     extra_roots.extend_from_slice(&w0.roots);
     tr.absorb_rings(b"folded/u-0", &w0.roots);
     mark("commit_w0");
@@ -2802,12 +2798,19 @@ fn prove_with_ports(
         Some(x)
     };
     let mut begun = false;
-    let accelerated = device.filter(|_| !fl.has_partial[0]).map(|gpu| {
+    let accelerated = device.map(|gpu| {
+        let tables: Vec<_> = s.tables.iter().enumerate().map(|(t, spec)| W0GramTable {
+            z: planes[t],
+            panels: fl.p_cnt[t],
+            rows: fl.v_cnt[t],
+            spec,
+            partial: fl.has_partial[t],
+        }).collect();
         let input = W0Gram {
-            z: z_layout(),
+            z: planes[0],
             panels: fl.p_cnt[0],
             rows: fl.v_cnt[0],
-            spec: &s.tables[0],
+            spec: &tables,
             lambda: &lambda,
             mu: &mu,
             diag: gamma_diag,
@@ -2819,11 +2822,7 @@ fn prove_with_ports(
     });
     let [val_f, val_g_raw] = match accelerated {
         None | Some(Err(ProveError::Unsupported)) if !begun => {
-            let reason = host_reason.unwrap_or(if fl.has_partial[0] {
-                "partial_panel"
-            } else {
-                "unsupported"
-            });
+            let reason = host_reason.unwrap_or("unsupported");
             routes.event("gram_sumcheck", "host", reason);
             host_gram(&fl, s, z_tables, lambda, mu, gamma_diag, privacy, |grid| {
                 let msg = grid.message(claim).ok_or(ProveError::Sumcheck)?;
@@ -3367,12 +3366,12 @@ fn prove_with_ports(
         Some(x)
     };
     let accelerated = device.and_then(|gpu| {
-        let z = z_layout();
+        let tensor = W0TableTensor { j: &j_mat, planes: &planes };
         let input = W0Linear {
             rings: fl.w0_total,
-            matrices: b4_folded::matrices(&mut ops, z)?,
-            z,
-            j: &j_mat,
+            matrices: w0_matrices(&mut ops, &planes)?,
+            z: planes[0],
+            j: &tensor,
             eta: &eta_j,
             beta: &j_weights,
         };
@@ -3496,6 +3495,35 @@ fn prove_with_ports(
     let bytes = proof.to_bytes();
     mark("terminal");
     Ok(bytes)
+}
+
+// C, auxiliary, Y/G, link pads and tree blocks already have absolute
+// offsets. Resolve each remaining tensor against its own physical Z plane.
+// Keep table ids intact in case the device declines before the first bind.
+fn w0_matrices<'a>(ops: &'a mut [RingOp], planes: &[W0Z]) -> Option<Vec<W0Matrix<'a>>> {
+    if planes.len() == 1 {
+        return b4_folded::matrices(ops, planes[0]);
+    }
+    let mut matrices = Vec::with_capacity(ops.len());
+    for op in ops {
+        if let RingOp::TensorZ { t, pack: 1, panel_w, wire_w, tau_w, scale } = op {
+            let z = planes.get(*t)?;
+            wire_w.resize(z.panel * PM60_D, E4::ZERO);
+            let mut blocks = Vec::with_capacity(TAU * panel_w.len());
+            for (j, &tau) in tau_w.iter().enumerate() {
+                let weight = tau.mul(*scale);
+                for (p, &panel) in panel_w.iter().enumerate() {
+                    if panel != E4::ZERO {
+                        blocks.push((z.start + j * z.plane + p * z.panel, weight.mul(panel)));
+                    }
+                }
+            }
+            matrices.push(W0Matrix { base: wire_w.as_chunks::<PM60_D>().0, blocks });
+        } else {
+            matrices.extend(b4_folded::matrices(core::slice::from_mut(op), planes[0])?);
+        }
+    }
+    Some(matrices)
 }
 
 fn host_gram(

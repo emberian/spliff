@@ -21,7 +21,7 @@ pub(super) fn key_bits(sha: bool) -> u32 {
 // A bilinear gate requires Boolean factors, so b-a cannot be a factor.
 // Instead check p = s*a and z-a+p = s*b. The second equality selects
 // a when s=0 and b when s=1, including the case (a,b)=(1,0).
-fn choose(t: &mut TableSpec, a: u32, b: u32, s: u32, z: u32, mask: u32, compute: bool) {
+pub(super) fn choose(t: &mut TableSpec, a: u32, b: u32, s: u32, z: u32, mask: u32, compute: bool) {
     for i in 0..128 {
         let (a, b, z, p) = (a + i, b + i, z + i, mask + i);
         if compute {
@@ -52,6 +52,7 @@ fn choose(t: &mut TableSpec, a: u32, b: u32, s: u32, z: u32, mask: u32, compute:
     }
 }
 
+#[cfg(test)]
 pub(super) fn selector_table(name: &str) -> TableSpec {
     let mut t = table(name, 257);
     t.num_wires += 2 * 128;
@@ -138,10 +139,31 @@ pub(super) fn lean_step(t: TableSpec, sha: bool) -> (TableSpec, u32) {
     for i in 0..6 {
         b.put(offset + 256 + i, CHAIN + i as u32);
     }
+    let scratch = t.num_wires;
     let mut nodes = hashes::TreeNodes::new(t, sha);
-    let output = nodes.reserve_node();
+    // BLAKE3 feed-forward reads only a and c. Its final d bank can
+    // hold the digest. SHA consumes the shared sum at scratch[8..40]
+    // low bit first, so each result bit can replace its own input.
+    // Keep scratch[0..8] live for the remaining feed-forward carries.
+    let end = nodes.table().num_wires;
+    let output = if sha { scratch + 8 } else { end - 128 };
+    nodes.table().num_wires = output + 128;
     nodes.compress(&b.wires, output);
-    (nodes.finish(), output)
+    let (t, base) = nodes.finish_with_outputs(end - output);
+    assert_eq!(base, output);
+    (t, output)
+}
+
+// Place the last selection masks immediately before and over the
+// compression scratch. They are written only after its final use.
+fn with_masks(mut t: TableSpec, sha: bool, bits: u32) -> (hashes::TreeNodes, u32, u32) {
+    let base = t.num_wires;
+    let reuse = if sha { 73 } else { bits };
+    t.num_wires += bits - reuse;
+    let mut nodes = hashes::TreeNodes::new(t, sha);
+    let masks = nodes.table().num_wires - bits;
+    assert!(masks >= base);
+    (nodes, masks, reuse)
 }
 
 pub(super) fn wots_tag(layer: usize, chain: usize, first: usize) -> u64 {
@@ -151,7 +173,7 @@ pub(super) fn wots_tag(layer: usize, chain: usize, first: usize) -> u64 {
 pub(super) fn wots_table() -> TableSpec {
     let mut t = table("slh_wots_3", WOTS_OUT - 2);
     t.num_wires += 128;
-    let mut nodes = hashes::TreeNodes::new(t, true);
+    let (mut nodes, last_mask, reuse) = with_masks(t, true, 128);
     let mut a = 2;
     for j in 0..3 {
         let mut b = BlockWires::slh(WOTS_KEY, WOTS_ADDR, WOTS_TAG, 38);
@@ -167,11 +189,11 @@ pub(super) fn wots_table() -> TableSpec {
         };
         // Folding both SHA message sigmas of the two fixed final words
         // frees at least 4*32 carry wires in each compression.
-        let mask = nodes.reserve_node();
+        let mask = if j == 2 { last_mask } else { nodes.reserve_node() };
         choose(nodes.table(), a, hash, WOTS_ACTIVE + j, next, mask, true);
         a = next;
     }
-    nodes.finish()
+    nodes.finish_with_outputs(reuse).0
 }
 
 #[derive(Clone, Copy)]
@@ -218,7 +240,7 @@ impl PathLayout {
     pub fn table(self) -> TableSpec {
         let mut t = table("merkle_path", self.child - 2);
         t.num_wires += 256;
-        let mut nodes = hashes::TreeNodes::new(t, self.sha);
+        let (mut nodes, masks, reuse) = with_masks(t, self.sha, 128 * self.levels as u32);
         let mut children = vec![self.child];
         for j in 0..self.levels {
             let pair = 2 + 256 * j as u32;
@@ -253,7 +275,7 @@ impl PathLayout {
         // Hashing reads the ordered pairs directly. Delay selection until
         // BLAKE3's 256 scratch bits are free. SHA saves the same space
         // per node in its constant message schedule as in WOTS.
-        let (mut t, masks) = nodes.finish_with_outputs(128 * self.levels as u32);
+        let mut t = nodes.finish_with_outputs(reuse).0;
         for (j, child) in children.into_iter().enumerate() {
             let j = j as u32;
             let pair = 2 + 256 * j;

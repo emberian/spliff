@@ -4,7 +4,7 @@
 use super::*;
 use crate::device::Gpu;
 use spliff_prover::{
-    stage1::{W0Bind, W0Gram, W0Linear, BIN1_R, W0Z},
+    stage1::{W0Bind, W0Gram, W0Linear, BIN1_R},
     ProveError::Sumcheck,
 };
 use spliff_verify::links::fold::TAU;
@@ -13,20 +13,6 @@ const _: () = assert!(TAU == 18 && BIN1_R == 768);
 const PAIR: usize = 16;
 const OUT: u32 = 98304 * 8; // radix4.glsl
 const PARAMS: u32 = 100000 * 8;
-
-fn check_z(d: &Digits<'_>, z: W0Z, rings: usize) -> Proof<()> {
-    if !d.narrow
-        || rings > d.live.len()
-        || z.start > rings
-        || !z.panel.is_power_of_two()
-        || !z.plane.is_power_of_two()
-        || z.panel > z.plane
-        || z.plane > (rings - z.start) / TAU
-    {
-        return Err(Unsupported);
-    }
-    Ok(())
-}
 
 // Bind a single shard directly whenever possible. A matrix can straddle
 // arbitrary shard boundaries. In that case compact just the needed interval
@@ -114,112 +100,72 @@ fn finish(gpu: &mut Gpu, rows: &Storage<'_>, offset: u32) -> Proof<[E4; 2]> {
     Ok([radix4::read(raw), radix4::read(&raw[8..])])
 }
 
-// Compile the public forms once per table. Wider coefficients and
-// partial panels stay on the host. No witness-dependent dispatch.
-fn cone(input: &W0Gram<'_>) -> Option<Vec<u32>> {
-    let wires = input.spec.num_wires;
-    let mut offsets = vec![0];
-    let mut terms = Vec::new();
-    let mut append = |form: &mut dyn Iterator<Item = (u32, i64)>| {
-        for (i, c) in form {
-            if c == 0 {
-                continue;
-            }
-            let magnitude = c.unsigned_abs();
-            if i >= wires || i >= 1 << 28 || !magnitude.is_power_of_two() || magnitude > 128 {
-                return None;
-            }
-            terms.push((i << 4) | (magnitude.ilog2() << 1) | u32::from(c < 0));
-        }
-        offsets.push(u32::try_from(terms.len()).ok()?);
-        Some(())
-    };
-    for g in input.spec.constraints.iter().filter(|g| !g.is_linear()) {
-        if let Some(product) = g.bilinear() {
-            for mut form in product.cone_forms() {
-                append(&mut form)?;
-            }
+// Copy a completed panel through the device arena. The W0 row allocation
+// stays bound throughout, including for tables spanning multiple shards.
+fn pack(gpu: &Gpu, rows: &Storage<'_>, src: Option<usize>, dst: usize, count: usize) {
+    let n = count * PAIR;
+    for i in (0..n).step_by(ARENA_WORDS as usize) {
+        let len = (n - i).min(ARENA_WORDS as usize) as u32;
+        if let Some(start) = src {
+            let first = (start * PAIR + i) as u32;
+            gpu.load(rows, first..first + len, 0);
         } else {
-            append(&mut g.coefficients())?;
-            if let Some((a, b)) = g.mul_pair {
-                append(
-                    &mut [(a, 1), (b, 1)]
-                        .into_iter()
-                        .chain(g.coefficients().map(|(i, c)| (i, c.saturating_mul(-2)))),
-                )?;
-            }
+            gpu.barrier();
+            gpu.clear(0..len);
         }
+        gpu.store(rows, (dst * PAIR + i) as u32, 0..len);
     }
-    if offsets.len() != input.rows - wires as usize + 1 {
-        return None;
-    }
-    offsets.extend(terms);
-    Some(offsets)
 }
 
 pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
-    let z = input.z;
-    check_z(d, z, d.live.len())?;
-    let wires = input.spec.num_wires as usize;
-    if wires < 2
-        || wires > z.panel * 64
-        || input.rows < wires
-        || !(1..=64).contains(&input.panels)
-        || input.panels > z.plane / z.panel
-        || input.rows > (1 << 25) / input.panels
-    {
+    if !d.narrow {
         return Err(Unsupported);
     }
-    let forms = cone(input).ok_or(Unsupported)?;
-    let form_start = (2 * TAU + 1) * 8;
-    if form_start + forms.len() > ARENA_WORDS as usize {
-        return Err(Unsupported);
-    }
-    let full = input.panels * input.rows;
-    let half = input.panels * input.rows.div_ceil(2);
+    let grid = input.grid(d.live.len()).ok_or(Unsupported)?;
+    let tables = grid.tables.len();
+    let direct = tables == 1 && grid.tables[0].skip == 0;
     let mut gpu = Lease::new(&d.engine.gpu, MODE).map_err(failure)?;
-    let rows = gpu.alloc((full + half) * PAIR).map_err(|_| Unsupported)?;
-    let (start, packed) = input_buffer(&gpu, d, z.start, TAU * z.plane)?;
-    gpu.bind_aux(Some(&rows));
-    let mu = gpu.upload_e4(0, input.lambda);
-    let diag = gpu.upload_e4(mu, input.mu);
-    let offset = gpu.upload_e4(diag, &[input.diag]);
-    gpu.upload(offset, &forms);
-    gpu.begin(0..offset + forms.len() as u32, 0..0)
-        .map_err(failure)?;
-    gpu.stamp(1);
-    let panels = input.panels as u32;
-    let n = input.rows as u32;
-    let w = wires as u32;
-    let params = |pass| {
-        [
-            start,
-            z.panel as u32 * 64,
-            z.plane as u32 * 64,
-            w,
-            n,
-            offset,
-            packed.is_some() as u32,
-            pass,
-        ]
-    };
-    gpu.dispatch(
-        device::W0_GRAM,
-        &params(0),
-        w.div_ceil(128).min(65535),
-        panels,
-    );
-    if n > w {
-        gpu.barrier();
-        gpu.dispatch(
-            device::W0_GRAM,
-            &params(1),
-            (n - w).div_ceil(128).min(65535),
-            panels,
-        );
+    let rows = gpu.alloc((grid.full + grid.scratch) * PAIR).map_err(|_| Unsupported)?;
+    for (t, table) in grid.tables.iter().enumerate() {
+        if (2 * TAU + 1) * 8 + table.forms.len() > ARENA_WORDS as usize {
+            return Err(Unsupported);
+        }
+        let z = table.z;
+        let (start, packed) = input_buffer(&gpu, d, z.start, TAU * z.plane)?;
+        gpu.bind_aux(Some(&rows));
+        let mu = gpu.upload_e4(0, input.lambda);
+        let diag = gpu.upload_e4(mu, input.mu);
+        let offset = gpu.upload_e4(diag, &[input.diag]);
+        gpu.upload(offset, &table.forms);
+        gpu.begin(0..offset + table.forms.len() as u32, 0..0).map_err(failure)?;
+        gpu.stamp(1);
+        let panels = table.panels as u32;
+        let n = (table.rows + table.skip) as u32;
+        let w = table.wires as u32;
+        let params = |pass| [start, z.panel as u32 * 64, z.plane as u32 * 64,
+            w, n, offset, packed.is_some() as u32, pass];
+        gpu.dispatch(device::W0_GRAM, &params(0), w.div_ceil(128).min(65535), panels);
+        if n > w {
+            gpu.barrier();
+            gpu.dispatch(device::W0_GRAM, &params(1), (n - w).div_ceil(128).min(65535), panels);
+        }
+        if !direct {
+            let start = grid.scratch + t * grid.panels * grid.rows;
+            for p in 0..table.panels {
+                let dst = start + p * grid.rows;
+                pack(&gpu, &rows, Some(p * n as usize + table.skip), dst, table.rows);
+                pack(&gpu, &rows, None, dst + table.rows, grid.rows - table.rows);
+            }
+            pack(&gpu, &rows, None, start + table.panels * grid.rows, (grid.panels - table.panels) * grid.rows);
+        }
+        gpu.finish(0..0).map_err(failure)?;
     }
-    let pair = rounds(&mut gpu, [0, full as u32], panels, n, bind)?;
-    let pair = rounds(&mut gpu, pair, 1, panels, bind)?;
+    gpu.begin(0..0, 0..0).map_err(failure)?;
+    gpu.stamp(1);
+    let pair = if direct { [0, grid.full as u32] } else { [grid.scratch as u32, 0] };
+    let pair = rounds(&mut gpu, pair, (tables * grid.panels) as u32, grid.rows as u32, bind)?;
+    let pair = rounds(&mut gpu, pair, tables as u32, grid.panels as u32, bind)?;
+    let pair = rounds(&mut gpu, pair, 1, tables as u32, bind)?;
     finish(&mut gpu, &rows, pair[0])
 }
 
@@ -298,19 +244,11 @@ pub(super) fn linear(
     input: &W0Linear<'_>,
     bind: &mut W0Bind<'_>,
 ) -> Proof<[E4; 2]> {
-    let z = input.z;
     let n = input.rings;
-    check_z(d, z, n)?;
-    let j = input.j;
-    if j.l3 < 6
-        || [j.l1, j.l2, j.l3].iter().any(|&l| l > 24)
-        || j.l1 + j.l2 + j.l3 != z.plane.ilog2() as usize + 6
-        || j.s1.len() != BIN1_R << j.l1
-        || j.s2.len() != BIN1_R << j.l2
-        || j.b3.len() != BIN1_R << j.l3
-    {
+    if !d.narrow || n > d.live.len() {
         return Err(Unsupported);
     }
+    let planes = input.projections().ok_or(Unsupported)?;
     let mut matrices = Vec::new();
     let mut indices = Vec::new();
     let mut weights = Vec::new();
@@ -356,8 +294,12 @@ pub(super) fn linear(
         }
         distinct += cols;
     }
-    let count = columns + (BIN1_R << (j.l3 - 6));
-    let signs = (j.s1.len() + j.s2.len() + j.b3.len()) / 4;
+    let count = columns + planes.iter().map(|p| p.columns()).sum::<usize>();
+    let max_plane = planes.iter().map(|p| p.z.plane).max().ok_or(Unsupported)?;
+    let signs = planes.iter().map(|plane| {
+        let j = plane.tensor();
+        (j.s1.len() + j.s2.len() + j.b3.len()) / 4
+    }).sum::<usize>();
     let params = PARAMS as usize + (BIN1_R + TAU) * 8 + signs + 9 * indices.len();
     if count > 1 << 18 || params > ARENA_WORDS as usize {
         return Err(Unsupported);
@@ -366,7 +308,7 @@ pub(super) fn linear(
     // A holds the coefficient terms, B the contracted Z values. After
     // six binds the terms are back in A and B can hold the ring pairs.
     let a_len = (count * 64).max(n.div_ceil(2));
-    let b_len = (count * 32).max(n).max(z.plane * 32);
+    let b_len = (count * 32).max(n).max(max_plane * 32);
     let basis = (a_len + b_len) * PAIR;
     let mut gpu = Lease::new(&d.engine.gpu, MODE).map_err(failure)?;
     let rows = gpu
@@ -378,18 +320,28 @@ pub(super) fn linear(
     upload_bases(&gpu, &rows, basis as u32, input)?;
 
     let beta = gpu.upload_e4(PARAMS, input.eta);
-    let s1 = gpu.upload_e4(beta, input.beta);
-    let s2 = s1 + j.s1.len() as u32 / 4;
-    let b3 = s2 + j.s2.len() as u32 / 4;
-    gpu.upload_bytes(s1, &j.s1);
-    gpu.upload_bytes(s2, &j.s2);
-    gpu.upload_bytes(b3, &j.b3);
-    let weight = b3 + j.b3.len() as u32 / 4;
+    let mut signs = gpu.upload_e4(beta, input.beta);
+    let mut projections = Vec::with_capacity(planes.len());
+    let b = a_len as u32;
+    for plane in &planes {
+        let j = plane.tensor();
+        let s1 = signs;
+        let s2 = s1 + j.s1.len() as u32 / 4;
+        let b3 = s2 + j.s2.len() as u32 / 4;
+        gpu.upload_bytes(s1, &j.s1);
+        gpu.upload_bytes(s2, &j.s2);
+        gpu.upload_bytes(b3, &j.b3);
+        signs = b3 + j.b3.len() as u32 / 4;
+        projections.push([
+            1 << j.l1, 1 << j.l2, 1 << j.l3, s1, s2, b3, PARAMS / 8, beta / 8,
+            (columns + plane.first) as u32, b, plane.z.plane as u32, plane.z.start as u32, 0,
+        ]);
+    }
+    let weight = signs;
     let index = gpu.upload_e4(weight, &weights);
     gpu.upload(index, &indices);
     gpu.begin(PARAMS..params as u32, 0..0).map_err(failure)?;
     gpu.stamp(1);
-    let b = a_len as u32;
     let matrix = |m: &Matrix, pass| {
         [
             m.cols,
@@ -412,38 +364,14 @@ pub(super) fn linear(
             m.count.div_ceil(m.batch),
         );
     }
-    let plane = z.plane as u32;
-    let start = z.start as u32;
-    gpu.dispatch(
-        device::W0_Z,
-        &[start * 64, plane * 64, beta / 8, 2 * b, shorts],
-        plane.div_ceil(2).min(65535),
-        1,
-    );
-    gpu.barrier();
-    let projection = |pass| {
-        [
-            1 << j.l1,
-            1 << j.l2,
-            1 << j.l3,
-            s1,
-            s2,
-            b3,
-            PARAMS / 8,
-            beta / 8,
-            columns as u32,
-            b,
-            plane,
-            start,
-            pass,
-        ]
-    };
-    dispatch_2d(
-        &gpu,
-        device::W0_PROJECTION,
-        &projection(0),
-        (count - columns) as u32 / 2,
-    );
+    for (plane, params) in planes.iter().zip(&projections) {
+        let z = plane.z;
+        gpu.barrier();
+        gpu.dispatch(device::W0_Z, &[(z.start * 64) as u32, (z.plane * 64) as u32, beta / 8, 2 * b, shorts],
+            (z.plane as u32).div_ceil(2).min(65535), 1);
+        gpu.barrier();
+        dispatch_2d(&gpu, device::W0_PROJECTION, params, plane.columns() as u32 / 2);
+    }
 
     let mut point = Vec::with_capacity(6);
     rounds(&mut gpu, [0, b], count as u32, 64, &mut |message| {
@@ -471,13 +399,186 @@ pub(super) fn linear(
             1,
         );
     }
-    gpu.barrier();
-    dispatch_2d(
-        &gpu,
-        device::W0_PROJECTION,
-        &projection(1),
-        plane.div_ceil(4),
-    );
+    for (plane, mut params) in planes.iter().zip(projections) {
+        gpu.barrier();
+        params[12] = 1;
+        dispatch_2d(&gpu, device::W0_PROJECTION, &params, (plane.z.plane as u32).div_ceil(4));
+    }
     let pair = rounds(&mut gpu, [b, 0], 1, n as u32, bind)?;
     finish(&mut gpu, &rows, pair[0])
+}
+
+#[cfg(test)]
+mod linked {
+    use super::*;
+    use spliff_core::{
+        field::signed60,
+        srel::{HotwireLinkSpec, Port, SparseRow, WireLink},
+        BitSliceOp, PrivacyMode, SrelBundle, TableSpec, TerminalProfile, Transcript,
+    };
+    use spliff_prover::{
+        stage1::{DigitSource, TensorBin1, W0GramTable, W0Matrix, W0TableTensor, W0Z},
+        FusedTableEngine, TableInputStream,
+    };
+    use spliff_verify::{links::fold::visit_v, VerifierKey};
+
+    // Evaluate each degree-two message literally, including padded slots.
+    fn check(mut pairs: Vec<[E4; 2]>, run: impl FnOnce(&mut W0Bind<'_>) -> Proof<[E4; 2]>) {
+        let mut tr = Transcript::cascade();
+        pairs.resize(pairs.len().next_power_of_two(), [E4::ZERO; 2]);
+        let endpoints = run(&mut |actual| {
+            let at = |p: &[[E4; 2]], x: E4| {
+                [0, 1].map(|i| p[0][i].add(p[1][i].sub(p[0][i]).mul(x)))
+            };
+            let expected = [E4::ZERO, E4::from_scalar(2)].map(|x| {
+                pairs.chunks_exact(2).fold(E4::ZERO, |acc, p| {
+                    let [a, b] = at(p, x);
+                    acc.add(a.mul(b))
+                })
+            });
+            assert_eq!(actual, expected, "{} dense entries", pairs.len());
+            let x = tr.draw_e4(b"bind");
+            pairs = pairs.chunks_exact(2).map(|p| at(p, x)).collect();
+            Some(x)
+        }).unwrap();
+        assert_eq!(pairs, [endpoints]);
+    }
+
+    fn bundle() -> SrelBundle {
+        let tables = [5, 65].map(|num_wires| TableSpec {
+            name: format!("linked_{num_wires}"),
+            num_wires,
+            public_ties: 0,
+            num_hints: 0,
+            onehot_chunks: vec![],
+            forward_schedule: (2..num_wires).map(|dst| BitSliceOp::Not { dst, a: 0 }).collect(),
+            constraints: vec![
+                SparseRow::affine_bit(vec![(1, 1), (3, 3), (4, -3)]),
+                SparseRow::product(vec![(4, 1)], 2, 3),
+            ],
+        });
+        SrelBundle {
+            name: "linked".into(),
+            tables: tables.into(),
+            hotwire: Some(HotwireLinkSpec {
+                regions: vec![],
+                bindings: vec![WireLink::Copy(Port(0, 16, 2), Port(1, 31, 2), 1)],
+                virtual_reads: vec![],
+            }),
+            shout_roms: vec![],
+            twist_memories: vec![],
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan hardware"]
+    fn linked_b4_rounds_and_receipt() {
+        let engine = crate::VulkanRdnaEngine::try_new().unwrap();
+        let s = bundle();
+        let mode = PrivacyMode::ZkStructuralZeroSkip;
+        let rings = 127;
+        let read = |i: usize| std::array::from_fn(|k| ((i * 1117 + k * 1777) % 32768) as i32 - 16384);
+        let d = engine.resident_digits(DigitSource { rings, narrow: true, read: &read }, 2048, mode).unwrap();
+        // Opposite physical order, different pitches and a ragged panel axis.
+        let planes = [
+            W0Z { start: 49, panel: 1, plane: 4 },
+            W0Z { start: 3, panel: 2, plane: 2 },
+        ];
+        let tables: Vec<_> = s.tables.iter().enumerate().map(|(t, spec)| W0GramTable {
+            z: planes[t],
+            panels: [3, 1][t],
+            rows: spliff_verify::folded::table_v_count(spec, t == 0),
+            spec,
+            partial: t == 0,
+        }).collect();
+        let mut tr = Transcript::cascade();
+        let mut f = || tr.draw_e4(b"w");
+        let lambda = std::array::from_fn(|_| f());
+        let mu = std::array::from_fn(|_| f());
+        let diag = f();
+        let gram = W0Gram { z: planes[0], panels: 3, rows: tables[0].rows, spec: &tables, lambda: &lambda, mu: &mu, diag };
+        let stride = tables.iter().map(|t| t.rows).max().unwrap().next_power_of_two();
+        let mut pairs = vec![[E4::ZERO; 2]; 8 * stride];
+        for (t, table) in tables.iter().enumerate() {
+            let z = table.z;
+            for p in 0..table.panels {
+                let start = (t * 4 + p) * stride;
+                let panel = &mut pairs[start..start + table.rows];
+                panel.fill([E4::ZERO, E4::ZERO.sub(diag)]);
+                for j in 0..TAU {
+                    let mut dst = panel.iter_mut();
+                    visit_v(table.spec, table.partial,
+                        |i| i64::from(read(z.start + j * z.plane + p * z.panel + i / 64)[i % 64]),
+                        |x| {
+                            for (v, w) in dst.next().unwrap().iter_mut().zip([lambda[j], mu[j]]) {
+                                *v = v.add(w.scale(signed60(x as i128)));
+                            }
+                        }).unwrap();
+                    assert!(dst.next().is_none());
+                }
+            }
+        }
+        check(pairs, |bind| d.gram(&gram, bind));
+        let eta = std::array::from_fn(|_| f());
+        let base = [std::array::from_fn(|_| f())];
+        for (l1, l2, l3) in [(2, 2, 6), (3, 3, 4), (1, 2, 7)] {
+            let signs = |l: usize| (0..(768 << l)).map(|i| ((i * 13 + i / 7) % 3) as i8 - 1).collect();
+            let j = TensorBin1 { l1, l2, l3, s1: signs(l1), s2: signs(l2), b3: signs(l3) };
+            let tensor = W0TableTensor { j: &j, planes: &planes };
+            let blocks = vec![(0, f()), (3, f()), (50, f()), (126, f())];
+            let mut pairs = vec![[E4::ZERO; 2]; rings * 64];
+            for (i, row) in pairs.chunks_exact_mut(64).enumerate() {
+                for (p, x) in row.iter_mut().zip(read(i)) {
+                    p[1] = E4::from_scalar(signed60(x as i128));
+                }
+            }
+            for &(i, w) in &blocks {
+                for (p, b) in pairs[64*i..].iter_mut().zip(base[0]) {
+                    p[0] = w.mul(b);
+                }
+            }
+            for (t, z) in planes.iter().enumerate() {
+                for r in 0..z.plane {
+                    for c in 0..64 {
+                        let x = (t * 4 + r / z.panel) * 128 + r % z.panel * 64 + c;
+                        let mut sum = E4::ZERO;
+                        for (k, e) in eta.iter().enumerate() {
+                            let sign = j.s1[(k << l1) + (x >> (l2 + l3))]
+                                * j.s2[(k << l2) + (x >> l3) % (1 << l2)]
+                                * j.b3[(k << l3) + x % (1 << l3)];
+                            sum = sum.add(e.scale(signed60(sign as i128)));
+                        }
+                        for (a, &weight) in lambda.iter().enumerate() {
+                            let pair = &mut pairs[(z.start + a * z.plane + r) * 64 + c];
+                            pair[0] = pair[0].add(weight.mul(sum));
+                        }
+                    }
+                }
+            }
+            let input = W0Linear { rings, matrices: vec![W0Matrix { base: &base, blocks }],
+                z: planes[0], j: &tensor, eta: &eta, beta: &lambda };
+            check(pairs, |bind| d.linear(&input, bind));
+        }
+        drop(d);
+        struct Rows(u64);
+        impl TableInputStream for Rows {
+            fn total_rows(&self) -> u64 { self.0 }
+            fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {}
+        }
+        let mut stmt = b"SPLIFF-APP\x01".to_vec();
+        stmt.extend((s.name.len() as u32).to_le_bytes());
+        stmt.extend(s.name.as_bytes());
+        for n in [0u64, 17, 32] {
+            stmt.extend(n.to_le_bytes());
+        }
+        let vk = VerifierKey::from_srel(s);
+        let profile = TerminalProfile::CompactZk;
+        let mut receipt = spliff_prover::prove_b4_standalone_with_engine(
+            &engine, &vk, &stmt, &[&Rows(17), &Rows(32)], mode, profile
+        ).unwrap();
+        assert!(vk.verify_hiding(&stmt, &receipt, profile));
+        let mid = receipt.len() / 2;
+        receipt[mid] ^= 1;
+        assert!(!vk.verify_hiding(&stmt, &receipt, profile));
+    }
 }

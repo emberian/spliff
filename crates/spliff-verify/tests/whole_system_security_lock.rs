@@ -88,13 +88,13 @@ fn deployed_key_shapes() {
     );
     assert_eq!(pcs::PCS_GAMMA, pcs::PCS_DIGITS * pcs::PCS_RANK);
     assert_eq!(pcs::layers::BLIND, 377);
-    assert_eq!(pcs::layers::LEAF_WIDTH, 1140);
-    assert_eq!((pcs::layers::MAX_WIDTH, pcs::layers::COLUMN), (8192, 1024));
+    assert_eq!(pcs::layers::LEAF_WIDTH, 610);
+    assert_eq!((pcs::layers::MAX_WIDTH, pcs::layers::COLUMN), (8192, 512));
     for (i, p) in PROFILES.into_iter().enumerate() {
         assert_eq!(pcs::layers::blind_rings(p), [64, 64, 377, 377][i]);
         assert_eq!(
-            1152 + sumcheck::bank_width(p, 0, false),
-            [1188, 1190, 1230, 1230][i]
+            622 + sumcheck::bank_width(p, 0, false),
+            [658, 660, 700, 700][i]
         );
     }
     let vk = VerifierKey::from_srel(s);

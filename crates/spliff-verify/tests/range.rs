@@ -68,7 +68,7 @@ fn one_column_through_layer_boundaries() {
     ] {
         assert_eq!(
             leaf_width(n).unwrap() + LEAF_LOW_RINGS,
-            1152,
+            622,
             "data rings {n}"
         );
     }
@@ -125,7 +125,8 @@ fn recursive_segments_are_disjoint_and_shrink() {
                 assert_eq!(end, lay.next.data);
                 shape = lay.next;
             }
-            assert!(shape.size.div_ceil(COLUMN) <= 24);
+            let tail = spliff_verify::pcs::layers::logup::Layout::new(shape);
+            assert!(tail.rings().div_ceil(COLUMN) <= 13);
             assert!(PadCodec::WIDE.rings(shape.masks()) <= MASK_CAP);
         }
     }

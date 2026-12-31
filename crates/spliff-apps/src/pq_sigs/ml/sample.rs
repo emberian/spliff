@@ -87,18 +87,14 @@ impl Sample {
             signs,
         }
     }
-    fn shuffle(&self, mut emit: impl FnMut(usize, usize, &Poly)) -> Poly {
+    pub(super) fn polynomial(&self) -> Poly {
         let mut c = [0; 256];
         for (k, &j) in self.choices.iter().enumerate() {
             let (i, j) = (FIRST + k, j as usize);
             c[i] = c[j];
             c[j] = 1 - 2 * ((self.signs >> k) & 1) as i64;
-            emit(i, j, &c);
         }
         c.map(|x| x.rem_euclid(Q))
-    }
-    pub(super) fn polynomial(&self) -> Poly {
-        self.shuffle(|_, _, _| {})
     }
 }
 
@@ -217,64 +213,100 @@ const INDICES: u32 = SIGNS + TAU as u32;
 const POLY: u32 = INDICES + 8 * TAU as u32;
 const START: u32 = POLY + 256 * 23;
 
+// Track the location of each of the 39 signed insertions. At step k,
+// one old position may move to i = FIRST+k. All other positions stay put.
+// Each old position needs one move flag and its new eight-bit address.
+const LOCATIONS: u32 = START + (9 * TAU * (TAU + 1) / 2) as u32;
+const NEGATIVE: u32 = LOCATIONS + 256 * TAU as u32;
+const END: u32 = NEGATIVE + 256 * (TAU / 3) as u32;
+
 fn shuffle_spec() -> TableSpec {
-    // One selector, one occupancy bit and one negative bit per position.
-    let width: u32 = (FIRST as u32..256).map(|i| 3 * (i + 1)).sum();
-    let mut t = table("sample_in_ball", START + width - 2);
+    let mut t = table("sample_in_ball", END - 2);
     let mut base = START;
-    let mut old = [[0u32; 2]; 256];
+    let mut positions = [0; TAU];
     for k in 0..TAU {
-        let i = FIRST + k;
-        let sel = base;
-        base += i as u32 + 1;
-        linear(&mut t, (sel..base).map(|w| (w, 1)).chain([(1, -1)]));
-        let mut terms = vec![(INDICES + 8 * k as u32, 8, -1)];
-        for j in 0..=i {
-            terms.push((sel + j as u32, 1, j as i64));
-        }
-        equation(&mut t, &terms, 0);
-        let sign = SIGNS + k as u32;
-        // Position i was empty. Replace the selected position below i
-        // and recover c[i] by conserving both populations after insertion.
-        // If selected == i the inserted sign appears at i directly.
-        for (b, extra) in [1, sign].into_iter().enumerate() {
-            let mut sum = vec![(extra, 1)];
-            for j in 0..=i {
-                let new = base + 2 * j as u32 + b as u32;
-                let prev = old[j][b];
-                if j < i {
-                    let d = sel + j as u32;
-                    let insert = if b == 0 { d } else { and_wire(&mut t, d, sign) };
-                    t.constraints.push(SparseRow::product(
-                        vec![(prev, 1), (insert, 1), (new, -1)],
-                        prev,
-                        d,
-                    ));
-                }
-                sum.extend([(prev, 1), (new, -1)]);
-                old[j][b] = new;
+        let i = (FIRST + k) as u32;
+        let choice = INDICES + 8 * k as u32;
+        let hit = base + 8;
+        equation(&mut t, &[(choice, 8, 1), (base, 8, 1)], -i64::from(i));
+        base += 9;
+        let mut moves = vec![(hit, -1)];
+        let mut selected: [Vec<_>; 8] = from_fn(|bit| vec![(hit, ((i >> bit) & 1) as i8)]);
+        for position in &mut positions[..k] {
+            let moved = base;
+            moves.push((moved, 1));
+            let next = base + 1;
+            base += 9;
+            for (bit, selected) in selected.iter_mut().enumerate() {
+                let old = *position + bit as u32;
+                let new = next + bit as u32;
+                // new = old + moved * (i_bit - old).
+                t.constraints.push(SparseRow::bilinear_product(
+                    vec![(old, 1), (moved, ((i >> bit) & 1) as i8), (new, -1)],
+                    vec![(moved, 1)], vec![(old, 1)],
+                ));
+                selected.extend([(old, 1), (new, -1)]);
             }
-            linear(&mut t, sum);
+            *position = next;
         }
-        base += 2 * (i as u32 + 1);
+        linear(&mut t, moves);
+        // Summing old - new + hit*i recovers the displaced address.
+        for (bit, terms) in selected.into_iter().enumerate() {
+            t.constraints.push(SparseRow::bilinear_product(
+                terms, vec![(hit, 1)], vec![(choice + bit as u32, 1)],
+            ));
+        }
+        positions[k] = choice;
     }
-    let occupied = old.map(|[present, _]| present);
-    let mut counts = Vec::new();
-    for chunk in occupied.chunks(31) {
-        let count = crate::Builder::new(&mut t).popcount(chunk);
-        counts.push((count.start, count.len() as u32, 1));
+    assert_eq!(base, LOCATIONS);
+
+    // All final addresses have the same 256-way domain, including
+    // insertions displaced by a later draw.
+    for (k, &position) in positions.iter().enumerate() {
+        let base_wire = LOCATIONS + 256 * k as u32;
+        t.onehot_chunks.push(OneHotChunkSpec { base_wire, log_width: 8 });
+        let mut index = vec![(position, 8, -1)];
+        index.extend((1..256).map(|j| (base_wire + j, 1, i64::from(j))));
+        equation(&mut t, &index, 0);
     }
-    equation(&mut t, &counts, -(TAU as i64));
-    for (i, [present, negative]) in old.into_iter().enumerate() {
-        equation(
-            &mut t,
-            &[
-                (POLY + 23 * i as u32, 23, 1),
-                (present, 1, -1),
-                (negative, 1, 2 - Q),
-            ],
-            0,
-        );
+    // A missed collision cannot disappear. A later move takes at most
+    // one insertion out of that slot and replaces it with another. Thus
+    // final disjointness forces every required move, including repeats.
+    for j in 0..256 {
+        let mut occupied = Vec::new();
+        let mut value = vec![(POLY + 23 * j, 23, -1)];
+        for k in 0..TAU as u32 {
+            let wire = LOCATIONS + 256 * k + j;
+            occupied.push((wire, 1));
+            value.push((wire, 1, 1));
+        }
+        t.constraints.push(SparseRow::affine_bit(occupied));
+        for group in 0..TAU as u32 / 3 {
+            let negative = NEGATIVE + 256 * group + j;
+            let first = LOCATIONS + 768 * group + j;
+            // Negative positions are a subset of this triple.
+            t.constraints.push(SparseRow::affine_bit(vec![
+                (first, 1), (first + 256, 1), (first + 512, 1), (negative, -1),
+            ]));
+            value.push((negative, 1, Q - 2));
+        }
+        equation(&mut t, &value, 0);
+    }
+    // Within three distinct positions a subset is uniquely determined
+    // by its size and sum. For size two, the sum fixes the missing slot.
+    for (group, triple) in positions.chunks_exact(3).enumerate() {
+        let neg = NEGATIVE + 256 * group as u32;
+        let mut count: Vec<_> = (0..256).map(|j| (neg + j, 1)).collect();
+        let mut sum: Vec<_> = (1..256).map(|j| (neg + j, 1, i64::from(j))).collect();
+        for (offset, &position) in triple.iter().enumerate() {
+            let sign = SIGNS + (3 * group + offset) as u32;
+            count.push((sign, -1));
+            for bit in 0..8 {
+                sum.push((and_wire(&mut t, position + bit, sign), 1, -(1 << bit)));
+            }
+        }
+        linear(&mut t, count);
+        equation(&mut t, &sum, 0);
     }
     t
 }
@@ -285,13 +317,34 @@ fn write_shuffle(row: &mut Row, sample: &Sample, c: &Poly) {
     for &x in c {
         row.put(x as u64, 23);
     }
-    sample.shuffle(|i, j, poly| {
-        row.select(j, i + 1);
-        for &v in &poly[..=i] {
-            row.put((v != 0) as u64, 1);
-            row.put((v < 0) as u64, 1);
+    let mut positions = sample.choices;
+    for k in 0..TAU {
+        let i = (FIRST + k) as u8;
+        let choice = positions[k];
+        row.put((i - choice).into(), 8);
+        row.put(positions[..k].contains(&choice) as u64, 1);
+        for position in &mut positions[..k] {
+            let moved = *position == choice;
+            row.put(moved as u64, 1);
+            if moved {
+                *position = i;
+            }
+            row.put((*position).into(), 8);
         }
-    });
+    }
+    for &position in &positions {
+        row.select(position.into(), 256);
+    }
+    for (group, triple) in positions.chunks_exact(3).enumerate() {
+        let mut negative = [0u64; 4];
+        for (offset, &p) in triple.iter().enumerate() {
+            let sign = sample.signs >> (3 * group + offset) & 1;
+            negative[usize::from(p / 64)] |= sign << (p % 64);
+        }
+        for word in negative {
+            row.put(word, 64);
+        }
+    }
 }
 
 pub(super) fn attach(

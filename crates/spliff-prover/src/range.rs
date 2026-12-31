@@ -6,10 +6,7 @@ use crate::pcs::E4Sink;
 use rayon::prelude::*;
 use spliff_core::{field::E4Products, Transcript, E4};
 use spliff_verify::{
-    pcs::{
-        e4_dot,
-        layers::{Linear, COLUMN_VARS},
-    },
+    pcs::layers::Linear,
     range::{self, p2, p4, Vanish},
     tensor_bin1::eq_e4,
 };
@@ -43,14 +40,13 @@ struct Mask<'a> {
     prefix: E4,
     rounds: usize,
     claim: E4,
-    leaf: bool,
     r: Vec<E4>,
 }
 impl Mask<'_> {
     fn send(&mut self, tr: &mut Transcript, sink: &mut E4Sink, mut grid: Grid) -> Option<E4> {
         let _span = spliff_verify::profile::Span::new("libra");
         let i = self.r.len();
-        let d = range::degree(i, self.leaf);
+        let d = range::degree(i, false);
         let remain = self.rounds - i - 1;
         let (pads, tail) = self.pads.split_at_checked(d)?;
         let eval = |x| {
@@ -404,23 +400,17 @@ pub(crate) fn prove(
     digits: &[i8],
     codes: Option<CodeSource<'_>>,
     pads: &[E4],
-    partial_pads: &[[E4; 64]],
 ) -> Option<(Vec<E4>, E4, E4)> {
     let shape = linear.shape;
-    let leaf = shape.leaf();
+    debug_assert!(!shape.leaf());
     let mut mask = Mask {
         pads,
         prefix: E4::ZERO,
         rounds: shape.rounds(),
         claim: linear.target,
-        leaf,
         r: Vec::with_capacity(shape.rounds()),
     };
-    let q = if leaf {
-        E4::ZERO
-    } else {
-        pads[shape.masks() - 1]
-    };
+    let q = pads[shape.masks() - 1];
     let mut timer = spliff_verify::profile::Span::new("range_weights");
     let dense_weights = codes.is_none();
     let high = if dense_weights {
@@ -435,7 +425,7 @@ pub(crate) fn prove(
     } else {
         Vec::new()
     };
-    let device_range = match resident.filter(|_| engine.is_some() && !leaf).map(|h| {
+    let device_range = match resident.filter(|_| engine.is_some()).map(|h| {
         if codes.is_some() {
             return h.range_from_points(linear, &low, &tau_lo, &v.tau[9..]);
         }
@@ -476,9 +466,7 @@ pub(crate) fn prove(
     } else {
         "host_dense"
     };
-    let mut reason = if leaf {
-        "leaf"
-    } else if privacy != spliff_core::PrivacyMode::ZkStructuralZeroSkip {
+    let mut reason = if privacy != spliff_core::PrivacyMode::ZkStructuralZeroSkip {
         "constant_time"
     } else if engine.is_none() {
         "no_engine"
@@ -528,7 +516,7 @@ pub(crate) fn prove(
         &[],
         E4::ZERO,
         q,
-        range::degree(0, leaf),
+        range::degree(0, false),
     );
     let first = mask.send(tr, sink, grid)?;
     let shift = q.mul(p2(first));
@@ -548,7 +536,7 @@ pub(crate) fn prove(
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
     if let Some(device) = engine
-        .filter(|_| !leaf && (device_range.is_some() || (codes.is_none() && resident.is_none())))
+        .filter(|_| device_range.is_some() || (codes.is_none() && resident.is_none()))
     {
         let input = crate::stage1::Radix4Tail {
             digits,
@@ -641,23 +629,8 @@ pub(crate) fn prove(
         }
         items.truncate(half);
     }
-    let Item { w, l, .. } = items[0];
-    if leaf {
-        let coeff = eq_e4(&mask.r[..6]);
-        let cols = eq_e4(&mask.r[COLUMN_VARS..]);
-        let pad = partial_pads
-            .iter()
-            .zip(cols)
-            .fold(E4::ZERO, |s, (z, e)| s.add(e.mul(e4_dot(z, &coeff))));
-        let mut grid = [E4::ZERO; 10];
-        for (i, dst) in grid[..=5].iter_mut().enumerate() {
-            let x = E4::from_scalar(i as u64);
-            *dst = E4::ONE.sub(x).mul(v.at(&mask.r, l, w.add(x.mul(pad))));
-        }
-        mask.send(tr, sink, grid)?;
-    } else {
-        sink.push_e4(w);
-    }
+    let w = items[0].w;
+    sink.push_e4(w);
     Some((mask.r, mask.claim, w))
 }
 
@@ -702,7 +675,7 @@ mod tests {
         use spliff_core::PrivacyMode;
         use spliff_verify::pcs::{
             draw_e4_vec,
-            layers::{vars, Shape, COLUMN},
+            layers::{vars, Shape},
         };
         for (n, narrow) in [(4097, true), (16385, false)] {
             let shape = Shape::new(n, narrow).unwrap();
@@ -711,9 +684,6 @@ mod tests {
             let mut linear = Linear::new(shape, &point, tr.draw_e4(b"scale"), E4::ZERO);
             let v = Vanish::draw(&mut tr, vars(shape.size), narrow);
             let pads = draw_e4_vec(&mut tr, b"pads", shape.masks());
-            let partials: Vec<[E4; 64]> = (0..shape.size.div_ceil(COLUMN))
-                .map(|_| core::array::from_fn(|_| tr.draw_e4(b"partial")))
-                .collect();
             let mut digits = vec![0i8; shape.size * 64];
             let weights = eq_e4(&point);
             let mut target = E4::ZERO;
@@ -766,7 +736,6 @@ mod tests {
                         None
                     },
                     &pads,
-                    &partials,
                 )
                 .unwrap();
                 (end, sink.finish(), tr.squeeze_digest(b"next"))
@@ -858,5 +827,99 @@ mod tests {
                 assert_eq!(value, dense);
             }
         }
+    }
+}
+
+/// Private fraction tree. Each row holds the numerator and denominator
+/// of the even child followed by those of the odd child.
+pub(crate) mod logup {
+    use super::*;
+    use spliff_core::field::{signed60, PM60_D};
+    use spliff_verify::pcs::layers::logup::{combine, Layout, Tree, RADIX};
+    use zeroize::Zeroizing;
+
+    type Pair = [E4; 4];
+    type Level = Zeroizing<Vec<Pair>>;
+    pub(crate) struct Fractions {
+        levels: Vec<Level>,
+        rows: Level,
+        eq: Vec<E4>,
+        mix: E4,
+    }
+
+    impl Fractions {
+        pub fn new(layout: Layout, data: &[i32], (gamma, high): (E4, E4)) -> Self {
+            let (digits, counts) = data.split_at(layout.digits * PM60_D);
+            let mut rows = Zeroizing::new(vec![[E4::ZERO, gamma, E4::ZERO, gamma]; 1 << (layout.depth-1)]);
+            rows[..digits.len()/2].par_iter_mut().zip(digits.par_chunks_exact(2))
+                .for_each(|(row, x)| {
+                    let den = |v: i32| gamma.add(E4::from_scalar(signed60(v.into())));
+                    *row = [E4::ONE, den(x[0]), high, den(x[1])];
+                });
+            for j in 0..layout.bins {
+                let (v, weight) = layout.bin(j, high);
+                let m = i64::from(counts[2*j]) + RADIX as i64 * i64::from(counts[2*j+1]);
+                let pair = &mut rows[digits.len()/2+j/2];
+                pair[2*(j%2)] = weight.scale(signed60(-i128::from(m)));
+                pair[2*(j%2)+1] = gamma.add(v);
+            }
+            let mut levels = Vec::with_capacity(layout.depth);
+            while rows.len() > 1 {
+                let mut parent = Zeroizing::new(vec![[E4::ZERO;4];rows.len()/2]);
+                parent.par_iter_mut().with_min_len(256).zip(rows.par_chunks_exact(2))
+                    .for_each(|(dst, src)| {
+                        for i in 0..2 {
+                            dst[2*i] = combine(src[i], E4::ZERO);
+                            dst[2*i+1] = src[i][1].mul(src[i][3]);
+                        }
+                    });
+                levels.push(rows);
+                rows = parent;
+            }
+            levels.push(rows);
+            Self { levels, rows: Zeroizing::new(Vec::new()), eq: Vec::new(), mix: E4::ZERO }
+        }
+    }
+
+    impl Tree for Fractions {
+        fn start(&mut self, point: &[E4], mix: E4) -> Option<()> {
+            self.rows = self.levels.pop()?;
+            self.eq = eq_e4(point);
+            self.mix = mix;
+            (self.rows.len() == self.eq.len()).then_some(())
+        }
+
+        fn grid(&self) -> [E4; 4] {
+            // eq and each child are affine in the next variable.
+            let mix = self.mix;
+            self.rows.par_chunks(2048).zip(self.eq.par_chunks(2048))
+                .map(|(rows, eq)| {
+                    let mut sums: [E4Products;4] = core::array::from_fn(|_| E4Products::default());
+                    for (&[a,b], &[p,q]) in rows.as_chunks::<2>().0.iter().zip(eq.as_chunks::<2>().0) {
+                        let step: Pair = core::array::from_fn(|i| b[i].sub(a[i]));
+                        let mut v = a;
+                        let mut w = p;
+                        for sum in &mut sums {
+                            sum.push(w, combine(v,mix));
+                            w = w.add(q.sub(p));
+                            for (value,d) in v.iter_mut().zip(step) { *value = value.add(d); }
+                        }
+                    }
+                    sums.map(E4Products::finish)
+                })
+                .reduce(|| [E4::ZERO;4], |a,b| core::array::from_fn(|i| a[i].add(b[i])))
+        }
+
+        fn bind(&mut self, x: E4) {
+            let n = self.rows.len()/2;
+            let mut next = Zeroizing::new(vec![[E4::ZERO;4];n]);
+            next.par_iter_mut().with_min_len(512).zip(self.rows.par_chunks_exact(2))
+                .for_each(|(v,ab)| *v = core::array::from_fn(|i| lerp(ab[0][i],ab[1][i],x)));
+            self.rows = next;
+            for i in 0..n { self.eq[i] = lerp(self.eq[2*i],self.eq[2*i+1],x); }
+            self.eq.truncate(n);
+        }
+
+        fn children(&self) -> Pair { self.rows[0] }
     }
 }

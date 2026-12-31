@@ -22,6 +22,9 @@ all masked partials before `radix/leaf-fold`. These lemmas fix challenges
 and do not model transcript hashing or the finite-precision terminal sampler.
 
 1. **Pillar 1 — Exact Field Vanishing-Polynomial Range Check (`1`-Bit `{0, 1}` & `2`-Bit `{-2, -1, 0, 1}`)**:
+   - Signed table membership from a masked LogUp check (`LogUp.range_except`).
+     For N < P60 and a table of size 2B the error is at most (N + 2B) / P60⁴,
+     including witnesses with repeated values.
    - Exact root characterizations `vanish1Bit_eq_zero_iff` (`P_2(X) = X(X - 1)`) and
      `vanish2Bit_eq_zero_iff` (`P_4(X) = (X + 2)(X + 1) X (X - 1)`) in `E4`, plus
      **zero mod-`P60` wraparound** (`vanish1Bit_centeredF60_iff`, `vanish2Bit_centeredF60_iff`,
@@ -685,6 +688,313 @@ theorem vanish2Bit_int_nowrap (v : Int) (hb : 2 * v.natAbs + 4 < P60) :
   have hcast : Slot.embedE4 v = embedF4 (paper% intToFq P60 v) := by
     rw [← embedF4_intCast, intCast_eq_intToFq]
   rw [hcast, vanish2Bit_centeredF60_iff, centeredF60_intToFq v (by unfold P60 at hb ⊢; omega)]
+
+/-! ## Signed LogUp range check
+
+The witness and table weights are fixed before the uniform E4 draw. Both
+sides carry the same additive mask, which may depend on the challenge.
+A zero denominator rejects. This is the fractional identity after the
+opening and sumcheck equations have been established. -/
+namespace LogUp
+
+abbrev Row := F × E4
+
+def fracSum (γ : E4) : List Row → E4
+  | [] => 0
+  | (x, c) :: xs => c * invE4 (γ + embedF4 x) + fracSum γ xs
+
+def witnessRows (w : List F) : List Row := w.map fun x => (x, 1)
+
+def entry (rangeBound : Nat) {tableSize : Nat} (j : Fin tableSize) : F :=
+  Int.cast ((j.val : Int) - rangeBound)
+
+def tableRows (rangeBound : Nat) {tableSize : Nat} (m : Fin tableSize → F) : List Row :=
+  (List.finRange tableSize).map fun j => (entry rangeBound j, embedF4 (m j))
+
+private def debit (xs : List Row) := xs.map fun r => (r.1, -r.2)
+
+/-- The equality is ∑ᵢ 1/(γ+wᵢ) + mask = ∑ⱼ mⱼ/(γ+j−B) + mask.
+All table denominators are checked, even for zero multiplicities. -/
+def check (rangeBound : Nat) {tableSize : Nat} (w : List F) (m : Fin tableSize → F)
+    (mask γ : E4) : Bool :=
+  let lhs := witnessRows w
+  let rhs := tableRows rangeBound m
+  (lhs ++ debit rhs).all (fun r => decide (γ + embedF4 r.1 ≠ 0)) &&
+    decide (fracSum γ lhs + mask = fracSum γ rhs + mask)
+
+private theorem balance (γ : E4) (xs ys : List Row) :
+    fracSum γ (xs ++ debit ys) = fracSum γ xs - fracSum γ ys := by
+  induction xs with
+  | nil =>
+    simp only [List.nil_append, fracSum]
+    induction ys with
+    | nil => simp only [debit, List.map_nil, fracSum]; grind only
+    | cons y ys ih =>
+      rw [show debit (y :: ys) = (y.1, -y.2) :: debit ys from rfl, fracSum, ih]
+      cases y
+      rw [fracSum]
+      grind only
+  | cons x xs ih =>
+    cases x
+    rw [List.cons_append, fracSum, ih, fracSum]
+    grind only
+
+private def residueAt (a : F) : List Row → E4
+  | [] => 0
+  | (x, c) :: xs => (if x = a then c else 0) + residueAt a xs
+
+private theorem degree_factor {d : Nat} {f : E4 → E4} (hf : Degree d f) (x : F) :
+    Degree (d + 1) (fun γ => (γ + embedF4 x) * f γ) := by
+  have e : (fun γ => (γ + embedF4 x) * f γ) = (fun γ => (γ - -embedF4 x) * f γ) := by
+    funext γ
+    grind only
+  rw [e]
+  exact degree_linear hf _
+
+/-- Clear the pole at −a exactly once, regardless of how often a occurs.
+D contains only the other factors, so evaluating the numerator at −a
+recovers the sum of *all* weights at a times a nonzero scalar. -/
+private theorem clearPole (a : F) (rows : List Row) :
+    ∃ P D : E4 → E4, Degree rows.length P ∧ Degree rows.length D ∧
+      D (-embedF4 a) ≠ 0 ∧ P (-embedF4 a) = residueAt a rows * D (-embedF4 a) ∧
+      ∀ γ, (∀ r ∈ rows, γ + embedF4 r.1 ≠ 0) →
+        P γ = (γ + embedF4 a) * D γ * fracSum γ rows := by
+  induction rows with
+  | nil =>
+    exact ⟨_, _, degree_const 0 0, degree_const 0 1, Domain.distinct,
+      by rw [residueAt, Semiring.zero_mul], fun _ _ => by rw [fracSum, Semiring.mul_zero]⟩
+  | cons r rows ih =>
+    obtain ⟨x, c⟩ := r
+    obtain ⟨P, D, hp, hd, nz, pole, eval⟩ := ih
+    by_cases eq : x = a
+    · subst x
+      refine ⟨_, D, degree_mono (degree_add hp (degree_scale hd c)), degree_mono hd, nz, ?_, ?_⟩
+      · simp only [pole, residueAt, ↓reduceIte]
+        grind only
+      · intro γ ok
+        have inv := (invE4_spec _ (ok (a, c) (.head _))).2
+        rw [eval γ (fun r h => ok r (.tail _ h)), fracSum]
+        grind only
+    · refine ⟨_, _, degree_add (degree_factor hp x) (degree_scale (degree_factor hd a) c),
+          degree_factor hd x, ?_, ?_, ?_⟩
+      · have ne : -embedF4 a + embedF4 x ≠ 0 := by
+          intro h
+          exact eq (embedF4_inj.mp (by grind only))
+        exact fun h => nz (Domain.cancel ne h)
+      · simp only [pole, residueAt, eq, ↓reduceIte]
+        grind only
+      · intro γ ok
+        have inv := (invE4_spec _ (ok (x, c) (.head _))).2
+        rw [eval γ (fun r h => ok r (.tail _ h)), fracSum]
+        grind only
+
+def InRange (rangeBound : Nat) (x : F) : Prop :=
+  -(rangeBound : Int) ≤ centeredF60 x ∧ centeredF60 x < (rangeBound : Int)
+
+/-- The table is the half-open signed interval, with no modular wrap. -/
+theorem entry_iff {rangeBound tableSize : Nat} (size : tableSize = 2 * rangeBound)
+    (small : rangeBound ≤ P60 / 2) (x : F) :
+    (∃ j : Fin tableSize, entry rangeBound j = x) ↔ InRange rangeBound x := by
+  unfold InRange
+  constructor
+  · rintro ⟨j, rfl⟩
+    unfold entry
+    rw [intCast_eq_intToFq, centeredF60_intToFq _ (by omega)]
+    omega
+  · intro h
+    let j : Fin tableSize := ⟨(centeredF60 x + rangeBound).toNat, by omega⟩
+    refine ⟨j, ?_⟩
+    have eq : (j.val : Int) - rangeBound = centeredF60 x := by unfold j; dsimp; omega
+    rw [entry, eq, intCast_eq_intToFq, intToFq_centeredF60]
+
+private theorem residue_count (a : F) (w : List F) (ys : List Row)
+    (absent : ∀ r ∈ ys, r.1 ≠ a) :
+    residueAt a (witnessRows w ++ debit ys) = Slot.embedE4 (w.count a) := by
+  unfold witnessRows Slot.embedE4
+  induction w with
+  | nil =>
+    simp only [List.map_nil, List.nil_append, List.count_nil, Int.natCast_zero, Ring.intCast_zero]
+    induction ys with
+    | nil => rfl
+    | cons r ys ih =>
+      rw [show debit (r :: ys) = (r.1, -r.2) :: debit ys from rfl, residueAt,
+        ite_eq_right (absent r (.head _)), ih (fun r h => absent r (.tail _ h)), Semiring.add_zero]
+  | cons x w ih =>
+    rw [List.map_cons, List.cons_append, residueAt, ih]
+    by_cases eq : x = a
+    · subst x
+      rw [List.count_cons_self, Int.natCast_add, Int.natCast_one, Ring.intCast_add,
+        Ring.intCast_one, ite_eq_left rfl, Semiring.add_comm]
+    · rw [List.count_cons_of_ne eq, ite_eq_right eq, Semiring.add_comm, Semiring.add_zero]
+
+/-- For any fixed base-field multiplicities, even dishonest ones, an
+out-of-table witness passes on at most N + 2B distinct challenges. -/
+theorem sound_count {rangeBound tableSize : Nat} (size : tableSize = 2 * rangeBound)
+    (small : rangeBound ≤ P60 / 2) (w : List F) (short : w.length < P60)
+    (m : Fin tableSize → F) (mask : E4 → E4) (bad : ¬ ∀ a ∈ w, InRange rangeBound a)
+    (S : List E4) (nd : S.Nodup) :
+    (S.filter fun γ => check rangeBound w m (mask γ) γ).length ≤ w.length + 2 * rangeBound := by
+  obtain ⟨a, fail⟩ := Classical.not_forall.mp bad
+  obtain ⟨mem, out⟩ := Classical.not_imp.mp fail
+  have absent : ∀ r ∈ tableRows rangeBound m, r.1 ≠ a := by
+    intro r hr
+    obtain ⟨j, _, rfl⟩ := List.mem_map.mp hr
+    exact fun e => out ((entry_iff size small a).mp ⟨j, e⟩)
+  have nz : Slot.embedE4 (w.count a) ≠ 0 := by
+    intro e
+    have pos := List.count_pos_iff.mpr mem
+    have lt : w.count a < P60 := Nat.lt_of_le_of_lt List.count_le_length short
+    have eq := Slot.residueE4 _ e
+    rw [Int.emod_eq_of_lt (by omega) (by omega)] at eq
+    omega
+  let rows := witnessRows w ++ debit (tableRows rangeBound m)
+  obtain ⟨P, D, deg, _, hn, pole, eval⟩ := clearPole a rows
+  have nonzero : P (-embedF4 a) ≠ 0 := by
+    rw [pole, residue_count a w _ absent]
+    exact fun e => hn (Domain.cancel nz e)
+  have len : rows.length = w.length + 2 * rangeBound := by
+    simp only [rows, witnessRows, debit, tableRows, List.length_append, List.length_map,
+      List.length_finRange, size]
+  rw [← len]
+  refine roots_le deg _ (nd.filter _) ?_ ⟨_, nonzero⟩
+  intro γ hγ
+  have ok := (List.mem_filter.mp hγ).2
+  simp only [check, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  have same : fracSum γ (witnessRows w) = fracSum γ (tableRows rangeBound m) := by
+    have := ok.2
+    grind only
+  rw [eval γ ok.1, balance, same]
+  grind only
+
+/-- The probability bound is over the full E4 draw, including rejected poles. -/
+theorem sound_error {rangeBound tableSize : Nat} (size : tableSize = 2 * rangeBound)
+    (small : rangeBound ≤ P60 / 2) (w : List F) (short : w.length < P60)
+    (m : Fin tableSize → F) (mask : E4 → E4) (bad : ¬ ∀ a ∈ w, InRange rangeBound a)
+    (S : List E4) (nd : S.Nodup) (full : S.length = P60 ^ 4) :
+    Frac.ofDiv (S.filter fun γ => check rangeBound w m (mask γ) γ).length S.length ≤
+      Frac.ofDiv (w.length + 2 * rangeBound) (P60 ^ 4) := by
+  have count := sound_count size small w short m mask bad S nd
+  rw [full, Frac.le_def]
+  simp only [Frac.ofDiv, dite_eq_left (show 0 < P60 ^ 4 by decide)]
+  exact Nat.mul_le_mul_right _ count
+
+/-- For fixed data, a single exceptional set works for every shared mask.
+The bound counts field elements before the verifier rejects any poles. -/
+theorem range_except {rangeBound tableSize : Nat} (size : tableSize = 2 * rangeBound)
+    (small : rangeBound ≤ P60 / 2) (w : List F) (short : w.length < P60)
+    (m : Fin tableSize → F) (S : List E4) (nd : S.Nodup) :
+    ∃ bad : List E4, bad.Nodup ∧ bad.length ≤ w.length + 2 * rangeBound ∧
+      ∀ γ ∈ S, γ ∉ bad → ∀ mask, check rangeBound w m mask γ = true →
+        ∀ x ∈ w, InRange rangeBound x := by
+  by_cases valid : ∀ x ∈ w, InRange rangeBound x
+  · exact ⟨[], List.nodup_nil, Nat.zero_le _, fun _ _ _ _ _ => valid⟩
+  refine ⟨_, nd.filter _, sound_count size small w short m (fun _ => 0) valid S nd, ?_⟩
+  intro γ mem good mask ok
+  apply False.elim
+  apply good
+  refine List.mem_filter.mpr ⟨mem, ?_⟩
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at ok ⊢
+  exact ⟨ok.1, by have := ok.2; grind only⟩
+
+/-! ### Batching the low and high lookup with a fresh relative weight -/
+
+def residual (b : Nat) {t : Nat} (w : List F) (m : Fin t → F) (γ : E4) :=
+  fracSum γ (witnessRows w) - fracSum γ (tableRows b m)
+
+/-- The verifier draws γ outside the base field and a nonzero relative
+weight α, rejecting failed draws. It compares the masked numerator to
+the same pad. The two histograms must be fixed before both draws. -/
+def batchCheck {t u : Nat} (b c : Nat) (lo hi : List F)
+    (m : Fin t → F) (h : Fin u → F) (mask γ α : E4) : Bool :=
+  decide (γ ≠ embedF4 γ.a.a ∧ α ≠ 0 ∧
+    residual b lo m γ + α * residual c hi h γ + mask = mask)
+
+private theorem check_of_residual {t b : Nat} {w : List F} {m : Fin t → F} {γ : E4}
+    (outside : γ ≠ embedF4 γ.a.a) (zero : residual b w m γ = 0) :
+    check b w m 0 γ = true := by
+  simp only [check, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  constructor
+  · intro r _ e
+    have eq : γ = embedF4 (-r.1) := by rw [embedF4_neg]; grind only
+    exact outside (by rw [eq]; rfl)
+  · unfold residual at zero
+    grind only
+
+/-- Either an individual pole test passes or at most one relative weight
+can cancel the discrepancy. The same γ is used on the two planes. -/
+private theorem batch_cap {t u : Nat} (b c : Nat) (lo hi : List F)
+    (m : Fin t → F) (h : Fin u → F) (mask : E4 → E4 → E4)
+    (S : List E4) (nd : S.Nodup) (γ : E4)
+    (miss : check b lo m 0 γ ≠ true ∨ check c hi h 0 γ ≠ true) :
+    (S.filter fun α => batchCheck b c lo hi m h (mask γ α) γ α).length ≤ 1 := by
+  by_cases outside : γ ≠ embedF4 γ.a.a
+  · apply roots_le (degree_affine (residual b lo m γ) (residual c hi h γ)) _ (nd.filter _)
+    · intro α hα
+      have eq := (_root_.of_decide_eq_true (List.mem_filter.mp hα).2).2.2
+      grind only
+    · apply Classical.byContradiction
+      intro none
+      have zero (α : E4) : residual b lo m γ + α * residual c hi h γ = 0 :=
+        Classical.byContradiction fun ne => none ⟨α, ne⟩
+      have z := zero 0
+      have o := zero 1
+      rcases miss with left | right
+      · exact left (check_of_residual outside (by grind only))
+      · exact right (check_of_residual outside (by grind only))
+  · rw [List.filter_eq_nil_iff.mpr (fun _ _ ok => outside (_root_.of_decide_eq_true ok).1)]
+    exact Nat.zero_le _
+
+def draws (S : List E4) := S.flatMap fun γ => S.map fun α => (γ, α)
+
+theorem draws_length (S : List E4) : (draws S).length = S.length * S.length := by
+  rw [draws, List.length_flatMap]
+  simp only [List.length_map]
+  change (S.map (Function.const _ S.length)).sum = _
+  rw [List.map_const, List.sum_replicate_nat]
+
+/-- A *single* failing plane suffices. The leading term uses the larger
+of the two degree bounds, and the fresh relative weight costs one more. -/
+theorem batch_count {t u b c : Nat} (lowSize : t = 2 * b) (highSize : u = 2 * c)
+    (lowSmall : b ≤ P60 / 2) (highSmall : c ≤ P60 / 2)
+    (lo hi : List F) (lowShort : lo.length < P60) (highShort : hi.length < P60)
+    (m : Fin t → F) (h : Fin u → F) (mask : E4 → E4 → E4)
+    (bad : ¬ ((∀ x ∈ lo, InRange b x) ∧ (∀ x ∈ hi, InRange c x)))
+    (S : List E4) (nd : S.Nodup) :
+    ((draws S).filter fun p => batchCheck b c lo hi m h (mask p.1 p.2) p.1 p.2).length ≤
+      (max (lo.length + t) (hi.length + u) + 1) * S.length := by
+  let cost (γ : E4) := (S.filter fun α => batchCheck b c lo hi m h (mask γ α) γ α).length
+  have round (failed : E4 → Bool)
+      (count : (S.filter failed).length ≤ max (lo.length + t) (hi.length + u))
+      (miss : ∀ γ, failed γ ≠ true → check b lo m 0 γ ≠ true ∨ check c hi h 0 γ ≠ true) :
+      (S.map cost).sum ≤ (max (lo.length + t) (hi.length + u) + 1) * S.length := by
+    have cap : ∀ γ, cost γ ≤ if failed γ then S.length else 1 := by
+      intro γ
+      split
+      · exact List.length_filter_le ..
+      · next no => exact batch_cap b c lo hi m h mask S nd γ (miss γ no)
+    have sum := sum_cap S cost failed S.length 1 cap
+    rw [Nat.mul_one] at sum
+    rw [Nat.succ_mul]
+    exact Nat.le_trans sum (Nat.add_le_add_right (Nat.mul_le_mul_right _ count) _)
+  have eq : ((draws S).filter fun p => batchCheck b c lo hi m h (mask p.1 p.2) p.1 p.2).length =
+      (S.map cost).sum := by
+    rw [draws, List.filter_flatMap, List.length_flatMap]
+    congr 1
+    apply List.map_congr_left
+    intro γ _
+    rw [List.filter_map, List.length_map]
+    rfl
+  rw [eq]
+  by_cases ok : ∀ x ∈ lo, InRange b x
+  · have count := sound_count highSize highSmall hi highShort h (fun _ => 0)
+      (fun good => bad ⟨ok, good⟩) S nd
+    rw [← highSize] at count
+    exact round _ (Nat.le_trans count (Nat.le_max_right _ _)) (fun _ ne => .inr ne)
+  · have count := sound_count lowSize lowSmall lo lowShort m (fun _ => 0) ok S nd
+    rw [← lowSize] at count
+    exact round _ (Nat.le_trans count (Nat.le_max_left _ _)) (fun _ ne => .inl ne)
+
+end LogUp
 
 /-! ### Multilinear `eq`-Batched Vanishing Soundness & Fused Linear+Range Batching -/
 
@@ -4428,32 +4738,45 @@ def Chain.Extracted (alt budget : Nat) :
   | _, _, _, _, .layer s f left right =>
     Opened s f ∧ (∀ j, (left j).Extracted alt budget) ∧ (∀ j, (right j).Extracted alt budget)
 
+theorem Leaf.extract (l : Leaf term B n) {alt budget : Nat}
+    (bound : 2 * (2 * (B + B) + 256 * 256 * alt) ≤ budget) :
+    Valid l.planes ∧ l.Opened alt budget := by
+  obtain ⟨opened, agrees, binding⟩ := whiteout_response_extract l.fork
+  have size := l.capacity
+  change l.data + 12 ≤ 1152 at size
+  refine ⟨?_, by omega, l.capacity, l.checked, agrees, opened, ?_⟩
+  · exact fun i k => (l.planes_exact i k).1
+  · intro x e norm eq ne
+    obtain ⟨col, data, error⟩ := binding x e alt norm eq ne
+    exact ⟨⟨col.v1, col.v2, col.nonzero, Nat.le_trans col.l2Bound bound, col.kernel⟩,
+      data, error⟩
+
+/-- The upper-layer step only needs the two descendant plane bounds.
+Both signed Whiteout leaves and two-plane LogUp leaves supply them. -/
+theorem layer_opened (s : Shape cap n) (f : Fork A s)
+    (left : ∀ j, Valid (f.wDigits1 j)) (right : ∀ j, Valid (f.wDigits2 j)) :
+    Valid (readPlanes s f) ∧ Opened s f := by
+  let step : RecursiveLayerStep .twoBit PCS_RANK_FAST s.m s.r (keyPrefix A s.width) :=
+    ⟨f, left, right⟩
+  obtain ⟨digits, opens, bind⟩ := layer_fork_extract step
+  refine ⟨?_, digits, opens, ?_⟩
+  · intro i k p _
+    unfold readPlanes
+    exact digits _ _ _
+  · intro j v valid eq ne
+    obtain ⟨col, gap⟩ := bind j v valid eq ne
+    obtain ⟨wide, padded⟩ := prefix_collision s.width col
+    exact ⟨wide, padded.trans (congrArg (extend (n := R_BLK_STEPPED)) gap)⟩
+
 theorem bottom_up {d : Planes n} (chain : Chain A term B cap depth n d)
     {alt budget : Nat} (bound : 2 * (2 * (B + B) + 256 * 256 * alt) ≤ budget) :
     Valid d ∧ chain.Extracted alt budget := by
   induction chain with
   | leaf l =>
-    obtain ⟨opened, agrees, binding⟩ := whiteout_response_extract l.fork
-    have size := l.capacity
-    change l.data + 12 ≤ 1152 at size
-    refine ⟨?_, by omega, l.capacity, l.checked, agrees, opened, ?_⟩
-    · exact fun i k => (l.planes_exact i k).1
-    · intro x e norm eq ne
-      obtain ⟨col, data, error⟩ := binding x e alt norm eq ne
-      exact ⟨⟨col.v1, col.v2, col.nonzero, Nat.le_trans col.l2Bound bound, col.kernel⟩,
-        data, error⟩
+    exact l.extract bound
   | layer s f left right ih₁ ih₂ =>
-    let step : RecursiveLayerStep .twoBit PCS_RANK_FAST s.m s.r (keyPrefix A s.width) :=
-      ⟨f, fun j => (ih₁ j).1, fun j => (ih₂ j).1⟩
-    obtain ⟨digits, opens, bind⟩ := layer_fork_extract step
-    refine ⟨?_, ⟨digits, opens, ?_⟩, fun j => (ih₁ j).2, fun j => (ih₂ j).2⟩
-    · intro i k p _
-      unfold readPlanes
-      exact digits _ _ _
-    · intro j v valid eq ne
-      obtain ⟨col, gap⟩ := bind j v valid eq ne
-      obtain ⟨wide, padded⟩ := prefix_collision s.width col
-      exact ⟨wide, padded.trans (congrArg (extend (n := R_BLK_STEPPED)) gap)⟩
+    obtain ⟨digits, opened⟩ := layer_opened s f (fun j => (ih₁ j).1) (fun j => (ih₂ j).1)
+    exact ⟨digits, opened, fun j => (ih₁ j).2, fun j => (ih₂ j).2⟩
 
 end Stepped
 
@@ -4462,6 +4785,14 @@ end Spliff.FastHidingPcs
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
   Spliff.FastHidingPcs.invE4_spec
+  Spliff.FastHidingPcs.LogUp.entry_iff
+  Spliff.FastHidingPcs.LogUp.sound_count
+  Spliff.FastHidingPcs.LogUp.sound_error
+  Spliff.FastHidingPcs.LogUp.range_except
+  Spliff.FastHidingPcs.LogUp.draws_length
+  Spliff.FastHidingPcs.LogUp.batch_count
+  Spliff.FastHidingPcs.Stepped.Leaf.extract
+  Spliff.FastHidingPcs.Stepped.layer_opened
   Spliff.FastHidingPcs.small_inverses_E4
   Spliff.FastHidingPcs.mle_zero_count_le
   Spliff.FastHidingPcs.degreeDSumcheck_sound_count_le

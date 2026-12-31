@@ -634,6 +634,73 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
         }
     }
 
+    keccak_rounds(g, b, planes, 2, 1600)
+}
+
+impl TreeNodes {
+    /// A single SHAKE256 block with a 128-bit result. The caller supplies
+    /// the 512 message bits in sponge order. Reserve the digest and two
+    /// 128-bit selection banks together so they can stage the last θ.
+    pub(crate) fn shake_node(mut t: TableSpec, message: &[u32; 512]) -> (TableSpec, u32) {
+        let out = t.num_wires;
+        t.num_wires += 3 * 128;
+        let scratch = t.num_wires;
+        t.num_wires += 2;
+        let mut g = Builder { t, scratch, temps: 2 };
+        let mut input = [0; 1600];
+        input[..512].copy_from_slice(message);
+        input[512..517].fill(1);
+        input[1087] = 1;
+
+        // At most two message bits per column. Fold the suffix and the
+        // final padding bit into the parity. Stage intermediates above
+        // every possible first-round carry, inside the next two banks.
+        let tmp = g.t.num_wires + 2 * 320 + 512 + 13 * 320;
+        let cols: Vec<_> = (0..320).map(|k| {
+            let mut c = Bit::wire(input[k]);
+            for y in 1..5 {
+                let a = input[k + 320 * y];
+                if a != 0 {
+                    c = g.xor(&c, &Bit::wire(a), tmp + k as u32);
+                }
+            }
+            c
+        }).collect();
+        let mut b = vec![Form::new(); 1600];
+        let mut planes = [0; 1600];
+        for x in 0..5 {
+            for j in 0..64 {
+                let delta = g.xor(
+                    &cols[64 * ((x + 4) % 5) + j],
+                    &cols[64 * ((x + 1) % 5) + (j + 63) % 64],
+                    tmp + 320 + (64 * x + j) as u32,
+                );
+                for y in 0..5 {
+                    let a = input[64 * (x + 5 * y) + j];
+                    let pos = rho_pi(x, y, j);
+                    let bit = if a == 0 {
+                        delta.clone()
+                    } else {
+                        g.xor(&delta, &Bit::wire(a), tmp + 640 + pos as u32)
+                    };
+                    planes[pos] = bit.plane;
+                    b[pos] = bit.terms;
+                }
+            }
+        }
+        (keccak_rounds(g, b, planes, out, 128), out)
+    }
+}
+
+fn keccak_rounds(
+    mut g: Builder,
+    mut b: Vec<Form>,
+    mut planes: [u32; 1600],
+    output: u32,
+    width: usize,
+) -> TableSpec {
+    let first = g.t.num_wires;
+    let bank = |round: usize| first + 13 * 320 * round as u32;
     let (&last, rounds) = circuit::RC.split_last().unwrap();
     for (round, &rc) in rounds.iter().enumerate() {
         debug_assert_eq!(g.t.num_wires, bank(round));
@@ -658,6 +725,12 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
                     let pos = rho_pi(x, y, j);
                     let dst = if y != 4 {
                         g.wire()
+                    } else if width == 128 && round == 21 {
+                        output + (64 * x + j) as u32
+                    } else if width == 128 && round == 22 {
+                        // The final two output lanes only read x=0..3.
+                        // The x=4 parity is still needed for this column.
+                        g.tmp(0)
                     } else if round + 2 < 24 {
                         bank(round + 2) + (320 * x + j) as u32
                     } else {
@@ -701,13 +774,22 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
         planes = next_planes;
     }
     debug_assert_eq!(g.t.num_wires, bank(23));
-    for i in 0..1600 {
+    if width == 128 {
+        // π sends every virtual y=4 bit to x=4. The omitted χ gates
+        // normally check those bits. Keep their Booleanity explicit.
+        for row in b.chunks_exact(320) {
+            for bit in &row[256..] {
+                g.t.constraints.push(SparseRow::affine_bit(bit.clone()));
+            }
+        }
+    }
+    for i in 0..width {
         let a = g.iota(planes[i], i, last);
-        let dst = 2 + i as u32;
+        let dst = output + i as u32;
         let m = g.wire();
         let p = g.tmp(1);
         g.chi(&planes, i, p);
-        g.full(if public_output { p } else { dst }, m, a, p, 0);
+        g.full(if g.t.public_ties != 0 { p } else { dst }, m, a, p, 0);
         g.bind_chi(&b, i, last, vec![(dst, 1)], m);
     }
     g.finish()

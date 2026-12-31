@@ -321,8 +321,344 @@ theorem unbounded_pcs_underdetermined_kernel_witness :
 
 end Spliff.PcsSoundness
 
+/-! ## LogUp extraction
+
+The single-plane theorem uses the cleared response directly. The
+two-plane theorem checks a committed, interleaved vector before its
+column fold. Both give the exact planes consumed by the parent fork.
+The latter assumes the linear opening tie and the batched fractional
+identity from the masked sumchecks. -/
+
+namespace Spliff.FastHidingPcs.LogUp
+
+open PositiveConeGram.SchwartzZippel Spliff.SingleRingZeroBridge Spliff.UnifiedProtocol
+
+set_option autoImplicit false
+set_option maxHeartbeats 600000
+
+variable {rank width riceK tableSize n cap depth rangeBound : Nat}
+  {term : Fin rank → Fin width → R60} {A : Stepped.Matrix}
+
+/-- Squared norm allowance for a pair of data and identity responses.
+The Rice parameter governs the response check, independently of the
+signed interval used for the extracted data. -/
+def responseBound (width rank riceK : Nat) := 2 * (width + rank) * 64 * 2^(2 * riceK)
+
+/-- Unchecked leaf. Only the first `data` rings enter LogUp. The remaining
+key columns, including the auxiliary masks, have no digit constraint. -/
+structure Leaf (term : Fin rank → Fin width → R60) (riceK tableSize n : Nat) where
+  data : Nat
+  offset : Nat
+  fits : offset + n ≤ data
+  capacity : data + PCS_RANK_FAST ≤ LEAF_RINGS_STEPPED
+  root : Fin rank → R60
+  fork : WhiteoutResponses rank width data term root (responseBound width rank riceK)
+  mult : Fin tableSize → F
+
+namespace Leaf
+
+variable (l : Leaf term riceK tableSize n)
+
+/-- The entries are the cleared *field* coefficients of this very fork. -/
+def entries : List F :=
+  (List.finRange l.data).flatMap fun i =>
+    (List.finRange 64).map (l.fork.witness (i.castLE l.fork.dataLeWidth))
+
+theorem entries_length : l.entries.length = l.data * 64 := by
+  rw [entries, List.length_flatMap]
+  simp only [List.length_map, List.length_finRange]
+  change ((List.finRange l.data).map (Function.const _ 64)).sum = _
+  rw [List.map_const, List.sum_replicate_nat, List.length_finRange]
+
+theorem entries_short : l.entries.length < P60 := by
+  rw [entries_length]
+  have h := l.capacity
+  change l.data + 12 ≤ 1152 at h
+  unfold P60
+  omega
+
+def Accepts (rangeBound : Nat) (γ : E4) : Prop :=
+  ∃ mask, check rangeBound l.entries l.mult mask γ = true
+
+def Ranged (rangeBound : Nat) : Prop :=
+  ∀ i k, -(rangeBound : Int) ≤ l.fork.signed i k ∧ l.fork.signed i k < (rangeBound : Int)
+
+/-- Keep the half-open bound on every coefficient, including the offset
+prefix. A successful draw alone cannot imply this deterministic conclusion. -/
+theorem range_except (size : tableSize = 2 * rangeBound) (small : rangeBound ≤ P60 / 2)
+    (S : List E4) (nd : S.Nodup) :
+    ∃ bad : List E4, bad.Nodup ∧ bad.length ≤ l.data * 64 + tableSize ∧
+      ∀ γ ∈ S, γ ∉ bad → l.Accepts rangeBound γ → l.Ranged rangeBound := by
+  obtain ⟨bad, unique, count, sound⟩ := LogUp.range_except size small l.entries
+    l.entries_short l.mult S nd
+  rw [l.entries_length, ← size] at count
+  refine ⟨bad, unique, count, ?_⟩
+  rintro γ mem good ⟨mask, ok⟩ i k
+  apply sound γ mem good mask ok
+  exact List.mem_flatMap.mpr ⟨i, List.mem_finRange i,
+    List.mem_map_of_mem (List.mem_finRange k)⟩
+
+def planes : Stepped.Planes n :=
+  fun i k => layerDigit false (l.fork.signed ⟨l.offset + i.val, by have := l.fits; omega⟩ k)
+
+/-- Supply the legacy extractor's bound using the stronger LogUp result. -/
+def toStepped (fits : rangeBound ≤ 16384) (valid : l.Ranged rangeBound) :
+    Stepped.Leaf term (responseBound width rank riceK) n :=
+  ⟨l.data, l.offset, l.fits, l.capacity, l.root, l.fork, fun i k => by
+    have := valid i k
+    omega⟩
+
+/-- Exact signed recomposition and opening of the same terminal commitment.
+The output planes can be used as either child of a quaternary fork. -/
+theorem extract (size : tableSize = 2 * rangeBound) (fits : rangeBound ≤ 16384)
+    (S : List E4) (nd : S.Nodup) :
+    ∃ bad : List E4, bad.Nodup ∧ bad.length ≤ l.data * 64 + tableSize ∧
+      ∀ γ ∈ S, γ ∉ bad → l.Accepts rangeBound γ →
+      ∃ valid : l.Ranged rangeBound, Stepped.Valid l.planes ∧
+        (∀ i k, DigitMode.twoBit.recomposeFold (l.planes i k) =
+          l.fork.signed ⟨l.offset + i.val, by have := l.fits; omega⟩ k) ∧
+        (let B := responseBound width rank riceK
+         (l.toStepped fits valid).Opened B (2 * (2 * (B + B) + 256 * 256 * B))) := by
+  obtain ⟨bad, unique, count, sound⟩ := l.range_except size (Nat.le_trans fits (by decide)) S nd
+  refine ⟨bad, unique, count, fun γ mem good ok => ?_⟩
+  have valid := sound γ mem good ok
+  let leaf := l.toStepped fits valid
+  obtain ⟨digits, opened⟩ := leaf.extract (alt := responseBound width rank riceK) (Nat.le_refl _)
+  exact ⟨valid, digits, fun i k => (leaf.planes_exact i k).2, opened⟩
+
+end Leaf
+
+/-! ### Interleaved two-plane tail
+
+The range check is on the committed, unfolded columns. The terminal
+Whiteout response opens their masked ring fold. In particular there is
+no assumption that a coefficient of that fold is a 12-bit integer. -/
+
+def highBound (narrow : Bool) : Nat := if narrow then 4 else 8
+
+def recompose (lo hi : F) : Int := centeredF60 lo + 4096 * centeredF60 hi + 2048
+
+theorem recompose_range {narrow : Bool} {lo hi : F}
+    (low : InRange 2048 lo) (high : InRange (highBound narrow) hi) :
+    let b : Int := if narrow then 16384 else 32768;
+    -b ≤ recompose lo hi ∧ recompose lo hi < b := by
+  cases narrow <;> simp [InRange, highBound, recompose] at * <;> omega
+
+/-- Every signed input in the target interval has a unique low and high
+integer digit. In particular the negative endpoint is included. -/
+theorem split_exact (x : Int) (narrow : Bool)
+    (hx : let b : Int := if narrow then 16384 else 32768; -b ≤ x ∧ x < b) :
+    let lo := x % 4096 - 2048;
+    let hi := x / 4096;
+    -2048 ≤ lo ∧ lo < 2048 ∧ -(highBound narrow : Int) ≤ hi ∧ hi < (highBound narrow : Int) ∧
+    lo + 4096 * hi + 2048 = x ∧
+    ∀ a b : Int, -2048 ≤ a → a < 2048 → a + 4096 * b + 2048 = x → a = lo ∧ b = hi := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, fun a b ha hb h => ?_⟩
+  all_goals cases narrow <;> simp [highBound] at * <;> omega
+
+variable {column : Nat}
+
+/-- `words` contains the adjacent low/high pairs followed by two limbs per
+histogram count and the pad bank. `logical` includes linear mask rings.
+`tie` is the opening equation after the linear reduction. In the single
+column case there is no folding mask. -/
+structure Tail (term : Fin rank → Fin width → R60) (riceK column n : Nat) where
+  logical : Nat
+  offset : Nat
+  fits : offset + n ≤ logical
+  short : logical * 64 < P60
+  narrow : Bool
+  words : Nat → F
+  cols : Nat
+  positive : 0 < cols
+  capacity : 2 * (logical * 64 + 4096 + 2 * highBound narrow) ≤ cols * column * 64
+  coins : Fin cols → R60
+  pad : Fin column → R60
+  root : Fin rank → R60
+  fork : WhiteoutResponses rank width column term root (responseBound width rank riceK)
+  tie : ∀ i : Fin column, fork.witness (i.castLE fork.dataLeWidth) =
+    if cols = 1 then fun k => words (i.val * 64 + k.val)
+    else fun k => dotR60 coins (fun j t => words ((j.val * column + i.val) * 64 + t.val)) k + pad i k
+
+namespace Tail
+
+variable (l : Tail term riceK column n)
+
+def plane (bit : Nat) : List F :=
+  (List.range (l.logical * 64)).map fun i => l.words (2 * i + bit)
+
+def count (i : Nat) : F :=
+  let j := 2 * (l.logical * 64 + i)
+  l.words j + 4096 * l.words (j + 1)
+
+def accept (p : E4 × E4) : Bool :=
+  batchCheck 2048 (highBound l.narrow) (l.plane 0) (l.plane 1)
+    (fun i : Fin 4096 => l.count i.val)
+    (fun i : Fin (2 * highBound l.narrow) => l.count (4096 + i.val)) 0 p.1 p.2
+
+def Ranged : Prop :=
+  (∀ x ∈ l.plane 0, InRange 2048 x) ∧
+  (∀ x ∈ l.plane 1, InRange (highBound l.narrow) x)
+
+open Classical in
+noncomputable def exceptions (S : List E4) : List (E4 × E4) :=
+  if l.Ranged then [] else (draws S).filter l.accept
+
+theorem exceptions_count (S : List E4) (nd : S.Nodup) :
+    (l.exceptions S).length ≤ (l.logical * 64 + 4096 + 1) * S.length := by
+  unfold exceptions
+  split
+  · exact Nat.zero_le _
+  · next bad =>
+    have hb : highBound l.narrow ≤ 8 := by unfold highBound; split <;> decide
+    have plen (j : Nat) : (l.plane j).length = l.logical * 64 := by simp [plane]
+    have len (j : Nat) : (l.plane j).length < P60 := (plen j).symm ▸ l.short
+    have cap := batch_count (show 4096 = 2 * 2048 by decide) (rfl : 2 * highBound l.narrow = _)
+      (by decide) (Nat.le_trans hb (by decide)) _ _ (len 0) (len 1)
+      (fun i => l.count i.val) (fun i => l.count (4096 + i.val)) (fun _ _ => 0) bad S nd
+    rw [plen 0, plen 1, Nat.max_eq_left (by omega)] at cap
+    exact cap
+
+theorem range_of_accept {S : List E4} {p : E4 × E4} (mem : p ∈ draws S)
+    (ok : l.accept p = true) (good : p ∉ l.exceptions S) : l.Ranged := by
+  apply Classical.byContradiction
+  intro bad
+  apply good
+  rw [exceptions, ite_eq_right bad]
+  exact List.mem_filter.mpr ⟨mem, ok⟩
+
+def value (i : Nat) : Int := recompose (l.words (2 * i)) (l.words (2 * i + 1))
+
+theorem value_range (checked : l.Ranged) (i : Nat) (lt : i < l.logical * 64) :
+    let b : Int := if l.narrow then 16384 else 32768;
+    -b ≤ l.value i ∧ l.value i < b := by
+  exact recompose_range
+    (checked.1 _ (List.mem_map.mpr ⟨i, List.mem_range.mpr lt, by rw [Nat.add_zero]⟩))
+    (checked.2 _ (List.mem_map.mpr ⟨i, List.mem_range.mpr lt, rfl⟩))
+
+def parent (i : Fin n) (k : Fin 64) := l.value ((l.offset + i.val) * 64 + k.val)
+
+def planes : Stepped.Planes n := fun i k => layerDigit false (l.parent i k)
+
+theorem planes_exact (checked : l.Ranged) (i : Fin n) (k : Fin 64) :
+    (∀ p, p < 8 → IsDigit2Int (l.planes i k p)) ∧
+    DigitMode.twoBit.recomposeFold (l.planes i k) = l.parent i k := by
+  have h := l.value_range checked ((l.offset + i.val) * 64 + k.val) (by have := l.fits; omega)
+  change (let b : Int := if l.narrow then 16384 else 32768;
+          -b ≤ l.parent i k ∧ l.parent i k < b) at h
+  obtain ⟨hd, _, eq⟩ := layer_digits_exact false (l.parent i k) (by
+    cases hn : l.narrow <;> simp [hn] at h ⊢ <;> omega)
+  have shift (d : Nat → Int) :
+      DigitMode.twoBit.recomposeFold d = recomposeCentered2Bit 8 d + 10922 := by
+    simp [DigitMode.recomposeFold, recomposeSigned2Bit, recomposeUnsigned2Bit,
+      recomposeCentered2Bit, sumR]
+    omega
+  exact ⟨hd, (shift _).trans eq⟩
+
+theorem exceptions_error (S : List E4) (nd : S.Nodup) (full : S.length = P60 ^ 4) :
+    Frac.ofDiv (l.exceptions S).length (draws S).length ≤
+      Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) := by
+  have count := l.exceptions_count S nd
+  rw [full] at count
+  rw [draws_length, full, Frac.le_def]
+  have pos : 0 < P60 ^ 4 := by decide
+  simp only [Frac.ofDiv, dite_eq_left pos, dite_eq_left (Nat.mul_pos pos pos)]
+  rw [← Nat.mul_assoc]
+  exact Nat.mul_le_mul_right _ count
+
+open Spliff.PaperProofs
+
+/-- The same Whiteout pair opens the terminal root. The signed words from
+that pair are exactly the folded columns specified in `Tail.tie`. The
+quaternary parent sees the recomposed digits before this fold. -/
+def Opened : Prop :=
+  let f := l.fork
+  let B := responseBound width rank riceK
+  l.Ranged ∧
+  (∀ i k, DigitMode.twoBit.recomposeFold (l.planes i k) = l.parent i k) ∧
+  (∀ i, intToRq P60 64 (f.signed i) = f.witness (i.castLE f.dataLeWidth)) ∧
+  (∀ r, (fun k => dotR60 (term r) f.witness k + f.error r k) = l.root r) ∧
+  (∀ (x : Fin width → Fin 64 → Int) (e : Fin rank → Fin 64 → Int),
+    l2Sq x e ≤ B →
+    (∀ r, (fun k => dotR60 (term r) (fun i => intToRq P60 64 (x i)) k +
+      intToRq P60 64 (e r) k) = l.root r) →
+    ((∃ i, intToRq P60 64 (x i) ≠ f.witness i) ∨ (∃ r, intToRq P60 64 (e r) ≠ f.error r)) →
+    ∃ col : LeafWhiteoutMsisCollision rank width term (2 * (2 * (B + B) + 256 * 256 * B)),
+      col.v1 = f.gapData x ∧ col.v2 = f.gapError e)
+
+theorem extract {S : List E4} {p : E4 × E4} (mem : p ∈ draws S)
+    (ok : l.accept p = true) (good : p ∉ l.exceptions S) :
+    Stepped.Valid l.planes ∧ l.Opened := by
+  have checked := l.range_of_accept mem ok good
+  obtain ⟨opened, agree, bind⟩ := whiteout_response_extract l.fork
+  exact ⟨fun i k => (l.planes_exact checked i k).1, checked,
+    fun i k => (l.planes_exact checked i k).2, agree, opened, fun x e => bind x e _⟩
+
+end Tail
+
+/-- Each leaf has its own pair of lookup draws. The descendant indices
+are the parent fork's two actual response vectors. -/
+inductive Chain (A : Stepped.Matrix) (term : Fin rank → Fin width → R60) (riceK column : Nat) :
+    Nat → Nat → (n : Nat) → Stepped.Planes n → Type where
+  | leaf {cap n : Nat} (l : Tail term riceK column n) (p : E4 × E4) :
+      Chain A term riceK column cap 0 n l.planes
+  | layer {cap depth n : Nat} (s : Stepped.Shape cap n) (f : Stepped.Fork A s)
+      (left : ∀ j, Chain A term riceK column s.r depth s.r (f.wDigits1 j))
+      (right : ∀ j, Chain A term riceK column s.r depth s.r (f.wDigits2 j)) :
+      Chain A term riceK column cap (depth + 1) n (Stepped.readPlanes s f)
+
+namespace Chain
+
+def All (P : ∀ {j}, Tail term riceK column j → E4 × E4 → Prop) :
+    ∀ {cap depth n : Nat} {d : Stepped.Planes n}, Chain A term riceK column cap depth n d → Prop
+  | _, _, _, _, .leaf l p => P l p
+  | _, _, _, _, .layer _ _ left right => (∀ j, (left j).All P) ∧ (∀ j, (right j).All P)
+
+def Extracted :
+    ∀ {cap depth n : Nat} {d : Stepped.Planes n}, Chain A term riceK column cap depth n d → Prop
+  | _, _, _, _, .leaf l _ => l.Opened
+  | _, _, _, _, .layer s f left right =>
+    Stepped.Opened s f ∧ (∀ j, (left j).Extracted) ∧ (∀ j, (right j).Extracted)
+
+variable {d : Stepped.Planes n} (chain : Chain A term riceK column cap depth n d)
+
+/-- Per-leaf exceptions allow distinct draws in different rewinds. The
+numerical bound is per fixed leaf, with no independence claim across forks. -/
+theorem bottom_up (S : List E4)
+    (checks : chain.All fun l p => p ∈ draws S ∧ l.accept p = true)
+    (good : chain.All fun l p => p ∉ l.exceptions S) :
+    Stepped.Valid d ∧ chain.Extracted := by
+  induction chain with
+  | leaf l p => exact l.extract checks.1 checks.2 good
+  | layer s f left right ih₁ ih₂ =>
+    have l j := ih₁ j (checks.1 j) (good.1 j)
+    have r j := ih₂ j (checks.2 j) (good.2 j)
+    obtain ⟨digits, opened⟩ := Stepped.layer_opened s f (fun j => (l j).1) (fun j => (r j).1)
+    exact ⟨digits, opened, fun j => (l j).2, fun j => (r j).2⟩
+
+theorem errors (S : List E4) (nd : S.Nodup) (full : S.length = P60 ^ 4) :
+    chain.All fun l _ => Frac.ofDiv (l.exceptions S).length (draws S).length ≤
+      Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) := by
+  induction chain with
+  | leaf l p => exact l.exceptions_error S nd full
+  | layer _ _ _ _ ih₁ ih₂ => exact ⟨ih₁, ih₂⟩
+
+end Chain
+
+end Spliff.FastHidingPcs.LogUp
+
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
   Spliff.PcsSoundness.exists_nonzero_kernel_linear
   Spliff.PcsSoundness.exists_nonzero_kernel_dotR60
   Spliff.PcsSoundness.unbounded_pcs_underdetermined_kernel_witness
+  Spliff.FastHidingPcs.LogUp.Leaf.range_except
+  Spliff.FastHidingPcs.LogUp.Leaf.extract
+  Spliff.FastHidingPcs.LogUp.recompose_range
+  Spliff.FastHidingPcs.LogUp.split_exact
+  Spliff.FastHidingPcs.LogUp.Tail.exceptions_count
+  Spliff.FastHidingPcs.LogUp.Tail.exceptions_error
+  Spliff.FastHidingPcs.LogUp.Tail.planes_exact
+  Spliff.FastHidingPcs.LogUp.Tail.extract
+  Spliff.FastHidingPcs.LogUp.Chain.bottom_up
+  Spliff.FastHidingPcs.LogUp.Chain.errors

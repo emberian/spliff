@@ -56,8 +56,9 @@ impl TerminalProfile {
         }
     }
     pub const fn rice(self, columns: u8) -> u32 {
-        // A PCS leaf includes the digit vector and low root digits.
-        // Both folded families share one response width for every profile.
+        // This exponent also sets the Whiteout sampler width. Its norm
+        // check includes folded digits, blind bank and error, even when
+        // the LogUp leaf needs only one column.
         if matches!(columns, 3 | 5) {
             return 26;
         }

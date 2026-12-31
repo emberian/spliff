@@ -1,7 +1,9 @@
-//! Hiding small-radix openings. Each logical ring has eight digit rings.
+//! Hiding small-radix openings. Above the leaf each logical ring has eight digit rings.
 //! The first three variables select a digit, the next six a coefficient.
 //! A masked linear reduction feeds a fused recomposition and vanishing
 //! sumcheck. Internal tree levels are private inputs to the next layer.
+
+pub mod logup;
 
 use super::*;
 use crate::{
@@ -17,11 +19,10 @@ pub const MAX_WIDTH: usize = 4 * PCS_BLOCK;
 pub const MAX_RINGS: usize = MAX_WIDTH * MAX_BLOCKS;
 const COMPACT_BLOCKS: usize = 128;
 pub const PLANES: usize = 8;
-pub const COLUMN: usize = 1024;
+pub const COLUMN: usize = 512;
 pub const COLUMN_VARS: usize = 6 + COLUMN.ilog2() as usize;
-// At 24 columns another step saves just two images and partials, about
-// the price of the two roots and sumchecks. Stop before the fixed point.
-pub const LEAF_MAX: usize = 24 * COLUMN;
+// Keep the upper radix-four cutoff independent of the final column width.
+pub const LEAF_MAX: usize = 24_576;
 pub const LEAF_LOW_RINGS: usize = PCS_RANK;
 pub const LEAF_WIDTH: usize = BLIND_START + 64 + MASK_CAP;
 /// Tree tops commit logical rings before radix decomposition. All profiles
@@ -33,8 +34,8 @@ pub const PARTIAL_RINGS: usize = PadCodec::PARTIAL.coords();
 /// Data and mask images have disjoint functional weights. Fresh blind
 /// vectors occupy the same zero-weight key columns and add at the fold.
 pub const BLIND_START: usize = COLUMN + PARTIAL_RINGS;
-pub const MASK_CAP: usize =
-    PadCodec::WIDE.rings(5 * (7 + LEAF_MAX.next_power_of_two().ilog2() as usize));
+// Up to 13 columns, 19 linear variables and one partial masking round.
+pub const MASK_CAP: usize = PadCodec::WIDE.rings(2 * 20);
 pub const MASK_START: usize = LEAF_WIDTH - MASK_CAP;
 pub const BLIND_PACK: usize = BLIND.div_ceil(MASK_START - BLIND_START);
 const _: () = assert!(BLIND_PACK <= 6 && MASK_START - BLIND_START >= 64);
@@ -42,7 +43,7 @@ const _: () = assert!(BLIND_PACK <= 6 && MASK_START - BLIND_START >= 64);
 // Folded data, partial digits, packed blinds and low digits fit i32,
 // including the separate mask column added by the prover.
 const _: () = {
-    let terms = LEAF_MAX.div_ceil(COLUMN) * PM60_D;
+    let terms = 13 * PM60_D;
     assert!(terms * 2 * 2048 + 16_384 <= i32::MAX as usize);
 };
 pub const DROP: u32 = 8;
@@ -80,20 +81,25 @@ impl Shape {
         if data == 0 || data > MAX_RINGS / PLANES {
             return None;
         }
-        // Reserve one full column even for tiny synthetic openings.
-        let size = ((data + PadCodec::WIDE.rings(2 * vars(data))) * PLANES).max(COLUMN);
+        let size = (data + PadCodec::WIDE.rings(2 * vars(data))) * PLANES;
         (size <= MAX_RINGS).then_some(Self { data, size, narrow })
     }
     pub fn leaf(self) -> bool {
         self.size <= LEAF_MAX
     }
     pub fn rounds(self) -> usize {
-        vars(self.size) + usize::from(self.leaf())
+        if self.leaf() {
+            logup::Layout::new(self).rounds()
+        } else {
+            vars(self.size)
+        }
     }
     pub fn masks(self) -> usize {
+        if self.leaf() {
+            return 2 * self.rounds();
+        }
         // Internal rounds also send one padded endpoint.
-        let leaf = self.leaf();
-        range::degree(0, leaf) + (self.rounds() - 1) * range::degree(1, leaf) + usize::from(!leaf)
+        range::degree(0, false) + (self.rounds() - 1) * range::degree(1, false) + 1
     }
 
     /// Root rings and E4 words from the first linear sumcheck through the leaf.
@@ -101,22 +107,24 @@ impl Shape {
         let (mut roots, mut words) = (0, 0);
         loop {
             roots += self.roots();
-            words += 2 * vars(self.data) + self.masks();
+            words += 2 * vars(self.data);
             if self.leaf() {
-                return Some((roots, words + self.size.div_ceil(COLUMN) * PM60_D));
+                return Some((roots, words + logup::Layout::new(self).words()));
             }
+            words += self.masks();
             roots += PCS_RANK;
             self = Layer::new(self)?.next;
         }
     }
     pub fn roots(self) -> usize {
         if self.leaf() {
-            image_rings(1 + self.size.div_ceil(COLUMN))
+            image_rings(1 + logup::Layout::new(self).partials())
         } else {
             PCS_RANK
         }
     }
     pub fn offset(self) -> u64 {
+        if self.leaf() { return logup::HALF as u64; }
         // sum_{d<7} 2*4^d, minus the binary sign offset on W0.
         if self.narrow {
             P60 - 5462
@@ -141,7 +149,7 @@ impl<'a> Linear<'a> {
         let terms = mask_terms(point, E4::ZERO, 0)
             .scale(E4::ZERO.sub(E4::ONE))
             .terms;
-        let pads = PadCodec::WIDE.weight_rings(&terms, shape.size / PLANES - shape.data);
+        let pads = PadCodec::WIDE.weight_rings(&terms, PadCodec::WIDE.rings(2 * point.len()));
         let sum = pads.iter().fold(
             scale.mul(crate::folded::lt_prefix_e4(shape.data, &point[6..])),
             |s, row| s.add(e4_sum(row)),
@@ -672,36 +680,43 @@ fn leaf_words_are_canonical_truncations() {
     }
 }
 
-/// Last masking variable x: (1-x) F(W+xQ). Each column has a fresh
-/// polynomial Q of 64 independent E4 coefficients. The sent partials
-/// determine the masked endpoint, without opening the clear partials.
-/// Quinary folding commutes with both the row evaluation and addition
-/// of xQ. Its result and the disjoint Libra bank use one terminal key.
+/// The linear endpoint uses a direct image for a single column. For
+/// multiple columns, the last variable x checks (1-x) L(r) (W(r)+xQ).
+/// The quinary coins are sampled only after the masked partials are bound.
 pub fn finish_leaf(
     tr: &mut Transcript,
     images: &[Ring60],
     point: &[E4],
     claim: E4,
     partials: &[[E4; PM60_D]],
-    linear: &Linear<'_>,
-    vanish: &range::Vanish,
+    shape: Shape,
+    scale: E4,
 ) -> Option<(Leaf, Vec<[i8; PM60_D]>)> {
-    let (&x, r) = point.split_last()?;
-    let n = partials.len();
-    if !linear.shape.leaf()
-        || point.len() != linear.shape.rounds()
-        || n != linear.shape.size.div_ceil(COLUMN)
-    {
+    if !shape.leaf() || point.len() != shape.rounds()
+        || partials.len() != logup::Layout::new(shape).partials() {
         return None;
     }
+    let n = partials.len();
     let images = leaf_words(images, n + 1)?;
+    let mut weights = vec![[E4::ZERO; PM60_D]; LEAF_WIDTH];
+    let mut terms = mask_terms(point, claim, 0).scale(E4::ZERO.sub(E4::ONE)).terms;
+    if n == 0 {
+        let root = core::array::from_fn(|k| leaf_row(images, k));
+        for (dst, w) in weights.as_flattened_mut().iter_mut().zip(eq_e4(point)) {
+            *dst = scale.mul(w);
+        }
+        weights[MASK_START..].copy_from_slice(&PadCodec::WIDE.weight_rings(&terms, MASK_CAP));
+        return Some((Leaf {root, weights, value: claim}, Vec::new()));
+    }
+    let (&x, r) = point.split_last()?;
+    if x == E4::ZERO || x == E4::ONE { return None; }
     let cols = eq_e4(&r[COLUMN_VARS..]);
     let coeff = eq_e4(&r[..6]);
     let w = partials
         .iter()
         .zip(cols)
         .fold(E4::ZERO, |s, (z, a)| s.add(a.mul(e4_dot(&coeff, z))));
-    let residual = claim.sub(E4::ONE.sub(x).mul(vanish.at(r, linear.eval(r), w)));
+    let residual = claim.sub(E4::ONE.sub(x).mul(scale).mul(w));
     for v in partials.iter().flatten() {
         tr.absorb_e4(v);
     }
@@ -720,7 +735,6 @@ pub fn finish_leaf(
     let u = eq_e4(&draw_e4_vec(tr, b"radix/leaf-coeff", 6));
     let mix = tr.draw_e4(b"radix/leaf-batch");
     let value = e4_dot(&u, &fold.partials(partials)).add(mix.mul(residual));
-    let mut weights = vec![[E4::ZERO; PM60_D]; LEAF_WIDTH];
     for (row, e) in weights.iter_mut().zip(eq_e4(&r[6..COLUMN_VARS])) {
         *row = core::array::from_fn(|i| u[i].mul(e));
     }
@@ -732,7 +746,6 @@ pub fn finish_leaf(
         let k = x.mul(codec.weight(j / codec.digits, j % codec.digits));
         *row = core::array::from_fn(|i| u[i].mul(k));
     }
-    let mut terms = range::mask_weights(point, true);
     for (_, k) in &mut terms {
         *k = k.mul(mix);
     }
@@ -766,16 +779,22 @@ pub fn verify(
         }
         let mut timer = crate::profile::Span::new("range");
         let linear = Linear::new(shape, &point, scale, claim);
-        let vanish = range::Vanish::draw(tr, vars(shape.size), shape.narrow);
-        let (r, end) = range::verify(tr, io, linear.target, shape.rounds(), shape.leaf())?;
         if shape.leaf() {
             timer.next("leaf");
-            let mut z = vec![[E4::ZERO; PM60_D]; shape.size.div_ceil(COLUMN)];
+            let layout = logup::Layout::new(shape);
+            let coins = logup::challenges(tr)?;
+            let mut session = crate::links::protocol::Session::verify(io);
+            let form = logup::reduce(tr, &mut session, None, layout, coins, linear.target)?;
+            let (r, end) = run_e4_sumcheck(tr, io, b"pcs/sc", shape.rounds(), form.target)?;
+            let scale = form.eval(&linear, &r[..vars(layout.rings())]);
+            let mut z = vec![[E4::ZERO; PM60_D]; layout.partials()];
             for v in z.iter_mut().flatten() {
                 *v = io.next_e4()?;
             }
-            return Some(finish_leaf(tr, commitment, &r, end, &z, &linear, &vanish)?.0);
+            return Some(finish_leaf(tr, commitment, &r, end, &z, shape, scale)?.0);
         }
+        let vanish = range::Vanish::draw(tr, vars(shape.size), shape.narrow);
+        let (r, end) = range::verify(tr, io, linear.target, shape.rounds(), false)?;
         timer.next("layer_checks");
         let w = io.next_e4()?;
         let at = vanish.at(&r, linear.eval(&r), w);

@@ -65,8 +65,8 @@ pub(super) fn w0_host_reason(
         Some("constant_time")
     } else if !b4 {
         Some("pm60")
-    } else if tables != 1 {
-        Some("multi_table")
+    } else if tables == 0 {
+        Some("empty_layout")
     } else if rings < 4096 {
         Some("small_layout")
     } else if !resident {
@@ -87,7 +87,11 @@ mod tests {
         assert_eq!(check(true, 1, 4096, true), None);
         assert_eq!(check(true, 1, 4095, true), Some("small_layout"));
         assert_eq!(check(false, 1, 4096, true), Some("pm60"));
-        assert_eq!(check(true, 2, 4096, true), Some("multi_table"));
+        assert_eq!(check(true, 0, 4096, true), Some("empty_layout"));
+        assert_eq!(check(true, 2, 4096, true), None);
+        assert_eq!(check(true, 3, 4096, true), None);
+        assert_eq!(check(true, 2, 4095, true), Some("small_layout"));
+        assert_eq!(check(true, 2, 4096, false), Some("no_resident_digits"));
         assert_eq!(check(true, 1, 4096, false), Some("no_resident_digits"));
         assert_eq!(
             w0_host_reason(true, 1, PrivacyMode::ZkConstantTime, 4096, false),

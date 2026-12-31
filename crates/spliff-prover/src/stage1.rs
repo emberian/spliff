@@ -626,14 +626,161 @@ pub struct W0Z {
     pub plane: usize,
 }
 
+impl W0Z {
+    pub(crate) fn table(fl: &FoldedLayout, t: usize) -> Self {
+        Self {
+            start: fl.w0_z_levels[0].0.offset + fl.z_segs[t].offset,
+            panel: fl.w_pad_rings[t],
+            plane: fl.p_pad[t] * fl.w_pad_rings[t],
+        }
+    }
+
+    fn valid(self, rings: usize) -> bool {
+        self.panel.is_power_of_two()
+            && self.plane.is_power_of_two()
+            && self.panel <= self.plane
+            && self.plane <= rings.saturating_sub(self.start) / TAU
+    }
+}
+
+/// The original single-table inputs are also valid one-element batches.
+pub trait W0GramSpec {
+    fn tables(&self, z: W0Z, panels: usize, rows: usize) -> Vec<W0GramTable<'_>>;
+}
+
+impl W0GramSpec for TableSpec {
+    fn tables(&self, z: W0Z, panels: usize, rows: usize) -> Vec<W0GramTable<'_>> {
+        vec![W0GramTable { z, panels, rows, spec: self, partial: false }]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct W0GramTable<'a> {
+    pub z: W0Z,
+    pub panels: usize,
+    pub rows: usize,
+    pub spec: &'a TableSpec,
+    pub partial: bool,
+}
+
+impl W0GramSpec for Vec<W0GramTable<'_>> {
+    fn tables(&self, _: W0Z, _: usize, _: usize) -> Vec<W0GramTable<'_>> {
+        self.clone()
+    }
+}
+
 pub struct W0Gram<'a> {
     pub z: W0Z,
     pub panels: usize,
     pub rows: usize,
-    pub spec: &'a spliff_core::TableSpec,
+    pub spec: &'a dyn W0GramSpec,
     pub lambda: &'a [E4; TAU],
     pub mu: &'a [E4; TAU],
     pub diag: E4,
+}
+
+/// Physical wires precede the public forms in the device scratch. For a
+/// partial table the forms include the whole interleaved (wire, active -
+/// wire) prefix. Discard the physical scratch prefix before binding.
+pub struct W0Cone {
+    pub z: W0Z,
+    pub panels: usize,
+    pub wires: usize,
+    pub rows: usize,
+    pub skip: usize,
+    pub forms: Vec<u32>,
+}
+
+/// Each axis has an implicit zero suffix. The reduction kernels support
+/// any width, so only pad to the largest actual table on each axis.
+pub struct W0Grid {
+    pub tables: Vec<W0Cone>,
+    pub panels: usize,
+    pub rows: usize,
+    pub full: usize,
+    pub scratch: usize,
+}
+
+impl W0Gram<'_> {
+    pub fn grid(&self, rings: usize) -> Option<W0Grid> {
+        let tables = self.spec.tables(self.z, self.panels, self.rows);
+        let panels = tables.iter().map(|t| t.panels).max()?;
+        let rows = tables.iter().map(|t| t.rows).max()?;
+        let groups = panels.checked_mul(tables.len())?;
+        let full = groups.checked_mul(rows)?;
+        if full > 1 << 25 {
+            return None;
+        }
+        let tables = tables.into_iter().map(|t| t.cone(rings)).collect::<Option<Vec<_>>>()?;
+        let mut scratch = groups * rows.div_ceil(2);
+        for table in &tables {
+            if tables.len() > 1 || table.skip > 0 {
+                scratch = scratch.max(table.panels * (table.rows + table.skip));
+            }
+        }
+        Some(W0Grid { tables, panels, rows, full, scratch })
+    }
+}
+
+impl W0GramTable<'_> {
+    fn cone(self, rings: usize) -> Option<W0Cone> {
+        let Self { z, panels, rows, spec, partial } = self;
+        let wires = spec.num_wires as usize;
+        if !z.valid(rings) || wires < 2 || wires > z.panel * 64
+            || !(1..=65535).contains(&panels) || panels > z.plane / z.panel
+            || rows > (1 << 25) / panels
+            || rows != spliff_verify::folded::table_v_count(spec, partial)
+        {
+            return None;
+        }
+        let mut offsets = vec![0];
+        let mut terms = Vec::new();
+        let mut append = |form: &mut dyn Iterator<Item = (u32, i64)>| {
+            for (i, c) in form {
+                if i >= spec.num_wires || i >= 1 << 28 {
+                    return None;
+                }
+                // Each word encodes a signed power of two up to 128.
+                // A general small coefficient can use several words.
+                let mut n = c.unsigned_abs();
+                if n > 256 {
+                    return None;
+                }
+                while n != 0 {
+                    let shift = n.ilog2().min(7);
+                    terms.push((i << 4) | (shift << 1) | u32::from(c < 0));
+                    n -= 1 << shift;
+                }
+            }
+            offsets.push(u32::try_from(terms.len()).ok()?);
+            Some(())
+        };
+        let skip = if partial { wires } else { 0 };
+        if partial {
+            for i in 0..spec.num_wires {
+                append(&mut [(i, 1)].into_iter())?;
+                append(&mut [(1, 1), (i, -1)].into_iter())?;
+            }
+        }
+        for g in spec.constraints.iter().filter(|g| !g.is_linear()) {
+            if let Some(product) = g.bilinear() {
+                for mut form in product.cone_forms() {
+                    append(&mut form)?;
+                }
+            } else {
+                append(&mut g.coefficients())?;
+                if let Some((a, b)) = g.mul_pair {
+                    append(&mut [(a, 1), (b, 1)].into_iter()
+                        .chain(g.coefficients().map(|(i, c)| (i, c.saturating_mul(-2)))))?;
+                }
+            }
+        }
+        if offsets.len() != rows + skip - wires + 1 {
+            return None;
+        }
+        offsets.extend(terms);
+        Some(W0Cone { z, panels, wires, rows, skip, forms: offsets })
+    }
 }
 
 /// One coefficient basis shared by disjoint weighted blocks. Blocks in
@@ -643,13 +790,145 @@ pub struct W0Matrix<'a> {
     pub blocks: Vec<(usize, E4)>,
 }
 
+/// A tensor over the global (table, panel, wire) coordinates, or a single
+/// plane with no gaps. Physical Z panels can be narrower than the J pitch.
+pub trait W0Tensor {
+    fn tensor(&self) -> &TensorBin1;
+    fn planes(&self, z: W0Z) -> Vec<W0Z>;
+}
+
+impl W0Tensor for TensorBin1 {
+    fn tensor(&self) -> &TensorBin1 { self }
+    fn planes(&self, z: W0Z) -> Vec<W0Z> { vec![z] }
+}
+
+pub struct W0TableTensor<'a> {
+    pub j: &'a TensorBin1,
+    pub planes: &'a [W0Z],
+}
+
+impl W0Tensor for W0TableTensor<'_> {
+    fn tensor(&self) -> &TensorBin1 { self.j }
+    fn planes(&self, _: W0Z) -> Vec<W0Z> { self.planes.to_vec() }
+}
+
+impl core::ops::Deref for dyn W0Tensor + '_ {
+    type Target = TensorBin1;
+    fn deref(&self) -> &Self::Target { self.tensor() }
+}
+
 pub struct W0Linear<'a> {
     pub rings: usize,
     pub matrices: Vec<W0Matrix<'a>>,
     pub z: W0Z,
-    pub j: &'a TensorBin1,
+    pub j: &'a dyn W0Tensor,
     pub eta: &'a [E4; BIN1_R],
     pub beta: &'a [E4; TAU],
+}
+
+pub struct W0Plane<'a> {
+    pub z: W0Z,
+    pub first: usize,
+    tensor: &'a TensorBin1,
+    local: Option<TensorBin1>,
+}
+
+impl W0Plane<'_> {
+    pub fn tensor(&self) -> &TensorBin1 {
+        self.local.as_ref().unwrap_or(self.tensor)
+    }
+    pub fn columns(&self) -> usize {
+        BIN1_R << (self.tensor().l3 - 6)
+    }
+}
+
+impl W0Linear<'_> {
+    /// Restrict public signs to each physical plane before uploading.
+    /// Fixed table bits select a slice, missing panel and wire bits are
+    /// zero. Both the contraction and its transpose use the same slice.
+    pub fn projections(&self) -> Option<Vec<W0Plane<'_>>> {
+        let planes = self.j.planes(self.z);
+        if planes.iter().any(|z| !z.valid(self.rings)) {
+            return None;
+        }
+        let w = planes.iter().map(|z| z.panel).max()?.ilog2() as usize + 6;
+        let p = planes.iter().map(|z| z.plane / z.panel).max()?.ilog2() as usize;
+        let bits = w + p + planes.len().next_power_of_two().ilog2() as usize;
+        let j = self.j.tensor();
+        if bits > MAX_LOG_J || [j.l1, j.l2, j.l3].iter().any(|&l| l > 24)
+            || j.l1 + j.l2 + j.l3 != bits
+            || j.s1.len() != BIN1_R << j.l1 || j.s2.len() != BIN1_R << j.l2
+            || j.b3.len() != BIN1_R << j.l3
+            || j.s1.iter().chain(&j.s2).chain(&j.b3).any(|&v| !(-1..=1).contains(&v))
+        {
+            return None;
+        }
+        let mut first = 0;
+        let mut out = Vec::with_capacity(planes.len());
+        for (t, z) in planes.into_iter().enumerate() {
+            let variable = (z.panel as u64 * 64 - 1) | (((z.plane / z.panel - 1) as u64) << w);
+            let fixed = (t as u64) << (w + p);
+            let local = if j.l3 >= 6 && variable == (1u64 << bits) - 1 {
+                None
+            } else {
+                Some(restrict_tensor(j, variable, fixed)?)
+            };
+            let plane = W0Plane { z, first, tensor: j, local };
+            first += plane.columns();
+            if first > 1 << 18 {
+                return None;
+            }
+            out.push(plane);
+        }
+        Some(out)
+    }
+}
+
+fn restrict_tensor(j: &TensorBin1, variable: u64, fixed: u64) -> Option<TensorBin1> {
+    // Do not split an original sign factor. Fuse adjacent inner factors
+    // when the low six coefficient bits cross a factor boundary.
+    let inner = if j.l3 >= 6 { j.l3 } else if j.l2 + j.l3 >= 6 {
+        j.l2 + j.l3
+    } else { j.l1 + j.l2 + j.l3 };
+    let middle = (j.l2 + j.l3).max(inner);
+    let axis = |lo: usize, hi: usize, factors: u8| {
+        let mask = ((1u64 << hi) - 1) ^ ((1u64 << lo) - 1);
+        let mut live = variable & mask;
+        let len = live.count_ones() as usize;
+        if len > 14 {
+            return None;
+        }
+        let mut index = vec![fixed & mask];
+        while live != 0 {
+            let bit = live & live.wrapping_neg();
+            for i in 0..index.len() {
+                index.push(index[i] | bit);
+            }
+            live ^= bit;
+        }
+        let mut signs = Vec::with_capacity(BIN1_R << len);
+        for k in 0..BIN1_R {
+            for &x in &index {
+                let mut v = 1;
+                if factors & 1 != 0 {
+                    v *= j.b3[(k << j.l3) + (x as usize & ((1 << j.l3) - 1))];
+                }
+                if factors & 2 != 0 {
+                    v *= j.s2[(k << j.l2) + ((x >> j.l3) as usize & ((1 << j.l2) - 1))];
+                }
+                if factors & 4 != 0 {
+                    v *= j.s1[(k << j.l1) + (x >> (j.l2 + j.l3)) as usize];
+                }
+                signs.push(v);
+            }
+        }
+        Some((len, signs))
+    };
+    let fused = if j.l3 >= 6 { 1 } else if j.l2 + j.l3 >= 6 { 3 } else { 7 };
+    let (l3, b3) = axis(0, inner, fused)?;
+    let (l2, s2) = axis(inner, middle, 2 & !fused)?;
+    let (l1, s1) = axis(middle, j.l1 + j.l2 + j.l3, 4 & !fused)?;
+    Some(TensorBin1 { l1, l2, l3, s1, s2, b3 })
 }
 
 /// Host transcript callback for a quadratic round at 0 and 2.
