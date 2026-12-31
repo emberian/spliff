@@ -57,9 +57,13 @@ Require $2(4B_t+256^2B_a)\le B_c$.
 For each internal block the two descendants supply the actual recomposed responses $w_1,w_2$ with
 $A_{\rm inner}(w_1-w_2)=\Delta c\,T_{\rm root}$.
 Require $0<\norm{\Delta c}_\infty\le4$ and $P_4=0$ coordinatewise on the cleared difference.
-Each leaf supplies the two Whiteout equations, the same challenge-difference bound, capacity at most $\factLeafTotal{}$ including low remainders, and signed extracted data of magnitude at most $16{,}384$.
+Each leaf supplies two equations $Az_i+e_i=H+c_iT$ with common high image $H$, the same challenge-difference bound, a capacity check and signed extracted data of magnitude at most $16{,}384$.
 Then every node opens, its planes are valid and a distinct digit-valid inner opening gives a collision on the full key with infinity norm at most $66{,}048$.
 An alternative leaf opening differing modulo $p$ gives a collision with squared norm at most $B_c$.
+
+For the separate \code{LogUp12} tree, a multi-column leaf uses $\factLeafTotal{}$ rings before the profile bank.
+\code{receipt_sound} assumes consistent descendant planes, terminal ties, fraction-tree checks with vanishing unmasked root numerator, good draws, signs and exact selector and fold checks.
+It gives local validity and opening consistency or a collision.
 
 \paragraph{Direct conditional special soundness.}
 For profile tags 1--4, a true result of \code{sinterVerifySplf60V2} implies the conjunction of acceptance predicates for the supplied key, linear rows, targets and bytes.
@@ -106,7 +110,7 @@ For any causal map from past fold draws to the next panel, with raw residuals st
 The direct byte formula gives less than 90 KiB at width at most 259 and less than 60 KiB at width at most 179 for tags 1--3, $n\le48$, at most 20 rounds and the prescribed norm and hint caps.
 
 For nonempty prompt and output with $(|\mathrm{prompt}|+|\mathrm{output}|-1)8192\le2^m$, the fixed Q20 certificate specifies the embedding, 40 checked blocks per position, vocabulary head and boundary rows.
-Safe tests discharge local checks, including RMSNorm brackets, causal softmax quotients, seven ordered winner comparisons and 248 loser comparisons for routing, and first-index argmax with 58-bit slacks.
+Safe tests discharge local checks, including RMSNorm brackets, rounded probabilities and the separately rounded signed attention dot, seven ordered winner comparisons and 248 loser comparisons for routing, and first-index argmax with 58-bit slacks.
 For valid quotient rows with absolute dot products at most $2^{59}$ a wrong quotient or remainder passes a uniform two-sided projection with probability at most $p^{-4}$.
 Under marginal uniformity the graph agrees, an edge binding fails, or all tests pass with probability at most $p^{-4}<2^{-239}$.
 With affine batching and a fresh isolating coefficient this last bound becomes $2p^{-4}<2^{-238}$.
@@ -117,13 +121,10 @@ In the split history scheme, successful tip verification at length $t$ implies t
 Each step checks the prefix by replay.
 The scalar norm-reset rule with challenge $\chi$ bounds the recomposed witness magnitude by $129\cdot2^{21}$ for $\norm{\chi}_1\le128$. The history step checks the full matrix relation.
 
-\paragraph{Declaration index.}
-In \cref{tab:lean_core,tab:lean_ext,tab:lean_apps} add \code{.lean} to filenames. The file and namespace prefix is \code{PositiveConeGram} (\factLeanPcgMods{} modules) above the first divider and \code{Spliff} (\factLeanSpliffMods{} modules) thereafter.
-
 \begin{table*}[p]
-\caption{Integer circuits, projections and extraction. Source paths are relative to the library directory.}\label{tab:lean_core}
+\caption{Integer circuits, projections and extraction. In the three declaration tables append \texttt{.lean} to filenames. Prefix paths and names with \texttt{PositiveConeGram} (\factLeanPcgMods{} modules) above the divider and \texttt{Spliff} (\factLeanSpliffMods{} modules) thereafter.}\label{tab:lean_core}
 \fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
-\renewcommand{\arraystretch}{1.08}
+\renewcommand{\arraystretch}{1.02}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
 \toprule
 Result & Namespace & File & Declaration\\\midrule
@@ -141,6 +142,14 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Ports}{Circuits}{WholeSystemSecurity}{compileDagWithPorts_sat_iff}
 \entry{RV64 execution}{Circuits}{Rv64}{rv64_zkvm_whole_execution_soundness}
 \entry{Weighted gate ($n{\ge}1$)}{Circuits.Compact}{Builder}{weighted_gate_iff}
+\entry{Example folds}{PaperExample}{PaperExample}{two_folds_accept}
+\entry{Example sumcheck}{PaperExample}{PaperExample}{field_rounds}
+\entry{Diagonal count}{GramCounts}{GramCounts}{exchange_counts}
+\entry{Width minima}{GramCounts}{GramCounts}{width_table}
+\entry{Tensor moment}{TensorCompleteness}{TensorCompleteness}{tensor_eighth}
+\entry{Joint guards}{TensorCompleteness}{TensorCompleteness}{combined_guard}
+\entry{Ideal rewinding}{InteractiveRewinding}{InteractiveRewinding}{theorem3_wald_linear_knowledge_soundness_of_clearing}
+\entry{B4 runner}{ConfidenceTheorems}{ConfidenceTheorems}{explicit_b4_operational_rewinding}
 \entry{Response entry}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_per_coordinate_completeness}
 \entry{Response matrix}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_response_completeness}
 \entry{Theorem 2}{InteractiveRewinding}{InteractiveRewinding}{theorem2_strict_deterministic_affine_extraction}
@@ -155,15 +164,6 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Shared Wald}{SingleRingZeroBridge}{SingleRingZeroBridge}{shared_block_theorem3_prime_wald_linear_soundness}
 \entry{SREL roundtrip}{Srel}{Srel/Codec}{checkedEncode_roundtrip}
 \entry{SREL forward check}{Srel}{Srel/Codec}{checkForwardSatisfiesMatrix_sem_iff}
-\entry{RV64 mul/add/xor}{Srel}{Srel}{rv64im_rows_iff_cone}
-\entry{XOR witness}{Srel.SsaFusion}{Srel/SsaFusion}{multi_xor_witness}
-\entry{ADD window}{Srel.SsaFusion}{Srel/SsaFusion}{multi_add_window_iff}
-\entry{Signed ADD/SUB}{Srel.SsaFusion}{Srel/SsaFusion}{checked_add_sub}
-\entry{Dead dependencies}{Srel.SsaFusion}{Srel/SsaFusion}{dead_cone_elimination_iff}
-\entry{Low-bit demand}{Srel.SsaFusion}{Srel/SsaFusion}{truncate_producers}
-\entry{Retirement}{Srel.Vm.Ssa.Block}{Srel/VmSsa}{retire_forward}
-\entry{Block forwarding}{Srel.Vm.Ssa.Block}{Srel/VmSsa}{leader_forwarding_eq_sequential}
-\entry{Checked blocks}{Srel.Vm.Ssa.Block}{Srel/Vm}{leader_rows_sound}
 \entry{Weighted 32-bit sum}{Srel.Weighted}{Srel/Weighted}{weighted_sum_iff}
 \entry{Byte carries}{UnifiedProtocol}{UnifiedProtocol}{virtual_byte_carry_add64_iff}
 \entry{One-hot port}{UnifiedProtocol}{UnifiedProtocol}{z_onehot_linear_iff}
@@ -186,9 +186,9 @@ Result & Namespace & File & Declaration\\\midrule
 \end{table*}
 
 \begin{table*}[p]
-\caption{Commitments, hiding and receipt verification. Source paths are relative to the library directory.}\label{tab:lean_ext}
+\caption{Commitments and receipt verification. Source paths are relative to the library directory.}\label{tab:lean_ext}
 \fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
-\renewcommand{\arraystretch}{1.08}
+\renewcommand{\arraystretch}{1.02}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
 \toprule
 Result & Namespace & File & Declaration\\\midrule
@@ -222,37 +222,48 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Degree-5 Libra bij.}{FastHidingPcs}{FastHidingPcs}{libra5_transcript_exact_bijection}
 \entry{255-slot PCS root LHL}{FastHidingPcs}{FastHidingPcs}{lhl_root_entropy_surplus_255_slots}
 \entry{Dual-MLWE root dim.}{FastHidingPcs}{FastHidingPcs}{dual_mlwe_blinding_dimension_certified}
+\entry{Folded Gram}{GramCounts}{GramCounts}{e4_rates}
+\entry{Slot contraction}{GramCounts}{GramCounts}{slot8_rates}
+\entry{Quartic total}{FastHidingPcs}{FastHidingPcs}{fusedLinearVanish_sumcheck_total_error}
+\entry{Narrow grids}{NarrowRange.Grid}{NarrowRange}{fork_sound}
+\entry{Decoded leaf}{TerminalBridge.Pair}{TerminalBridge}{opens_full}
+\entry{LogUp layout}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{profile}
+\entry{LogUp receipt}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{receipt_sound}
 \entry{Round error}{FastHidingPcs}{FastHidingPcs}{degreeDSumcheck_sound_count_le}
 \entry{Digit offsets}{FastHidingPcs}{FastHidingPcs}{layer_digits_exact}
 \entry{Stepped PCS extract}{FastHidingPcs.Stepped}{FastHidingPcs}{bottom_up}
 \entry{Ex.~14 (PCS kernel)}{PcsSoundness}{PcsSoundness}{unbounded_pcs_underdetermined_kernel_witness}
 \entry{Byte predicates}{SinterVerifier}{SinterVerifier}{sinterVerifySplf60V2_sound}
+\entry{B4 stage one}{WholeSystemSecurity.Folded.B4Domain}{B4Domain}{stage_one_agreement}
+\entry{Selector lifts}{WholeSystemSecurity.Radix}{StageOneLifts}{folded_field_tables_or_collision}
+\entry{PM60 block layout}{WholeSystemSecurity.ReceiptLayout}{ReceiptLayout}{mixed_layout_sound}
+\entry{Opened links}{WholeSystemSecurity.Folded.Bundle.Grid}{BundleValidity}{opened_bundle_sound}
 \entry{Trailer row-count pin}{WholeSystemSecurity}{WholeSystemSecurity}{prefix_truncation_statement_rejected}
 \entry{Zero-skip functions}{WholeSystemSecurity}{WholeSystemSecurity}{zero_skip_byte_invariance}
 \entry{Gram oracle}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_gram_rom_extraction}
 \entry{Early query}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_any_order}
 \entry{Direct conditional forks}{WholeSystemSecurity.Direct}{WholeSystemSecurity}{receipt_tables_or_collision}
-\entry{Folded terminal bounds}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_terminal_parameters}
+\entry{Eight-plane leaf}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_terminal_parameters}
 \entry{Opened-root consistency}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{opened_root_sound}
 \entry{Folded special soundness}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_receipt_tables_or_msis_collision}
-\entry{Response size}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_response_floor}
+\entry{Tag 2 multi-column}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{response_floor}
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{table*}[p]
+\caption{Hiding, quantum games and applications. Source paths are relative to the library directory.}\label{tab:lean_apps}
+\fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
+\renewcommand{\arraystretch}{1.02}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
+\toprule
+Result & Namespace & File & Declaration\\\midrule
 \entry{Quaternary pad}{ZK}{ZeroKnowledge}{quaternary_layer_exact}
 \entry{Libra \texttt{Fp3} bij.}{ZK}{ZeroKnowledge/Base}{libra_simulator_exact_bijection}
 \entry{Supplied pad gap}{ZK}{ZeroKnowledge/Base}{concrete_zk_simulator_mlwe_reduction}
 \entry{Ideal mod-4 IRS}{ZK}{ZeroKnowledge/Base}{whiteout_mod4_irs_zero_tv_simulation}
 \entry{1-col 255-subset LHL}{ZK}{ZeroKnowledge/Base}{stat_lhl_v4_all_255_slot_characters_bound}
 \entry{1-col stat.\ hiding}{ZK.V4}{ZeroKnowledge/Base}{pm60_statistical_hiding}
-\bottomrule
-\end{tabularx}
-\end{table*}
-
-\begin{table*}[p]
-\caption{Quantum games and applications. Source paths are relative to the library directory.}\label{tab:lean_apps}
-\fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
-\renewcommand{\arraystretch}{1.08}
-\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
-\toprule
-Result & Namespace & File & Declaration\\\midrule
 \entry{Adaptive QROM}{AdaptiveQrom}{AdaptiveQrom}{spliff_bona_fide_adaptive_qrom_soundness}
 \entry{Finite dyadic rot.}{AdaptiveQrom}{AdaptiveQrom}{two_sided_rotation_linear_loss_bound}
 \entry{Sparse hash gap}{AdaptiveQrom}{AdaptiveQrom}{chen_sparse_onehot_hash_collapsing_interface}
@@ -272,8 +283,18 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Passive view}{CoSpliff}{CoSpliff}{passive_joint_view}
 \entry{Local clamp}{CoSpliff.Clamp}{CoSpliff}{gaussian_clamp_tail}
 \entry{Three clamps}{CoSpliff.Clamp}{CoSpliff}{three_party_attempt}
+\entry{RV64 mul/add/xor}{Srel}{Srel}{rv64im_rows_iff_cone}
+\entry{XOR witness}{Srel.SsaFusion}{Srel/SsaFusion}{multi_xor_witness}
+\entry{ADD window}{Srel.SsaFusion}{Srel/SsaFusion}{multi_add_window_iff}
+\entry{Signed ADD/SUB}{Srel.SsaFusion}{Srel/SsaFusion}{checked_add_sub}
+\entry{Dead dependencies}{Srel.SsaFusion}{Srel/SsaFusion}{dead_cone_elimination_iff}
+\entry{Low-bit demand}{Srel.SsaFusion}{Srel/SsaFusion}{truncate_producers}
+\entry{Retirement}{Srel.Vm.Ssa.Block}{Srel/VmSsa}{retire_forward}
+\entry{Block forwarding}{Srel.Vm.Ssa.Block}{Srel/VmSsa}{leader_forwarding_eq_sequential}
+\entry{Checked blocks}{Srel.Vm.Ssa.Block}{Srel/Vm}{leader_rows_sound}
 \entry{RMSNorm bracket}{FullTransformer}{FullTransformer}{rmsnorm_positive_cone_bracket_iff}
-\entry{Softmax quotient}{FullTransformer}{FullTransformer}{causal_softmax_quotient_iff}
+\entry{Euclidean quotient}{FullTransformer}{FullTransformer}{causal_softmax_quotient_iff}
+\entry{Two-stage attention}{FullTransformer.Q20}{AttentionRounding}{attention_two_stage}
 \entry{Top eight}{FullTransformer}{FullTransformer}{top_eight_from_rows}
 \entry{Quotient projection}{FullTransformer}{FullTransformer}{quotient_substituted_two_sided_matvec_sound}
 \entry{Q20 graph}{FullTransformer}{FullTransformer}{qwen4_integer_graph_sound}

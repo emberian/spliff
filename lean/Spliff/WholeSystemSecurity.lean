@@ -1669,6 +1669,21 @@ theorem cone_sound {extra : Bool} {t : TableSpec} {pub : Nat → Bool} {w : Wire
       have xor := (boolDefect_eq_zero_iff _).mpr (vb _ (List.mem_append_right _ (.head _)))
       exact ⟨a,b,((topological_and_one_row_iff _ _ _ a b).mp xor).1⟩
 
+/-- Transcript label after the verifier has selected its layout. For B4,
+`wide` means the separate linked K=1024 domain, not just a large table. -/
+def stageOneDomain (columns : Nat) (wide : Bool) : Option String :=
+  match columns, wide with
+  | 3, false => some "folded/hiding/v6"
+  | 3, true => some "folded/hiding/v6/k1024"
+  | 5, false => some "folded/b4/hiding/v4"
+  | 5, true => some "folded/b4/hiding/v4/linked/k1024"
+  | _, _ => none
+
+theorem b4_domain_separation :
+    stageOneDomain 5 true ≠ stageOneDomain 5 false ∧
+    stageOneDomain 5 true ≠ stageOneDomain 3 true ∧
+    stageOneDomain 5 true ≠ none := by decide
+
 /-- Prefix of the standalone folded transcript through the stage-one digest.
 The terminal transcript separately binds the complete table summaries. -/
 def stageOne (columns : Nat) (wide : Bool) (tag : Nat) (vk stmt : ByteArray)
@@ -1677,11 +1692,7 @@ def stageOne (columns : Nat) (wide : Bool) (tag : Nat) (vk stmt : ByteArray)
   guard (1 ≤ tag && tag ≤ 4 && vk.size == 32 && stmt.size == 32)
   guard (!tables.isEmpty && uc.size == FastHidingPcs.PCS_RANK_FAST * 64)
   guard (uc.all fun v => v.toNat < 2^32)
-  let domain ← match columns, wide with
-    | 3, false => some "folded/hiding/v6"
-    | 3, true => some "folded/hiding/v6/k1024"
-    | 5, false => some "folded/b4/hiding/v4"
-    | _, _ => none
+  let domain ← stageOneDomain columns wide
   let tr := (TranscriptV2.new beginDomain vk).absorbBytes domain.toUTF8
     (ByteArray.mk #[tag.toUInt8, columns.toUInt8])
   let tr := (tr.absorbBytes "statement".toUTF8 stmt).absorbU64 tables.size.toUInt64
@@ -2046,9 +2057,18 @@ theorem folded_terminal_parameters (tag : Nat) (lo : 1 ≤ tag) (hi : tag ≤ 4)
   have : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases this with rfl | rfl | rfl | rfl <;> decide +kernel
 
-/-- The Rice decoder checks the minimum bit count before allocating
-the response. Even the shortest accepted folded response exceeds 90 KiB
-without charging for the lift, hints or any preceding messages. -/
+private theorem rice_min_bits {bytes : ByteArray} {count k maxAbs maxNorm norm : Nat}
+    {z : Array Int} (ok : riceUnpackV2 bytes count k maxAbs maxNorm = some (z, norm)) :
+    count * (k + 1) ≤ 8 * bytes.size := by
+  unfold riceUnpackV2 at ok
+  split at ok
+  · cases ok
+  · rename_i valid
+    apply Nat.le_of_not_gt
+    intro tooShort
+    exact valid (by simp only [Bool.or_eq_true, decide_eq_true_eq, tooShort, or_true])
+
+/-- Response floor for the original full-width eight-plane leaf. -/
 theorem folded_response_floor {bytes : ByteArray} {columns maxAbs maxNorm norm : Nat}
     {z : Array Int} (lo : 1 ≤ tag) (hi : tag ≤ 4) (family : columns = 3 ∨ columns = 5)
     (ok : riceUnpackV2 bytes ((LEAF_RINGS_STEPPED + bankWidth tag 0) * 64)
@@ -2060,16 +2080,9 @@ theorem folded_response_floor {bytes : ByteArray} {columns maxAbs maxNorm norm :
     · exact pm
     · exact b4
   rw [rice] at ok
-  unfold riceUnpackV2 at ok
-  split at ok
-  · cases ok
-  · rename_i valid
-    have lower : (LEAF_RINGS_STEPPED + bankWidth tag 0) * 64 * (26 + 1) ≤ 8 * bytes.size := by
-      apply Nat.le_of_not_gt
-      intro tooShort
-      exact valid (by simp only [Bool.or_eq_true, decide_eq_true_eq, tooShort, or_true])
-    rw [widthEq] at lower
-    split at lower <;> first | omega | (split at lower <;> omega)
+  have lower := rice_min_bits ok
+  rw [widthEq] at lower
+  split at lower <;> first | omega | (split at lower <;> omega)
 
 /-- Width includes the full non-identity part of the folded terminal. -/
 theorem collision_budgets (lo : 1 ≤ tag) (hi : tag ≤ 4)
@@ -2397,6 +2410,18 @@ def leafWidth := column + 24 + 64 + 10
 def leafData := leafWidth + leafRank
 def encoded (tag : Nat) := leafData + bankWidth tag 0
 def bound (tag : Nat) := LogUp.responseBound (encoded tag) (profileRank tag) riceK
+
+/-- Multi-column LogUp uses the full bank. A single image can instead
+use a shorter vector, so the encoded count is essential here. -/
+theorem response_floor {bytes : ByteArray} {mode maxAbs maxNorm norm : Nat}
+    {z : Array Int} (family : mode = 3 ∨ mode = 5)
+    (ok : riceUnpackV2 bytes (encoded 2 * 64) (receiptRiceK 2 mode)
+      maxAbs maxNorm = some (z, norm)) : 142560 ≤ bytes.size := by
+  have lower := rice_min_bits ok
+  have bits : encoded 2 * 64 * (receiptRiceK 2 mode + 1) = 1140480 := by
+    rcases family with rfl | rfl <;> decide +kernel
+  rw [bits] at lower
+  omega
 
 /-- Width includes the partials, blind bank, linear masks, low remainders
 and terminal bank. The identity block is counted separately. -/

@@ -18,8 +18,8 @@ A replay-bound receipt also takes a separately computed digest of the reduction 
 \texttt{columns} & Public input to verification & Reduction to one terminal column\\\midrule
 0 & Key, statement and \texttt{FoldBinding} & Replay-bound opening using the supplied panel digest.\\
 1 & Key and statement & Direct matrix over \texttt{Slot8}, with optional links. Three-party tag 5 selects an unlinked table.\\
-3 & Key and statement & PM60 block commitments of rank \factPcsRank{}, tensor projection, masked link and Gram checks, radix-4 PCS.\\
-5 & Key and statement & B4 commitments of rank \factBfourRank{}, tensor projection, quotient identities and radix-4 PCS (\cref{fig:receipt}).\\
+3 & Key and statement & PM60 block commitments of rank \factPcsRank{}, tensor projection, masked link and Gram checks, radix-4 layers and a LogUp leaf.\\
+5 & Key and statement & B4 commitments of rank \factBfourRank{}, tensor projection, quotient identities, radix-4 layers and a LogUp leaf (\cref{fig:receipt}).\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -35,7 +35,7 @@ Each challenge uses the transcript through the preceding message.
 \item Commit to the B4 block images $C$. Absorb their root. Derive $J$ with \factTensorRows{} three-factor rows and reduce the cross-table links to linear forms.
 \item Commit to the projections $Y$, the triangle of $G$ and the link data. Absorb the root and derive the 18 columns of $\Alpha$ by rejecting byte 255 and subtracting 127 from each remaining byte.
 \item Form $Z=W\Alpha$ and the split quotients for (V4). Bind the response with its own root and commit to the initial digit layer. Check ranges and reduce (V6)--(V7) by masked row sumcheck.
-\item Batch the remaining linear constraints, including the quotient, projection and port equations. At each PCS layer check recomposition and digit vanishing together and pass the resulting linear forms to the next layer.
+\item Batch the quotient, projection and port equations. Each internal PCS layer checks recomposition and digit vanishing together. The leaf combines the remaining linear claim with two digit lookups.
 \item Bind the terminal opening to the folded transcript. Send the rounded commitment, hints and masked response. The verifier reconstructs the draws, checks the messages and terminal norm, and accepts exactly when all checks and the final opening succeed.
 \end{enumerate}
 \end{minipage}}
@@ -115,10 +115,10 @@ With more unrestricted coordinates the map has a kernel by dimension counting.
 Moreover the natural recomposition bound $2^{15(L-1)}B_{\rm leaf}$ exceeds $p/2$ for $L\ge4$ at $B_{\rm leaf}=2^{28}$.
 Rechecking small digits at each layer keeps the bound independent of depth.
 
-\paragraph{Digit ranges.}
+\paragraph{Radix-4 layers above the leaf.}
 Ignoring the public offset, $\mathsf{Ex}$ gives $3=-1+4\cdot1$ and $-2=-2+4\cdot0$.
 The quartic $P_4(x)=(x+2)(x+1)x(x-1)$ tests membership in $\{-2,-1,0,1\}$.
-The initial layer uses seven such planes and the binary top plane $P_2(d_7)=d_7(d_7-1)=0$.
+If the initial layer is internal, it uses seven such planes and the binary top plane $P_2(d_7)=d_7(d_7-1)=0$.
 Subtracting $5{,}462$ from $\sum_{j<8}4^jd_j$ gives $[-16{,}384,16{,}384)$.
 Eight quaternary planes with offset $+10{,}922$ give $[-32{,}768,32{,}768)$.
 
@@ -133,28 +133,47 @@ For a digit table $w$ fixed before the draw, add to the linear sum
 Batching costs at most $(n+1)/p^4$.
 The first round has degree nine and the remaining rounds degree five.
 With fresh uniform challenges, a union bound over the first incorrect round adds $(5n+4)/p^4$ for $n\ge1$.
-Together these give $(6n+5)/P_{60}^4<2^{-231}$ for $n\le64$.
+For the displayed quartic test with an exact endpoint the total is $(6n+5)/P_{60}^4<2^{-231}$ when $n\le64$.
+The narrow layer also multiplies $P_2$ on plane seven by a fresh scalar, sharing the high coordinates of $\rho$.
 
 The first round groups equality weights by the ordered pair of digits, using the prefix bucketing method of Dao et al.~\cite{small}.
 There are 16 pairs.
 At evaluation point two, eight pairs vanish and the other values lie in $\{24,120,360\}$.
 
-\paragraph{Masking and extraction.}
+\paragraph{Masking internal rounds.}
 Libra polynomials with zero Boolean sum mask the round messages.
 An extra committed pad $q_0X_0(X_0-1)$ randomizes the endpoint away from the two Boolean points in the first variable.
-This gives the degree-nine first round in \code{Spliff.ZK.quaternary_layer_exact}.
-At the leaf, an extra variable in $(1-x)F(w+xQ)$ masks the partial evaluations for columns of $\factLeafColumn{}$ rings.
+This raises the first-round degree to nine. For fixed challenges with $X_0\notin\{0,1\}$, \code{Spliff.ZK.quaternary_layer_exact} proves unique recovery of these internal pads.
+
+\paragraph{Two-plane LogUp leaf.}
+At most \factLeafLogical{} logical rings, including linear sumcheck pads, enter the leaf.
+Each coefficient is $x=\ell+4096h+2048$, with $-2048\le\ell<2048$ and $-b\le h<b$.
+Here $b=4$ if the initial layer is itself the leaf and $b=8$ otherwise, giving the same two signed intervals as above.
+The prover commits to adjacent digit pairs, their two histograms and the pads before the transcript draws $\gamma,\eta\in\E_4$. The verifier rejects $\gamma\in\F_p$ or $\eta=0$.
+For a plane $d$ with alphabet $S_d$ and committed counts $m_d$, put
+\[
+ L_d=\sum_i\frac{1}{\gamma+d_i}
+      -\sum_{a\in S_d}\frac{m_d(a)}{\gamma+a}.
+\]
+The fraction tree for $L_\ell+\eta L_h=0$ pads with $0/\gamma$ and combines $a/b'$ and $c/d'$ as $(ad'+cb')/(b'd')$.
+Masked cubic sumchecks reduce the zero-numerator claim to a linear form on the tree inputs.
+The verifier batches that form with the pad equations and the parent's linear claim before the final linear sumcheck.
+
+\paragraph{Opening the columns.}
+At capacity, the two planes, histogram counts and cubic pads occupy $6{,}144+129+222=\text{\factLeafRings{}}$ rings.
+They fit in \factLeafColumns{} columns of \factLeafColumn{} rings each.
+For multiple columns the final sumcheck extends the product to $(1-t)F(r)(w(r)+tQ(r))$ with public weight $F$, evaluation $w$ and committed pad $Q$. The verifier rejects $t\in\{0,1\}$ and binds the masked partials before drawing the quinary fold.
 
 A blind is a random entry with coefficient zero in the requested linear form.
 Tree roots use 51 fifteen-bit blinding rings.
 At the leaf, tags 3 and 4 pack 377 two-bit blinding rings into \factLeafBlind{} positions. Tags 1 and 2 use one blind per position.
-The verifier requires $\factLeafWidth{}$ positions, comprising $\factLeafColumn{}$ data rings, $\factLeafPartial{}$ partials, $\factLeafBlind{}$ packed blinds and $\factLeafMasks{}$ masks.
-Appending $\factLeafLow{}$ low-root remainders gives $\factLeafTotal{}$ rings before the profile bank, the extra rings for secrets and pads.
+The folded column occupies \factLeafWidth{} positions, comprising \factLeafColumn{} data rings, \factLeafPartial{} partial-pad rings, \factLeafBlind{} blind positions and \factLeafMasks{} mask rings.
+Appending \factLeafLow{} low-root remainders gives \factLeafTotal{} rings before the profile bank.
+A single column opens directly with its live rings, blinds, linear masks and low remainders. It omits the partial pads and quinary fold.
 
-The two branches of each rewinding step supply the digit planes used by the parent.
-For the full eight-plane range the inner collision bound is $2\cdot32{,}768+512=66{,}048<p/2$.
-The analogous bound for magnitude $16{,}384$ is $33{,}280$.
-\Cref{sec:formal} specifies the evidence required at the leaves and internal nodes.
+In conditional extraction, two branches of each internal rewinding step supply the digit planes used by the parent.
+The eight-plane inner collision bound is $2\cdot 32{,}768+512=66{,}048$, well below $p/2$, and magnitude $16{,}384$ yields $33{,}280$.
+\Cref{sec:formal} specifies the evidence required at leaves and internal nodes.
 
 \subsection{Invertibility of Challenge Differences and Terminal Profiles}
 

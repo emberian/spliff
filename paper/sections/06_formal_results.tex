@@ -15,10 +15,10 @@ Object & Conclusion & Status\\\midrule
 Circuit rows & DAG with ports, cycle coverage, SSA identities and block retirement & Machine-checked\\
 Interactive fold & Theorems 1--3, dense and tensor clearing, finite runners, shared blocks & Machine-checked\\
 Completeness & B4 response tail for fixed binary rows, $K=1{,}024$ & Machine-checked\\
- & Eighth moment for the tensor projection and combined guard bound & Proved on paper\\
+ & Tensor eighth moment and combined guard bound & Machine-checked\\
 Fiat--Shamir & Two-query guessing for Gram in a finite classical oracle & Machine-checked\\
 Polynomial openings & Digit batching and sumcheck round bounds separately, conditional fork extraction & Machine-checked\\
- & Combined degree-9/5 error by a union bound & Proved on paper\\
+ & Fixed-table degree-9/5 check with a binary top plane & Machine-checked\\
 Receipts & Direct byte predicates, conditional direct and folded special soundness & Machine-checked\\
 Hiding & Mask bijections, conditional drift, support budgets, passive view and clamp tails & Machine-checked\\
 Quantum oracle & False-statement bounds in the specified public-check games & Machine-checked\\
@@ -52,7 +52,7 @@ For shared dense blocks both the two-attempt and Wald bounds hold.
 \emph{Not covered.} Wall time, quantum rewinding and an implementation of independent tensor draws by a concrete hash.
 
 \paragraph{Completeness.}
-\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. The projection term in \cref{sec:fold} uses an entry cap of $524{,}800$ at standard deviation at most $362.04$.
+\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. \code{combined_guard} adds the projection term of \cref{sec:fold} with threshold $523{,}776$.
 \emph{Assumptions.} Rows fixed before the challenges, independent signed-byte columns and independent bit-difference factors.
 \emph{Not covered.} A joint failure rate for all commitment layers and terminal retries, or privacy of a witness-dependent abort.
 
@@ -66,25 +66,25 @@ An early prediction of a projection costs at most another $Q^2\delta$.
 
 \paragraph{Ring and digit checks.}
 \emph{Statement.} The prime, splitting maps, small-unit criteria, quotient lifts and three constant-term checks give the algebra of \cref{sec:closure}.
-Batching costs $(n+1)/p^4$ and the rounds cost $(5n+4)/p^4$, together less than $2^{-231}$.
+The quartic check costs $(6n+5)/p^4$. With a binary top plane and one fresh endpoint mix the bound is $(6n+6)/p^4<2^{-231}$ for $3\le n\le64$.
 \emph{Assumptions.} Bounded signed residuals, $1\le n\le64$, fixed table before batching, fresh challenges, round degree checks and a correct endpoint.
-\emph{Not covered.} Inferring integer equality from an unbounded field residual.
+\emph{Not covered.} Identifying the fixed table across adaptive openings or inferring integer equality from an unbounded field residual.
 
 \paragraph{Stepped commitments.}
 \emph{Statement.} \code{Stepped.bottom_up} derives valid planes and opening equations throughout the tree. A different digit-valid inner opening gives a kernel vector with infinity norm at most $66{,}048<p/2$. The leaf alternative has a separate squared-norm budget.
-\emph{Assumptions.} Both child plane arrays agree with the corresponding fork inputs. Every internal node satisfies the subtracted commitment equation and coordinatewise $P_4=0$ after division by the challenge difference. Differences are nonzero with coefficient magnitudes at most four, including at the leaf. The leaf has two bounded responses, the prescribed equations and extracted data bounded by $16{,}384$ in magnitude.
-\emph{Not covered.} Deriving these premises from the terminal response norm or from the general mod-4 difference bound of 62.
+\emph{Assumptions.} Both child plane arrays agree with the corresponding fork inputs. Every internal node satisfies the subtracted commitment equation and coordinatewise $P_4=0$ after division by the challenge difference. Differences are nonzero with coefficient magnitudes at most four, including at the leaf. The leaf equations share a recovered high bin. Extracted data have magnitude at most $16{,}384$.
+\emph{Not covered.} \code{Pair.opens_full} handles decoded pairs up to 62 with a low-root correction. The collision budget above still requires four.
 
 \paragraph{Direct and folded receipts.}
 \emph{Statement.} Successful direct execution implies the parsing, transcript, codec, sumcheck, lift and norm predicates in \code{Splf60V2Acceptance}.
 With rewinds, \code{receipt_tables_or_collision} yields valid direct tables or a short collision.
-For structured folded modes 3 and 5, \code{folded_receipt_tables_or_msis_collision} identifies the centered Gram extraction with the range witness, proves table validity and the response mixture, or yields a PCS or initial-key collision.
+For structured folded modes 3 and 5, \code{folded_receipt_tables_or_msis_collision} identifies the centered Gram extraction with the range witness, proves local table validity and the response mixture, or yields a PCS or initial-key collision.
 \emph{Assumptions.} Direct mode requires a bound statement, a short cleared fork, short same-image views, exact batched identities at more than $2^r$ distinct nonzero challenges for $r$ rounds, coverage and headroom.
-The folded result needs three compatible trees per root, sign checks, common earlier data and the exact unprojected basis and fold equations.
-\emph{Not covered.} A folded byte parser producing those trees, or extraction from direct acceptance alone.
+The folded result needs compatible trees, signs, common earlier data and exact selector and fold checks. Under a separate shape budget, \code{folded_field_tables_or_collision} lifts the selector field checks. For aligned panels, \code{opened_bundle_sound} adds public slices, copies, pins, products, uniform columns and memory links given separated identities on the same witness.
+\emph{Not covered.} Obtaining the selector rewinds, trees and link identities from an accepted folded transcript, or extraction from direct acceptance alone.
 
 \paragraph{Parameters and estimator convention.}
-\emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring folded budget are arithmetic properties of the parameter record.
+\emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring multi-column budget follow from the rank records and the separate \code{LogUp12} layout.
 \emph{Assumptions.} Binding uses module short integer solution (Module-SIS) hardness at the corresponding radius. Computational pad hiding uses module learning with errors (Module-LWE).
 \emph{Not covered.} Concrete bit security. The Chen--Nguyen root-Hermite model~\cite{chennguyen} and the quantum Core-SVP cost convention $0.265\beta$ bits for block size $\beta$ are heuristic estimator choices. An arithmetic inequality for a key prefix or a direct column gives no cost guarantee for another width.
 
@@ -123,15 +123,15 @@ One raw panel contains $K(n+2^m)$ integers by definition.
 \paragraph{Integer transformer.}
 \emph{Statement.} The circuit rows and safe projections imply \code{LocalChecks} by \code{Certificate.discharge}.
 \code{qwen4_integer_graph_sound} gives agreement on every generated prefix, a short rank-26 boundary collision, or pass probability at most $p^{-4}$.
-The affine batch version gives $2p^{-4}$.
+The affine batch version gives $2p^{-4}$. With exact integer sums, \code{attention_two_stage} checks the two rounding steps.
 \emph{Assumptions.} Supplied Q20 weights and lookup tables, fixed extracted trace, valid input, block, head and edge rows, and the required marginal draw laws. The batch needs a fresh isolating coefficient.
-\emph{Not covered.} Parsing GGUF model files, deriving that batch law from the byte transcript or equivalence with floating-point inference. In the A100 series, 64 new tokens exceeded staging capacity, and 256 and 1,024 exceeded the statement limit.
+\emph{Not covered.} Extracting all prefix certificates from the shared trace, deriving the batch law from bytes or equivalence with floating-point inference. In the A100 series, 64 new tokens exceeded staging capacity, and 256 and 1,024 exceeded the statement limit.
 
 \paragraph{Direct recursion.}
 \emph{Statement.} The implication from the parent circuit to child acceptance for the reconstructed projection is \code{direct_recursion_circuit_implies_child_acceptance}.
 In the history scheme \code{history_valid} derives a valid chain and an accumulator witness from an accepted tip.
-\emph{Assumptions.} The bytes encode the same private assignment, and the oracle agrees with transcript draws. Tree budgets assume local extraction and failure bounds.
-\emph{Not covered.} Private-opening extraction from history validity, in-circuit verification of folded PCS children or a self-verifying incremental proof.
+\emph{Assumptions.} One unlinked table without one-hot chunks supplies consistent stage values, the bytes encode that assignment and the oracle agrees with transcript draws. Tree budgets assume local extraction and failure bounds.
+\emph{Not covered.} Deriving the stage values from parent SREL rows, pinned links, private-opening extraction from history validity, in-circuit verification of folded PCS children or a self-verifying incremental proof.
 
 \subsection{Implementation Bindings}
 

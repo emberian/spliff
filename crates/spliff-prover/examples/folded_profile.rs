@@ -8,7 +8,7 @@ use spliff_apps::{hashes, pq_sigs, rv64im, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_prover::{folded, prove_b4_standalone_with_engine};
 use spliff_verify::pcs::{
-    layers::{Layer, Shape, COLUMN, LEAF_LOW_RINGS, LEAF_WIDTH},
+    layers::{logup, Layer, Shape, LEAF_LOW_RINGS},
     PCS_RANK,
 };
 use spliff_verify::{b4_folded, folded::FoldedLayout, links::fold::Layout, profile, VerifierKey};
@@ -19,6 +19,30 @@ fn times() -> String {
         .into_iter()
         .map(|(name, t)| format!(" {name}={:.3}", t.as_secs_f64() * 1e3))
         .collect()
+}
+
+fn folded_layout(
+    srel: &SrelBundle,
+    rows: Vec<usize>,
+    statement: &[u8],
+    wide: bool,
+    b4: bool,
+) -> Result<FoldedLayout> {
+    let (layout, shapes) = if b4 {
+        let (layout, shapes) =
+            b4_folded::bundle_layout(srel, rows, statement, wide).ok_or("ineligible B4 layout")?;
+        (layout, Some(shapes))
+    } else {
+        let layout =
+            Layout::for_folded(srel, rows, statement, wide).ok_or("ineligible PM60 layout")?;
+        (layout, None)
+    };
+    FoldedLayout::with_shapes(srel, &layout, shapes.as_deref(), 0)
+        .ok_or_else(|| "folded layout".into())
+}
+
+fn response_width(leaf: usize, profile: TerminalProfile) -> usize {
+    leaf + LEAF_LOW_RINGS + spliff_verify::sumcheck::bank_width(profile, 0, false)
 }
 
 fn verify(dir: &Path) -> Result<()> {
@@ -77,15 +101,20 @@ fn verify(dir: &Path) -> Result<()> {
     let opening = vk
         .verify_folded_opening(&stmt, &proof, tag)
         .ok_or("opening")?;
-    let n = (LEAF_WIDTH
-        + LEAF_LOW_RINGS
-        + spliff_verify::sumcheck::bank_width(tag, 0, false)
-        + tag.rank())
-        * 64;
+    let p = SpliffProof::from_bytes(&proof).ok_or("proof")?;
+    // Recover the panel width just as folded::verify_inner does. Both
+    // PM60 widths use the same column tag.
+    let wide = vk.srel.has_link_protocol()
+        && p.tables.iter().any(|t| {
+            t.active_rows > 512 && u64::from(t.num_panels) == t.active_rows.div_ceil(1024)
+        });
+    let rows = p.tables.iter().map(|t| t.active_rows as usize).collect();
+    let fl = folded_layout(&vk.srel, rows, &stmt, wide, p.columns == 5)?;
+    let n = (response_width(fl.terminal_rings(), tag) + tag.rank()) * 64;
     assert_eq!(opening.response.len(), n);
     assert_eq!(
         opening.bound_sq,
-        (2 * n as u128) << (2 * tag.rice(SpliffProof::from_bytes(&proof).ok_or("proof")?.columns))
+        (2 * n as u128) << (2 * tag.rice(p.columns))
     );
     assert!(opening.norm_sq <= opening.bound_sq);
     println!(
@@ -132,21 +161,18 @@ fn main() -> Result<()> {
         w.srel.tables[0].num_wires,
         w.statement.len()
     );
-    let (layout, b4) = match mode.as_str() {
-        "b4" => {
-            let (l, b) = b4_folded::bundle_layout(&w.srel, rows, &w.statement, false)
-                .ok_or("ineligible B4 layout")?;
-            (l, Some(b))
-        }
-        "pm60" | "wide" => (
-            Layout::for_folded(&w.srel, rows, &w.statement, mode == "wide")
-                .ok_or("ineligible PM60 layout")?,
-            None,
-        ),
+    let proof_columns = match mode.as_str() {
+        "b4" => 5,
+        "pm60" | "wide" => 3,
         _ => return Err("mode".into()),
     };
-    let fl =
-        FoldedLayout::with_shapes(&w.srel, &layout, b4.as_deref(), 0).ok_or("folded layout")?;
+    let fl = folded_layout(
+        &w.srel,
+        rows,
+        &w.statement,
+        mode == "wide",
+        proof_columns == 5,
+    )?;
     println!(
         "k={} c={} yg={} z={} w0={} link_pads={} leaf={}",
         fl.k,
@@ -170,14 +196,17 @@ fn main() -> Result<()> {
         reductions += 1;
         shape = lay.next;
     }
-    let columns = shape.size.div_ceil(COLUMN);
+    let leaf = logup::Layout::new(shape);
     let images = shape.roots() * 64 * 4;
-    let partials = columns * 64 * 30;
+    let partials = leaf.partials() * 64 * 30;
     let roots = reductions * 2 * PCS_RANK * 64 * 4;
-    println!("leaf_digits={} columns={columns} reductions={reductions} leaf_image_bytes={images} partial_bytes={partials} layer_root_bytes={roots}", shape.size);
+    println!(
+        "leaf_digits={} columns={} reductions={reductions} leaf_image_bytes={images} partial_bytes={partials} layer_root_bytes={roots} leaf_rings={} logup_depth={}",
+        leaf.digits, leaf.columns(), leaf.rings(), leaf.depth
+    );
     let response_floor = |p: TerminalProfile| {
-        let width = LEAF_WIDTH + LEAF_LOW_RINGS + spliff_verify::sumcheck::bank_width(p, 0, false);
-        width * 64 * (p.rice(if b4.is_some() { 5 } else { 3 }) as usize + 1) / 8
+        let width = response_width(leaf.width(), p);
+        width * 64 * (p.rice(proof_columns) as usize + 1) / 8
     };
     if tag == "layout" {
         for p in [
@@ -232,7 +261,7 @@ fn main() -> Result<()> {
         p.rice_response.len(),
         proof.len() as f64 / 1024.0
     );
-    assert_eq!(p.columns, if mode == "b4" { 5 } else { 3 });
+    assert_eq!(p.columns, proof_columns);
     assert_eq!(p.profile, profile);
     assert!(!p.needs_replay());
     assert!(p.rice_response.len() >= response_floor(profile));

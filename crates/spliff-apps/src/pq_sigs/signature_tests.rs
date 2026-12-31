@@ -73,6 +73,16 @@ fn shake_known_answer() -> Result<()> {
     assert!(tests::linked(&w.srel, &rows));
     rows[0][0][1602] ^= true;
     assert!(!w.srel.tables[0].check_assignment(&rows[0][0]));
+    drop(rows);
+    drop(w);
+    // Exercise the large-batch table split with a single known signature.
+    let split =
+        shake_slh::assemble_tables(data[..64].to_vec(), vec![shake_slh::record(&data)?], false);
+    let mut rows = tests::evaluate_rows(&split);
+    assert!(tests::linked(&split.srel, &rows));
+    rows[2][1][2] ^= true;
+    assert!(!tests::linked(&split.srel, &rows));
+    drop(rows);
     for i in [0, 16, 32, 64, 80, 96, 2992, 3552, 7919] {
         data[i] ^= 1;
         assert!(shake_slh::record(&data).is_err(), "accepted mutation {i}");
@@ -184,6 +194,10 @@ fn aggregation_layouts() -> Result<()> {
     use spliff_verify::{b4_folded, folded::FoldedLayout};
     for (name, n, size) in [
         (shake_slh::NAME, 2, 64),
+        (shake_slh::NAME, 8, 64),
+        (shake_slh::NAME, 32, 64),
+        (shake_slh::NAME, 64, 64),
+        (shake_slh::NAME, 128, 64),
         (shake_slh::NAME, 192, 64),
         ("slh-dsa-64", 64, 64),
         ("leanxmss-blake3", 1300, 68),
@@ -204,6 +218,10 @@ fn aggregation_layouts() -> Result<()> {
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
             .collect();
         let links = &s.hotwire.as_ref().unwrap().bindings;
+        if name == shake_slh::NAME {
+            assert!(links.len() < 7600);
+            assert_eq!(rows.iter().sum::<usize>(), n * (shake_slh::ROWS + 1));
+        }
         let expanded: usize = links.iter().map(|l| usize::from(l.repetitions())).sum();
         let bits: usize = s
             .tables

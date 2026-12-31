@@ -45,23 +45,25 @@ The v2 magic is `SPLF60\x02\x00`. The decoder rejects v1 receipts.
 
 ### Standalone folded response
 
-The last column holds 1,024 folded digit rings, 24 partial-mask rings, 64
-packed blind rings, 28 range-mask rings and 12 low remainders. Both the
-prover and verifier select the wider terminal key lazily. The rank-sized
-error block contributes to the checked norm and is reconstructed from
-the hint. Every other ring contributes 64 Rice codes of at least 27 bits
-each. These lower bounds omit the lift, hints and variable unary tails.
+The multi-column LogUp leaf folds into 512 data rings, 24 partial-mask
+rings, 64 packed blind rings, 10 linear-mask rings and 12 low remainders.
+A single image uses the live vector length plus 64 blind rings, its
+linear masks and 12 low remainders. It omits the partial-mask bank.
+The rank-sized error block contributes to the checked norm and is
+reconstructed from the hint. Every other ring contributes 64 Rice codes
+of at least 27 bits each. These lower bounds for the multi-column case
+omit the lift, hints and variable unary tails.
 
 | Profile | Encoded rings | Coordinates including error | Minimum Rice bytes |
 | --- | ---: | ---: | ---: |
-| CompactZk | 1,188 | 77,440 | 256,608 |
-| ZeroAbortZk | 1,190 | 77,696 | 257,040 |
-| Both statistical tags | 1,230 | 80,384 | 265,680 |
+| CompactZk | 658 | 43,520 | 142,128 |
+| ZeroAbortZk | 660 | 43,776 | 142,560 |
+| Both statistical tags | 700 | 46,464 | 151,200 |
 
-All three dimensions exceed 65,536 coordinates, so the sampler uses
-its i128 rotation dot products. The operator checks and secret admission
-tests below still apply. The folded prover can reject an opening that
-exceeds the admission budget.
+The sampler checks the entire secret including the bank and error
+block. Reducing the number of data rings leaves their distribution
+unchanged. The folded prover can reject an opening that exceeds the
+admission budget.
 
 ### Three-party tag
 

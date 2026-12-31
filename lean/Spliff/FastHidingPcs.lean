@@ -3831,7 +3831,9 @@ inductive FastPcsMsisCollision (pcsRank rBlk termRank termWidth : Nat)
   | inner (layer : Nat) (col : InnerMsisCollision pcsRank rBlk A_inner bInfInner)
   | leaf (col : LeafWhiteoutMsisCollision termRank termWidth A_term bSqLeaf)
 
-/-- Two accepting Mod-4 Whiteout openings. Each schedule supplies its own data cap. -/
+/-- Two responses with a common rounded nonce image. The errors in
+the norm bounds exclude this common term. The challenge-difference
+bound is an additional hypothesis on the selected pair. -/
 structure WhiteoutResponses (termRank termWidth dataRings : Nat)
     (A_term : Fin termRank → Fin termWidth → R60) (T_term : Fin termRank → R60) (B_term : Nat) where
   dataLeWidth : dataRings ≤ termWidth
@@ -3845,12 +3847,13 @@ structure WhiteoutResponses (termRank termWidth dataRings : Nat)
   z2_2 : Fin termRank → Fin 64 → Int
   norm1 : l2Sq z1_1 z2_1 ≤ B_term
   norm2 : l2Sq z1_2 z2_2 ≤ B_term
+  common : Fin termRank → R60
   eq1 : ∀ r : Fin termRank,
     (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (z1_1 c)) k + intToRq P60 64 (z2_1 r) k) =
-      mulRq P60 64 (intToRq P60 64 c1) (T_term r)
+      fun k => common r k + mulRq P60 64 (intToRq P60 64 c1) (T_term r) k
   eq2 : ∀ r : Fin termRank,
     (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (z1_2 c)) k + intToRq P60 64 (z2_2 r) k) =
-      mulRq P60 64 (intToRq P60 64 c2) (T_term r)
+      fun k => common r k + mulRq P60 64 (intToRq P60 64 c2) (T_term r) k
 
 namespace WhiteoutResponses
 
@@ -4115,8 +4118,11 @@ theorem whiteout_response_extract {termRank termWidth dataRings B_term : Nat}
                  mulRq P60 64 (intToRq P60 64 fork.c2) (T_term r) k := by
       have hf : fDiff = fun k => intToRq P60 64 fork.c1 k - intToRq P60 64 fork.c2 k := intToRq_sub _ _
       rw [hf, uprot% mulRq_sub_left]
-    rw [hsub, ← h1, ← h2]
-    funext k; grind only
+    rw [hsub]
+    funext k
+    have first := congrFun h1 k
+    have second := congrFun h2 k
+    grind only
   refine ⟨?_, ?_, ?_⟩
   · intro r
     have hscaled := congrArg (mulRq P60 64 uInv) (hDiffEq r)

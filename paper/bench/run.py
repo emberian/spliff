@@ -57,19 +57,36 @@ def prepare(tmp):
         shutil.copyfile(wasm["wasm_verify"], tmp / "verify.wasm")
 
 
+def launch_affinity():
+    # Linux reports the calling thread's mask in compact CPU-list notation.
+    # The child inherits this mask at exec, even when run.py did not set it.
+    if sys.platform == "linux":
+        for line in Path("/proc/thread-self/status").read_text().splitlines():
+            if line.startswith("Cpus_allowed_list:"):
+                return line.split(":", 1)[1].strip()
+        raise RuntimeError("missing CPU affinity in /proc/thread-self/status")
+    return "unavailable"
+
+
 def run(tmp):
     def load():
         subprocess.run(["uptime"], check=True, stdout=sys.stderr)
         return f"{os.getloadavg()[0]:.2f}"
 
+    affinity = launch_affinity()
     native_load = load()
     native = subprocess.check_output(
         [tmp / "profiles", tmp, args.privacy, *(["reuse"] if args.reuse else [])], text=True
     )
+    if launch_affinity() != affinity:
+        raise RuntimeError("CPU affinity changed between driver launches")
     wasm_load = load()
     wasm_run = subprocess.check_output(["node", base / "profiles.mjs", tmp, tmp / "verify.wasm"], text=True)
     digest = lambda f: hashlib.sha256((tmp / f).read_bytes()).hexdigest()
-    node = subprocess.check_output(["node", "-p", "process.version"], text=True).strip()
+    query = "JSON.stringify([process.version, require('node:os').cpus()[0].model])"
+    node, cpu = json.loads(subprocess.check_output(["node", "-p", query]))
+    if not cpu.strip():
+        raise RuntimeError("missing CPU model")
     out = csv.writer(sys.stdout, lineterminator="\n")
     for left, right in zip(csv.reader(native.splitlines()), csv.reader(wasm_run.splitlines()), strict=True):
         if left[:2] != right[:2]:
@@ -79,7 +96,8 @@ def run(tmp):
             if left[0] == "profile"
             else [native_load, wasm_load, node, digest(left[0] + ".bin"), digest("verify.wasm")]
         )
-        out.writerow(left + right[2:] + extra)
+        host = ["cpu_model", "launch_affinity"] if left[0] == "profile" else [cpu.strip(), affinity]
+        out.writerow(left + right[2:] + extra + host)
 
 
 if args.prepare:

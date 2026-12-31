@@ -24,7 +24,10 @@ For $r>0$ sumcheck rounds add $r+1$ pad rings.
 Tags 3 and 4 incorporate the masks in the salt and have different transcript bytes.
 The operator cutoff bounds the challenge operator norm.
 Rice coding writes $k$ low bits and a unary quotient per encoded integer. Folded receipts use $k=\factFoldRice{}$ for tags 1--4. Tag 5 selects the three-party direct verifier.
-For tag 2 each of the \factFoldZeroRings{} rings has 64 coefficients, so the folded response alone needs at least \factFoldZeroBytes{} bytes including the unary stop bits.
+For a multi-column LogUp leaf, tag 2 adds 38 bank rings to \factLeafTotal{} rings, giving \factFoldZeroRings{} encoded rings.
+With 64 coefficients per ring and at least $k+1$ bits per coefficient including the unary stop bit, the response alone needs at least \factFoldZeroBytes{} bytes.
+A single-image leaf can be shorter. The verifier's \factTerminalData{}-ring capacity before the bank is the maximum across schedules.
+Earlier folded receipts require the matching layout even when their profile and mode bytes agree.
 
 \begin{table}[tb]
 \caption{Terminal parameters for \texttt{SPLF60} v2. Secret and bank widths count rings. The displayed Rice parameter $k$ is for direct receipts.}\label{tab:profiles}
@@ -89,17 +92,22 @@ Kernel & Wires & 128 & 256 & 1,024 & Trace & Binary & B4 & Fold & Digest & Panel
 \end{tabular*}
 \end{table*}
 
-\Cref{tab:apps} gives the corresponding CPU work for signature verification, including SLH-DSA~\cite{slh} and ML-DSA~\cite{fips204}. The units are signatures, each of which requires several tables.
+\Cref{tab:apps} summarizes the signature rows archived in \code{paper/bench/applications.csv} at revision \code{2a90850}.
+That revision reports three M2 Max CPU workers and one run per table. The CSV records panel commitment digests, but omits the host, worker count, relation revision and verification-key digest.
+
+The linked layouts differ. In \code{03078c7}, SLH-DSA-SHA2-128s~\cite{slh} uses four tables with 93 general compression rows per signature.
+Both leanXMSS variants use six tables, with 33 such rows for BLAKE3 and 34 for SHA-256.
+For ML-DSA-44~\cite{fips204}, the first table uses $7+b_i$ rows per record $i$, where $b_i$ counts \code{SampleInBall} squeeze blocks. Each row holds a full Keccak permutation. The archived first table counts individual rounds.
 
 \paragraph{Local settlement.}
 Sinter~\cite{sinter} translates the Lean verifier to sBPFv3, the Solana virtual machine instruction set. A four-row opening with a SHA-256 transcript consumed \factSplice{} compute units in each of two local executors, Agave and Trjitt.
 
 \begin{table*}[t]
-\caption{Measured M2 Max CPU reductions at $K=128$ with three workers, one run each. The interval excludes input preparation and PM60 opening.}\label{tab:apps}
+\caption{Historical Stage~1 reductions. A unit is one signature. Bits per unit count active rows times wire width across the recorded tables, divided by batch size. Times sum independent reductions and exclude preparation, cross-table links and the PM60 opening.}\label{tab:apps}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
 \toprule
- & & & \multicolumn{2}{c}{First table} &\multicolumn{4}{c}{All tables}\\
+ & & & \multicolumn{2}{c}{First table} &\multicolumn{4}{c}{Recorded tables}\\
 \cmidrule(lr){4-5}\cmidrule(lr){6-9}
 Workload & Units & Tables & Rows & Width & Bits/unit & Panels & ms & Units/s\\\midrule
 \dataset{apps}

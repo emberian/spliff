@@ -222,6 +222,7 @@ def extract_indexed_names(text):
 
 def parameter_checks():
     params, profiles = m.parameters()
+    logup = "Spliff.WholeSystemSecurity.Radix.LogUp12"
     lines = ["open Spliff.SinterVerifier.Splf60V2"]
     for tag, rank, secret, bank, rice, op in profiles.values():
         lines += [
@@ -233,13 +234,30 @@ def parameter_checks():
         if tag <= 4:
             for cols in (3, 5):
                 lines.append(f"example : receiptRiceK {tag} {cols} = {params['FoldRice']} := by decide")
+            lines.append(f"example : {logup}.encoded {tag} = {params['LeafTotal'] + bank} := by decide")
     for decl, key in [
         ("pcsRank", "PcsRank"),
         ("b4Rank", "BfourRank"),
         ("tensorRows", "TensorRows"),
-        ("foldedLeafRings", "LeafTotal"),
     ]:
         lines.append(f"example : Spliff.V03.{decl} = {params[key]} := by decide")
+    # V03.foldedLeafRings belongs to the earlier stepped schedule.
+    for decl, key in [
+        ("column", "LeafColumn"),
+        ("leafRank", "LeafLow"),
+        ("leafWidth", "LeafWidth"),
+        ("leafData", "LeafTotal"),
+        ("riceK", "FoldRice"),
+    ]:
+        lines.append(f"example : {logup}.{decl} = {params[key]} := by decide")
+    for narrow in ("true", "false"):
+        for decl, key in [("rings", "LeafRings"), ("columns", "LeafColumns")]:
+            lines.append(
+                f"example : {logup}.{decl} {params['LeafLogical']} {narrow} = {params[key]} := by decide +kernel"
+            )
+    lines.append(
+        f"example : {logup}.encoded 2 * 64 * ({logup}.riceK + 1) / 8 = {params['FoldZeroBytes']} := by decide"
+    )
     return "\n".join(lines) + "\n"
 
 

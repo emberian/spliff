@@ -835,119 +835,237 @@ mod tests {
 pub(crate) mod logup {
     use super::*;
     use spliff_core::field::{signed60, PM60_D};
-    use spliff_verify::pcs::layers::logup::{combine, Layout, Tree, RADIX};
+    use spliff_verify::pcs::layers::logup::{Layout, Tree, RADIX};
     use zeroize::Zeroizing;
 
     type Pair = [E4; 4];
     type Level = Zeroizing<Vec<Pair>>;
-    pub(crate) struct Fractions {
+
+    // Keep the committed digits in their original representation. The
+    // lowest level accounts for half the tree and is cheap to regenerate.
+    struct Bottom<'a> {
+        layout: Layout,
+        data: &'a [i32],
+        gamma: E4,
+        high: E4,
+    }
+
+    impl Bottom<'_> {
+        #[inline]
+        fn row(&self, i: usize) -> Pair {
+            let (digits, counts) = self.data.split_at(self.layout.digits * PM60_D);
+            if i < digits.len() / 2 {
+                let den = |x: i32| self.gamma.add(E4::from_scalar(signed60(x.into())));
+                return [
+                    E4::ONE,
+                    den(digits[2 * i]),
+                    self.high,
+                    den(digits[2 * i + 1]),
+                ];
+            }
+            let base = 2 * i - digits.len();
+            if base >= self.layout.bins {
+                return [E4::ZERO, self.gamma, E4::ZERO, self.gamma];
+            }
+            let mut pair = [E4::ZERO; 4];
+            for (k, dst) in pair.chunks_exact_mut(2).enumerate() {
+                let j = base + k;
+                let (v, weight) = self.layout.bin(j, self.high);
+                let m = i64::from(counts[2 * j]) + RADIX as i64 * i64::from(counts[2 * j + 1]);
+                dst[0] = weight.scale(signed60(-i128::from(m)));
+                dst[1] = self.gamma.add(v);
+            }
+            pair
+        }
+    }
+
+    pub(crate) struct Fractions<'a> {
+        bottom: Option<Bottom<'a>>,
         levels: Vec<Level>,
         rows: Level,
-        eq: Vec<E4>,
+        point: Vec<E4>,
+        prefix: E4,
         mix: E4,
     }
 
-    impl Fractions {
-        pub fn new(layout: Layout, data: &[i32], (gamma, high): (E4, E4)) -> Self {
-            let (digits, counts) = data.split_at(layout.digits * PM60_D);
-            let mut rows = Zeroizing::new(vec![
-                [E4::ZERO, gamma, E4::ZERO, gamma];
-                1 << (layout.depth - 1)
-            ]);
-            rows[..digits.len() / 2]
-                .par_iter_mut()
-                .zip(digits.par_chunks_exact(2))
-                .for_each(|(row, x)| {
-                    let den = |v: i32| gamma.add(E4::from_scalar(signed60(v.into())));
-                    *row = [E4::ONE, den(x[0]), high, den(x[1])];
-                });
-            for j in 0..layout.bins {
-                let (v, weight) = layout.bin(j, high);
-                let m = i64::from(counts[2 * j]) + RADIX as i64 * i64::from(counts[2 * j + 1]);
-                let pair = &mut rows[digits.len() / 2 + j / 2];
-                pair[2 * (j % 2)] = weight.scale(signed60(-i128::from(m)));
-                pair[2 * (j % 2) + 1] = gamma.add(v);
-            }
-            let mut levels = Vec::with_capacity(layout.depth);
-            while rows.len() > 1 {
-                let mut parent = Zeroizing::new(vec![[E4::ZERO; 4]; rows.len() / 2]);
+    #[inline]
+    fn numerator([a, b, c, d]: Pair) -> E4 {
+        a.mul(d).add(c.mul(b))
+    }
+
+    impl<'a> Fractions<'a> {
+        pub fn new(layout: Layout, data: &'a [i32], (gamma, high): (E4, E4)) -> Self {
+            let bottom = Bottom {
+                layout,
+                data,
+                gamma,
+                high,
+            };
+            let mut levels: Vec<Level> = Vec::with_capacity(layout.depth - 1);
+            for d in (0..layout.depth - 1).rev() {
+                let mut parent = Zeroizing::new(vec![[E4::ZERO; 4]; 1 << d]);
+                let child = levels.last();
                 parent
                     .par_iter_mut()
                     .with_min_len(256)
-                    .zip(rows.par_chunks_exact(2))
-                    .for_each(|(dst, src)| {
+                    .enumerate()
+                    .for_each(|(j, dst)| {
                         for i in 0..2 {
-                            dst[2 * i] = combine(src[i], E4::ZERO);
-                            dst[2 * i + 1] = src[i][1].mul(src[i][3]);
+                            let k = 2 * j + i;
+                            let row = child.map_or_else(|| bottom.row(k), |v| v[k]);
+                            dst[2 * i] = numerator(row);
+                            dst[2 * i + 1] = row[1].mul(row[3]);
                         }
                     });
-                levels.push(rows);
-                rows = parent;
+                levels.push(parent);
             }
-            levels.push(rows);
             Self {
+                bottom: Some(bottom),
                 levels,
                 rows: Zeroizing::new(Vec::new()),
-                eq: Vec::new(),
+                point: Vec::new(),
+                prefix: E4::ONE,
                 mix: E4::ZERO,
             }
         }
     }
 
-    impl Tree for Fractions {
+    impl Tree for Fractions<'_> {
         fn start(&mut self, point: &[E4], mix: E4) -> Option<()> {
-            self.rows = self.levels.pop()?;
-            self.eq = eq_e4(point);
+            // Mix once per row. This linear change of variables commutes
+            // with every bind and is undone before blinding the children.
+            let premix = |row: &mut Pair| row[0] = row[0].add(mix.mul(row[1]));
+            self.rows = if let Some(mut v) = self.levels.pop() {
+                v.par_iter_mut().with_min_len(1024).for_each(premix);
+                v
+            } else {
+                let bottom = self.bottom.take()?;
+                let mut v = Zeroizing::new(vec![[E4::ZERO; 4]; 1 << (bottom.layout.depth - 1)]);
+                v.par_iter_mut()
+                    .with_min_len(1024)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        *row = bottom.row(i);
+                        premix(row);
+                    });
+                v
+            };
+            self.point.clear();
+            self.point.extend_from_slice(point);
+            self.prefix = E4::ONE;
             self.mix = mix;
-            (self.rows.len() == self.eq.len()).then_some(())
+            (self.rows.len() == 1 << point.len()).then_some(())
         }
 
         fn grid(&self) -> [E4; 4] {
-            // eq and each child are affine in the next variable.
-            let mix = self.mix;
-            self.rows
+            // Factor eq into the bound prefix, current variable and
+            // untouched suffix. Only the quadratic part varies by row.
+            let (&t, rest) = self.point.split_first().unwrap();
+            // One low table shared across all tiles, one high weight per tile.
+            let (lo, hi) = rest.split_at(rest.len().min(10));
+            let low = eq_e4(lo);
+            let high = eq_e4(hi);
+            let [zero, one, leading] = self
+                .rows
                 .par_chunks(2048)
-                .zip(self.eq.par_chunks(2048))
-                .map(|(rows, eq)| {
-                    let mut sums: [E4Products; 4] = core::array::from_fn(|_| E4Products::default());
-                    for (&[a, b], &[p, q]) in
-                        rows.as_chunks::<2>().0.iter().zip(eq.as_chunks::<2>().0)
-                    {
-                        let step: Pair = core::array::from_fn(|i| b[i].sub(a[i]));
-                        let mut v = a;
-                        let mut w = p;
-                        for sum in &mut sums {
-                            sum.push(w, combine(v, mix));
-                            w = w.add(q.sub(p));
-                            for (value, d) in v.iter_mut().zip(step) {
-                                *value = value.add(d);
-                            }
-                        }
+                .zip(high.par_iter())
+                .map(|(rows, &h)| {
+                    let mut sums: [E4Products; 3] = core::array::from_fn(|_| E4Products::default());
+                    for (&[a, b], &w) in rows.as_chunks::<2>().0.iter().zip(&low) {
+                        sums[0].push(w, numerator(a));
+                        sums[1].push(w, numerator(b));
+                        sums[2].push(w, numerator(core::array::from_fn(|i| b[i].sub(a[i]))));
                     }
-                    sums.map(E4Products::finish)
+                    sums.map(|s| h.mul(s.finish()))
                 })
                 .reduce(
-                    || [E4::ZERO; 4],
+                    || [E4::ZERO; 3],
                     |a, b| core::array::from_fn(|i| a[i].add(b[i])),
-                )
+                );
+            // Q(x) = Q(0) + x (Q(1)-Q(0)) + x (x-1) leading.
+            let second = leading.add(leading);
+            let two = one.add(one.sub(zero)).add(second);
+            let three = two.add(two.sub(one)).add(second);
+            let mut weight = E4::ONE.sub(t);
+            let step = t.sub(weight);
+            [zero, one, two, three].map(|v| {
+                let value = self.prefix.mul(weight).mul(v);
+                weight = weight.add(step);
+                value
+            })
         }
 
         fn bind(&mut self, x: E4) {
+            let t = self.point.remove(0);
+            self.prefix = self.prefix.mul(range::eq_points(&[t], &[x]));
             let n = self.rows.len() / 2;
-            let mut next = Zeroizing::new(vec![[E4::ZERO; 4]; n]);
-            next.par_iter_mut()
-                .with_min_len(512)
-                .zip(self.rows.par_chunks_exact(2))
-                .for_each(|(v, ab)| *v = core::array::from_fn(|i| lerp(ab[0][i], ab[1][i], x)));
-            self.rows = next;
-            for i in 0..n {
-                self.eq[i] = lerp(self.eq[2 * i], self.eq[2 * i + 1], x);
+            // Compact only after all workers have read their tile. The
+            // zeroizing Vec also wipes spare capacity when the level ends.
+            const TILE: usize = 1024;
+            self.rows.par_chunks_mut(TILE).for_each(|tile| {
+                for j in 0..tile.len() / 2 {
+                    tile[j] = core::array::from_fn(|i| lerp(tile[2 * j][i], tile[2 * j + 1][i], x));
+                }
+            });
+            for start in (TILE..self.rows.len()).step_by(TILE) {
+                self.rows.copy_within(start..start + TILE / 2, start / 2);
             }
-            self.eq.truncate(n);
+            self.rows.truncate(n);
         }
 
         fn children(&self) -> Pair {
-            self.rows[0]
+            let [a, b, c, d] = self.rows[0];
+            [a.sub(self.mix.mul(b)), b, c, d]
+        }
+    }
+
+    #[test]
+    fn logup_grids_match_dense_cubic_and_raw_children() {
+        use spliff_verify::pcs::layers::{logup::combine, Shape};
+
+        let layout = Layout::new(Shape::new(1, true).unwrap());
+        let data: Vec<_> = (0..layout.rings() * PM60_D)
+            .map(|i| (i % 17) as i32 - 8)
+            .collect();
+        let mut tr = Transcript::cascade();
+        let mut draw = || tr.draw_e4(b"test");
+        let mut tree = Fractions::new(layout, &data, (draw(), draw()));
+        let mut point = Vec::new();
+        for depth in 0..layout.depth {
+            let mix = draw();
+            let mut rows = if let Some(level) = tree.levels.last() {
+                level.to_vec()
+            } else {
+                let leaf = tree.bottom.as_ref().unwrap();
+                (0..1 << depth).map(|i| leaf.row(i)).collect()
+            };
+            tree.start(&point, mix).unwrap();
+            let mut eq = eq_e4(&point);
+            for _ in 0..depth {
+                let expected = core::array::from_fn(|k| {
+                    let x = E4::from_scalar(k as u64);
+                    let mut sum = E4::ZERO;
+                    for i in 0..rows.len() / 2 {
+                        let w = lerp(eq[2 * i], eq[2 * i + 1], x);
+                        let v =
+                            core::array::from_fn(|j| lerp(rows[2 * i][j], rows[2 * i + 1][j], x));
+                        sum = sum.add(w.mul(combine(v, mix)));
+                    }
+                    sum
+                });
+                assert_eq!(tree.grid(), expected);
+                let x = draw();
+                tree.bind(x);
+                let n = rows.len() / 2;
+                for i in 0..n {
+                    rows[i] = core::array::from_fn(|j| lerp(rows[2 * i][j], rows[2 * i + 1][j], x));
+                    eq[i] = lerp(eq[2 * i], eq[2 * i + 1], x);
+                }
+                rows.truncate(n);
+                eq.truncate(n);
+            }
+            assert_eq!(tree.children(), rows[0]);
+            point.push(draw());
         }
     }
 }

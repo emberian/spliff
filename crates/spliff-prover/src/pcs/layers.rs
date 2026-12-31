@@ -144,8 +144,66 @@ fn digits(x: i32, narrow: bool) -> Option<[i8; 8]> {
     }))
 }
 
-/// Two adjacent digits per coefficient, low first. For the constant-time
-/// path every bin scans the same input positions, including empty bins.
+/// Count 64 coefficients at once, visiting every bin even when its mask
+/// is empty. Each low digit selects one intersection of two six-bit masks.
+fn dense_leaf_histogram(pairs: &[[i32; 2]], bins: usize) -> Result<Zeroizing<Vec<i32>>> {
+    const _: () = assert!(logup::RADIX == 64 * 64);
+
+    // After bit k, mask j holds all lanes whose low k+1 bits equal j.
+    fn decode(planes: &[u64], masks: &mut [u64; 64]) {
+        masks[0] = u64::MAX;
+        for (k, &plane) in planes.iter().enumerate() {
+            let (lo, hi) = masks.split_at_mut(1 << k);
+            for (a, b) in lo.iter_mut().zip(hi) {
+                *b = *a & plane;
+                *a &= !plane;
+            }
+        }
+    }
+
+    let (rings, tail) = pairs.as_chunks::<64>();
+    if !tail.is_empty() {
+        return Err(ProveError::Layout);
+    }
+    let high_bins = bins - logup::RADIX; // 8 or 16
+    let high_bias = (high_bins / 2) as i32;
+    rings
+        .par_chunks(32)
+        .map(|chunk| {
+            let mut hist = Zeroizing::new(vec![0i32; bins]);
+            let (low, high) = hist.split_at_mut(logup::RADIX);
+            let mut planes = Zeroizing::new([0u64; 64]);
+            let mut a = Zeroizing::new([0u64; 64]);
+            let mut b = Zeroizing::new([0u64; 64]);
+            for ring in chunk {
+                for (word, &[lo, hi]) in planes.iter_mut().zip(ring) {
+                    *word = (lo + 2048) as u64 | (((hi + high_bias) as u64) << 12);
+                }
+                crate::binary::transpose(&mut planes);
+                decode(&planes[..6], &mut a);
+                decode(&planes[6..12], &mut b);
+                for (row, &upper) in low.chunks_exact_mut(64).zip(b.iter()) {
+                    for (count, &lower) in row.iter_mut().zip(a.iter()) {
+                        *count += (upper & lower).count_ones() as i32;
+                    }
+                }
+                decode(&planes[12..12 + high_bins.ilog2() as usize], &mut a);
+                for (count, &mask) in high.iter_mut().zip(a.iter()) {
+                    *count += mask.count_ones() as i32;
+                }
+            }
+            hist
+        })
+        .reduce_with(|mut a, b| {
+            for (dst, &count) in a.iter_mut().zip(b.iter()) {
+                *dst += count;
+            }
+            a
+        })
+        .ok_or(ProveError::Layout)
+}
+
+/// Two adjacent digits per coefficient, low first.
 fn leaf_vector(
     layout: logup::Layout,
     narrow: bool,
@@ -163,24 +221,18 @@ fn leaf_vector(
             dst[1] = i32::from(x) >> 12;
         }
     }
-    let mut hist = Zeroizing::new(vec![0i32; layout.bins]);
-    let high_bias = (layout.bins - logup::RADIX) as i32 / 2;
     let pairs = digits.as_flattened().as_chunks::<2>().0;
-    if skips_zero_rings(privacy) {
+    let hist = if skips_zero_rings(privacy) {
+        let mut hist = Zeroizing::new(vec![0i32; layout.bins]);
+        let high_bias = (layout.bins - logup::RADIX) as i32 / 2;
         for &[lo, hi] in pairs {
             hist[(lo + 2048) as usize] += 1;
             hist[logup::RADIX + (hi + high_bias) as usize] += 1;
         }
+        hist
     } else {
-        hist.par_iter_mut().enumerate().for_each(|(j, dst)| {
-            let (i, value) = if j < logup::RADIX {
-                (0, j as i32 - 2048)
-            } else {
-                (1, (j - logup::RADIX) as i32 - high_bias)
-            };
-            *dst = pairs.iter().map(|pair| i32::from(pair[i] == value)).sum();
-        });
-    }
+        dense_leaf_histogram(pairs, layout.bins)?
+    };
     for (pair, &m) in counts
         .as_flattened_mut()
         .chunks_exact_mut(2)
@@ -516,6 +568,7 @@ impl<'a> Committed<'a> {
         let (bank, linear) = pads(2 * vars(shape.data))?;
         let (mask_bank, masks) = pads(shape.masks())?;
         if shape.leaf() {
+            routes.event("logup_commit", "host", "leaf");
             let _span = spliff_verify::profile::Span::new("logup_commit");
             let layout = logup::Layout::new(shape);
             let vector = leaf_vector(
@@ -1151,6 +1204,7 @@ pub(crate) fn prove<'a>(
         });
         let linear = Linear::new(shape, &point, scale, claim);
         if let Some(cols) = current.columns {
+            routes.event("logup_open", "host", "leaf");
             return open_columns(
                 cols,
                 &current.roots,
@@ -1413,6 +1467,22 @@ mod tests {
                     leaf_vector(lay, narrow, &|_| [bad; PM60_D], ZkStructuralZeroSkip).is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn logup_dense_histogram_matches_repeated_and_ragged_inputs() {
+        for hi in [4, 8] {
+            let mut pairs = vec![[-2048, -hi]; 64 * 33];
+            pairs
+                .extend((0..64 * 7).map(|i| [2047 - (i * 97 % 4096), hi - 1 - (i * 3 % (2 * hi))]));
+            let bins = logup::RADIX + 2 * hi as usize;
+            let mut expected = vec![0; bins];
+            for &[x, y] in &pairs {
+                expected[(x + 2048) as usize] += 1;
+                expected[logup::RADIX + (y + hi) as usize] += 1;
+            }
+            assert_eq!(*dense_leaf_histogram(&pairs, bins).unwrap(), expected);
         }
     }
 

@@ -77,6 +77,8 @@ def parameters():
         }
 
     layer = constants(verifier / "pcs/layers.rs")
+    logup = verifier / "pcs/layers/logup.rs"
+    field = constants(core / "field.rs")
     pcs = constants(verifier / "pcs.rs")
     codec = (core / "codec.rs").read_text()
     masks = (verifier / "hiding/masks.rs").read_text()
@@ -84,11 +86,13 @@ def parameters():
     column = int(layer["COLUMN"])
     stripe, rank = int(pcs["PCS_BLOCK"]), int(pcs["PCS_RANK"])
     wide = int(capture(r"^(\d+)\*PCS_BLOCK$", layer["MAX_WIDTH"])) * stripe
-    count = int(capture(r"^(\d+)\*COLUMN$", layer["LEAF_MAX"]))
-    blind = int(capture(r"^BLIND_START\+(\d+)\+MASK_CAP$", layer["LEAF_WIDTH"]))
+    degree = int(field["PM60_D"])
+    blind = int(layer["BLIND_CAP"])
     check(
         layer["PARTIAL_RINGS"] == "PadCodec::PARTIAL.coords()"
         and layer["BLIND_START"] == "COLUMN+PARTIAL_RINGS"
+        and layer["LEAF_WIDTH"] == "BLIND_START+BLIND_CAP+MASK_CAP"
+        and layer["MASK_START"] == "LEAF_WIDTH-MASK_CAP"
         and layer["LEAF_LOW_RINGS"] == "PCS_RANK",
         "leaf packing changed",
     )
@@ -97,22 +101,66 @@ def parameters():
         return 4 * int(capture(r"const " + name + r": Self = Self \{[^}]*digits: (\d+)", masks))
 
     partial = coords("PARTIAL")
-    per_ring = 64 // coords("WIDE")
-    factor, extra = map(
-        int,
-        capture(
-            r"^PadCodec::WIDE.rings\((\d+)\*\((\d+)\+LEAF_MAX.next_power_of_two\(\).ilog2\(\)asusize\)\)$",
-            layer["MASK_CAP"],
-        ),
-    )
-    pads = factor * (extra + (count * column - 1).bit_length())
-    mask = (pads + per_ring - 1) // per_ring
+    per_ring = degree // coords("WIDE")
+    rounds = int(capture(r"^PadCodec::WIDE\.rings\(2\*(\d+)\)$", layer["MASK_CAP"]))
+    mask = (2 * rounds + per_ring - 1) // per_ring
     leaf = column + partial + blind + mask
+
+    # LogUp12. Shape.size counts eight planes, while the leaf stores two
+    # adjacent digits per logical coefficient plus histograms and cubic pads.
+    logical, rem = divmod(int(layer["LEAF_MAX"]), int(layer["PLANES"]))
+    radix = int(constants(logup)["RADIX"])
+    check(
+        (degree, int(layer["PLANES"]), logical, rem, radix) == (64, 8, 3072, 0, 4096),
+        "LogUp12 input dimensions",
+    )
+    layout = re.sub(r"\s+", "", re.sub(r"//.*", "", logup.read_text()))
+    for expression in (
+        "CODEC: PadCodec = PadCodec { bits: 12, digits: 5,",
+        "let digits = 2 * (shape.data + PadCodec::WIDE.rings(2 * vars(shape.data)));",
+        "let bins = RADIX + if shape.narrow { 8 } else { 16 };",
+        "let counts = (2 * bins).div_ceil(PM60_D);",
+        "let depth = (digits * PM60_D + bins).next_power_of_two().ilog2() as usize;",
+        "let pads = CODEC.rings(8 * depth + 3 * depth * (depth - 1) / 2);",
+        "self.digits + self.counts + self.pads",
+        "self.rings().div_ceil(COLUMN)",
+        "if self.columns() == 1 { self.rings() + BLIND_CAP + PadCodec::WIDE.rings(2 * self.rounds()) }"
+        " else { LEAF_WIDTH }",
+    ):
+        check(expression.replace(" ", "") in layout, ("LogUp12 layout changed", expression))
+    bins = radix + 16
+    depth = (2 * logical * degree + bins - 1).bit_length()
+    pads = 8 * depth + 3 * depth * (depth - 1) // 2
+    rings = 2 * logical + (2 * bins + degree - 1) // degree + (pads + 2) // 3
+    columns = (rings + column - 1) // column
+    check(
+        (column, partial, blind, mask, rank) == (512, 24, 64, 10, 12)
+        and (depth, rings, columns) == (19, 6495, 13)
+        and rounds == (degree * rings - 1).bit_length() + 1,
+        "LogUp12 leaf capacity",
+    )
+    # The global allocation also covers the compact, short and direct schedules.
+    check(
+        pcs["PCS_ULO_RINGS"] == "PCS_RANK*2"
+        and constants(verifier / "lib.rs")["TERMINAL_DATA_RINGS"]
+        == "larger(larger(pcs::PCS_LEAF_MAX+pcs::PCS_ULO_RINGS,pcs::SHORT_WIDTH+pcs::PCS_ULO_RINGS,),"
+        "larger(hop::MULTI/PM60_D,pcs::layers::LEAF_WIDTH+pcs::layers::LEAF_LOW_RINGS,),)",
+        "terminal column bound changed",
+    )
+    terminal_data = max(
+        max(int(pcs["PCS_LEAF_MAX"]), int(pcs["SHORT_WIDTH"])) + 2 * rank,
+        int(constants(verifier / "hop.rs")["MULTI"]) // degree,
+        leaf + rank,
+    )
+    check(terminal_data == 1048, "terminal data capacity")
     folded_k = int(capture(r"if matches!\(columns, 3 \| 5\) \{\s*return (\d+);", codec))
     params = {
         "PcsRank": rank,
         "PcsStripe": stripe,
         "PcsWidth": wide,
+        "LeafLogical": logical,
+        "LeafRings": rings,
+        "LeafColumns": columns,
         "LeafColumn": column,
         "LeafPartial": partial,
         "LeafBlind": blind,
@@ -120,14 +168,11 @@ def parameters():
         "LeafWidth": leaf,
         "LeafLow": rank,
         "LeafTotal": leaf + rank,
+        "TerminalData": terminal_data,
         "FoldRice": folded_k,
-        "BfourRank": int(constants(core / "field.rs")["B4_RANK"]),
+        "BfourRank": int(field["B4_RANK"]),
         "TensorRows": int(constants(verifier / "tensor_bin1.rs")["R"]),
     }
-    check(
-        "pcs::layers::LEAF_WIDTH + pcs::layers::LEAF_LOW_RINGS" in (verifier / "lib.rs").read_text(),
-        "terminal column bound",
-    )
     sumcheck = constants(verifier / "sumcheck.rs")
     check(sumcheck["MASK_RINGS"] == "TIES*LIMBS", "mask allocation")
     tie_rings = int(constants(core / "wire.rs")["TIES"]) * int(sumcheck["LIMBS"])
@@ -151,6 +196,13 @@ def parameters():
         bank = secret + (0 if int(tag) in (3, 4) else tie_rings)
         profiles[name] = (int(tag), rank, secret, bank, rice, lookup(ops, name))
     check([r[0] for r in profiles.values()] == [1, 2, 3, 4, 5], "terminal tags")
+    # Only the multi-column path uses the entire folded leaf width.
+    params["FoldZeroRings"] = params["LeafTotal"] + profiles["ZeroAbortZk"][3]
+    params["FoldZeroBytes"] = params["FoldZeroRings"] * degree * (folded_k + 1) // 8
+    check(
+        (folded_k, params["FoldZeroRings"], params["FoldZeroBytes"]) == (26, 660, 142_560),
+        "LogUp12 tag-2 full-width response",
+    )
     return params, profiles
 
 
@@ -173,7 +225,7 @@ def paired(data, arm, time, trial):
     ]
 
 
-def scheduling(min_response_bytes):
+def scheduling():
     replay = records(COMPOSITE + "sha64k-replay-v2.csv")
     fleet = []
     for platform, a, b in [
@@ -212,10 +264,12 @@ def scheduling(min_response_bytes):
             and r["n"] == "65536"
         ]
         check(len(group) == 8, scheme)
+        # Historical proofs predate LogUp12. Check the recorded size range
+        # independently of the current terminal codec.
+        sizes = [int(r["proof_bytes"]) for r in group]
+        extent = {"b4": (335_776, 335_928), "pm60": (308_293, 308_393)}
+        check((min(sizes), max(sizes)) == extent[scheme], ("resident proof sizes", scheme))
         for r in group:
-            check(
-                int(r["proof_bytes"]) >= min_response_bytes, "resident record below folded response floor"
-            )
             check(
                 r["columns"] == mode
                 and r["needs_replay"] == "0"
@@ -281,14 +335,11 @@ def render():
     out["cuda"] = rows(hrows)
 
     params, profiles = parameters()
-    # A folded Rice word has k low bits and at least one unary stop bit.
-    params["FoldZeroRings"] = params["LeafTotal"] + profiles["ZeroAbortZk"][3]
-    params["FoldZeroBytes"] = params["FoldZeroRings"] * 64 * (params["FoldRice"] + 1) // 8
     facts.update({k: f"{v:,}" for k, v in params.items()})
     out["profiles"] = rows(
         [[rf"{tag} \texttt{{{name}}}", *values] for name, (tag, *values) in profiles.items()]
     )
-    out["fleet"] = scheduling(params["FoldZeroBytes"])
+    out["fleet"] = scheduling()
 
     # Generation and proof, distinct from sealing a trace or checking it locally.
     graph = records(E2E + "qwen4_35b_full_graph.csv")
@@ -430,7 +481,8 @@ def render():
             and r["tamper_rejected"] == r["tamper_total"] == "25",
             key,
         )
-        min_size = params["FoldZeroBytes"]
+        # Use the pre-LogUp geometry at the CSV's revision (6cc65e7).
+        min_size = (1152 + 38) * 64 * (26 + 1) // 8
         check(int(r["receipt_bytes"]) >= min_size, ("B4 record below response floor", key, min_size))
         standalone.append(
             [
@@ -547,38 +599,38 @@ def render():
     out["rv64im"] = rows(rv_table_rows)
 
     facts.update(LoadMin=f"{min(loads):.2f}", LoadMax=f"{max(loads):.2f}")
+    # Historical Stage 1 samples archived in 2a90850. Each digest identifies
+    # panel commitments, not a relation key. Keep this series separate from
+    # linked proofs and derive its sizes from the recorded tables alone.
     apps = records("paper/bench/applications.csv")
     arows = []
-    for suite, name, n, tables in [
-        ("slh-dsa-64", "SLH-DSA-SHA2-128s", 64, 2),
-        ("leanxmss-blake3", "leanXMSS, BLAKE3", 1408, 2),
-        ("leanxmss-sha256", "leanXMSS, SHA-256", 1408, 2),
-        ("ml-dsa-44", "ML-DSA-44", 64, 3),
+    for suite, name, table_ids in [
+        ("slh-dsa-64", "SLH-DSA-SHA2-128s", ("sha256-weighted", "tree_root")),
+        ("leanxmss-blake3", "leanXMSS, BLAKE3", ("blake3-weighted", "tree_root")),
+        ("leanxmss-sha256", "leanXMSS, SHA-256", ("sha256-weighted", "tree_root")),
+        ("ml-dsa-44", "ML-DSA-44", ("keccak-integer", "az_minus_ct1", "challenge")),
     ]:
         group = [r for r in apps if r["suite"] == suite]
         check(
-            len(group) == tables
+            tuple(r["table"] for r in group) == table_ids
             and all(
-                re.fullmatch("[0-9a-f]{64}", r["digest"]) and float(r["stage1_ms"]) > 0 for r in group
+                re.fullmatch("[0-9a-f]{64}", r["digest"])
+                and 0 < float(r["stage1_ms"]) < float("inf")
+                and all(int(r[k]) > 0 for k in ("rows", "wires", "panels"))
+                for r in group
             ),
-            suite,
+            ("historical signature tables", suite),
         )
         r = group[0]
-        check(
-            int(r["rows"])
-            == n
-            * {"slh-dsa-64": 4352, "leanxmss-blake3": 294, "leanxmss-sha256": 296, "ml-dsa-44": 192}[
-                suite
-            ],
-            name,
-        )
+        # The archived tree_root or challenge table has one row per signature.
+        n = int(group[-1]["rows"])
         ms = sum(float(x["stage1_ms"]) for x in group)
         bits = sum(int(x["rows"]) * int(x["wires"]) for x in group)
         arows.append(
             [
                 name,
                 f"{n:,}",
-                tables,
+                len(group),
                 f"{int(r['rows']):,}",
                 f"{int(r['wires']):,}",
                 f"{bits / n:,.1f}",
@@ -590,15 +642,36 @@ def render():
     out["apps"] = rows(arows)
 
     vr = records("paper/bench/verification.csv")
+    run = vr[0]
+    cpu, affinity = run["cpu_model"], run["launch_affinity"]
+    common = (
+        "wasm_sha256", "module_bytes", "native_load1", "wasm_load1", "node", "cpu_model", "launch_affinity"
+    )
     check(
         [r["tag"] for r in vr] == list("1234")
-        and all(
-            len({r[key] for r in vr}) == 1
-            for key in ("wasm_sha256", "module_bytes", "native_load1", "node")
-        )
-        and re.fullmatch(r"[0-9a-f]{64}", vr[0]["wasm_sha256"]),
+        and all(len({r[key] for r in vr}) == 1 for key in common)
+        and re.fullmatch(r"[0-9a-f]{64}", run["wasm_sha256"])
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,+()/@-]*", cpu)
+        and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", run["node"])
+        and all(re.fullmatch(r"[0-9]+\.[0-9]+", run[k]) for k in ("native_load1", "wasm_load1")),
         "release verification",
     )
+    # The 03078c7 CSV predates host capture. Match its original columns,
+    # including timings, before applying the recovered label.
+    fields = [key for key in run if key not in ("cpu_model", "launch_affinity")]
+    original = ",".join(fields) + "\n" + "".join(",".join(r[k] for k in fields) + "\n" for r in vr)
+    archived = "af2b59869a969c0bf2028bbc849ef5d354d63ab701c5dc25c3795893325007ba"
+    if hashlib.sha256(original.encode()).hexdigest() == archived:
+        check(
+            cpu == "AMD Ryzen AI 9 HX PRO 370 (Zen 5 family)" and affinity == "unrecorded",
+            "incorrect host or affinity for the 03078c7 verifier run",
+        )
+        placement = "The launcher in the 03078c7 run requested no pinning. The inherited CPU mask is unknown."
+    elif affinity == "unavailable":
+        placement = "The launcher could not read a CPU mask on this platform."
+    else:
+        check(re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", affinity), "CPU mask")
+        placement = f"Both drivers inherited the CPU list {affinity} at launch."
     vrows = []
     for r in vr:
         tag, rank, secret, _, rice, _ = profiles[r["profile"]]
@@ -618,9 +691,11 @@ def render():
         )
     out["verifier"] = rows(vrows)
     facts.update(
-        VerifyLoad=vr[0]["native_load1"],
-        VerifyNode=vr[0]["node"],
-        VerifyModule=f"{int(vr[0]['module_bytes']):,}",
+        VerifyCPU=cpu,
+        VerifyAffinity=placement,
+        VerifyLoad=f"{run['native_load1']} and {run['wasm_load1']}",
+        VerifyNode=run["node"],
+        VerifyModule=f"{int(run['module_bytes']):,}",
     )
     costs = []
     for engine in ("agave", "trjitt"):

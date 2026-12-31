@@ -11,6 +11,11 @@ from release import CASES, HASHES
 HERE = Path(__file__).resolve().parent
 RX = "rx6750xt-i9-12900"
 ZEN = "ryzen-ai9-zen5-890m-xdna2"
+PROFILE_HOSTS = {
+    "m2-max": ("m2.csv", "Apple M2 Max", "unavailable"),
+    RX: ("i9.csv", "i9-12900", "2"),
+    ZEN: ("zen.csv", "Ryzen AI 9", "2"),
+}
 
 
 def read(path):
@@ -28,15 +33,13 @@ def write(path, data):
 def profiles(base):
     long = []
     wide = []
-    for host, affinity, filename in (
-        ("m2-max", "scheduler", "m2.csv"),
-        (RX, "cpu2", "i9.csv"),
-        (ZEN, "cpu2-4000MHz", "zen.csv"),
-    ):
+    # The paper uses an independent set of receipts and timing runs.
+    for host, (filename, model, mask) in PROFILE_HOSTS.items():
         data = read(base / filename)
-        if host == "m2-max":
-            write(HERE.parents[1] / "paper/bench/verification.csv", data)
         for r in data:
+            affinity = r.pop("launch_affinity")
+            if model not in r["cpu_model"] or affinity != mask:
+                raise ValueError(f"{filename}: expected {model} with launch CPU list {mask}")
             wide.append(dict(platform=host, affinity=affinity, **r))
             for kind in ("native", "wasm"):
                 wasm = kind == "wasm"

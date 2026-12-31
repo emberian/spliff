@@ -17,6 +17,7 @@ import Spliff.SingleRingZeroBridge
 import Spliff.UnifiedProtocol
 import Spliff.DesignLaws
 import Spliff.ConfidenceTheorems
+import Spliff.TensorCompleteness
 import Spliff.Recursion
 import Spliff.CoSpliff
 import Spliff.Srel
@@ -28,12 +29,32 @@ import Spliff.WholeSystemSecurity
 import Spliff.HardnessEstimates
 import Spliff.CoInference
 import Spliff.FullTransformer
+import Spliff.PaperExample
+import Spliff.GramCounts
+import Spliff.NarrowRange
+import Spliff.TerminalBridge
+import Spliff.B4Domain
+import Spliff.ReceiptLayout
+import Spliff.StageOneLifts
+import Spliff.BundleValidity
+import Spliff.AttentionRounding
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
 
 -- Hand-named declarations plus an exhaustive check for generated proofs.
 #assert_std_axioms
+  Spliff.WholeSystemSecurity.ReceiptLayout.global_fold_consistency
+  Spliff.TensorCompleteness.tensor_eighth
+  Spliff.PaperExample.two_folds_accept
+  Spliff.GramCounts.exchange_counts
+  Spliff.NarrowRange.Grid.fork_sound
+  Spliff.TerminalBridge.Pair.opens_full
+  Spliff.WholeSystemSecurity.Folded.B4Domain.stage_one_agreement
+  Spliff.WholeSystemSecurity.Radix.folded_field_tables_or_collision
+  Spliff.WholeSystemSecurity.Folded.Bundle.Grid.opened_bundle_sound
+  Spliff.FullTransformer.Q20.attention_two_stage
+  Spliff.TensorCompleteness.combined_guard
   Spliff.Circuits.compileDag_restrict_iff
   Spliff.Circuits.compileDagWithPorts_sat_iff
   Spliff.UnifiedProtocol.hotwire_cycle_random_point

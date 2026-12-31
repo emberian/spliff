@@ -24,6 +24,17 @@ New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Se
 \end{tabular*}
 \end{table*}
 
+\begin{table*}[t]
+\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The starred delegation row records decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrr@{}}
+\toprule
+Circuit & Platform & Path & $K$ & Prove (ms) & Size (KiB) & Verify (ms)\\\midrule
+\dataset{standalone}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
 The shared-layout CUDA experiment in \code{qwen4_35b_templates.md} builds six circuit templates for the same one-token statement.
 It took \factSharedTotal{}~s to generate and prove, with a \factSharedBytes{}-byte receipt.
 On a pinned CPU the corresponding readers took \factSharedNative{}~s in Rust and \factSharedWasm{}~s in Wasm32.
@@ -60,17 +71,6 @@ The degree-eight arithmetic uses three levels of Karatsuba multiplication, with 
 The standalone GPU measurements include proof serialization.
 \Cref{tab:standalone} keeps the times and lengths of each run together.
 
-\begin{table*}[t]
-\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The starred delegation row records decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
-\smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrr@{}}
-\toprule
-Circuit & Platform & Path & $K$ & Prove (ms) & Size (KiB) & Verify (ms)\\\midrule
-\dataset{standalone}
-\bottomrule
-\end{tabular*}
-\end{table*}
-
 For SHA-256 the matching $\factPcsStripe{}$-ring configuration took \factRtxNarrowMS{}~ms and \factRtxNarrowKiB{}~KiB in the same experiment (\code{rtx3080_standalone_turbo.csv}).
 On RX 6750 XT, moving B4 commitments and non-leaf range work to the GPU changed the AMDVLK time from \factRxHost{} to \factRxDevice{}~ms. RADV took \factRxRadv{}~ms for the GPU path.
 Each driver and configuration supplied one SHA-256 run (\code{RX6750XT.md}).
@@ -87,7 +87,7 @@ Path & Platform & A & B & Pairs & A (ms) & B (ms) & Difference & B wins\\\midrul
 \end{table*}
 
 \begin{table*}[t]
-\caption{One direct SPL transfer on Apple M2 Max. Each driver used one worker without core pinning, 20 warm-ups and 200 timed verifications. Load average at launch was \factVerifyLoad{}. Node \factVerifyNode{} ran the \factVerifyModule{}-byte SIMD128 module with zero imports. Timings in milliseconds, excluding key preparation.}\label{tab:verifier}
+\caption{One direct SPL transfer on \factVerifyCPU{}. \factVerifyAffinity{} One-minute load averages at native and Wasm launch were \factVerifyLoad{}, respectively. Node \factVerifyNode{} ran the \factVerifyModule{}-byte SIMD128 module with zero imports. Times are medians and 95th percentiles in milliseconds.}\label{tab:verifier}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrr@{}}
 \toprule
@@ -95,6 +95,24 @@ Tag & Profile & Rank & Secret rings & Bytes & Native & Native p95 & Wasm & Wasm 
 \dataset{verifier}
 \bottomrule
 \end{tabular*}
+\end{table*}
+
+\begin{table*}[t]
+\caption{Published costs and hardware. Linked system names identify the benchmark reports. Throughput for guest code counts executed instructions except where the source reports padded rows.}\label{tab:peers}
+\smalltable
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.28\textwidth} Y@{}}
+\toprule
+System and source & Hardware and workload & Reported measurement\\\midrule
+Binary Jolt~\cite[Tables 21--23]{jolt} & M5 Max, 18 threads, RV64IM only & 5.7--24.7 million instructions/s on programs executing at least four million instructions.\\
+Lattice Jolt~\cite{kestrel} & 16-core CPU, 14 RISC-V workloads & Up to 2.65 million cycles/s with Kestrel. Compact mode yields 78--90 kB, fast mode verifies in 4.5--7.5 ms.\\
+\href{https://eprint.iacr.org/2026/1983}{Jolt with Akita} (Table 7) & M4 Max, 16 cores, SHA-256 chain & 75.05 s for $2^{27}$ padded rows, median of three, excluding tracing, preprocessing and setup.\\
+\href{https://github.com/leanEthereum/leanVM}{EF leanVM} & M4 Max CPU, 1,300 leanXMSS signatures & 709 ms proving, 249.3 KiB, 7.575 ms verifying.\\
+\href{https://github.com/a16z/dovetail}{Dovetail} & M5 Max, 18 threads, 256 ML-DSA-44 signatures & 165 ms proving, 106,269 bytes, 23.6 ms verifying on one thread. Medians of 24 cold runs.\\
+\href{https://www.irreducible.com/posts/announcing-binius64}{Binius64} & AWS c7i.8xlarge, multithreaded ECDSA \texttt{ethsign} & 557.73 ms proving after 9.57 ms witness generation, 187.75 KiB, 33.65 ms verifying.\\
+\href{https://plonky3.github.io/Plonky3-recursion/appendix/benchmark.html}{Plonky3} & M4 Pro, 14 cores, 1,000 Keccak hashes & 707 ms for the base proof over KoalaBear, before recursion.\\\midrule
+SPLIFF v0.3.0 & RTX 3080, 65,536 SHA-256 compressions & \factRtxWideRate{} compressions/s for the standalone B4 run in \cref{tab:standalone}.\\
+\bottomrule
+\end{tabularx}
 \end{table*}
 
 \paragraph{Applications.}
@@ -120,9 +138,9 @@ Adding CPU workers to the discrete Radeon lost every replay pair. Adding Vulkan 
 A further XDNA~2 neural processor increased median paired cost. Enabling a device also reserves a feeder thread.
 For resident B4 on RTX 3080 the two arms split the wins.
 
-\Cref{tab:verifier} reports the four direct profiles of the local v0.3.0 release build.
-The native and WebAssembly (Wasm) drivers read identical transfer receipts with a prepared key.
-The recorded hashes in \code{paper/bench/verification.csv} identify the module and each packet.
+\Cref{tab:verifier} compares four direct profiles. For each profile the native and WebAssembly (Wasm) drivers verified the same receipt.
+Each driver prepared the key, warmed up with 20 calls and timed 200 sequential verifications with the input in memory.
+\code{paper/bench/verification.csv} records the host, launch conditions and hashes of the module and each packet.
 
 \subsection{Published Benchmarks}
 
@@ -133,22 +151,4 @@ The SPLIFF hash statement publishes each result. The VM and aggregation rows use
 For a guest program, the relevant denominator is the number of instructions executed by that program.
 For a chain of hashes, each compression consumes the preceding digest.
 The independent inputs of \cref{tab:standalone} instead share a circuit and can fill a panel simultaneously.
-The signature rows in \cref{tab:apps} time only reduction to the opening problem. The published aggregation times include proof generation.
-
-\begin{table*}[t]
-\caption{Published costs and hardware. Linked system names identify the benchmark reports. Throughput for guest code counts executed instructions except where the source reports padded rows.}\label{tab:peers}
-\smalltable
-\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.28\textwidth} Y@{}}
-\toprule
-System and source & Hardware and workload & Reported measurement\\\midrule
-Binary Jolt~\cite[Tables 21--23]{jolt} & M5 Max, 18 threads, RV64IM only & 5.7--24.7 million instructions/s on programs executing at least four million instructions.\\
-Lattice Jolt~\cite{kestrel} & 16-core CPU, 14 RISC-V workloads & Up to 2.65 million cycles/s with Kestrel. Compact mode yields 78--90 kB, fast mode verifies in 4.5--7.5 ms.\\
-\href{https://eprint.iacr.org/2026/1983}{Jolt with Akita} (Table 7) & M4 Max, 16 cores, SHA-256 chain & 75.05 s for $2^{27}$ padded rows, median of three, excluding tracing, preprocessing and setup.\\
-\href{https://github.com/leanEthereum/leanVM}{EF leanVM} & M4 Max CPU, 1,300 leanXMSS signatures & 709 ms proving, 249.3 KiB, 7.575 ms verifying.\\
-\href{https://github.com/a16z/dovetail}{Dovetail} & M5 Max, 18 threads, 256 ML-DSA-44 signatures & 165 ms proving, 106,269 bytes, 23.6 ms verifying on one thread. Medians of 24 cold runs.\\
-\href{https://www.irreducible.com/posts/announcing-binius64}{Binius64} & AWS c7i.8xlarge, multithreaded ECDSA \texttt{ethsign} & 557.73 ms proving after 9.57 ms witness generation, 187.75 KiB, 33.65 ms verifying.\\
-\href{https://plonky3.github.io/Plonky3-recursion/appendix/benchmark.html}{Plonky3} & M4 Pro, 14 cores, 1,000 Keccak hashes & 707 ms for the base proof over KoalaBear, before recursion.\\\midrule
-SPLIFF v0.3.0 & RTX 3080, 65,536 SHA-256 compressions & \factRtxWideRate{} compressions/s for the standalone B4 run in \cref{tab:standalone}.\\
-\bottomrule
-\end{tabularx}
-\end{table*}
+The published aggregation times include proof generation. The historical signature rates in \cref{tab:apps} cover independent table reductions only, excluding cross-table links and the opening proof.

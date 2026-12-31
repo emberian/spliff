@@ -69,24 +69,19 @@ It propagates the exponential weight $(339/338)^x$ through uniform signed-byte s
 For $N_Z$ live binary rows the probability of any overflow in 18 columns is at most $18N_Z2^{-35}$, including panels that reuse the challenges.
 An overflow stops the attempt before the B4 contractions.
 
-For (V1), each \code{TensorBin1} row is a product of three independent vectors of bit differences.
-Distinct entries have zero covariance.
-On a binary column of weight $h_c$ the projection thus has variance $h_c/8$ and standard deviation at most $\sqrt{2^{20}/8}\simeq362.04$.
-The entry threshold $H=524{,}800$ implies the column bound $\Bj=32H$ for $R=768$.
+For (V1), a \code{TensorBin1} row is the product of three independent vectors of bit differences.
+Let $h_c$ count ones in the entire binary column across tables and panels.
+The projection $X$ has mean zero, variance $h_c/8$ and eighth moment at most $105^3(h_c/8)^4$.
+The standard deviation is at most $362.04$ when $h_c\le 2^{20}$. A per-stack size limit alone does not imply this condition.
 
-An eighth moment controls all projections simultaneously.
-Write a difference of bits as half the difference of two independent uniform signs.
-In the expansion of an eighth power only even multiplicities contribute.
-Counting the $105$ pairings therefore gives $\mathbb E|\langle b,u\rangle|^8\le105(\norm{u}_2^2/2)^4$ for independent $\binlaw$ coordinates $b_i$.
-Condition on the other factors and use the triangle inequality in $L^4$ on the sum of squared coefficients.
-Repeating for all three factors gives at most $105^3(h_c/8)^4$.
-Centering can only reduce magnitude.
-Thus the rejection probability for these two guards is at most
+The codec accepts $[-524{,}800,523{,}775]$. This gives $\Bj=32\cdot524{,}800$ for $R=768$.
+Rejection starts at $H=523{,}776$ on the positive side.
+For the uncentered integer projection, the Lean theorem \code{combined_guard} bounds either guard failing by
 \[
- 18N_Z2^{-35} + R\sum_{c<K}105^3
+ 18N_Z2^{-35}+R\sum_{c<K}105^3
        \left(\frac{h_c}{8H^2}\right)^4 .
 \]
-For multiple projection panels sum the second term over panels.
+The theorem takes the response bound and the tensor law of each row as inputs. Columns may share draws.
 
 \paragraph{Combining tables.}
 In $\mathsf{Ex}$, $v_0=(1,1,1,0,0,0,1,0)\tp$ and $v_1=(1,0,0,1,1,0,0,0)\tp$ overlap only at coordinate $a$, giving $G=V\tp V=\bigl(\begin{smallmatrix}4&1\\1&3\end{smallmatrix}\bigr)$.
@@ -181,7 +176,7 @@ Hence $Z=W^0\Alpha$ and $\Vo=V^0\Alpha$, so (V7), (V8), and \eqref{eq:sphere} gi
 \end{proof}
 
 \begin{lemma}[Fractional clearing]\label{lem:fraction}
-Fix a fractional reference $u/\nu$ before sampling $J\gets\mathcal J$.
+Fix a fractional reference $u/\nu$ before sampling a dense $J$ with independent $\binlaw$ entries.
 Under the reference bounds and \eqref{eq:radii}, $\Pr[\norm{\ctr_q(J[u/\nu]_q)}_2\le\Bj]\le 2^{-R}$.
 \end{lemma}
 

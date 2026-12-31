@@ -91,6 +91,47 @@ pub(super) struct Record {
     seed: Node,
 }
 
+impl Record {
+    fn start(&self, j: usize) -> &Node {
+        if j % 3 == 0 {
+            &self.aux.wots[j / 3].0
+        } else {
+            &self.starts[2 * (j / 3) + j % 3 - 1]
+        }
+    }
+
+    fn active(&self, j: usize) -> u8 {
+        self.aux.wots[j / 3].1 >> (j % 3) & 1
+    }
+
+    fn state(&self, row: usize) -> State {
+        if row < GENERAL {
+            return self.states[row];
+        }
+        let j = row - GENERAL;
+        let layer = j / LAYER;
+        let (tree, leaf) = self.aux.addresses[layer];
+        let mut state = [0; 25];
+        state[..2].copy_from_slice(&node_words(&self.seed));
+        state[2] = (layer as u64) << 24;
+        state[3] = tree.swap_bytes();
+        state[4] = u64::from(leaf.swap_bytes()) << 32;
+        state[5] = tag(j % LAYER);
+        state[6..8].copy_from_slice(&node_words(self.start(j)));
+        state[8] = 31;
+        state[16] = 1 << 63;
+        state
+    }
+}
+
+fn node_words(v: &Node) -> [u64; 2] {
+    std::array::from_fn(|i| u64::from_le_bytes(v[8 * i..][..8].try_into().unwrap()))
+}
+
+fn tag(j: usize) -> u64 {
+    ((j as u64 / 15) << 32 | j as u64 % 15).swap_bytes()
+}
+
 pub(super) fn record(rec: &[u8]) -> Result<Record> {
     let mut r = Record::default();
     r.states.reserve_exact(GENERAL);
@@ -178,6 +219,7 @@ struct Plan {
     wiring: Wiring,
     absorbs: u32,
     direction: u32,
+    joined: bool,
     prefix_row: u32,
     record: TableSpec,
     rates: u32,
@@ -314,22 +356,28 @@ impl Plan {
         let digits = digit_base(true, layer);
         self.wiring.bind(Port(PUBLIC, 0, digits), v);
         let first = (layer * LAYER) as u32;
-        let mut prefix = wires(Port(PUBLIC, 0, 2), 128);
-        prefix.extend(tree);
-        prefix.resize(128 + 54, Bit::Fixed(false));
-        prefix.extend(leaf);
-        prefix.extend(fixed(layer as u64, 3));
-        self.wiring.bind(Port(F, first, SEED), &prefix);
+        let (flag, selected) = if self.joined {
+            self.wiring
+                .bind(Port(F, first, INPUT), &Self::prefix(layer, tree, 0, leaf));
+            (self.direction, self.direction + 257)
+        } else {
+            let mut prefix = wires(Port(PUBLIC, 0, 2), 128);
+            prefix.extend(tree);
+            prefix.resize(128 + 54, Bit::Fixed(false));
+            prefix.extend(leaf);
+            prefix.extend(fixed(layer as u64, 3));
+            self.wiring.bind(Port(F, first, SEED), &prefix);
+            (FLAG, CHOSEN)
+        };
         let mut ends = Vec::with_capacity(35 * 128);
         for j in 0..LAYER as u32 {
-            let row = first + j;
             self.wiring.links.push(WireLink::Copy(
                 Port(PUBLIC, 0, digits + 140 + j),
-                Port(F, row, FLAG),
+                Port(F, first + j, flag),
                 1,
             ));
             if j % 15 == 14 {
-                ends.extend(wires(Port(F, row, CHOSEN), 128));
+                ends.extend(wires(Port(F, first + j, selected), 128));
             }
         }
         self.node(&Self::prefix(layer, tree, 1, leaf), 0, &[], ends)
@@ -369,11 +417,7 @@ impl Plan {
     }
 }
 
-pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
-    let n = public.len() / 64;
-    let mut w = Witness::new(NAME, &[]);
-    let records = Arc::new(records);
-    let states = Arc::clone(&records);
+fn push_permutations(w: &mut Witness, states: Arc<Vec<Record>>, n: usize, joined: bool) -> u32 {
     let mut t = hashes::keccak(false);
     let direction = t.num_wires;
     t.forward_schedule.push(BitSliceOp::Hint {
@@ -391,10 +435,212 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         direction + 129,
         true,
     );
-    w.packed(t, n * GENERAL, move |out| {
-        out.generated(|i| states[i / GENERAL].states[i % GENERAL]);
-        out.bits(1, |i| states[i / GENERAL].directions[i % GENERAL].into());
+    let per = if joined { ROWS } else { GENERAL };
+    let tail = direction + 385;
+    if joined {
+        // Both selectors use the same left input, flag and s*a mask.
+        // The right input is a sibling on paths and the digest on F.
+        t.num_wires += 128;
+        for i in 0..128 {
+            let a = INPUT + 384 + i;
+            let b = OUT + i;
+            let dst = direction + 257 + i;
+            let mask = direction + 129 + i;
+            t.forward_schedule.extend([
+                BitSliceOp::Xor {
+                    dst,
+                    a,
+                    b: direction,
+                },
+                BitSliceOp::Maj3 { dst, a, b, c: dst },
+            ]);
+            t.constraints.push(SparseRow::bilinear_product(
+                vec![(dst, 1), (a, -1), (mask, 1)],
+                vec![(direction, 1)],
+                vec![(b, 1)],
+            ));
+        }
+        // The distance from the fixed F suffix is in 0..=1088. Pin
+        // this single integer to zero on F rows, leaving all other
+        // sponge inputs unrestricted.
+        let mut distance = vec![(1, 6, 0)];
+        for i in 512..1600 {
+            let flipped = i < 517 || i == 1087;
+            distance.push((INPUT + i, if flipped { -1 } else { 1 }, 0));
+        }
+        for bit in 0..11 {
+            t.forward_schedule.push(BitSliceOp::Hint {
+                dst: tail + bit,
+                hint_idx: t.num_hints,
+            });
+            distance.push((tail + bit, -1, bit as u8));
+            t.num_hints += 1;
+            t.num_wires += 1;
+        }
+        t.constraints.push(SparseRow::weighted(distance));
+    }
+    w.packed(t, n * per, move |out| {
+        // Contiguous groups keep the WOTS layer and step strides
+        // valid across signatures, even when sharing one table.
+        let locate = |i: usize| {
+            if i < n * GENERAL {
+                (&states[i / GENERAL], i % GENERAL)
+            } else {
+                let j = i - n * GENERAL;
+                (&states[j / STEPS], GENERAL + j % STEPS)
+            }
+        };
+        out.generated(|i| {
+            let (r, row) = locate(i);
+            r.state(row)
+        });
+        out.bits(1, |i| {
+            let (r, row) = locate(i);
+            if row < GENERAL {
+                r.directions[row].into()
+            } else {
+                r.active(row - GENERAL).into()
+            }
+        });
+        if joined {
+            out.bits(11, |i| {
+                if i >= n * GENERAL {
+                    return 0;
+                }
+                let mut state = states[i / GENERAL].states[i % GENERAL];
+                state[8] ^= 31;
+                state[16] ^= 1 << 63;
+                state[8..].iter().map(|x| u64::from(x.count_ones())).sum()
+            });
+        }
     });
+    direction
+}
+
+fn push_chains(w: &mut Witness, chains: Arc<Vec<Record>>, n: usize) {
+    let id = w.packed(chain_table(), n * STEPS, move |out| {
+        out.generated(|i| {
+            let r = &chains[i / STEPS];
+            let [a, b] = node_words(r.start(i % STEPS));
+            let [c, d] = node_words(&r.seed);
+            [a, b, c, d]
+        });
+        out.bits(63, |i| {
+            let (tree, leaf) = chains[i / STEPS].aux.addresses[i % STEPS / LAYER];
+            tree | (u64::from(leaf) << 54)
+        });
+        out.bits(14, |i| {
+            let j = i % STEPS;
+            let active = chains[i / STEPS].active(j);
+            (j / LAYER | j % LAYER / 15 << 3 | j % 15 << 9 | (active as usize) << 13) as u64
+        });
+    });
+    assert_eq!(id, F);
+}
+
+// Resolve logical ports after coalescing the single-record template.
+// F follows the general rows but has a different per-record pitch.
+fn join_links(links: &mut [WireLink], n: usize) {
+    let locate = |p: Port| match p {
+        Port(HASH, _, _) => (p, GENERAL as u32),
+        Port(PUBLIC, _, _) => (p, 1),
+        Port(F, row, wire) => (Port(HASH, (n * GENERAL) as u32 + row, wire), STEPS as u32),
+        _ => unreachable!(),
+    };
+    for link in links {
+        *link = match *link {
+            WireLink::Copy(a, b, len) => {
+                let (a, da) = locate(a);
+                let (b, db) = locate(b);
+                if n == 1 {
+                    WireLink::Copy(a, b, len)
+                } else {
+                    WireLink::CopyStride(a, b, len, n as u16, da, db)
+                }
+            }
+            WireLink::Pin(a, len, value) => {
+                let (a, da) = locate(a);
+                if n == 1 {
+                    WireLink::Pin(a, len, value)
+                } else {
+                    WireLink::PinStride(a, len, value, n as u16, da)
+                }
+            }
+            _ => unreachable!(),
+        };
+    }
+}
+
+fn chain_links(links: &mut Vec<WireLink>, n: usize, joined: bool, direction: u32) {
+    let (table, seed, tag_wire, start, selected) = if joined {
+        (HASH, INPUT, INPUT + 320, INPUT + 384, direction + 257)
+    } else {
+        (F, SEED, TAG, START, CHOSEN)
+    };
+    let layers = 7 * n;
+    let first = if joined { (n * GENERAL) as u32 } else { 0 };
+    let port = |j, wire| Port(table, first + j, wire);
+    if joined {
+        for (row, count) in crate::stride_runs(n * STEPS) {
+            links.push(WireLink::PinStride(
+                port(row, direction + 385),
+                11,
+                0,
+                count,
+                1,
+            ));
+        }
+    }
+    for j in 0..LAYER as u32 {
+        if j != 0 {
+            copy_rows(
+                links,
+                port(0, seed),
+                port(j, seed),
+                (tag_wire - seed) as u16,
+                layers,
+                LAYER as u32,
+            );
+        }
+        let (bits, value) = if joined {
+            (64, tag(j as usize))
+        } else {
+            (10, u64::from(j / 15 | (j % 15) << 6))
+        };
+        links.push(WireLink::PinStride(
+            port(j, tag_wire),
+            bits,
+            value,
+            layers as u16,
+            LAYER as u32,
+        ));
+    }
+    for step in 1..15 {
+        copy_rows(
+            links,
+            port(step - 1, selected),
+            port(step, start),
+            128,
+            layers * 35,
+            15,
+        );
+    }
+}
+
+pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
+    let n = public.len() / 64;
+    // Both permutation widths occupy the same B4 bucket. Avoid a
+    // separate stack for small batches and near a power-of-two boundary
+    // where general rows alone would take over 1/16 of the padded rows.
+    let joined = n * ROWS <= 32 * 1024 || n * GENERAL * 16 > (n * ROWS).next_power_of_two();
+    assemble_tables(public, records, joined)
+}
+
+pub(super) fn assemble_tables(public: Vec<u8>, records: Vec<Record>, joined: bool) -> Witness {
+    let n = public.len() / 64;
+    let mut w = Witness::new(NAME, &[]);
+    let records = Arc::new(records);
+    let direction = push_permutations(&mut w, Arc::clone(&records), n, joined);
     // Put the 30 T_l absorptions in the record row. This avoids a
     // separate padded B4 group and a per-bit cross-row XOR sumcheck.
     let mut record = statement_table(true);
@@ -417,6 +663,7 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         },
         absorbs: 0,
         direction,
+        joined,
         prefix_row: 0,
         rates,
         record,
@@ -443,66 +690,13 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         bindings: plan.wiring.links,
     };
     hw.coalesce_bindings();
-    let chains = Arc::clone(&records);
-    let id = w.packed(chain_table(), n * STEPS, move |out| {
-        out.generated(|i| {
-            let r = &chains[i / STEPS];
-            let j = i % STEPS;
-            let value = if j % 3 == 0 {
-                &r.aux.wots[j / 3].0
-            } else {
-                &r.starts[2 * (j / 3) + j % 3 - 1]
-            };
-            let node = |v: &Node, start| u64::from_le_bytes(v[start..][..8].try_into().unwrap());
-            [
-                node(value, 0),
-                node(value, 8),
-                node(&r.seed, 0),
-                node(&r.seed, 8),
-            ]
-        });
-        out.bits(63, |i| {
-            let (tree, leaf) = chains[i / STEPS].aux.addresses[i % STEPS / LAYER];
-            tree | (u64::from(leaf) << 54)
-        });
-        out.bits(14, |i| {
-            let j = i % STEPS;
-            let active = chains[i / STEPS].aux.wots[j / 3].1 >> (j % 3) & 1;
-            (j / LAYER | j % LAYER / 15 << 3 | j % 15 << 9 | (active as usize) << 13) as u64
-        });
-    });
-    assert_eq!(id, F);
-    repeat_links(&mut hw.bindings, n, &w);
-    // The address and step pattern repeats across all layers and records.
-    for j in 0..LAYER as u32 {
-        if j != 0 {
-            copy_rows(
-                &mut hw.bindings,
-                Port(F, 0, SEED),
-                Port(F, j, SEED),
-                (TAG - SEED) as u16,
-                n * 7,
-                LAYER as u32,
-            );
-        }
-        hw.bindings.push(WireLink::PinStride(
-            Port(F, j, TAG),
-            10,
-            u64::from(j / 15 | (j % 15) << 6),
-            (n * 7) as u16,
-            LAYER as u32,
-        ));
+    if joined {
+        join_links(&mut hw.bindings, n);
+    } else {
+        push_chains(&mut w, records, n);
+        repeat_links(&mut hw.bindings, n, &w);
     }
-    for step in 1..15 {
-        copy_rows(
-            &mut hw.bindings,
-            Port(F, step - 1, CHOSEN),
-            Port(F, step, START),
-            128,
-            n * 7 * 35,
-            15,
-        );
-    }
+    chain_links(&mut hw.bindings, n, joined, direction);
     w.srel.hotwire = Some(hw);
     w
 }
@@ -534,10 +728,8 @@ fn chain_digest_and_selection() {
                 .iter()
                 .rev()
                 .fold(0u64, |v, &b| 2 * v + b as u64);
-            bytes[last - 3..=last].copy_from_slice(&(value as u32).to_be_bytes());
-            if base == TREE {
-                bytes[24..32].copy_from_slice(&value.to_be_bytes());
-            }
+            let len = if base == TREE { 8 } else { 4 };
+            bytes[last + 1 - len..=last].copy_from_slice(&value.to_be_bytes()[8 - len..]);
         }
         for (offset, base) in [(0, SEED), (48, START)] {
             for j in 0..128 {

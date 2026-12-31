@@ -4076,6 +4076,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projection_codec_boundaries() {
+        assert_eq!(decomp_y_1024(-524801), None);
+        assert_eq!(decomp_y_1024(-524800), Some([-512, -512]));
+        assert_eq!(decomp_y_1024(523775), Some([511, 511]));
+        assert_eq!(decomp_y_1024(523776), None);
+    }
+
+    #[test]
     fn linked_b4_host_rounds_and_receipt() {
         use spliff_core::{
             srel::{HotwireLinkSpec, Port, SparseRow, WireLink},

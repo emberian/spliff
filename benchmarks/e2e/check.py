@@ -5,7 +5,7 @@ import math
 import sys
 from statistics import median
 
-from collect import HERE, RX, ZEN, read
+from collect import HERE, PROFILE_HOSTS, RX, ZEN, read
 from release import CASES, HASHES
 
 PROFILES = {
@@ -15,7 +15,6 @@ PROFILES = {
     "StatisticalLhlZk72": (4, 26, 78, 26),
     "CoSpliffZk": (5, 26, 109, 30),
 }
-HOSTS = {"m2-max": "scheduler", RX: "cpu2", ZEN: "cpu2-4000MHz"}
 
 
 def profile(r):
@@ -31,8 +30,6 @@ def digest(s):
 
 def check_profiles():
     wide = read(HERE / "verifier_profiles_v03.csv")
-    paper = read(HERE.parents[1] / "paper/bench/verification.csv")
-    assert [{k: r[k] for k in paper[0]} for r in wide if r["platform"] == "m2-max"] == paper
     data = {(r["platform"], r["profile"]): r for r in wide}
     assert len(wide) == len(data) == 12
     proofs = {}
@@ -45,7 +42,8 @@ def check_profiles():
         pair = data[host, name]
         profile(r)
         profile(pair)
-        assert r["affinity"] == pair["affinity"] == HOSTS[host]
+        _, model, mask = PROFILE_HOSTS[host]
+        assert model in pair["cpu_model"] and r["affinity"] == pair["affinity"] == mask
         assert r["workload"] == "spl" and r["format"] == "SPLF60-v2" and r["needs_replay"] == "false"
         assert r["tables"] == r["columns"] == pair["columns"] == r["threads"] == "1"
         assert r["warmups"] == "20" and r["trials"] == pair["trials"] == "200"
@@ -71,7 +69,7 @@ def check_profiles():
         metric = "native_single_table_max_ms" if kind == "native" else "wasm_simd128_single_table_max_ms"
         worst[metric] = max(worst.get(metric, 0), math.ceil(float(r["median_us"])) / 1000)
     assert seen == {
-        (h, k, p) for h in HOSTS for k in ("native", "wasm32+simd128") for p in list(PROFILES)[:4]
+        (h, k, p) for h in PROFILE_HOSTS for k in ("native", "wasm32+simd128") for p in list(PROFILES)[:4]
     }
     return dict(worst, clean=True, false_accepts=0, tamper_rejections=25, trials=200, wasm_imports=0)
 

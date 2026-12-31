@@ -143,8 +143,8 @@ In $R_{60}$ of degree $64$, the constant coefficients $[X^0](X^s w)$ for $0\le s
 
 The binary \code{.srel} relation encodes the forward schedule, sparse constraints and links.
 The verifier key binds these bytes.
-For a fixed shape, the single-table hashes, \code{ShieldedJoin}, row-count-pinned \code{pq_sigs} and the statically scheduled RV64IM program in \code{rollup.rs} have program-only keys.
-They can be constructed before a witness is known.
+For a fixed shape the single-table hashes, \code{ShieldedJoin}, the fixed-row tree signature relations and the statically scheduled RV64IM program in \code{rollup.rs} have program-only keys.
+ML-DSA-44 also takes a per-record squeeze schedule. Pins embed record bytes and the derived $\mu$ into the relation, so changing the public input can change the key even at fixed counts.
 
 \code{rv64im/relation.rs} specializes the SSA tables to the executed blocks.
 The \code{solana_slot} relation also incorporates the selected trace.

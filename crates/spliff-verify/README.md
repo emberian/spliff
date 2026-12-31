@@ -120,11 +120,19 @@ key and the 2,048-ring tree key remain prefixes of the wide matrix.
 The prover rejects any recursive fold coefficient outside signed i16.
 Layout capacity alone does not guarantee successful narrowing.
 
-The last fold takes up to 24,576 digit rings in groups of 1,024. Each
-group sends a rounded image and 64 masked partial evaluations. The
-verifier uses these and one mask image to derive the commitment and
-evaluation for a single Whiteout opening. The [layout measurements](../spliff-prover/benchmarks/pcs-layout.md)
-break down the wire cost, including the terminal response.
+At the 24,576 radix-four ring cutoff the [LogUp leaf](src/pcs/layers/logup.rs)
+encodes each logical coefficient as a balanced 12-bit digit and a signed
+3-bit or 4-bit high digit. The two histograms and the masks are private
+parts of the committed vector. A masked fraction tree checks the two
+lookups. A linear sumcheck batches the resulting evaluation with the
+parent claim and the equations on the masks.
+
+The largest vector has 6,495 rings in 13 columns of up to 512 rings.
+One column uses one rounded image and no partial evaluations. With
+multiple columns, each sends one image and 64 masked partials. A
+separate image binds the linear masks. The verifier derives one
+Whiteout opening from these messages. The layout changes the folded
+wire lengths and transcript. Regenerate pre-LogUp folded receipts.
 
 ## Explicit replay bindings
 
@@ -150,8 +158,8 @@ both first-use and prepared-key timings on larger relations.
 
 Run the standalone checks from the workspace root. The last two commands
 include the full RV64IM and SHA-256 batches. The opt-in `hash64k` test
-also enforces the outstanding 300,000-byte target. The [current folded
-receipts](../spliff-prover/benchmarks/pcs-layout.md) exceed that target.
+also enforces the outstanding 300,000-byte target. The [earlier layout
+measurements](../spliff-prover/benchmarks/pcs-layout.md) predate the LogUp leaf.
 
 ```sh
 cargo test --release -p spliff-prover --test standalone --test folded_standalone

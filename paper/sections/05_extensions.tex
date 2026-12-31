@@ -53,10 +53,10 @@ The first incorrect panel must survive the column combination, the epoch polynom
 The Qwen4 integer graph uses Q20 fixed point, with scale $2^{20}$.
 A matrix product can be checked by reconstructing the raw dot product from its rounded quotient, remainder and tie bit.
 Integer brackets specify root-mean-square normalization (RMSNorm).
-A quotient row checks the weighted average of values at causally available positions in softmax attention.
+Attention rounds each causal probability to Q20, then rounds and clamps its signed dot product with the values. With equal weights and raw values 0 and 1, the output is 1, whereas a single Euclidean quotient gives 0.
 
 In a mixture of experts (MoE), ranking experts by $256\,\mathrm{score}_e-e$ breaks ties by the smaller index.
-Only the eight selected experts contribute to the sum over 256 candidates.
+Eight of the 256 routed experts contribute alongside a separate shared expert.
 Skipping zero contributions gives the same folded values and hence the same output under any deterministic encoder.
 Boundary commitments connect one layer's output to the next input.
 The vocabulary head compares the selected logit to each competitor using 58-bit slacks and chooses the first maximum.

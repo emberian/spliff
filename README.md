@@ -20,7 +20,7 @@ target/release/spliff contract spl --rows 1 \
 target/release/spliff verify "$demo/transfer.srel" "$demo/input.bin" "$demo/proof.bin"
 ```
 
-`VerifierKey::verify` verifies standalone direct (`columns = 1`) and standalone folded (`columns = 3, 5`) `SPLF60` v2 receipts from the relation and statement alone. Replay-bound composite receipts require an independently computed `FoldBinding` (`--replay`), and explicit `SPLL60` link receipts are for public fixtures only. Only direct receipts mask their whole transcript: a folded receipt lets its holder test a candidate witness, whatever the terminal profile, and `try_prove_hiding` refuses to produce one. See [verification modes](crates/spliff-verify/README.md), [link messages](crates/spliff-verify/LINKS.md), and [terminal profiles](crates/spliff-verify/TERMINAL.md).
+`VerifierKey::verify` verifies standalone direct (`columns = 1`) and standalone folded (`columns = 3, 5`) `SPLF60` v2 receipts from the relation and statement alone. Replay-bound composite receipts require an independently computed `FoldBinding` (`--replay`), and explicit `SPLL60` link receipts are for public fixtures only. Direct and folded standalone receipts mask intermediate messages. Use `verify_hiding` to check a receipt against the requested profile. Replay receipts expose a hash of unblinded images. See [verification modes](crates/spliff-verify/README.md), [link messages](crates/spliff-verify/LINKS.md), and [terminal profiles](crates/spliff-verify/TERMINAL.md).
 
 ## co-SPLIFF
 
@@ -34,7 +34,7 @@ The Rust host streams [SREL tables](srel/README.md) through a [common engine](cr
 
 | Measured end-to-end task | Result and boundary | Record |
 | --- | --- | --- |
-| Standalone direct verification, one SPL transfer on M2 Max (`SPLF60` v2 `CompactZk`, prepared key) | 16,813 bytes (16.42 KiB), 0.496 ms native median, 2.074 ms zero-import Wasm SIMD128 median (239,081 B module) | [Verifier trials](paper/bench/verification.csv) |
+| Standalone direct verification, one SPL transfer on Ryzen AI 9 HX PRO 370 (`SPLF60` v2 `CompactZk`, prepared key, CPU affinity unrecorded) | 21,612 bytes (21.11 KiB), 0.157 ms native median, 0.489 ms zero-import Wasm SIMD128 median (556,419 B module) | [Verifier trials](paper/bench/verification.csv) |
 | Standalone folded 65,536 SHA-256 block compressions (`needs_replay=false`, `columns=4`, `ZeroAbortZk`, Core i9-12900 + RX 6750 XT `cpu+vulkan`, 1 run) | 65,974.1 ms total prove, 172.21 KiB receipt, 42.2 ms standalone verify | [Standalone co-execution](benchmarks/e2e/all_silicon_coexecution.csv) |
 | Unsloth Qwen4-35B-A3B UD-Q4_K_M, layer 0, one token, 16 CPU threads | 15.67 s proving, 372,724 proof bytes for stable top-eight routing and 27 integer projections. Floating-point transitions are checked separately. | [GGUF measurements and public inputs](benchmarks/e2e/unsloth_qwen4_35b_q4km.md) |
 | Replay-bound 65,536 SHA-256 block compressions (Stage 1 + PM60 opening, excluding independent replay), RTX 3080 (`cuda`, 512 panels) | 386.1 ms median, 36.36 KiB replay-bound receipt | [Composite trials](benchmarks/composite/sha64k.csv) |
