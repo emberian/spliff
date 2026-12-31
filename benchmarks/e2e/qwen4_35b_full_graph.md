@@ -13,7 +13,7 @@ T counts new tokens in one causal sequence. The proof uses a one-token prompt. T
 | T | Native tok/s | Proved tok/s | Outcome |
 |---:|---:|---:|:---|
 | 1 | 45.136325 | 0.0037993955 | Accepted by native and Wasm readers |
-| 16 | 55.183630 | 0.0062191528 | All 56 segments sealed and self-verified |
+| 16 | 55.183630 | 0.0062191528 | All 56 segments accepted by native and Wasm readers |
 | 64 | 63.355267 | | First layer exceeded the original CUDA staging capacity |
 | 256 | 64.308522 | | Explicit token statement exceeds the format limit |
 | 1024 | 63.822851 | | Explicit token statement exceeds the format limit |
@@ -46,7 +46,9 @@ The first receipt predates the optional causal kernels. Its matrix projections, 
 
 ## Verification
 
-The T = 16 packet is **49,321,538 bytes**, with a **108-byte statement**. SHA-256 is `80f245c0957577fafb9fd7b3eee3d58e34c3652d0e9f505fc33be9c39ac5d6a4`. The generation host verified it in 1,791.250160 s. It uses an intermediate version of the quotient layout and the wide CUDA path. The matching 64-bit Wasm reader uses SIMD128.
+The T = 16 packet is **49,321,538 bytes**, with a **108-byte statement**. SHA-256 is `80f245c0957577fafb9fd7b3eee3d58e34c3652d0e9f505fc33be9c39ac5d6a4`. The generation host verified it in 1,791.250160 s. It uses an intermediate version of the quotient layout and the wide CUDA path. The independent one-core checks took **1,971.003532 s** in native Rust and **2,052.074523 s** under Node 26.13 with Wasm64 SIMD128. Both readers rejected 25/25 receipt mutations. Wasm read 27,462 authenticated pages on its acceptance pass. Its linear memory reached 7,208.875 MiB.
+
+### Single-token checks
 
 The T = 1 receipt is **24,234,394 bytes**. Its SHA-256 is `e06138f393100e11fb6fe4a871c755843c48b9646630b325db6959189e0b1d2a`. The 48-byte statement contains the 32-byte model root, two u32 lengths and two u32 token IDs. No layer input is public. The reader takes authenticated pages from the two local shards. The receipt includes the route addresses and boundary commitments.
 
