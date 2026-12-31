@@ -6,7 +6,8 @@ fn constant(v: u64) -> Word {
     from_fn(|i| (v >> i) as u32 & 1)
 }
 
-const SCRATCH: u32 = 2 + 768;
+pub(super) const DIGEST: u32 = 2 + 768;
+const SCRATCH: u32 = DIGEST + 512;
 const TEMP: u32 = SCRATCH + 6;
 const TEMPS: u32 = 7;
 
@@ -42,6 +43,11 @@ impl Operand<'_> {
                 } else {
                     x[(j + c) % 64]
                 };
+                if a <= 1 && b <= 1 && c <= 1 {
+                    let parity = a ^ b ^ c;
+                    terms.push((parity, 1, shift));
+                    return parity;
+                }
                 let carry = t.num_wires;
                 t.num_wires += 1;
                 t.forward_schedule.push(BitSliceOp::SkipAdd {
@@ -62,7 +68,7 @@ impl Operand<'_> {
 // serial carries. Complement plus the low carry implements subtraction.
 fn add(t: &mut TableSpec, args: &[Operand<'_>], digest: Option<u32>) -> Word {
     let n = args.len() - 1;
-    assert!(matches!(args[0], Input(_)) && matches!(n, 1 | 3 | 5));
+    assert!(matches!(args[0], Input(_)) && matches!(n, 1 | 3..=5));
     let mut out = [0; 64];
     let mut carry = [0; 5];
     carry[0] = args.iter().filter(|v| matches!(v, Complement(_))).count() as u32;
@@ -119,11 +125,18 @@ fn add(t: &mut TableSpec, args: &[Operand<'_>], digest: Option<u32>) -> Word {
                 2
             }
             _ => {
-                t.forward_schedule.push(BitSliceOp::PopCount {
-                    dst,
-                    inputs: carry.to_vec(),
+                // Four or five serial carries fit in three digits.
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo: dst + 1,
+                    dst_hi: dst + 2,
+                    inputs: [carry[0], carry[1], carry[2], carry[3], carry[4], 0, 0],
                 });
-                4
+                let mut a = carry[0];
+                for &b in &carry[1..n] {
+                    t.forward_schedule.push(BitSliceOp::Xor { dst, a, b });
+                    a = dst;
+                }
+                3
             }
         };
         t.num_wires += bits;
@@ -138,7 +151,7 @@ fn add(t: &mut TableSpec, args: &[Operand<'_>], digest: Option<u32>) -> Word {
 // then the signed root. The leader key is fixed by the slot schedule.
 pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
     let mut t = public_table(768);
-    t.num_wires += TEMPS;
+    t.num_wires += 512 + TEMPS;
     let mut m: Vec<Word> = (0..12)
         .map(|j| {
             from_fn(|i| {
@@ -166,16 +179,25 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
     }
     let init = H512_512.map(constant);
     let mut state = init;
-    for (k, w) in K64.into_iter().zip(m) {
+    for (round, (k, w)) in K64.into_iter().zip(m).enumerate() {
+        let last = round == K64.len() - 1;
         let [a, b, c, d, e, f, g, h] = state;
         let ch = from_fn(|i| {
+            if e[i] == 0 || f[i] == g[i] {
+                return g[i];
+            }
+            if e[i] == 1 {
+                return f[i];
+            }
             let dst = t.num_wires;
             t.num_wires += 1;
             choose(&mut t, TEMP, dst, e[i], f[i], g[i]);
             dst
         });
         let maj = from_fn(|i| majority(&mut t, a[i], b[i], c[i]));
-        // E' = D + T1, so A' = E' - D + T2 modulo 2^64.
+        // E' = D + T1, so A' = E' - D + T2 modulo 2^64. In the last
+        // round absorb IV[4] into K and correct A' by IV[0] - IV[4].
+        let k = if last { k.wrapping_add(H512_512[4]) } else { k };
         let next_e = add(
             &mut t,
             &[
@@ -186,37 +208,31 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
                 Input(&w),
                 Input(&d),
             ],
-            None,
+            last.then_some(DIGEST + 4 * 64),
         );
+        let correction = constant(H512_512[0].wrapping_sub(H512_512[4]));
+        let args = [
+            Input(&next_e),
+            Complement(&d),
+            Sigma(&a, [28, 34, 39], false),
+            Input(&maj),
+            Input(&correction),
+        ];
         let next_a = add(
             &mut t,
-            &[
-                Input(&next_e),
-                Complement(&d),
-                Sigma(&a, [28, 34, 39], false),
-                Input(&maj),
-            ],
-            None,
+            &args[..4 + usize::from(last)],
+            last.then_some(DIGEST),
         );
         state = [next_a, a, b, c, next_e, e, f, g];
     }
-    let bound = (Nat::from(1u8) << 256usize) - l;
-    let mut carry = 0;
-    for i in 0..256 {
-        carry = majority(&mut t, 258 + i, bound.bit(i as u64) as u32, carry);
-    }
-    linear(&mut t, [(carry, 1)]);
-    // Reserve the sixteen overflow bits before the contiguous digest.
-    let digest = t.num_wires + 16;
-    for i in 0..8 {
+    canonical(&mut t, 258, 256, l);
+    for i in [1, 2, 3, 5, 6, 7] {
         add(
             &mut t,
             &[Input(&init[i]), Input(&state[i])],
-            Some(digest + i as u32 * 64),
+            Some(DIGEST + i as u32 * 64),
         );
     }
-    assert_eq!(t.num_wires, digest);
-    t.num_wires += 512;
     for dst in SCRATCH..SCRATCH + TEMPS {
         t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
     }

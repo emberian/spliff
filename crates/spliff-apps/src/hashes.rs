@@ -658,11 +658,41 @@ fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
 
 mod circuit;
 mod compact;
-pub(crate) use compact::{blake3_keyed_block, keccak, xof_block, TreeNodes};
+pub(crate) use compact::{account_xof_block, blake3_keyed_block, keccak, xof_block, TreeNodes};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_xof_binds_dead_inputs_and_both_output_halves() {
+        let t = account_xof_block();
+        assert_eq!((t.num_wires, t.constraints.len()), (16_384, 7_695));
+        let mut block = Block::new(IV, &[0xa5; 64], 12);
+        block.counter = u64::from(u32::MAX);
+        let mut hints: Vec<_> = (0..896)
+            .map(|i| block.field(i / 32) >> (i % 32) & 1 != 0)
+            .collect();
+        let mut row = t.checked_row(&[], &hints).unwrap();
+        for (i, word) in block.blake16().into_iter().enumerate() {
+            for j in 0..32 {
+                assert_eq!(row[2 + i * 32 + j], word >> j & 1 != 0);
+            }
+        }
+        for bit in (24 * 32 + 7..25 * 32)
+            .chain(25 * 32 + 4..26 * 32)
+            .chain(27 * 32..896)
+        {
+            hints[bit] = true;
+            assert!(t.checked_row(&[], &hints).is_none(), "hint {bit}");
+            hints[bit] = false;
+        }
+        for bit in (2..514).step_by(19) {
+            row[bit] ^= true;
+            assert!(!t.check_assignment(&row), "wire {bit}");
+            row[bit] ^= true;
+        }
+    }
+
     #[test]
     fn lamport_binds_message_key_and_preimage() -> Result<()> {
         let w = lamport(&[0x5a, 0x81])?;

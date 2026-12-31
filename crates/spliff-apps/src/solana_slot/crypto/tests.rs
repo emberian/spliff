@@ -21,7 +21,7 @@ fn slot_leaders_and_sha512() -> Result<()> {
     );
     let l = (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128);
     let t = sha::leader(&a, &l);
-    assert_eq!((t.num_wires, t.constraints.len()), (50_905, 34_514));
+    assert_eq!((t.num_wires, t.constraints.len()), (49_449, 33_304));
     assert!(t
         .constraints
         .iter()
@@ -43,17 +43,24 @@ fn slot_leaders_and_sha512() -> Result<()> {
     };
     let mut data = [input.as_slice(), &le(&(&l - 1u8), 32), &input].concat();
     let mut row = t.checked_row(&bits(&data), &[]).unwrap();
-    let last = row.len() - 512;
-    assert_eq!(row[last..], bits(&expected));
+    let digest = sha::DIGEST as usize;
+    assert_eq!(row[digest..digest + 512], bits(&expected));
     let overflow = t
         .forward_schedule
         .iter()
         .find_map(|op| match op {
-            BitSliceOp::PopCount { dst, .. } => Some(*dst as usize),
+            BitSliceOp::SkipAdd {
+                dst_lo,
+                dst_hi,
+                inputs,
+            } if inputs[4] != 0 && dst_lo + 1 == *dst_hi => Some(*dst_lo as usize - 1),
             _ => None,
         })
         .unwrap();
-    for bit in [last, overflow, overflow + 3] {
+    for bit in (digest..digest + 512)
+        .step_by(21)
+        .chain(overflow..overflow + 3)
+    {
         row[bit] ^= true;
         assert!(!t.check_assignment(&row));
         row[bit] ^= true;
@@ -61,6 +68,41 @@ fn slot_leaders_and_sha512() -> Result<()> {
     data[32..64].copy_from_slice(&le(&l, 32));
     assert!(t.checked_row(&bits(&data), &[]).is_none());
     Ok(())
+}
+
+#[test]
+fn constant_carry_runs_bind_the_modulus_boundary() {
+    use ark_ff::{BigInteger, PrimeField};
+    for (p, width) in [
+        ((Nat::from(1u8) << 255usize) - 19u8, 256),
+        (
+            (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128),
+            256,
+        ),
+        (
+            Nat::from_bytes_le(&ark_bls12_381::Fq::MODULUS.to_bytes_le()),
+            384,
+        ),
+    ] {
+        let mut t = table("canonical", width);
+        canonical(&mut t, 2, width, &p);
+        for x in [
+            Nat::default(),
+            &p - 1u8,
+            p.clone(),
+            &p + 1u8,
+            (Nat::from(1u8) << width as usize) - 1u8,
+        ] {
+            let bits: Vec<_> = (0..width).map(|i| x.bit(i.into())).collect();
+            assert_eq!(t.check_forward_satisfies_matrix(&[], &bits), x < p);
+        }
+        let mut row = t.checked_row(&[], &vec![false; width as usize]).unwrap();
+        for i in 2 + width as usize..row.len() {
+            row[i] ^= true;
+            assert!(!t.check_assignment(&row), "carry {i}");
+            row[i] ^= true;
+        }
+    }
 }
 
 // The matrix constrains the digit sums and the carry chain. Product links
@@ -282,11 +324,14 @@ fn journal_links() -> Result<()> {
     let key = [0x31; 32];
     let neg = xof(&key, &mut blocks);
     let pos = xof(&[&[1u8][..], &key].concat(), &mut blocks);
-    j.record(&blocks, 0..32, 32..64, &key, &neg, &pos)?;
+    // Exercise a complete group, its link to a partial group and padding.
+    for _ in 0..7 {
+        j.record(&blocks, 0..32, 32..64, &key, &neg, &pos)?;
+    }
     j.emit(&mut w, blocks)?;
     let id = 1;
     let t = &w.srel.tables[id];
-    assert_eq!(t.num_wires, 2114);
+    assert_eq!(t.num_wires, 7298);
     assert!(t.constraints.iter().all(|r| r.is_linear()));
     let mut rows: Rows = w
         .streams
@@ -310,12 +355,13 @@ fn journal_links() -> Result<()> {
         .collect();
     assert!(links.iter().all(|&e| holds(&rows, e)));
     let row = &mut rows[id][32];
-    row[2050] ^= true;
+    let next = journal::NEXT as usize;
+    row[next + 512] ^= true;
     assert!(!t.check_assignment(row));
-    row[2050] ^= true;
-    let bit = (0..512).find(|&i| !row[2 + i] && !row[1538 + i]).unwrap();
+    row[next + 512] ^= true;
+    let bit = (0..512).find(|&i| !row[2 + i] && !row[next + i]).unwrap();
     row[2 + bit] = true;
-    row[1538 + bit] = true;
+    row[next + bit] = true;
     assert!(t.check_assignment(row));
     assert!(links.iter().any(|&e| !holds(&rows, e)));
     Ok(())

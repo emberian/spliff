@@ -227,10 +227,7 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
             .finalize()
             .into();
         let (wide, h) = scalar.reduce(&hash);
-        let width = c.batches.borrow()[(row.0 - c.first) as usize]
-            .spec
-            .num_wires;
-        c.copy(Port(row.0, row.1, width - 512), wide, 512);
+        c.copy(Port(row.0, row.1, sha::DIGEST), wide, 512);
         let (x, y) = decompress(&f.p, &d.val(), sig[..32].try_into()?)?;
         let r = Edwards(f.var(x), f.var(y));
         c.copy(r.1.port, row, 255);

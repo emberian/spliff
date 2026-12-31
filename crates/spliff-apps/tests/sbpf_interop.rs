@@ -72,6 +72,68 @@ fn sbpf_vm_interop() -> spliff_apps::Result<()> {
 }
 
 #[test]
+fn sbpf_vm_alu32() -> spliff_apps::Result<()> {
+    for (version, reference) in [
+        (sbpf_vm::Version::V2, SBPFVersion::V2),
+        (sbpf_vm::Version::V3, SBPFVersion::V3),
+    ] {
+        // Observe r0 after each operation so a later narrowing cannot
+        // hide a wrong sign extension. The register shift uses only 5 bits.
+        for code in [
+            ebpf::ADD32_IMM,
+            ebpf::ADD32_REG,
+            ebpf::SUB32_IMM,
+            ebpf::SUB32_REG,
+            ebpf::OR32_IMM,
+            ebpf::OR32_REG,
+            ebpf::AND32_IMM,
+            ebpf::AND32_REG,
+            ebpf::XOR32_IMM,
+            ebpf::XOR32_REG,
+            ebpf::MOV32_IMM,
+            ebpf::MOV32_REG,
+            ebpf::LSH32_IMM,
+            ebpf::LSH32_REG,
+            ebpf::RSH32_IMM,
+            ebpf::RSH32_REG,
+            ebpf::ARSH32_IMM,
+            ebpf::ARSH32_REG,
+            ebpf::NEG32,
+        ] {
+            if code == ebpf::NEG32 && version == sbpf_vm::Version::V2 {
+                continue;
+            }
+            for initial in [i32::MAX, i32::MIN, -17] {
+                let (src, imm) = if code & 8 != 0 {
+                    (2, 0)
+                } else if code == ebpf::NEG32 {
+                    (0, 0)
+                } else {
+                    (0, 3)
+                };
+                let mut text = vec![];
+                for (op, regs, value) in [
+                    (ebpf::MOV64_IMM, 0, initial),
+                    (ebpf::MOV64_IMM, 2, -33),
+                    (code, src << 4, imm),
+                    (ebpf::EXIT, 0, 0),
+                ] {
+                    text.extend([op, regs, 0, 0]);
+                    text.extend(value.to_le_bytes());
+                }
+                let (_, r0) = interpret(&text, &mut [0; 8], reference);
+                let w = sbpf_vm::execute(&text, version, 4)?;
+                assert_eq!(r0.to_le_bytes(), w.statement[..8], "{version:?} {code:#x}");
+                // Exercise the generated relation, including all register links.
+                spliff_prover::links::prove(&w.srel, &w.statement, &w.streams())
+                    .map_err(|e| format!("{version:?} {code:#x} links: {e:?}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sbpf_vm_pqr() -> spliff_apps::Result<()> {
     // Signed -17 / 3 and -17 % 3, then a low multiply by -5.
     for op in [

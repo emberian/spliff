@@ -15,13 +15,19 @@ const MSG: u32 = 770;
 const LEN: u32 = 1282;
 const COUNTER: u32 = 1346;
 
+// Six pairs plus both endpoints fit below 8192 wires per row, including
+// the signed wrap. No consumer observes an intermediate lattice.
+const PAIRS: usize = 6;
+const FIELDS: usize = 2 * PAIRS + 2;
+pub(super) const NEXT: u32 = 2 + (FIELDS as u32 - 1) * 512;
+
 pub(super) struct Journal {
     hash: u16,
     links: Vec<WireLink>,
     initial: [u16; 1024],
     state: [u16; 1024],
-    // 16 words each for removed, added and next, then 32 signed wraps.
-    rows: Vec<[u32; 50]>,
+    rows: Vec<[[u16; 32]; FIELDS]>,
+    pending: usize,
     stack: Vec<u32>,
 }
 
@@ -51,6 +57,7 @@ impl Journal {
             initial,
             state: [0; 1024],
             rows: vec![],
+            pending: 0,
             stack: Vec::new(),
         };
         // The first transition is 0 - 0 + the authenticated starting lattice.
@@ -61,20 +68,23 @@ impl Journal {
     }
 
     fn apply(&mut self, neg: &[u16; 1024], pos: &[u16; 1024]) {
-        self.rows.reserve(32);
-        for start in (0..1024).step_by(32) {
-            let mut row = [0; 50];
-            for lane in 0..32 {
-                let i = start + lane;
-                let sum = i32::from(self.state[i]) - i32::from(neg[i]) + i32::from(pos[i]);
-                self.state[i] = sum as u16;
-                for (field, x) in [neg[i], pos[i], self.state[i]].into_iter().enumerate() {
-                    row[16 * field + lane / 2] |= u32::from(x) << (16 * (lane % 2));
-                }
-                row[48 + lane / 16] |= ((sum >> 16) as u32 & 3) << (2 * (lane % 16));
-            }
-            self.rows.push(row);
+        if self.pending == 0 {
+            self.rows.resize(self.rows.len() + 32, [[0; 32]; FIELDS]);
         }
+        let first = self.rows.len() - 32;
+        let field = 1 + 2 * self.pending;
+        for (i, state) in self.state.iter_mut().enumerate() {
+            let row = &mut self.rows[first + i / 32];
+            let lane = i % 32;
+            if self.pending == 0 {
+                row[0][lane] = *state;
+            }
+            row[field][lane] = neg[i];
+            row[field + 1][lane] = pos[i];
+            *state = state.wrapping_sub(neg[i]).wrapping_add(pos[i]);
+            row[FIELDS - 1][lane] = *state;
+        }
+        self.pending = (self.pending + 1) % PAIRS;
     }
 
     // xof emits the tree in postorder, with 32 copies of its root.
@@ -87,9 +97,9 @@ impl Journal {
         key: &Digest,
         wire: u32,
     ) -> Result<()> {
-        let first = u32::try_from(self.rows.len())?;
+        let first = u32::try_from(self.rows.len() - if self.pending == 0 { 0 } else { 32 })?;
         first.checked_add(31).ok_or("too many lattice rows")?;
-        let dest = Port(self.hash + 1, first, wire);
+        let dest = Port(self.hash + 1, first, wire + 1024 * self.pending as u32);
         if span.is_empty() {
             zero_block(&mut self.links, dest);
             return Ok(());
@@ -183,26 +193,47 @@ impl Journal {
         if blocks.is_empty() {
             return Err("empty background journal".into());
         }
-        let mut xof = hashes::xof_block();
+        let mut xof = hashes::account_xof_block();
         xof.name = "bank_xof".into();
         w.packed(xof, blocks.len(), move |out| {
             out.words(28, |i, j| blocks[i].field(j))
         });
-        let mut spec = table("lt_hash_delta", 4 * 512 + 64);
-        delta(&mut spec, [2, 514, 1026, 1538], 2050);
         let n = self.rows.len();
-        let id = w.packed(spec, n, move |out| {
-            out.words(66, |i, j| match j {
-                0..16 if i < 32 => 0,
-                0..16 => self.rows[i - 32][32 + j],
-                _ => self.rows[i][j - 16],
-            });
+        if self.pending != 0 {
+            for field in 1 + 2 * self.pending..FIELDS - 1 {
+                let p = Port(
+                    self.hash + 1,
+                    u32::try_from(n - 32)?,
+                    2 + 512 * field as u32,
+                );
+                zero_block(&mut self.links, p);
+            }
+        }
+        let mut spec = table(
+            "lt_hash_delta",
+            FIELDS as u32 * 512 + 32 * wrap_bits(FIELDS),
+        );
+        delta::<FIELDS>(
+            &mut spec,
+            std::array::from_fn(|i| 2 + i as u32 * 512),
+            NEXT + 512,
+        );
+        let id = w.table(spec, n, move |i, out| {
+            let fields = &self.rows[i];
+            for field in fields {
+                for &x in field {
+                    out.put(x.into(), 16);
+                }
+            }
+            for lane in 0..32 {
+                out.put(wrap(fields.map(|f| f[lane])), wrap_bits(FIELDS) as usize);
+            }
         });
         // Every address recurs exactly 32 physical rows later. Bind the
         // entire previous block, including all 16 bits of each coordinate.
         copy_rows(
             &mut self.links,
-            Port(id, 0, 1538),
+            Port(id, 0, NEXT),
             Port(id, 32, 2),
             512,
             n - 32,
@@ -277,16 +308,34 @@ impl Journal {
     }
 }
 
-pub(super) fn wrap(row: [u16; 4]) -> u64 {
-    let [a, b, c, d] = row.map(i32::from);
-    (((a - b + c - d) >> 16) & 3) as u64
+// With p pairs, old - removed + added ... - new is a multiple
+// of 2^16 strictly between -(p+1)*2^16 and (p+1)*2^16.
+pub(super) const fn wrap_bits(fields: usize) -> u32 {
+    (fields - 2).ilog2() + 1
 }
 
-// One signed two-bit wrap for each old - removed + added - new.
-pub(super) fn delta(t: &mut TableSpec, ports: [u32; 4], carry: u32) {
+pub(super) fn wrap<const N: usize>(row: [u16; N]) -> u64 {
+    let sum: i32 = row
+        .chunks_exact(2)
+        .map(|p| i32::from(p[0]) - i32::from(p[1]))
+        .sum();
+    debug_assert_eq!(sum as u16, 0);
+    (sum >> 16) as u64 & ((1 << wrap_bits(N)) - 1)
+}
+
+pub(super) fn delta<const N: usize>(t: &mut TableSpec, ports: [u32; N], carry: u32) {
+    assert!(N >= 4 && N % 2 == 0);
+    let bits = wrap_bits(N);
     for lane in 0..32 {
-        let mut terms = vec![(carry + 2 * lane, -1, 16), (carry + 2 * lane + 1, 1, 17)];
-        for (base, k) in ports.into_iter().zip([1, -1, 1, -1]) {
+        let mut terms = Vec::with_capacity(16 * N + bits as usize);
+        for j in 0..bits {
+            terms.push((
+                carry + bits * lane + j,
+                if j + 1 == bits { 1 } else { -1 },
+                16 + j as u8,
+            ));
+        }
+        for (base, k) in ports.into_iter().zip([1, -1].into_iter().cycle()) {
             terms.extend((0..16).map(|j| (base + 16 * lane + j, k, j as u8)));
         }
         t.constraints.push(SparseRow::weighted(terms));

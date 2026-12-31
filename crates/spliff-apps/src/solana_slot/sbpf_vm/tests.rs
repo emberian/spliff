@@ -405,7 +405,7 @@ fn repeated_instructions_match_fresh_synthesis() -> Result<()> {
             let mut fresh = Circuit::new(kernel_name(op));
             kernel(&mut fresh, step, pc_bits, time, i)?;
             let cached = prior
-                .entry(op)
+                .entry((op, step.equal_branch()))
                 .or_insert_with(|| Circuit::new(kernel_name(op)));
             cached.fields.clear();
             kernel(cached, step, pc_bits, time, i)?;
@@ -557,16 +557,17 @@ fn sbpf_vm_sbnk_trace() -> Result<()> {
     );
     let id = index(&w, "lt_hash_delta");
     // Shift old and next together on the first access. The signed delta
-    // still holds, but the zero-initialized Twist read must reject it.
+    // still holds, but the initial zero pin must reject it.
     let row = crate::tests::check_row(&w, id, 0);
-    let bit = (0..512).find(|&i| !row[1538 + i]).unwrap();
+    let next = journal::NEXT as usize;
+    let bit = (0..512).find(|&i| !row[next + i]).unwrap();
     reject(
         &w,
         &proof,
         id,
         Flip {
             input: &*w.streams[id],
-            hints: vec![bit, 1536 + bit],
+            hints: vec![bit, next - 2 + bit],
             public: None,
             row: 0,
         },
@@ -672,6 +673,90 @@ fn sbpf_vm_alu() -> Result<()> {
     assert!(spliff_verify::VerifierKey::from_srel(s).verify(&w.statement, &proof));
     Ok(())
 }
+#[test]
+fn fused_add_and_parity_keep_only_live_bytes() -> Result<()> {
+    let text = assemble(&[
+        (0xb7, 0, 0, 0, -1),
+        (0xb7, 2, 0, 0, 7),
+        (0xb7, 3, 0, 0, 11),
+        (0xb7, 4, 0, 0, 23),
+        (0x0c, 0, 2, 0, 0),
+        (0x0c, 0, 3, 0, 0),
+        (0x0c, 0, 4, 0, 0),
+        (0xac, 0, 2, 0, 0),
+        (0xac, 0, 3, 0, 0),
+        (0x54, 0, 0, 0, 255),
+        (0x95, 0, 0, 0, 0),
+    ]);
+    let w = execute(&text, Version::V3, 11)?;
+    assert_eq!(word_at(&w.statement, 0), 40 ^ 7 ^ 11);
+    let id = index(&w, "sbpf_ssa");
+    let t = &w.srel.tables[id];
+    // Two constants, 16 PC/time hints, four live bytes, one 8+2 bit
+    // sum and eight two-bit populations for three-way XOR.
+    assert_eq!(
+        (t.num_hints, t.num_wires, t.constraints.len()),
+        (48, 76, 10)
+    );
+    assert!(t.constraints.iter().all(SparseRow::is_linear));
+    assert!(!t
+        .forward_schedule
+        .iter()
+        .any(|op| matches!(op, BitSliceOp::And { .. })));
+    let mut row = crate::tests::check_row(&w, id, 0);
+    for bit in 50..76 {
+        row[bit] ^= true;
+        assert!(!t.check_assignment(&row), "wire {bit}");
+        row[bit] ^= true;
+    }
+    let proof = prove(&w)?;
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    assert!(vk.verify(&w.statement, &proof));
+    let mut claim = w.statement.clone();
+    for bit in 0..25 {
+        let byte = bit % 8;
+        let mask = 1 << (bit / 8);
+        claim[byte] ^= mask;
+        assert!(!vk.verify(&claim, &proof));
+        claim[byte] ^= mask;
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_block_binds_the_overwritten_shift_count() -> Result<()> {
+    let text = assemble(&[
+        (0xb7, 0, 0, 0, 1),
+        (0xb7, 2, 0, 0, 2),
+        (0xb7, 3, 0, 0, 3),
+        (0x04, 2, 0, 0, 1), // r2 = 3
+        (0x6c, 0, 2, 0, 0), // r0 <<= r2 & 31
+        (0xb7, 2, 0, 0, 2), // overwrite the count
+        (0x17, 3, 0, 0, 1),
+        (0x55, 3, 0, -5, 0),
+        (0x95, 0, 0, 0, 0),
+    ]);
+    let w = execute(&text, Version::V3, 19)?;
+    assert_eq!(word_at(&w.statement, 0), 512);
+    check(&w);
+    let id = index(&w, "sbpf_ssa");
+    assert_eq!(w.streams[id].total_rows(), 3);
+    let proof = prove(&w)?;
+    assert!(VerifierKey::from_srel(w.srel.clone()).verify(&w.statement, &proof));
+    // 8 PC bits, 10 cycle bits, 29 surviving r0 bits, then low r2.
+    let mut h = vec![0; w.srel.tables[id].num_hints as usize];
+    w.streams[id].fill_batch(1, 1, &mut [], &mut h);
+    let mut hints: Vec<_> = h.into_iter().map(|b| b != 0).collect();
+    for j in 47..52 {
+        hints[j] ^= true;
+        assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &hints));
+        hints[j] ^= true;
+    }
+    let bad = assemble(&[(0x64, 0, 0, 0, 32), (0x95, 0, 0, 0, 0)]);
+    assert!(execute(&bad, Version::V3, 2).is_err());
+    Ok(())
+}
+
 #[test]
 fn sbpf_vm_shift_memory() -> Result<()> {
     let text = assemble(&[

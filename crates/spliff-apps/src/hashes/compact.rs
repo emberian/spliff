@@ -22,6 +22,8 @@ impl Bit {
 type Word = [Bit; 32];
 const SHA_SINK: usize = 72;
 const SHA_TEMPS: u32 = SHA_SINK as u32 + 1;
+// A three-input sum uses one partial result and two carry planes.
+const ACCOUNT_TEMPS: u32 = 3;
 const SHA_OUTPUT_ORDER: [u32; 8] = [0, 4, 1, 2, 3, 5, 6, 7];
 fn word(start: u32) -> Word {
     from_fn(|i| Bit::wire(start + i as u32))
@@ -45,6 +47,11 @@ impl Builder {
         self.t.forward_schedule.push(op);
     }
     fn tmp(&self, i: usize) -> u32 {
+        // Account XOF borrows two disjoint 128-bit output banks for b,d.
+        if self.temps == ACCOUNT_TEMPS && i >= 8 {
+            assert!(i < 264);
+            return 2 + (i - 8) as u32 + if i >= 136 { 128 } else { 0 };
+        }
         // In a variable-block BLAKE3 tree, b may live in output bits
         // 0..128 until feed-forward. Those bits use only a and c.
         let i = if self.temps == 136 && i >= 8 {
@@ -296,6 +303,7 @@ impl Builder {
             let old = &v[i][k];
             let plane = if (self.scratch..self.scratch + self.temps).contains(&old.plane)
                 || (self.temps == 136 && (2..130).contains(&old.plane))
+                || (self.temps == ACCOUNT_TEMPS && (2..514).contains(&old.plane))
             {
                 old.plane
             } else {
@@ -394,7 +402,11 @@ impl Builder {
     ) {
         for j in 0..256 {
             // The tree reuses the low output bank for b. Finish b first.
-            let i = if self.temps == 136 { j ^ 128 } else { j };
+            let i = if matches!(self.temps, 136 | ACCOUNT_TEMPS) {
+                j ^ 128
+            } else {
+                j
+            };
             let (lane, k) = (i / 32, i % 32);
             if lane < 4 {
                 emit(self, i, &v[lane][k], &v[8 + lane][k], None);
@@ -797,6 +809,36 @@ pub(crate) fn xof_block() -> TableSpec {
     let mut g = Builder::new("blake3_xof", 896, 512, 0, 264);
     let src: Vec<_> = (0..28).map(|i| word(514 + 32 * i)).collect();
     g.blake(&src, 2, None, true);
+    g.finish()
+}
+
+/// Account trees use unkeyed BLAKE3, at most 64 bytes per block and a
+/// chunk or output counter bounded by the u32 row index. Keep all input
+/// ports intact and enforce the dead bits locally, even without links.
+pub(crate) fn account_xof_block() -> TableSpec {
+    let mut g = Builder::new("blake3_xof", 896, 512, 0, ACCOUNT_TEMPS);
+    let mut src: Vec<_> = (0..28).map(|i| word(514 + 32 * i)).collect();
+    let mut zeros = Vec::new();
+    for (index, bits) in [(24, 7), (25, 4), (27, 0)] {
+        for bit in &mut src[index][bits..] {
+            zeros.push((bit.plane, 1));
+            *bit = Bit::wire(0);
+        }
+    }
+    linear(&mut g.t, zeros);
+    let v = g.blake_rounds(&src, None);
+    // Read b,d before overwriting b with a XOR c. Then finish d XOR CV
+    // before overwriting d with c XOR CV. Only the final writes are tied.
+    g.blake_digest(&v, |g, i, a, b, c| g.digest_bit(2 + i as u32, a, b, c));
+    for i in 0..256 {
+        let j = i ^ 128;
+        g.digest_bit(
+            258 + j as u32,
+            &v[8 + j / 32][j % 32],
+            &src[j / 32][j % 32],
+            None,
+        );
+    }
     g.finish()
 }
 

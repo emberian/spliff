@@ -186,6 +186,15 @@ fn public_table(n: usize) -> TableSpec {
 }
 
 fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
+    if a == b || a == c {
+        return a;
+    }
+    if b == c {
+        return b;
+    }
+    if b <= 1 && c <= 1 {
+        return a;
+    }
     let dst = t.num_wires;
     t.num_wires += 1;
     t.forward_schedule.push(BitSliceOp::Maj3 { dst, a, b, c });
@@ -196,6 +205,45 @@ fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
         (dst, -2),
     ]));
     dst
+}
+
+// x < p iff x + (2^width - p) has no final carry. A run of zero
+// constant bits propagates the incoming carry by AND, a run of ones
+// by OR. Bias the population so the predicate is its bit of weight 16.
+fn canonical(t: &mut TableSpec, base: u32, width: u32, p: &Nat) {
+    let bound = (Nat::from(1u8) << width as usize) - p;
+    let mut carry = 0;
+    let mut i = 0;
+    while i < width {
+        let bit = bound.bit(i.into());
+        let mut end = i + 1;
+        while end < width && end - i < 15 && bound.bit(end.into()) == bit {
+            end += 1;
+        }
+        if end - i <= 5 {
+            for j in i..end {
+                carry = majority(t, base + j, u32::from(bit), carry);
+            }
+        } else {
+            let bias = if bit { 15 } else { 15 - (end - i) };
+            let mut inputs: Vec<_> = (i..end).map(|j| base + j).collect();
+            inputs.push(carry);
+            let dst = t.num_wires;
+            let mut terms: Vec<_> = inputs.iter().map(|&w| (w, 1)).collect();
+            if bias != 0 {
+                terms.push((1, bias as i8));
+            }
+            terms.extend((0..5).map(|j| (dst + j, -(1 << j))));
+            linear(t, terms);
+            inputs.resize(inputs.len() + bias as usize, 1);
+            t.forward_schedule
+                .push(BitSliceOp::PopCount { dst, inputs });
+            t.num_wires += 5;
+            carry = dst + 4;
+        }
+        i = end;
+    }
+    linear(t, [(carry, 1)]);
 }
 
 // Choose(e,f,g) = Maj(f,g,e XOR g). Each affine form must be a bit,

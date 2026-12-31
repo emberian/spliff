@@ -467,14 +467,8 @@ impl<'a> Field<'a> {
         let port = self.c.words(
             &self.canonical,
             || {
-                // x < p iff x + (2^width - p) does not carry out.
-                let bound = (Nat::from(1u8) << (8 * self.n)) - &self.p;
                 let mut t = table("", (8 * self.n) as u32);
-                let mut carry = 0;
-                for j in 0..8 * self.n {
-                    carry = majority(&mut t, 2 + j as u32, bound.bit(j as u64) as u32, carry);
-                }
-                linear(&mut t, [(carry, 1)]);
+                canonical(&mut t, 2, (8 * self.n) as u32, &self.p);
                 t
             },
             &data[..self.n / 8],

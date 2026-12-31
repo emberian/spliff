@@ -12,6 +12,8 @@ use spliff_core::{
 use std::collections::{BTreeMap, HashMap};
 use zeroize::Zeroizing;
 
+mod ssa;
+
 const STACK: u64 = 2 << 32;
 const HEAP: u64 = 3 << 32;
 const INPUT: u64 = 4 << 32;
@@ -57,9 +59,19 @@ struct Insn {
     off: i16,
     imm: u64,
     reg: bool,
+    alu32: bool,
 }
 
 impl Insn {
+    // V2 makes sign extension explicit (MOV32_REG). In V3 only the
+    // arithmetic ADD32/SUB32 results here are sign extended.
+    fn signed_result(self, version: Version) -> bool {
+        match version {
+            Version::V2 => self.op == Op::Mov && self.reg,
+            Version::V3 => matches!(self.op, Op::Add | Op::Sub),
+        }
+    }
+
     // PQR immediate divisors are either u32 or sign-extended i32.
     fn short_divisor(self) -> bool {
         !self.reg && self.raw & 7 == 6 && matches!(self.op, Op::Div(_) | Op::Rem(_))
@@ -121,17 +133,17 @@ fn decode(bytes: &[u8], version: Version) -> Result<Vec<Option<Insn>>> {
                 8 => 4,
                 _ => 8,
             }),
-            0x07 | 0x0f => Add,
-            0x17 if v2 => ReverseSub,
-            0x17 | 0x1f => Sub,
-            0x87 => Neg,
-            0x47 | 0x4f => Or,
-            0x57 | 0x5f => And,
-            0x67 | 0x6f => Left,
-            0x77 | 0x7f => Right,
-            0xa7 | 0xaf => Xor,
-            0xb7 | 0xbf => Mov,
-            0xc7 | 0xcf => Arsh,
+            0x04 | 0x0c | 0x07 | 0x0f => Add,
+            0x14 | 0x17 if v2 => ReverseSub,
+            0x14 | 0x1c | 0x17 | 0x1f => Sub,
+            0x84 | 0x87 if !v2 => Neg,
+            0x44 | 0x4c | 0x47 | 0x4f => Or,
+            0x54 | 0x5c | 0x57 | 0x5f => And,
+            0x64 | 0x6c | 0x67 | 0x6f => Left,
+            0x74 | 0x7c | 0x77 | 0x7f => Right,
+            0xa4 | 0xac | 0xa7 | 0xaf => Xor,
+            0xb4 | 0xbc | 0xb7 | 0xbf => Mov,
+            0xc4 | 0xcc | 0xc7 | 0xcf => Arsh,
             0xf7 if v2 => Hor,
             0xd4 | 0xdc if (!v2 || code == 0xdc) && matches!(imm, 16 | 32 | 64) => {
                 reg = false;
@@ -161,10 +173,11 @@ fn decode(bytes: &[u8], version: Version) -> Result<Vec<Option<Insn>>> {
             }
             _ => return Err(format!("unsupported {version:?} opcode {code:#04x} at {pc}").into()),
         };
+        let alu32 = code & 7 == 4 && !matches!(op, Load(_) | Endian(..));
         if dst > 10
             || src > 10
             || (dst == 10 && !matches!(op, Store(_)) && !(v2 && code == 7 && imm % 64 == 0))
-            || (!reg && matches!(op, Left | Right | Arsh) && imm >= 64)
+            || (!reg && matches!(op, Left | Right | Arsh) && imm >= if alu32 { 32 } else { 64 })
             || (!reg && matches!(op, Div(_) | Rem(_)) && imm == 0)
             || (op == Exit && raw != 0x95)
         {
@@ -178,6 +191,7 @@ fn decode(bytes: &[u8], version: Version) -> Result<Vec<Option<Insn>>> {
             off,
             imm,
             reg,
+            alu32,
         });
         pc += if op == Wide { 2 } else { 1 };
     }
@@ -275,6 +289,9 @@ struct Step {
     addr: u64,
     mem: usize,
     dst_row: u32,
+    // None for an individual instruction. Only the first cycle of a
+    // straight-line group carries its length and register event base.
+    block: Option<usize>,
 }
 
 fn condition(test: u8, narrow: bool, x: u64, y: u64) -> bool {
@@ -355,6 +372,9 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             Or => x | y,
             Xor => x ^ y,
             Hor => x | (y << 32),
+            Left if d.alu32 => (x as u32).wrapping_shl(y as u32) as u64,
+            Right if d.alu32 => (x as u32).wrapping_shr(y as u32) as u64,
+            Arsh if d.alu32 => (x as i32).wrapping_shr(y as u32) as u64,
             Left => x.wrapping_shl(y as u32),
             Right => x.wrapping_shr(y as u32),
             Arsh => (x as i64).wrapping_shr(y as u32) as u64,
@@ -398,21 +418,13 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             }
             Exit => x,
         };
-        // Only register operands need a source read. The destination event
-        // also reads the old value, including when src and dst coincide.
-        if d.reg && d.src != d.dst {
-            regs.push(Access {
-                addr: d.src as u64,
-                old: src,
-                new: src,
-            });
-        }
-        let dst_row = regs.len() as u32;
-        regs.push(Access {
-            addr: d.dst as u64,
-            old: x,
-            new: z,
-        });
+        let z = if !d.alu32 {
+            z
+        } else if d.signed_result(version) {
+            z as i32 as i64 as u64
+        } else {
+            z as u32 as u64
+        };
         r[d.dst] = z;
         steps.push(Step {
             pc,
@@ -424,10 +436,12 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             taken,
             addr,
             mem,
-            dst_row,
+            dst_row: 0,
+            block: None,
         });
         pc = next;
         if d.op == Exit {
+            ssa::partition(&mut steps, &mut regs);
             return Ok(Run {
                 steps,
                 regs,
@@ -988,8 +1002,6 @@ fn fetch(w: &mut Witness, rom: &[Option<Insn>], steps: &[Step], pc_bits: u8) -> 
 const X: u32 = 2;
 const Z: u32 = X + 64;
 const Y: u32 = Z + 64;
-const DISP: u32 = X + 64;
-const EFFECTIVE: u32 = DISP + 16;
 
 fn kernel_name(op: Op) -> &'static str {
     use Op::*;
@@ -1009,9 +1021,10 @@ fn kernel(c: &mut Circuit, step: &Step, pc_bits: u8, time: u8, cycle: usize) -> 
     use Op::*;
     let d = step.insn;
     let mut taken = 1;
-    match d.op {
-        // Pure copies go directly between ROM and register ports.
-        Mov | Wide | Exit | Branch(0, _) => {}
+    match step.kernel_op() {
+        // The ROM and register ports already contain these values.
+        Mov | Wide | Exit | Load(_) | Store(_) | Branch(0, _) => {}
+        Branch(..) if step.equal_branch() => taken = u32::from(step.taken),
         Branch(test, narrow) => {
             let n = if narrow { 32 } else { 64 };
             let mask = u64::MAX >> (64 - n);
@@ -1020,89 +1033,15 @@ fn kernel(c: &mut Circuit, step: &Step, pc_bits: u8, time: u8, cycle: usize) -> 
             taken = c.bits(step.taken as u64, 1).w;
             c.branch(x, y, test, narrow, taken);
         }
-        Load(_) | Store(_) => {
-            let base = if matches!(d.op, Store(_)) {
-                step.x
-            } else {
-                step.y
-            };
-            c.word(base);
-            c.bits(d.off as u16 as u64, 16);
-            c.bits(step.addr, 35);
-            if !c.replay {
-                // Every mapped address is more than 2^15 from either
-                // endpoint of [0, 2^35). Subtracting off16 cannot wrap.
-                linear(&mut c.t, (X + 35..X + 64).map(|w| (w, 1)));
-                let terms =
-                    (0..35).flat_map(|i| [(X + i, 1, i as u8), (EFFECTIVE + i, -1, i as u8)]);
-                c.t.constraints.push(SparseRow::weighted(
-                    terms.chain((0..16).map(|i| (DISP + i, if i == 15 { -1 } else { 1 }, i as u8))),
-                ));
-            }
-        }
-        Xor => {
-            c.word(step.x);
-            if !c.replay {
-                c.t.num_wires += 64; // Z is generated by the half adders.
-            }
-            c.word(step.y);
-            if !c.replay {
-                c.t.num_wires += 64;
-                for j in 0..64 {
-                    c.half_add(X + j, Y + j, Z + j, Y + 64 + j);
-                }
-            }
-        }
-        Neg | Endian(..) | Left | Right | Arsh => {
-            c.word(step.x);
-            c.word(step.z);
-            if d.op == Neg {
-                let carry = c.bits(crate::add64_carries(step.x, step.z), 2);
-                if !c.replay {
-                    for j in 0..2 {
-                        let cin = if j == 0 { 0 } else { carry.w };
-                        let terms = (0..32).flat_map(|i| {
-                            let k = j * 32 + i;
-                            [(X + k, 1, i as u8), (Z + k, 1, i as u8)]
-                        });
-                        c.t.constraints.push(SparseRow::weighted(
-                            terms.chain([(cin, 1, 0), (carry.w + j, -1, 32)]),
-                        ));
-                    }
-                }
-            } else if !c.replay {
-                let s = (step.y & 63) as u32;
-                c.match_bits(Z, 64, |i| match d.op {
-                    Endian(be, n) => {
-                        let n = u32::from(n);
-                        if i >= 8 * n {
-                            0
-                        } else if be {
-                            X + 8 * (n - 1 - i / 8) + i % 8
-                        } else {
-                            X + i
-                        }
-                    }
-                    Left if i >= s => X + i - s,
-                    Right | Arsh if i + s < 64 => X + i + s,
-                    Arsh => X + 63,
-                    _ => 0,
-                });
-            }
-        }
         Div(signed) | Rem(signed) => {
             let x = c.word(step.x);
             let z = c.word(step.z);
             c.division(x, z, step, signed)?;
         }
-        Add | Sub | ReverseSub | Hor | And | Or | Mul => {
+        Add | Sub | ReverseSub | Mul => {
             let x = c.word(step.x);
             let z = c.word(step.z);
-            let y = if d.op == Hor {
-                c.bits(step.y as u32 as u64, 32)
-            } else {
-                c.word(step.y)
-            };
+            let y = c.word(step.y);
             match d.op {
                 Add => {
                     c.add(x, y, z);
@@ -1114,23 +1053,10 @@ fn kernel(c: &mut Circuit, step: &Step, pc_bits: u8, time: u8, cycle: usize) -> 
                     c.add(x, z, y);
                 }
                 Mul => c.product(x, y, None, z, false)?,
-                And | Or | Hor if !c.replay => {
-                    let lo = if d.op == Hor { 32 } else { 0 };
-                    c.equal(X, Z, lo);
-                    for j in lo..64 {
-                        let (a, b) = (X + j, Y + j - lo);
-                        let terms = if d.op == And {
-                            vec![(Z + j, 1)]
-                        } else {
-                            vec![(a, 1), (b, 1), (Z + j, -1)]
-                        };
-                        c.t.constraints.push(SparseRow::product(terms, a, b));
-                    }
-                }
-                And | Or | Hor => {}
                 _ => unreachable!(),
             }
         }
+        _ => unreachable!("logic instructions use SSA"),
     }
     // Hotwire equates each successor to the next fetch in cycle order.
     // The extra representable slot accommodates an EXIT at the ROM end.
@@ -1141,7 +1067,7 @@ fn kernel(c: &mut Circuit, step: &Step, pc_bits: u8, time: u8, cycle: usize) -> 
         for j in 0..u32::from(pc_bits) {
             pc.extend([(ip + j, 1, j as u8), (next + j, -1, j as u8)]);
         }
-        if matches!(d.op, Branch(..)) {
+        if taken != 0 && matches!(d.op, Branch(..)) {
             for i in 0..16 {
                 if (d.off >> i) & 1 != 0 {
                     pc.push((taken, if i == 15 { -1 } else { 1 }, i));
@@ -1224,13 +1150,19 @@ fn instructions(
     for (cycle, s) in steps.iter().enumerate() {
         let d = s.insn;
         let shape = match d.op {
-            Left | Right | Arsh => (s.y & 63) as i16,
+            // Equal operands force JNE to fall through for every offset.
+            Branch(5, _) if s.equal_branch() => 0,
             Branch(..) => d.off,
             Div(_) | Rem(_) => i16::from(d.short_divisor()),
             _ => 0,
         };
         groups
-            .entry((d.op, shape))
+            .entry((
+                s.kernel_op(),
+                shape,
+                s.equal_branch(),
+                ssa::shape(&steps[cycle..]),
+            ))
             .or_insert_with(Vec::new)
             .push(cycle);
     }
@@ -1256,7 +1188,7 @@ fn instructions(
     if !ram.accesses.is_empty() {
         memory(w, "sbpf_ram", RAM_BITS, &ram.accesses)?;
     }
-    for ((op, _), cycles) in groups {
+    for ((op, _, _, block), cycles) in groups {
         let id = u16::try_from(w.srel.tables.len())?;
         let mut c = Circuit::new(kernel_name(op));
         let public = (op == Exit).then(|| {
@@ -1272,6 +1204,10 @@ fn instructions(
         let next = ip + u32::from(pc_bits);
         let base = next + u32::from(pc_bits);
         let ptr = pointer(&mut c.t, base, time);
+        let plan = (!block.is_empty()).then(|| {
+            c.t.name = "sbpf_ssa".into();
+            ssa::Block::build(&mut c.t, &steps[first..first + block.len()], version)
+        });
         w.srel.hotwire.as_mut().unwrap().regions.push((
             id,
             ptr,
@@ -1310,6 +1246,17 @@ fn instructions(
             pin(w, read(OPCODE), header, d.raw & ((1 << header) - 1));
             pin(w, at(base), 2 * time, selector(cycle as u64, time));
             tie(w, read(FPC), at(ip), pc_bits.into());
+            if s.block.is_some() {
+                // All immediate operands used as literals in the DAG must
+                // agree with this cycle's authenticated instruction.
+                if !d.reg {
+                    pin(w, read(IMM), 64, d.imm);
+                }
+                if let Some(plan) = &plan {
+                    plan.bind(w, writer, at(0), dst(0), &regs);
+                }
+                return Ok(());
+            }
             pin(
                 w,
                 dst(ADDRESS),
@@ -1338,6 +1285,9 @@ fn instructions(
                 Mov | Wide => tie(w, src, dst(NEW), 64),
                 Exit => tie(w, dst(OLD), at(2), 64),
                 Branch(0, _) => {}
+                Branch(_, narrow) if s.equal_branch() => {
+                    tie(w, dst(OLD), src, if narrow { 32 } else { 64 });
+                }
                 Branch(_, narrow) => {
                     let n = if narrow { 32 } else { 64 };
                     tie(w, dst(OLD), at(X), n);
@@ -1349,22 +1299,19 @@ fn instructions(
                     } else {
                         (src, dst(NEW))
                     };
-                    tie(w, address, at(X), 64);
-                    tie(w, read(OFF), at(DISP), 16);
-                    pin(w, at(EFFECTIVE), 35, s.addr);
+                    // The footprint is fixed in the key. With off16
+                    // pinned there is exactly one base modulo 2^64.
+                    pin(w, read(OFF), 16, d.off as u16 as u64);
+                    pin(w, address, 64, s.addr.wrapping_sub_signed(d.off.into()));
                     access_links(w, ram_id, s, n, value);
                 }
                 _ => {
                     tie(w, dst(OLD), at(X), 128);
                     match op {
-                        Neg => {}
-                        Endian(_, n) => pin(w, read(IMM), 32, 8 * u64::from(n)),
-                        Left | Right | Arsh => pin(w, src, 6, s.y & 63),
                         Div(true) | Rem(true) if d.short_divisor() => {
                             tie(w, read(IMM + 31), at(Y), 33)
                         }
                         Div(false) | Rem(false) if d.short_divisor() => tie(w, src, at(Y), 32),
-                        Hor => tie(w, src, at(Y), 32),
                         _ => tie(w, src, at(Y), 64),
                     }
                 }
@@ -1768,7 +1715,7 @@ fn account_xof(
         }
     }
     if !blocks.is_empty() {
-        w.packed(hashes::xof_block(), blocks.len(), move |out| {
+        w.packed(hashes::account_xof_block(), blocks.len(), move |out| {
             out.words(28, |i, j| blocks[i].field(j));
         });
     }
@@ -1787,16 +1734,14 @@ fn bank_transition(
 ) -> Result<Digest> {
     let (roots, values, xof_id) = account_xof(w, accounts, ports);
     let mut state = bank.lattice;
-    let mut transitions = Vec::with_capacity(2048);
     for [removed, added] in values.as_chunks::<2>().0 {
         for i in 0..1024 {
             let old = state[i];
             state[i] = old.wrapping_sub(removed[i]).wrapping_add(added[i]);
-            transitions.push([old, removed[i], added[i], state[i]]);
         }
     }
-    // Both transfers share the intermediate state. Constrain the public
-    // endpoints in the same row as the four 512-bit XOF outputs.
+    // Only the endpoints are observed. Sum both changes in one equation
+    // per coordinate, with one signed wrap in [-2, 2].
     let mut public = Vec::with_capacity(4096);
     for i in 0..32 {
         for values in [&bank.lattice, &state] {
@@ -1805,19 +1750,26 @@ fn bank_transition(
             }
         }
     }
-    let mut t = public_table("sbpf_bank_lattice", 1024, 5 * 512 + 128);
-    journal::delta(&mut t, [2, 1026, 1538, 3074], 3586);
-    journal::delta(&mut t, [3074, 2050, 2562, 514], 3650);
+    let bits = journal::wrap_bits(6);
+    let mut t = public_table("sbpf_bank_lattice", 1024, 4 * 512 + 32 * bits);
+    journal::delta(&mut t, [2, 1026, 1538, 2050, 2562, 514], 3074);
     let slabs = Slabs::pack(32, t.num_hints as usize, |i, r| {
-        let a = &transitions[32 * i..32 * i + 32];
-        let b = &transitions[1024 + 32 * i..1024 + 32 * i + 32];
-        for (chunk, j) in [(a, 1), (a, 2), (b, 1), (b, 2), (a, 3)] {
-            for row in chunk {
-                r.put(row[j].into(), 16);
+        let lanes = 32 * i..32 * (i + 1);
+        for field in &values {
+            for &x in &field[lanes.clone()] {
+                r.put(x.into(), 16);
             }
         }
-        for &row in a.iter().chain(b) {
-            r.put(journal::wrap(row), 2);
+        for j in lanes {
+            let row = [
+                bank.lattice[j],
+                values[0][j],
+                values[1][j],
+                values[2][j],
+                values[3][j],
+                state[j],
+            ];
+            r.put(journal::wrap(row), bits as usize);
         }
         Ok(())
     })?;
@@ -2206,7 +2158,12 @@ impl FullTrace {
             let slot = table(&w, "lt_hash_delta")?;
             let last = u32::try_from(w.streams[slot as usize].total_rows())? - 32;
             for i in 0..32 {
-                tie(&mut w, Port(slot, last + i, 1538), Port(lattice, i, 2), 512);
+                tie(
+                    &mut w,
+                    Port(slot, last + i, journal::NEXT),
+                    Port(lattice, i, 2),
+                    512,
+                );
             }
         } else {
             fixed_bytes(&mut w, Port(head, 0, 578), &expected);
