@@ -557,6 +557,8 @@ pub(crate) fn prove(
             Some([x, l, a, b])
         };
         let prepared = device_range.is_some();
+        // The device call covers round three through the final bind.
+        timer.next("device_range_tail");
         let result = match device_range {
             Some(p) => p.tail(&input.table, &input.factors, &mut bind),
             None => device.radix4_tail(&input, &mut bind),
@@ -569,6 +571,7 @@ pub(crate) fn prove(
                 return Some((mask.r, mask.claim, w));
             }
             Err(crate::ProveError::Unsupported) if mask.r.len() == 2 && !prepared => {
+                timer.next("third");
                 reason = "unsupported";
             }
             _ => return None,
@@ -940,6 +943,9 @@ pub(crate) mod logup {
                 v
             } else {
                 let bottom = self.bottom.take()?;
+                // Truncating to one row retained up to 16 MiB. Drop that
+                // allocation before constructing the 32 MiB bottom level.
+                self.rows = Zeroizing::new(Vec::new());
                 let mut v = Zeroizing::new(vec![[E4::ZERO; 4]; 1 << (bottom.layout.depth - 1)]);
                 v.par_iter_mut()
                     .with_min_len(1024)
