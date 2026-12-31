@@ -21,7 +21,7 @@ from measurements import check, here, root
 
 SECTIONS = ("intro", "arith", "fold", "closure", "extensions", "formal", "related", "eval")
 APPENDICES = ("statements", "secondary")
-BODY_TABLES = ("width", "dispatch", "status", "graph", "standalone", "fleet", "verifier", "peers")
+BODY_TABLES = ("width", "dispatch", "status", "standalone", "verifier", "peers")
 APP_TABLES = (
     "lean_core",
     "lean_ext",
@@ -30,7 +30,6 @@ APP_TABLES = (
     "profiles",
     "b4rank",
     "rv64im",
-    "cuda",
     "apps",
 )
 TABLES = BODY_TABLES + APP_TABLES

@@ -14,8 +14,6 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 here = Path(__file__).resolve().parent
 root = here.parent
-CUDA = "crates/spliff-cuda/measurements/"
-COMPOSITE = "benchmarks/composite/"
 E2E = "benchmarks/e2e/"
 V = "v0.3.1"
 
@@ -206,85 +204,6 @@ def parameters():
     return params, profiles
 
 
-def paired(data, arm, time, trial):
-    sets = {}
-    for r in data:
-        check(r[arm] in ("A", "B"), r[arm])
-        key = (r[trial], r[arm])
-        check(key not in sets and float(r[time]) > 0, key)
-        sets[key] = float(r[time])
-    ids = sorted({t for t, _ in sets})
-    a, b = ([sets[t, side] for t in ids] for side in ("A", "B"))
-    diff = [y - x for x, y in zip(a, b, strict=True)]
-    return [
-        len(ids),
-        f"{median(a):,.3f}",
-        f"{median(b):,.3f}",
-        f"{median(diff):+,.3f}",
-        f"{sum(d < 0 for d in diff)}/{len(ids)}",
-    ]
-
-
-def scheduling():
-    replay = records(COMPOSITE + "sha64k-replay-v2.csv")
-    fleet = []
-    for platform, a, b in [
-        ("RX 6750 XT", "vulkan", "cpu+vulkan"),
-        ("Ryzen AI 9", "cpu", "cpu+vulkan"),
-        ("Ryzen AI 9", "cpu+vulkan", "cpu+vulkan+xdna2"),
-    ]:
-        group = [r for r in replay if (r["baseline"], r["candidate"]) == (a, b)]
-        check(len(group) == 10 and len({r["panel_digest"] for r in group}) == 1, (a, b))
-        for r in group:
-            check(
-                r["engine"] in (a, b)
-                and r["needs_replay"] == r["verified_against_cpu"] == "true"
-                and (r["rows"], r["wires"]) == ("65536", "20562")
-                and sum(int(x) for k, x in r.items() if k.endswith("_panels")) == 171,
-                "replay pair",
-            )
-            r["arm"] = "A" if r["engine"] == a else "B"
-        fleet.append(
-            [
-                "Replay",
-                platform,
-                a.upper(),
-                b.upper(),
-                *paired(group, "arm", "replay_bound_prove_ms", "trial"),
-            ]
-        )
-    resident = records(E2E + "rtx3080_resident.csv")
-    for scheme, mode in [("b4", "5"), ("pm60", "3")]:
-        group = [
-            r
-            for r in resident
-            if r["phase"] == "resident"
-            and r["scheme"] == scheme
-            and r["workload"] == "sha256"
-            and r["n"] == "65536"
-        ]
-        check(len(group) == 8, scheme)
-        # Historical proofs predate LogUp12. Check the recorded size range
-        # independently of the current terminal codec.
-        sizes = [int(r["proof_bytes"]) for r in group]
-        extent = {"b4": (335_776, 335_928), "pm60": (308_293, 308_393)}
-        check((min(sizes), max(sizes)) == extent[scheme], ("resident proof sizes", scheme))
-        for r in group:
-            check(
-                r["columns"] == mode
-                and r["needs_replay"] == "0"
-                and r["resident"] == "true"
-                and r["changed_statement_rejected"] == "1"
-                and r["bit_rejections"] == "25",
-                scheme,
-            )
-            r["arm"] = {"cuda": "A", "cpu+cuda": "B"}[r["engine"]]
-        fleet.append(
-            [scheme.upper(), "RTX 3080", "CUDA", "CPU+CUDA", *paired(group, "arm", "prove_ms", "pass")]
-        )
-    return rows(fleet)
-
-
 def render():
     out, facts = {}, {}
 
@@ -297,151 +216,15 @@ def render():
         LeanSpliffMods=str(spl_mods),
     )
 
-    # 1. Theorem 1 folding width table.
+    # Theorem 1 folding width table.
     out["width"] = rows(
         [[f"{s:,}", *(width(s, k) for k in (None, 0, 257, 1025))] for s in (3, 15, 255, 65535)]
     )
-
-    # 2. Appendix B diagnostic Stage-1 RTX 3080 kernel breakdown.
-    cuda = records(CUDA + "rtx3080-stage1.csv")
-    hrows = []
-    for name, tex, wires in [
-        ("Sha256", "SHA-256", 20272),
-        ("Blake3", "BLAKE3", 15472),
-        ("Simon128", "SIMON-128", 8832),
-        ("Keccak", "Keccak-$f[1600]$", 40000),
-    ]:
-
-        def trial(k, name=name, wires=wires):
-            (v,) = (r for r in cuda if r["hash"] == name and r["rows"] == "65536" and int(r["k"]) == k)
-            check(int(v["wires"]) == wires and float(v["wall_ms"]) > 0, name)
-            return v
-
-        v = trial(1024)
-        times = [float(trial(k)["wall_ms"]) for k in (128, 256, 1024)]
-        hrows.append(
-            [
-                tex,
-                f"{wires:,}",
-                *(f"{t:.2f}" for t in times),
-                *(
-                    f"{float(v[key]):.2f}"
-                    for key in ("trace_ms", "bmma_ms", "b4_ms", "fold_ms", "digest_ms")
-                ),
-                v["panels"],
-                f"{65536 / times[-1] / 1000:.3f}",
-            ]
-        )
-    out["cuda"] = rows(hrows)
 
     params, profiles = parameters()
     facts.update({k: f"{v:,}" for k, v in params.items()})
     out["profiles"] = rows(
         [[rf"{tag} \texttt{{{name}}}", *values] for name, (tag, *values) in profiles.items()]
-    )
-    out["fleet"] = scheduling()
-
-    # Generation and proof, distinct from sealing a trace or checking it locally.
-    graph = records(E2E + "qwen4_35b_full_graph.csv")
-    results = []
-    for t in (1, 16):
-        r = one(graph, T=t)
-        wall = float(r["generation_and_proof_ms"]) / 1000
-        if t == 1:
-            facts["GraphOneS"] = f"{wall:,.2f}"
-        check(
-            r["status"] == "native_and_wasm_verified"
-            and r["tamper_rejections"] == "25"
-            and all(float(r[k]) > 0 for k in ("native_1core_ms", "wasm_simd128_1core_ms"))
-            and int(r["resident_segments"]) == 40 + t
-            and int(r["statement_bytes"]) == 40 + 4 * (1 + t)
-            and len(r["generated_ids"].split()) == t
-            and abs(t / wall - float(r["proved_tok_s"])) < 1e-9
-            and abs(1000 * wall - float(r["prove_ms"]) - float(r["forward_ms"])) < 1.0,
-            t,
-        )
-
-        def sec(field, r=r):
-            return f"{float(r[field]) / 1000:,.2f}" if r[field] else "---"
-
-        results.append(
-            [
-                t,
-                r["resident_segments"],
-                r["statement_bytes"],
-                f"{int(r['receipt_bytes']):,}",
-                sec("forward_ms"),
-                sec("prove_ms"),
-                f"{wall:,.2f}",
-                f"{t / wall:.6f}",
-                sec("self_verify_ms"),
-                sec("native_1core_ms"),
-                sec("wasm_simd128_1core_ms"),
-            ]
-        )
-    out["graph"] = rows(results)
-    templates = (root / E2E / "qwen4_35b_templates.md").read_text()
-    facts["SharedTotal"], facts["SharedNative"], facts["SharedWasm"], facts["SharedBytes"] = capture(
-        r"took \*\*([\d.]+) s\*\* including generation.*?\*\*([\d.]+) s\*\* with native Rust and "
-        r"\*\*([\d.]+) s\*\* with Wasm32 SIMD128.*?([\d,]+)-byte receipt",
-        templates,
-    )
-    check("48-byte statement" in templates and "[9419] → [11]" in templates, "shared layout statement")
-    cpu = (root / E2E / "qwen4_proof.md").read_text().split("## Measured two-token packet")[1]
-    for key, label, unit in [
-        ("GraphCpuStatement", "Statement", "bytes"),
-        ("GraphCpuBytes", "Receipt", "bytes"),
-        ("GraphCpuProve", "Proving wall time", "s"),
-        ("GraphCpuVerify", "Native verification", "s"),
-    ]:
-        facts[key] = capture(r"^\| " + label + r" \| ([\d,.]+) " + unit + r" \|", cpu)
-    ref = (root / E2E / "qwen4_full_reference.md").read_text()
-    facts["GraphTensors"] = capture(r"declare \*\*(\d+) tensors", ref)
-    facts["GraphMain"] = capture(r"and vocabulary head use (\d+)", ref)
-    check(
-        "| 9419, 1814 | 1 | 0 | 0 | 0 |" in ref and int(facts["GraphCpuStatement"]) == 40 + 4 * 3,
-        "Q20 reference",
-    )
-    (gpu_path,) = (root / E2E).glob("*_gpu_qwen4_35b.csv")
-    moe = records(gpu_path)
-
-    def trials(work, series, tokens=1):
-        data = [
-            r
-            for r in moe
-            if r["workload"] == work
-            and r["series"] == series
-            and int(r["tokens"]) == tokens
-            and int(r["trial"]) > 0
-        ]
-        check(len(data) == 5 and len({r["trial"] for r in data}) == 5, (work, series))
-        return data
-
-    a100 = trials("folded_prover", "linked")
-    local = trials("integer_moe_local", "per-rollout-cleanup", 4096)
-    m2 = [r for r in records(E2E + "co_inference_m2.csv") if r["run"] == "real4"]
-    check(sorted(int(r["layer"]) for r in m2) == list(range(40)), "M2 layer coverage")
-    m2_rec = one(records(E2E + "co_inference_m2_receipts.csv"), trace="real4_prefix")
-    l0 = one(records(E2E + "unsloth_qwen4_35b_q4km.csv"), run="direct", case="layer0")
-    facts.update(
-        LayerZeroS=f"{float(l0['prove_ms']) / 1000:.2f}",
-        LayerZeroKiB=f"{int(l0['proof_bytes']) / 1024:.2f}",
-        MoEMetalS=f"{float(m2_rec['seal_incl_self_verify_ms']) / 1000:.2f}",
-        MoEMetalBytes=f"{int(m2_rec['proof_bytes']):,}",
-        MoECudaS=f"{med(a100, 'wall_ms') / 1000:.2f}",
-        MoECudaBytes=f"{med(a100, 'proof_bytes'):,.0f}",
-        MoECudaVerify=f"{med(trials('verify', 'native'), 'wall_ms') / 1000:.2f}",
-        MoEMetalRate=f"{4096000 / sum(float(r['local_ms']) for r in m2):.2f}",
-        MoECudaRate=f"{med(local, 'tok_s'):.2f}",
-        MoEVram=f"{med(local, 'sweep_peak_vram_mib') / 1024:.1f}",
-    )
-    fixture = one(records(E2E + "co_inference_4096.csv"), tokens=4096)
-    check(fixture["prove_trials"] == "5" and fixture["full_epochs"] == "4", "fixture")
-    facts.update(
-        FixtureSetup=f"{float(fixture['session_new_ms']):.2f}",
-        FixtureOverhead=f"{float(fixture['total_sidecar_ms']) + float(fixture['seal_ms']):.2f}",
-        FixtureBuf=f"{int(fixture['witness_buffer_bytes']) / 1024:.0f}",
-        FixtureKiB=f"{int(fixture['receipt_bytes']) / 1024:.2f}",
     )
 
     # Standalone receipts. Each row is the median of three fresh processes.
@@ -510,39 +293,6 @@ def render():
         if name == "sha256-65536":
             facts["RxShaRate"] = f"{65536000 / med(group, 'prove_ms'):,.0f}"
     out["standalone"] = rows(standalone)
-    # The Keccak relation is the one of the earlier RTX 3080 record, which lists its width.
-    wide = one(records(E2E + "rtx3080_standalone_turbo.csv"), hash="keccak", version="wide", count=65536)
-    facts["KeccakStandalone"] = f"{int(wide['standalone_wires']):,}"
-
-    pairs = records(E2E + "recursion_v03.csv")
-    fast = one(pairs, workload="direct", rayon_threads=16)
-    other = one(pairs, workload="direct", rayon_threads=48)
-    check(
-        fast["children"] == other["children"] == "2" and fast["verify_trials"] == "3", "recursive product"
-    )
-    for tag, field in [
-        ("Prove", "prove_ms"),
-        ("Native", "native_1core_ms"),
-        ("Wasm", "wasm_1core_ms"),
-        ("First", "native_first_ms"),
-        ("FirstWasm", "wasm_first_ms"),
-    ]:
-        facts["Parent" + tag] = f"{float(fast[field]):,.1f}"
-    facts.update(
-        ParentMany=f"{float(other['prove_ms']):,.1f}",
-        ParentKey=fast["srel_bytes"],
-        ParentExpanded=f"{int(fast['expanded_srel_bytes']) / 1e6:.1f}",
-    )
-    sol = one(records(E2E + "solana_fullstack_v03.csv"), slot=482658242)
-    facts.update(
-        Slot=f"{int(sol['slot']):,}",
-        SlotLoad=sol["load_1m"],
-        SlotProve=f"{float(sol['prove_ms']) / 1000:.2f}",
-        SlotVerify=f"{float(sol['native_1core_ms']) / 1000:.2f}",
-        SlotBytes=f"{int(sol['proof_bytes']):,}",
-        SlotRSS=f"{int(sol['peak_rss_kib']) / 2**20:.1f}",
-        SlotRelation=f"{int(sol['srel_bytes']) / 1e6:.1f}",
-    )
     cospliff = records(E2E + "co_spliff.csv")
     check(all(r["trials"] == "5" for r in cospliff), "co-SPLIFF trials")
     facts["CoSimonMS"] = f"{float(one(cospliff, case='simon128', scope='direct_v2_tag5')['wall_ms']):.1f}"
@@ -550,10 +300,6 @@ def render():
     facts["OwnerMS"] = f"{float(owner['wall_ms']):,.1f}"
     facts["GramMS"] = f"{float(one(cospliff, case='gram1024', scope='gram_only')['wall_ms']):.1f}"
 
-    rv_notes = (root / E2E / "rv64im_ssa.md").read_text()
-    facts["RvGeneral"] = capture(
-        r"general image interface gave\s+([\d.]+) active bits per instruction", rv_notes
-    )
     rv = records(E2E + "rx6750xt_rv64im.csv")
     check(len(rv) == 24, "RV64IM sample count")
 

@@ -129,7 +129,7 @@ One raw panel contains $K(n+2^m)$ integers by definition.
 \code{qwen4_integer_graph_sound} gives agreement on every generated prefix, a short rank-26 boundary collision, or pass probability at most $p^{-4}$.
 The affine batch version gives $2p^{-4}$. With exact integer sums, \code{attention_two_stage} checks the two rounding steps.
 \emph{Assumptions.} Supplied Q20 weights and lookup tables, fixed extracted trace, valid input, block, head and edge rows, and the required marginal draw laws. The batch needs a fresh isolating coefficient.
-\emph{Not covered.} Extracting all prefix certificates from the shared trace, deriving the batch law from bytes or equivalence with floating-point inference. In the A100 series, 64 new tokens exceeded staging capacity, and 256 and 1,024 exceeded the statement limit.
+\emph{Not covered.} Extracting all prefix certificates from the shared trace, deriving the batch law from bytes or equivalence with floating-point inference.
 
 \paragraph{Direct recursion.}
 \emph{Statement.} The implication from the parent circuit to child acceptance for the reconstructed projection is \code{direct_recursion_circuit_implies_child_acceptance}.

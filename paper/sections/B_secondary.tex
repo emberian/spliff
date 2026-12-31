@@ -63,7 +63,7 @@ Dense & 1,024 & 33,292,288 & 37 & 1,016 & 5--8 & 2.5--4\\
 
 \subsection{Processor Receipts and Prover Costs}
 
-\Cref{tab:rv64im} lists the executions in \code{rx6750xt_rv64im.csv}. Active bits count committed wires before padding. Allocating whole panels raises one row above 100 bits per instruction. The loop row specializes Fibonacci. The same binary uses \factRvGeneral{} active bits per instruction with the general compiler (\code{rv64im_ssa.md}). These guests use the execution-dependent relations of \cref{sec:arith}.
+\Cref{tab:rv64im} lists the executions in \code{rx6750xt_rv64im.csv}. Active bits count committed wires before padding. Allocating whole panels raises one row above 100 bits per instruction. The loop row specializes Fibonacci. These guests use the execution-dependent relations of \cref{sec:arith}.
 The runs used six threads of a Core i9-12900 and an RX 6750 XT, with one-minute loads of \factLoadMin{}--\factLoadMax{}. Proving excludes preparation. Each sample's verification time is the median of three calls on one pinned core.
 The state rollup in \cref{tab:apps} uses a fixed \factRollupWires{}-wire relation replicated over 1,024 blocks. With its nominal count of \factRollupInstructions{} guest instructions the median is \factRollupMHz{} million instructions per second.
 
@@ -74,21 +74,6 @@ The state rollup in \cref{tab:apps} uses a fixed \factRollupWires{}-wire relatio
 \toprule
 Guest & Instructions & $K$ & Active & Padded & Prove (ms) & MHz & KiB & Verify (ms) & RSS (MiB)\\\midrule
 \dataset{rv64im}
-\bottomrule
-\end{tabular*}
-\end{table*}
-
-\Cref{tab:cuda} isolates Stage 1 before the PM60 opening. Increasing $K$ reduces the number of panels. The SIMON row uses SIMON-128~\cite{simoncipher}. Keccak here counts 40,000 compact wires. The standalone relation in \cref{tab:standalone} uses \factKeccakStandalone{} wires.
-
-\begin{table*}[t]
-\caption{Measured RTX 3080 panel reduction for 65,536 instances (ms, one run per cell), archived at revision \texttt{2a90850}. Device intervals, panel counts and rates in millions of instances per second use $K=1{,}024$.}\label{tab:cuda}
-\smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
-\toprule
- & &\multicolumn{3}{c}{Stage~1 wall time by $K$} &\multicolumn{5}{c}{Device intervals at $K=1{,}024$}&&\\
-\cmidrule(lr){3-5}\cmidrule(lr){6-10}
-Kernel & Wires & 128 & 256 & 1,024 & Trace & Binary & B4 & Fold & Digest & Panels & Rate\\\midrule
-\dataset{cuda}
 \bottomrule
 \end{tabular*}
 \end{table*}

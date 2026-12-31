@@ -335,8 +335,6 @@ require(
     {p.name for p in (base / "bench").iterdir()}
     == {
         "verification.csv",
-        "standalone_sha256.csv",
-        "peers_epyc48.csv",
         "profiles.rs",
         "profiles.mjs",
         "run.py",

@@ -1,6 +1,0 @@
-platform,workload,n,engine,threads,profile,tables,table_rows,table_wires,columns,needs_replay,trace_k,trace_fallback,stage1_ms,total_prove_ms,proof_bytes,standalone_verify_us,standalone_verify_ms,load1,cpu_busy_before_pct,background_cpu_pct,trial,order,run,run_trial,cpu_panels,vulkan_panels,cuda_panels,xdna2_panels
-rx6750xt-i9-12900,sha256,65536,cpu+vulkan,22,ZeroAbortZk,1,65536,20562,4,false,128,false,23339.572,65974.125,176345,42206.427,42.206427,19.29,,1.263,1,2,paired,4,105,66,0,0
-ryzen-ai9-zen5-890m-xdna2,sha256,65536,cpu,3,ZeroAbortZk,1,65536,20562,4,false,128,false,48160.059,152954.756,176377,17092.820,17.092820,3.36,,2.053,1,3,paired,1,171,0,0,0
-ryzen-ai9-zen5-890m-xdna2,sha256,65536,cpu,3,ZeroAbortZk,1,65536,20562,4,false,128,false,48032.493,154048.106,176354,16489.412,16.489412,3.44,,2.129,2,2,paired,2,171,0,0,0
-ryzen-ai9-zen5-890m-xdna2,sha256,65536,cpu,3,ZeroAbortZk,1,65536,20562,4,false,128,false,48051.594,153842.325,176392,16772.506,16.772506,3.21,,2.038,3,1,paired,3,171,0,0,0
-ryzen-ai9-zen5-890m-xdna2,sha256,65536,cpu,3,ZeroAbortZk,1,65536,20562,4,false,128,false,50146.379,155969.273,176376,16973.410,16.973410,3.33,,2.036,4,3,paired,4,171,0,0,0

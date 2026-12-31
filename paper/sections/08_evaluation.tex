@@ -1,28 +1,13 @@
 \section{Implementation and End-to-End Evaluation}\label{sec:eval}
 
-\subsection{Greedy Generation with Qwen4-35B-A3B}
+\subsection{Circuit Receipts}
 
-The complete token experiment proves the causal integer graph of \code{Qwen4-35B-A3B} from the prompt embedding through all 40 decoder layers to the first maximum among 248,320 logits.
-The authenticated Unsloth \code{UD-Q4_K_M} catalog contains \factGraphTensors{} tensors.
-The main decoder uses \factGraphMain{} of them. The remaining 30 serve the optional drafting head.
-The graph includes recurrent state, attention, normalization, routing, expert arithmetic and the vocabulary head.
-
-The public statement contains the 32-byte model root and two length-prefixed lists of 32-bit token identifiers.
-There are zero public intermediate activations.
-The receipt includes randomized boundary commitments and ordered expert addresses, so the reader can fetch the selected pages from the authenticated GGUF weight files.
-The A100 run maps prompt $[9419]$ to $[11]$.
-\Cref{tab:graph} separates the generation and proof interval from self-verification and reading the sealed packet on another CPU.
-
-\begin{table*}[t]
-\caption{Full Q20 causal graph, one sequence per row on an A100-SXM4-40GB with a one-token prompt. Times are seconds. Total includes the forward pass, weight decoding, transfers, chaining and proof generation. Startup, publication and verification are timed separately. Readers use one logical CPU each and the matching circuit. Wasm SIMD128 uses 32-bit memory for one token and 64-bit memory for 16. Source \texttt{qwen4\_35b\_full\_graph.csv}.}\label{tab:graph}
-\smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rrrrrrrrrrr@{}}
-\toprule
-New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Self-check & Native & Wasm\\\midrule
-\dataset{graph}
-\bottomrule
-\end{tabular*}
-\end{table*}
+The Rust prover consumes an encoded relation, a statement and packed inputs.
+A standalone verifier uses the public key and statement.
+The degree-eight arithmetic uses three levels of Karatsuba multiplication, with 27 base products per multiplication~\cite{odagiri}.
+The standalone GPU measurements include proof serialization.
+\Cref{tab:standalone} keeps the times and lengths of each run together.
+The RX 6750 XT rows use the AMDVLK driver (\code{rx6750xt_standalone.md}).
 
 \begin{table*}[t]
 \caption{Standalone receipts on a Core i9-12900 with six worker threads and structural zero skipping. Each row is the median of three fresh processes. The Core i9 rows prove one transfer on the CPU, the direct one with ZeroAbort and the folded one with Compact. Each RX 6750 XT row processes 65,536 inputs through Vulkan with ZeroAbort. Path follows the \texttt{columns} field of \cref{tab:dispatch}. Proving omits input generation, engine and key setup, verification and file I/O. Verification is one driver call on the proving host with unspecified affinity. RSS is peak host memory. Sources \texttt{i9\_12900\_contracts.csv} and \texttt{rx6750xt\_standalone.csv}.}\label{tab:standalone}
@@ -31,55 +16,6 @@ New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Se
 \toprule
 Circuit & Platform & Path & Prove (ms) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
 \dataset{standalone}
-\bottomrule
-\end{tabular*}
-\end{table*}
-
-The shared-layout CUDA experiment in \code{qwen4_35b_templates.md} builds six circuit templates for the same one-token statement.
-It took \factSharedTotal{}~s to generate and prove, with a \factSharedBytes{}-byte receipt.
-On a pinned CPU the corresponding readers took \factSharedNative{}~s in Rust and \factSharedWasm{}~s in Wasm32.
-
-For the two-ID prompt $[9419,1814]$, the proof binds greedy token $0$, exactly the token selected by \code{llama.cpp}.
-The Q20 and reference winners also agree at all three recorded steps on each of the two prompts in \code{qwen4_full_reference.md}.
-For the first prediction on the two-ID prompt, \code{qwen4_proof.md} records a \factGraphCpuStatement{}-byte statement and a \factGraphCpuBytes{}-byte proof.
-Nine workers on a shared Linux CPU took \factGraphCpuProve{}~s to prove after prediction and native verification took \factGraphCpuVerify{}~s.
-
-\paragraph{Component receipts.}
-The MoE experiments expose the block inputs and outputs.
-Their statements cover expert arithmetic at supplied positions.
-With exact GGUF integer accumulators, layer zero at one position took \factLayerZeroS{}~s on 16 EPYC threads and produced \factLayerZeroKiB{}~KiB.
-The 40-block experiments use synthetic inputs and weights requantized to $[-31,31]$.
-
-On M2 Max the 40-block seal for one input took \factMoEMetalS{}~s including self-verification (\factMoEMetalBytes{} bytes).
-On A100 the median of five openings took \factMoECudaS{}~s (\factMoECudaBytes{} bytes), excluding capture, key construction and self-check.
-The independent native reader took \factMoECudaVerify{}~s on one core.
-The M2 method is in \code{co_inference_m2.md}. The A100 figures use the linked SPLF60 trials in the GPU report under \code{benchmarks/e2e}.
-
-\paragraph{Local checks and reduced fixture.}
-Unsealed checks of 4,096 synthetic inputs produced no proof.
-They ran at \factMoEMetalRate{} inputs/s on M2 Max (four panel workers, a 12-thread pool and Metal) and \factMoECudaRate{} inputs/s on A100 (\factMoEVram{}~GiB sampled device peak).
-
-The separate streaming unit test has width four, one layer, top-two routing and eight token identifiers.
-Over four panels of 1,024 inputs the median of five sessions spent \factFixtureOverhead{}~ms on proof bookkeeping and sealing, excluding the forward pass, \factFixtureSetup{}~ms setup and verification.
-The live buffers held \factFixtureBuf{}~KiB and the receipt occupied \factFixtureKiB{}~KiB (\code{co_inference_4096.csv}).
-
-\subsection{Circuit Receipts}
-
-The Rust prover consumes an encoded relation, a statement and packed inputs.
-A standalone verifier uses the public key and statement.
-The degree-eight arithmetic uses three levels of Karatsuba multiplication, with 27 base products per multiplication~\cite{odagiri}.
-The standalone GPU measurements include proof serialization.
-\Cref{tab:standalone} keeps the times and lengths of each run together.
-
-The RX 6750 XT rows use the AMDVLK driver (\code{rx6750xt_standalone.md}).
-
-\begin{table*}[t]
-\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. All five groups predate the LogUp leaf (revisions \texttt{2a90850} and \texttt{3b85251}), so their times are not comparable with \cref{tab:standalone}. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
-\fontsize{7.7}{9.5}\selectfont\setlength{\tabcolsep}{1.8pt}\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llllrrrrr@{}}
-\toprule
-Path & Platform & A & B & Pairs & A (ms) & B (ms) & Difference & B wins\\\midrule
-\dataset{fleet}
 \bottomrule
 \end{tabular*}
 \end{table*}
@@ -114,28 +50,14 @@ SPLIFF v0.3.1 & RX 6750 XT, 65,536 SHA-256 compressions & \factRxShaRate{} compr
 \end{table*}
 
 \paragraph{Applications.}
-The RV64IM measurements in \cref{tab:rv64im} separate active from padded width.
-The Solana relation for slot \factSlot{} covers one selected 38-instruction sBPFv3 transfer. Other journal entries enter as account changes.
-One 16-worker run with load average \factSlotLoad{} took \factSlotProve{}~s to prove, excluding preparation and I/O, with \factSlotRSS{}~GiB peak resident memory.
-The relation occupied \factSlotRelation{}~MB and the receipt \factSlotBytes{} bytes.
-The first timed native verification took \factSlotVerify{}~s on one core.
-
-The two-child direct recursion benchmark used a \factParentKey{}-byte program expanding to a \factParentExpanded{}~MB relation.
-The prover took \factParentProve{}~ms on 16 workers and \factParentMany{}~ms on 48, one run each.
-First-use verification including expansion took \factParentFirst{}~ms natively and \factParentFirstWasm{}~ms in Wasm.
-Warm one-core medians over three calls were \factParentNative{} and \factParentWasm{}~ms respectively (\code{recursion_v03.csv}).
+The RV64IM measurements in \cref{tab:rv64im} separate active from padded width, and \cref{tab:apps} lists linked proofs of signature batches and compiled guests.
 
 The collaborative experiment ran three parties sequentially in one process on a single core without a network.
 For $K=1{,}024$ the Gram phase took \factGramMS{}~ms.
-SIMON-128 fits a direct tag-5 receipt, which the three parties produced in \factCoSimonMS{}~ms.
+SIMON-128~\cite{simoncipher} fits a direct tag-5 receipt, which the three parties produced in \factCoSimonMS{}~ms.
 For the shielded transfer the parties returned the trace to its owner, who produced the folded proof alone. This path took \factOwnerMS{}~ms (\code{co_spliff.csv}, five trials).
 
-\subsection{Paired Scheduling and Direct Verification}
-
-\Cref{tab:fleet} separates dynamic replay scheduling from resident standalone proving, in which the accelerator retains the input trace.
-Adding CPU workers to the discrete Radeon lost every replay pair. Adding Vulkan on Ryzen AI 9 won every pair against the CPU alone.
-A further XDNA~2 neural processor increased median paired cost. Enabling a device also reserves a feeder thread.
-For resident B4 on RTX 3080 the two arms split the wins.
+\subsection{Direct Verification}
 
 \Cref{tab:verifier} compares four direct profiles. For each profile the native and WebAssembly (Wasm) drivers verified the same receipt.
 Each driver prepared the key, warmed up with 20 calls and timed 200 sequential verifications with the input in memory.

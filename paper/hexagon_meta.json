@@ -10,7 +10,7 @@
   "texlive_engine": "pdflatex",
   "sections": 8,
   "appendices": 2,
-  "pages": 25,
+  "pages": 23,
   "keywords": [
     "interactive proofs",
     "folding schemes",
@@ -42,16 +42,13 @@
     "sections/A_statements.tex",
     "sections/B_secondary.tex",
     "data/apps.tex",
-    "data/cuda.tex",
     "data/facts.tex",
-    "data/fleet.tex",
-    "data/graph.tex",
     "data/profiles.tex",
     "data/rv64im.tex",
     "data/standalone.tex",
     "data/verifier.tex",
     "data/width.tex"
   ],
-  "bundle_bytes": 67813,
-  "bundle_sha256": "79e36e5467633614df76d695530028ff819da70e6f992a11fea80d6aa21bc90f"
+  "bundle_bytes": 63564,
+  "bundle_sha256": "6389428606fc2661094e2dfc2776a5943919293eec41efb86f23ac3bb2297a61"
 }

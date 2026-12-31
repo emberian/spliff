@@ -216,6 +216,12 @@ Yuri Odagiri.
 \newblock \href{https://hexagonmath.org/abs/2612.08207}{Hexagon 2612.08207},
   2026.
 
+\bibitem{simoncipher}
+Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
+  and Louis Wingers.
+\newblock The {SIMON} and {SPECK} families of lightweight block ciphers.
+\newblock \href{https://eprint.iacr.org/2013/404}{ePrint 2013/404}, 2013.
+
 \bibitem{chen}
 Mingyi Chen.
 \newblock {Direct Collapsing Reductions for Sparse-Input Linear Hashes}.
@@ -227,12 +233,6 @@ Zihan Liu.
 \newblock {A Linear-Loss Reduction from Self-Target Problems to MLWE and Better
   Parameter Condition}.
 \newblock \href{https://eprint.iacr.org/2026/3637}{ePrint 2026/3637}, 2026.
-
-\bibitem{simoncipher}
-Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
-  and Louis Wingers.
-\newblock The {SIMON} and {SPECK} families of lightweight block ciphers.
-\newblock \href{https://eprint.iacr.org/2013/404}{ePrint 2013/404}, 2013.
 
 \bibitem{slh}
 {National Institute of Standards and Technology}.
