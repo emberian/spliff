@@ -20,6 +20,7 @@ import Spliff.ConfidenceTheorems
 import Spliff.Recursion
 import Spliff.CoSpliff
 import Spliff.Srel
+import Spliff.Srel.SsaFusion
 import Spliff.SinterVerifier
 import Spliff.FastHidingPcs
 import Spliff.PcsSoundness
@@ -571,6 +572,26 @@ open Lean Elab Command
   Spliff.Srel.skip_correct
   Spliff.Srel.skip_full
   Spliff.Srel.popcount_forward_iff_matrix
+  Spliff.Srel.SsaFusion.multi_xor_popcount_iff
+  Spliff.Srel.SsaFusion.multi_xor_witness
+  Spliff.Srel.SsaFusion.native_popcount_iff
+  Spliff.Srel.SsaFusion.check_parity_row_iff
+  Spliff.Srel.SsaFusion.multi_xor_cost
+  Spliff.Srel.SsaFusion.parity_examples
+  Spliff.Srel.SsaFusion.collect_add_tree
+  Spliff.Srel.SsaFusion.multi_add_window_iff
+  Spliff.Srel.SsaFusion.add_tree_window_iff
+  Spliff.Srel.SsaFusion.multi_add_witness
+  Spliff.Srel.SsaFusion.column_capacity
+  Spliff.Srel.SsaFusion.multi_add_folded_headroom_ok
+  Spliff.Srel.SsaFusion.folded_residual_lt
+  Spliff.Srel.SsaFusion.check_window_row_iff
+  Spliff.Srel.SsaFusion.check_window_forward_iff
+  Spliff.Srel.SsaFusion.low_add
+  Spliff.Srel.SsaFusion.bit_dependency
+  Spliff.Srel.SsaFusion.truncated_add_dead_upper_iff
+  Spliff.Srel.SsaFusion.extend_live
+  Spliff.Srel.SsaFusion.dead_cone_elimination_iff
   Spliff.Srel.evalTerms_eq_some_iff
   Spliff.Srel.checkChunk_iff_oneHot
   Spliff.Srel.checkRow_iff_rowSatisfied

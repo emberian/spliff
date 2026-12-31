@@ -7,6 +7,8 @@
 use alloc::{string::String, vec::Vec};
 use zeroize::Zeroize;
 
+pub mod ssa;
+
 pub const SREL_MAGIC: &[u8; 8] = b"SREL\x01\x00\x00\x00";
 
 /// Transpose a tile of packed rows into bit planes or vice versa.
