@@ -72,6 +72,8 @@ fn rv64im_retirements_match_lean() {
     let (id, cycles, start, end) = &w.srel.hotwire.as_ref().unwrap().regions[0];
     let t = &w.srel.tables[*id as usize];
     let stream = w.streams()[*id as usize];
+    assert_eq!(stream.total_rows(), 182);
+    let mut retired = 0;
     let mut previous = Vec::with_capacity(end.len());
     let mut planes = vec![0; t.num_hints as usize];
     let mut hints = vec![false; planes.len()];
@@ -91,10 +93,23 @@ fn rv64im_retirements_match_lean() {
             cycle = (cycle << chunk.log_width) | digit as u64;
         }
         assert_eq!(cycle, i);
+        let read = |base: usize, n: usize| {
+            row[base..base + n]
+                .iter()
+                .rev()
+                .fold(0u64, |v, b| v * 2 + u64::from(*b))
+        };
+        assert_eq!(read(18, 8), i);
+        assert_eq!(read(26, 13), retired);
+        retired += 1 + read(48, 9);
         if i > 0 {
-            assert!(start.iter().map(|&j| row[j as usize]).eq(previous.iter().copied()));
+            assert!(start
+                .iter()
+                .map(|&j| row[j as usize])
+                .eq(previous.iter().copied()));
         }
         previous.clear();
         previous.extend(end.iter().map(|&j| row[j as usize]));
     }
+    assert_eq!(retired, 7000);
 }

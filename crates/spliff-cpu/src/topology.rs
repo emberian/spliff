@@ -89,8 +89,9 @@ mod linux {
                 number("topology/physical_package_id").or_else(|| number("topology/package_id"));
             let core = number("topology/core_id");
             let seen = package.zip(core).is_some_and(|id| !cores.insert(id));
-            let secondary =
-                group("topology/thread_siblings_list").map_or(seen, |primary| cpu != primary);
+            let secondary = group("topology/thread_siblings_list")
+                .or_else(|| group("topology/core_cpus_list"))
+                .map_or(seen, |primary| cpu != primary);
             let capacity = number("cpu_capacity").unwrap_or(0);
             // Base clocks can separate Intel P/E cores even when turbo
             // limits overlap. AMD exposes a per-core maximum on Zen 5/5c.
@@ -111,8 +112,13 @@ mod linux {
                 cpu,
             ));
         }
-        // Ignore incomplete base clock data. Otherwise a single missing
-        // sysfs file would turn a homogeneous CPU into a hybrid.
+        // A missing capacity or base clock must not demote a physical
+        // core ahead of the next usable signal (e.g. maximum frequency).
+        if cpus.iter().any(|c| c.1 == Reverse(0)) {
+            for c in &mut cpus {
+                c.1 = Reverse(0);
+            }
+        }
         if cpus.iter().any(|c| c.2 == Reverse(0)) {
             for c in &mut cpus {
                 c.2 = Reverse(0);
@@ -136,6 +142,50 @@ mod linux {
             physical,
             performance,
         }
+    }
+
+    #[test]
+    fn intel_hybrid_single_threaded_efficiency_cores() {
+        // Eight P cores with adjacent siblings and eight single-threaded E cores.
+        let mask: Vec<_> = (0..24).collect();
+        let cpus = rank(&mask, |cpu, path| {
+            Some(match path {
+                "topology/core_cpus_list" if cpu < 16 => format!("{}-{}", cpu & !1, cpu | 1),
+                "topology/core_cpus_list" => cpu.to_string(),
+                "cpu_capacity" if cpu != 0 => "1024".into(),
+                "cpufreq/cpuinfo_max_freq" if cpu < 16 => "5100000".into(),
+                "cpufreq/cpuinfo_max_freq" => "3800000".into(),
+                _ => return None,
+            })
+        });
+        assert_eq!((cpus.physical, cpus.performance), (16, 8));
+        assert_eq!(
+            cpus.order,
+            [
+                0, 2, 4, 6, 8, 10, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 1, 3, 5, 7, 9, 11, 13,
+                15
+            ]
+        );
+    }
+
+    #[test]
+    fn zen_hybrid_both_classes_have_smt() {
+        // Four fast cores, eight compact. One fast core only has its
+        // second thread in this pool. IDs need not follow clock order.
+        let mask: Vec<_> = (0..24).filter(|&i| i != 8).collect();
+        let cpus = rank(&mask, |cpu, path| {
+            Some(match path {
+                "topology/thread_siblings_list" => format!("{},{}", cpu % 12, cpu % 12 + 12),
+                "cpufreq/amd_pstate_max_freq" if cpu % 12 >= 8 => "5100000".into(),
+                "cpufreq/amd_pstate_max_freq" => "3300000".into(),
+                _ => return None,
+            })
+        });
+        assert_eq!((cpus.physical, cpus.performance), (12, 4));
+        assert_eq!(
+            cpus.order,
+            [9, 10, 11, 20, 0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
     }
 
     #[test]

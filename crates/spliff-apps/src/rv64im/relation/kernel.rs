@@ -1,387 +1,460 @@
-//! Specialize only the opcode and one small constant: the subword lane
-//! of a memory access, or the amount of an immediate shift. The ROM tag
-//! and the effective address or immediate must select that exact
-//! instruction on every row.
+//! Compile one register file, then batch all observable bits through one
+//! reverse liveness and fusion pass. Only physical interfaces require ports.
+use super::super::symbolic::{self, SsaBit, SsaDag, SsaWord};
 use super::*;
-use std::array::from_fn;
+use memory::Access;
 
-/// SLLI, SRLI, SRAI and their word forms. One kernel per shift amount.
-pub(super) fn is_constant_shift(tag: u32) -> bool {
-    matches!(tag & 127, 0x13 | 0x1b) && matches!(tag >> 7 & 7, 1 | 5)
-}
-
-// The operands and the result are stored wires of this row, so each is
-// already a bit. AND and OR are one product row per bit on those wires.
-// For XOR the single equation a + b = r + 2p fixes both bits.
-fn logic(t: &mut TableSpec, x: Word, y: Word, f: u32) -> Word {
-    let out = bits(2 + RESULT);
-    for ((a, b), r) in x.into_iter().zip(y).zip(out) {
-        match f {
-            7 => t.constraints.push(SparseRow::product(vec![(r, 1)], a, b)),
-            6 => t
-                .constraints
-                .push(SparseRow::product(vec![(a, 1), (b, 1), (r, -1)], a, b)),
-            4 => {
-                let p = t.num_wires;
-                t.num_wires += 1;
-                t.forward_schedule.push(BitSliceOp::And { dst: p, a, b });
-                linear(t, [(a, 1), (b, 1), (p, -2), (r, -1)]);
-            }
-            _ => unreachable!(),
-        }
+// Bind a contiguous slice only when a product cannot view the operand
+// directly. The schedule copies bits and the matrix enforces the copy.
+fn pack(t: &mut TableSpec, x: Word, n: usize) -> Word {
+    if x[..n] == bits(x[0])[..n] {
+        return x;
     }
-    out
-}
-
-// The amount comes from the instruction word, so the shift is a fixed
-// rewiring of the operand. Bind the six-bit field of the immediate to
-// the amount this kernel was built for. The word forms have a five-bit
-// field and a legal tag only when the sixth bit is clear.
-fn constant_shift(t: &mut TableSpec, x: Word, tag: u32, amount: u8) -> Word {
-    let n = if tag & 8 != 0 { 32 } else { 64 };
-    let s = usize::from(amount);
-    assert!(s < n);
-    equal(t, &bits(2 + IMM)[..6], &constant(amount.into())[..6]);
-    let left = tag >> 7 & 7 == 1;
-    let signed = tag & 1024 != 0;
-    from_fn(|i| {
-        if i >= n {
-            0
-        } else if left {
-            if i < s {
-                0
-            } else {
-                x[i - s]
-            }
-        } else if i + s < n {
-            x[i + s]
-        } else if signed {
-            x[n - 1]
-        } else {
-            0
-        }
-    })
-}
-
-fn branch(t: &mut TableSpec, x: Word, y: Word, f: u32) -> u32 {
-    let (diff, lt) = sub(t, x, y);
-    if f == 1 {
-        return nonzero(t, diff);
-    }
-    let test = match f & !1 {
-        0 => zero(t, diff),
-        4 => {
-            // Opposite signs reverse the unsigned ordering.
-            let sign = xor(t, x[63], y[63]);
-            xor(t, lt, sign)
-        }
-        6 => lt,
-        _ => unreachable!(),
-    };
-    if f & 1 != 0 {
-        not(t, test)
-    } else {
-        test
-    }
-}
-
-fn pc_value(t: &mut TableSpec, base: u32, p: u8) -> Word {
-    let mut index = [0; 64];
-    index[2..2 + p as usize].copy_from_slice(&bits(base)[..p as usize]);
-    if p <= 14 {
-        index[16] = 1;
-        index
-    } else {
-        add(t, index, constant(START), 0).0
-    }
-}
-
-fn memory_result(
-    t: &mut TableSpec,
-    layout: Layout,
-    base: u32,
-    x: Word,
-    y: Word,
-    imm: Word,
-    tag: u32,
-    offset: u8,
-) -> Word {
-    let f = tag >> 7 & 7;
-    let width = 8usize << (f & 3);
-    let start = offset as usize * 8;
-    assert!(start % width == 0 && start + width <= 64);
-    let (old, new, addr) = (bits(base), bits(base + 64), bits(base + 128));
-    let clock = base + 128 + u32::from(layout.address_bits());
-    let time = layout.time as usize;
-    equal(t, &bits(clock)[..time], &bits(2 + layout.clock())[..time]);
-    let mut want = constant(offset.into());
-    if layout.chase {
-        // The sparse map contains only the two lanes of each node.
-        want[3] = addr[0];
-        want[15] = 1;
-        want[51..].copy_from_slice(&addr[1..14]);
-    } else {
-        want[3..22].copy_from_slice(&addr[..19]);
-    }
-    arithmetic(t, x, imm, 0, false, Some(want), false);
-    if tag & 127 == 0x23 {
-        if !layout.chase {
-            // The signed slack lo - 8192*hi spans [8192-2^19,8191].
-            // With above=0 this covers the words below START. Adding
-            // 2^19 + gap instead covers exactly the words above the
-            // image. The last partial word depends on the fixed lane.
-            let gap = layout.image_bytes.saturating_sub(offset.into()).div_ceil(8);
-            let z = clock + u32::from(layout.time);
-            let above = z + 19;
-            let mut eq = vec![(above, -1, 19)];
-            for i in 0..19 {
-                eq.extend([
-                    (addr[i], 1, i as u8),
-                    (z + i as u32, if i < 13 { -1 } else { 1 }, i as u8),
-                ]);
-                if gap >> i & 1 != 0 {
-                    eq.push((above, -1, i as u8));
-                }
-            }
-            t.constraints.push(SparseRow::weighted(eq));
-        }
-        let mut cell = old;
-        cell[start..start + width].copy_from_slice(&y[..width]);
-        equal(t, &new, &cell);
-    } else {
-        equal(t, &new, &old);
-    }
-    let mut part = [0; 64];
-    part[..width].copy_from_slice(&old[start..start + width]);
-    extend(part, width, f < 4)
-}
-
-pub(super) fn circuit(
-    layout: Layout,
-    tag: u32,
-    offset: u8,
-    id: u16,
-    bindings: &mut Vec<WireLink>,
-) -> TableSpec {
-    let op = tag & 127;
-    let f = tag >> 7 & 7;
-    let word = matches!(op, 0x1b | 0x3b);
-    let extra = if tag & 2048 != 0 {
-        multiply::hints(f, word)
-    } else if matches!(op, 3 | 0x23) {
-        128 + u32::from(layout.address_bits() + layout.time)
-            + if op == 0x23 && !layout.chase { 20 } else { 0 }
-    } else {
-        shift::Shift::new(tag).map_or(0, shift::Shift::hints)
-    };
-    let mut t = table(&format!("isa_{tag:03x}_{offset}"), layout.size() + extra);
-    let base = 2 + layout.size();
-    let scratch = t.num_wires;
-    // Branches, comparisons, SUB and the signed or division M kernels
-    // also reuse a plane for the complemented subtrahend.
-    let subtracts = op == 0x63
-        || (tag & 2048 != 0 && !matches!(f, 0 | 3))
-        || (matches!(op, 0x13 | 0x1b | 0x33 | 0x3b)
-            && tag & 2048 == 0
-            && (matches!(f, 2 | 3) || f == 0 && tag & 1024 != 0));
-    let adds = subtracts
-        || matches!(op, 0x17 | 0x6f | 0x67 | 3 | 0x23)
-        || (matches!(op, 0x13 | 0x1b | 0x33 | 0x3b) && tag & 2048 == 0 && f == 0);
-    let temps = u32::from(adds) + u32::from(subtracts);
-    t.num_wires += temps;
-    equal(&mut t, &bits(2)[..12], &constant(tag.into())[..12]);
-    let imm = extend(bits(2 + IMM), 32, true);
-    let (x, y) = (bits(2 + RS1 + 6), bits(2 + RS2 + 6));
-    let [rs1, rs2, _] = accesses(op);
-    if !rs1 {
-        equal(&mut t, &x, &[0; 64]);
-    }
-    if !rs2 {
-        equal(&mut t, &y, &[0; 64]);
-    }
-    let result_port = bits(2 + RESULT);
-    let rhs = if op & 32 != 0 { y } else { imm };
-    let pc = 2 + PC;
-    let next = 2 + layout.next();
-    let p = layout.pc_bits;
-    if op == 0x67 {
-        let mut target = pc_value(&mut t, next, p);
-        // JALR clears only bit zero. The weighted sum determines that
-        // discarded bit and the aligned target simultaneously.
-        target[0] = t.num_wires;
-        t.num_wires += 1;
+    let packed = bits(t.num_wires);
+    t.num_wires += n as u32;
+    for i in 0..n {
         t.forward_schedule.push(BitSliceOp::Xor {
-            dst: target[0],
-            a: x[0],
-            b: imm[0],
+            dst: packed[i],
+            a: x[i],
+            b: 0,
         });
-        arithmetic(&mut t, x, imm, 0, false, Some(target), false);
-    } else {
-        let take = match op {
-            0x6f => 1,
-            0x63 => branch(&mut t, x, y, f),
-            _ => 0,
-        };
-        // Indexes are relative to START, in units of four bytes.
-        let mut eq = vec![(1, 1, 2), (take, -1, 2)];
-        for i in 0..p {
-            eq.extend([(pc + i as u32, 1, i + 2), (next + i as u32, -1, i + 2)]);
+    }
+    equal(t, &x[..n], &packed[..n]);
+    packed
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Slot {
+    // A nonzero input here denotes the first use of a live-in register.
+    pub read: [u32; 2],
+    pub input: [u8; 2],
+    pub access: Access,
+    pub address_bits: u8,
+    pub rom_mask: u64,
+    pub z: u32,
+    pub width: u32,
+    pub result: Option<Word>,
+    pub aux: u32,
+    pub store: Option<Word>,
+    pub factor: Option<u64>,
+}
+
+pub(super) fn begin(t: &mut TableSpec) {
+    // Scratch for gates::arithmetic. The last writes below restore zero.
+    t.num_wires += 2;
+}
+// The runtime allows sliding carries to borrow future output planes.
+// The checked emitter requires single assignment except for explicitly
+// zeroed scratch. Color only transient definitions, keeping final wire
+// numbers (including all links and equations) unchanged.
+pub(super) fn finish(t: &mut TableSpec) {
+    use BitSliceOp::*;
+    let base = t.num_wires;
+    let scratch = 2 + t.public_ties;
+    let mut last = vec![0; base as usize];
+    let mut count = 0;
+    for (i, op) in t.forward_schedule.iter().enumerate() {
+        match *op {
+            Hint { dst, .. }
+            | And { dst, .. }
+            | Xor { dst, .. }
+            | Not { dst, .. }
+            | Maj3 { dst, .. } => last[dst as usize] = i,
+            SkipAdd { dst_lo, dst_hi, .. } => {
+                last[dst_lo as usize] = i;
+                last[dst_hi as usize] = i;
+            }
+            PopCount { dst, ref inputs } => {
+                let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
+                count = count.max(n);
+                last[dst as usize..][..n].fill(i);
+            }
         }
-        if take != 0 {
-            // B and J displacements are sign-extended by the ROM.
-            let n = if op == 0x63 { 13 } else { 21 };
-            let displacement = if op == 0x63 {
-                let out = t.num_wires;
-                t.num_wires += n + 1;
-                for i in 0..n {
-                    t.forward_schedule.push(BitSliceOp::And {
-                        dst: out + i,
-                        a: take,
-                        b: 2 + IMM + i,
+    }
+    let mut tmp: Vec<u32> = vec![];
+    let mut map: Vec<_> = (0..base).collect();
+    for (i, op) in std::mem::take(&mut t.forward_schedule)
+        .into_iter()
+        .enumerate()
+    {
+        let mut mapped = op;
+        // Capture all inputs before changing any output mapping.
+        match &mut mapped {
+            Hint { .. } => {}
+            And { a, b, .. } | Xor { a, b, .. } => {
+                *a = map[*a as usize];
+                *b = map[*b as usize];
+            }
+            Not { a, .. } => *a = map[*a as usize],
+            Maj3 { a, b, c, .. } => {
+                *a = map[*a as usize];
+                *b = map[*b as usize];
+                *c = map[*c as usize];
+            }
+            SkipAdd { inputs, .. } => *inputs = inputs.map(|x| map[x as usize]),
+            PopCount { inputs, .. } => inputs.iter_mut().for_each(|x| *x = map[*x as usize]),
+        }
+        let mut dst = |w: u32| {
+            if (scratch..scratch + 2).contains(&w) {
+                return w;
+            }
+            let cur = &mut map[w as usize];
+            if last[w as usize] == i {
+                if *cur != w {
+                    tmp[(*cur - base) as usize - count] = 0;
+                }
+                *cur = w;
+            } else if *cur == w {
+                let j = tmp.iter().position(|&v| v == 0).unwrap_or(tmp.len());
+                if j == tmp.len() {
+                    tmp.push(w);
+                } else {
+                    tmp[j] = w;
+                }
+                *cur = base + (j + count) as u32;
+            }
+            *cur
+        };
+        match &mut mapped {
+            Hint { dst: w, .. }
+            | And { dst: w, .. }
+            | Xor { dst: w, .. }
+            | Not { dst: w, .. }
+            | Maj3 { dst: w, .. } => *w = dst(*w),
+            SkipAdd { dst_lo, dst_hi, .. } => {
+                *dst_lo = dst(*dst_lo);
+                *dst_hi = dst(*dst_hi);
+            }
+            PopCount { dst: w, inputs } => {
+                let start = *w;
+                let n = spliff_core::srel::popcount_width(inputs.len()).unwrap() as u32;
+                *w = base;
+                t.forward_schedule.push(mapped);
+                for j in 0..n {
+                    t.forward_schedule.push(Xor {
+                        dst: dst(start + j),
+                        a: base + j,
+                        b: 0,
                     });
                 }
-                t.forward_schedule.push(BitSliceOp::Xor {
-                    dst: out + n,
-                    a: 0,
-                    b: 0,
-                });
-                bindings.push(WireLink::Product {
-                    table: id,
-                    a: take,
-                    b: 2 + IMM,
-                    out,
-                    a_bits: 1,
-                    b_bits: n as u8,
-                });
-                out
-            } else {
-                2 + IMM
+                continue;
+            }
+        }
+        t.forward_schedule.push(mapped);
+    }
+    t.num_wires += (count + tmp.len()) as u32;
+    for dst in (scratch..scratch + 2).chain(base..t.num_wires) {
+        t.forward_schedule.push(Xor { dst, a: 0, b: 0 });
+        linear(t, [(dst, 1)]);
+    }
+}
+
+// A port points into the concatenation of all live roots. Unobserved
+// high bits of stores, W instructions and shift counts have no root.
+#[derive(Clone, Copy)]
+struct PortBits(usize, usize);
+impl PortBits {
+    fn take(roots: &mut Vec<SsaBit>, word: SsaWord, n: usize) -> Self {
+        let p = Self(roots.len(), n);
+        roots.extend_from_slice(&word[..n]);
+        p
+    }
+    fn get(self, wires: &[u32]) -> Word {
+        let mut v = [0; 64];
+        v[..self.1].copy_from_slice(&wires[self.0..self.0 + self.1]);
+        v
+    }
+}
+
+#[derive(Default)]
+struct Boundary {
+    x: Option<PortBits>,
+    y: Option<PortBits>,
+    take: Option<usize>,
+    result: Option<PortBits>,
+}
+
+impl Layout {
+    pub(super) fn block(
+        self,
+        t: &mut TableSpec,
+        id: u16,
+        links: &mut Vec<WireLink>,
+        roms: &mut Vec<ShoutRomSpec>,
+        code: &[u8],
+        data: &Data,
+        starts: &[(u32, u32)],
+        insns: &[(usize, Decoded, Option<u64>)],
+    ) -> Vec<Slot> {
+        let mut dag = SsaDag::new();
+        let mut regs: [SsaWord; 32] = [[SsaBit::ZERO; 64]; 32];
+        let mut defined = [false; 32];
+        defined[0] = true;
+        let mut last = [None; 32];
+        let mut stores = BTreeMap::new();
+        let mut roots = vec![];
+        let mut slots = Vec::with_capacity(insns.len());
+        let mut pending = Vec::with_capacity(insns.len());
+        let actions = memory::actions(insns);
+        for (i, &(pc, d, factor)) in insns.iter().enumerate() {
+            let mut slot = Slot {
+                factor,
+                access: actions[i],
+                ..Slot::default()
             };
-            for i in 0..n {
-                eq.push((displacement + i, if i + 1 == n { -1 } else { 1 }, i as u8));
+            let mut port = Boundary::default();
+            let used = accesses(d.op);
+            for (j, reg) in [d.a, d.b].into_iter().enumerate() {
+                if used[j]
+                    && !defined[reg]
+                    && !(j == 1 && factor.is_some())
+                    && slot.access != Access::Dead
+                {
+                    let n = starts
+                        .iter()
+                        .map(|&(start, _)| data.live[start as usize + i].read[j])
+                        .max()
+                        .unwrap();
+                    if n != 0 {
+                        slot.input[j] = n;
+                        slot.read[j] = hints(t, n.into());
+                        regs[reg] =
+                            dag.external_word(extend(bits(slot.read[j]), n as usize, false));
+                    }
+                    defined[reg] = true;
+                }
+            }
+            let x = regs[d.a];
+            let y = factor.map(SsaDag::constant).unwrap_or(regs[d.b]);
+            let tag = opcode(d);
+            let here = START + pc as u64 * 4;
+            let z = match d.op {
+                0x63 => {
+                    slot.aux = hints(t, self.pc_bits.into());
+                    port.take = Some(roots.len());
+                    roots.push(symbolic::compare(&mut dag, x, y, d.f));
+                    None
+                }
+                0x67 => {
+                    slot.aux = hints(t, self.pc_bits.into());
+                    port.x = Some(PortBits::take(&mut roots, x, 64));
+                    Some(SsaDag::constant(here + 4))
+                }
+                3 | 0x23 => {
+                    let log = d.f & 3;
+                    let n = 8 << log;
+                    match slot.access {
+                        Access::Dead => None,
+                        Access::Forward(source) => {
+                            Some(symbolic::extend(stores[&source], n, d.f < 4))
+                        }
+                        Access::Ram => {
+                            port.x = Some(PortBits::take(&mut roots, x, 64));
+                            let image = if d.op == 3 {
+                                memory::image_port(
+                                    t, id, code, data, starts, i, &mut slot, log, roms, links,
+                                )
+                            } else {
+                                None
+                            };
+                            if slot.access == Access::Ram {
+                                if d.op == 3 {
+                                    slot.width = n as u32;
+                                    slot.z = hints(t, slot.width);
+                                }
+                                slot.address_bits = if !self.chase
+                                    && starts.iter().any(|&(start, _)| {
+                                        memory::address(data, start as usize + i) >= 1 << 22
+                                    }) {
+                                    61
+                                } else {
+                                    self.address_bits()
+                                };
+                                slot.aux = hints(t, u32::from(slot.address_bits) + 3 - log);
+                            }
+                            if d.op == 0x23 {
+                                stores.insert(i, y);
+                                port.y = Some(PortBits::take(&mut roots, y, n));
+                                None
+                            } else {
+                                let v = image.unwrap_or_else(|| bits(slot.z));
+                                Some(dag.external_word(extend(v, n, d.f < 4)))
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ if tag & 2048 != 0 || shift::Shift::new(tag).is_some() => {
+                    let n = if d.op == 0x3b { 32 } else { 64 };
+                    port.x = Some(PortBits::take(&mut roots, x, n));
+                    if factor.is_none() {
+                        let count = if tag & 2048 == 0 {
+                            n.ilog2() as usize
+                        } else {
+                            n
+                        };
+                        port.y = Some(PortBits::take(&mut roots, y, count));
+                    }
+                    slot.width = n as u32;
+                    slot.z = hints(t, slot.width);
+                    Some(dag.external_word(extend(bits(slot.z), n, true)))
+                }
+                _ => Some(
+                    symbolic::alu(&mut dag, d, here, x, y, SsaDag::constant(d.imm))
+                        .expect("validated ALU"),
+                ),
+            };
+            if d.rd != 0 {
+                regs[d.rd] = z.unwrap();
+                last[d.rd] = Some(i);
+                defined[d.rd] = true;
+            }
+            slots.push(slot);
+            pending.push(port);
+        }
+        for (reg, write) in last.into_iter().enumerate() {
+            if let Some(i) = write {
+                let width = starts
+                    .iter()
+                    .map(|&(start, _)| data.live[start as usize + i].write)
+                    .max()
+                    .unwrap();
+                if width != 0 {
+                    pending[i].result = Some(PortBits::take(&mut roots, regs[reg], width as usize));
+                }
+            }
+        }
+
+        let wires = dag.lower_into(t, &roots);
+        for ((slot, port), &(pc, d, factor)) in slots.iter_mut().zip(pending).zip(insns) {
+            slot.result = port.result.map(|p| p.get(&wires));
+            if let Some(take) = port.take {
+                self.branch(t, pc, d, slot.aux, wires[take]);
+                continue;
+            }
+            let Some(x) = port.x.map(|p| p.get(&wires)) else {
+                continue;
+            };
+            let y = port.y.map(|p| p.get(&wires));
+            let tag = opcode(d);
+            let word = d.op == 0x3b;
+            let width = slot.width as usize;
+            let out = bits(slot.z);
+            match d.op {
+                0x67 => {
+                    let mut target = [0; 64];
+                    target[2..2 + self.pc_bits as usize]
+                        .copy_from_slice(&bits(slot.aux)[..self.pc_bits as usize]);
+                    if self.pc_bits <= 14 {
+                        target[16] = 1;
+                    } else {
+                        target = super::add(t, target, constant(START), 0).0;
+                    }
+                    let imm = constant(d.imm);
+                    target[0] = t.num_wires;
+                    t.num_wires += 1;
+                    t.forward_schedule.push(BitSliceOp::Xor {
+                        dst: target[0],
+                        a: x[0],
+                        b: imm[0],
+                    });
+                    arithmetic(t, x, imm, 0, false, Some(target), false);
+                }
+                3 | 0x23 => {
+                    slot.store = y;
+                    self.check_address(t, slot, d, x);
+                }
+                _ if tag & 2048 != 0 => {
+                    if let Some(c) = factor {
+                        slot.aux = multiply::constant_rhs(t, x, out, d.f, c);
+                    } else {
+                        let y = y.unwrap();
+                        let x = if d.f < 4 { pack(t, x, width) } else { x };
+                        let y = if d.f < 4 || !word && matches!(d.f, 5 | 7) {
+                            pack(t, y, width)
+                        } else {
+                            y
+                        };
+                        slot.aux = hints(t, multiply::hints(d.f, word));
+                        multiply::result(t, x, y, out, d.f, word, slot.aux, id, links);
+                    }
+                }
+                _ => {
+                    let shift = shift::Shift::new(tag).unwrap();
+                    slot.aux = hints(t, shift.hints());
+                    let packed = pack(t, x, width);
+                    shift.constrain(t, packed[0], y.unwrap(), slot.z, slot.aux, id, links);
+                }
+            }
+        }
+        slots
+    }
+
+    fn branch(self, t: &mut TableSpec, pc: usize, d: Decoded, next: u32, take: u32) {
+        // Compare byte displacements, including bit one. A misaligned
+        // target is legal only if not taken.
+        let mut eq = vec![];
+        for i in 0..19 {
+            if (pc + 1) >> i & 1 != 0 {
+                eq.push((1, 1, i + 2));
+            }
+            if i < self.pc_bits {
+                eq.push((next + u32::from(i), -1, i + 2));
+            }
+        }
+        eq.push((take, -1, 2));
+        for i in 0..13 {
+            if d.imm >> i & 1 != 0 {
+                eq.push((take, if i == 12 { -1 } else { 1 }, i));
             }
         }
         t.constraints.push(SparseRow::weighted(eq));
     }
-    let z = match op {
-        0x37 => imm,
-        0x17 | 0x6f | 0x67 => {
-            let lhs = pc_value(&mut t, pc, p);
-            arithmetic(
-                &mut t,
-                lhs,
-                if op == 0x17 { imm } else { constant(4) },
-                0,
-                false,
-                Some(result_port),
-                false,
-            )
-            .0
+
+    pub(super) fn emit(self, r: &mut Row, data: &Data, i: usize, slot: Slot) {
+        let d = data.at(i);
+        let [x, y, z] = data.trace.operands[i];
+        for (j, v) in [x, y].into_iter().enumerate() {
+            if slot.input[j] != 0 {
+                let n = data.live[i].read[j];
+                r.put(
+                    if n == 0 {
+                        0
+                    } else {
+                        v & (u64::MAX >> (64 - n))
+                    },
+                    slot.input[j] as usize,
+                );
+            }
         }
-        0x63 => [0; 64],
-        3 | 0x23 => memory_result(&mut t, layout, base, x, y, imm, tag, offset),
-        _ if tag & 2048 != 0 => {
-            multiply::result(&mut t, x, y, result_port, f, word, base, id, bindings)
+        if slot.z != 0 {
+            let value = if slot.rom_mask != 0 {
+                memory::gather(z, slot.rom_mask)
+            } else {
+                z & (u64::MAX >> (64 - slot.width))
+            };
+            r.put(value, slot.width as usize);
         }
-        _ if shift::Shift::new(tag).is_some() => shift::Shift::new(tag)
-            .unwrap()
-            .constrain(&mut t, base, id, bindings),
-        _ if is_constant_shift(tag) => constant_shift(&mut t, x, tag, offset),
-        _ if matches!(f, 4 | 6 | 7) => logic(&mut t, x, rhs, f),
-        _ if f == 0 => {
-            let sub = tag & 1024 != 0;
-            arithmetic(&mut t, x, rhs, u32::from(sub), sub, Some(result_port), word).0
+        if dynamic(d) {
+            r.put(data.next(i), self.pc_bits.into());
+        } else if matches!(d.op, 3 | 0x23) {
+            self.emit_access(r, slot, d, x);
         }
-        _ if f == 2 || f == 3 => {
-            let mut z = [0; 64];
-            z[0] = branch(&mut t, x, rhs, if f == 2 { 4 } else { 6 });
-            z
-        }
-        _ => unreachable!(),
-    };
-    let result = if word { extend(z, 32, true) } else { z };
-    equal(&mut t, &bits(2 + RESULT), &result);
-    for dst in scratch..scratch + temps {
-        t.forward_schedule.push(BitSliceOp::Xor { dst, a: 0, b: 0 });
-        linear(&mut t, [(dst, 1)]);
     }
-    t
 }
 
-pub(super) fn install(
-    w: &mut Witness,
-    layout: Layout,
-    data: &Arc<Data>,
-    packet: u32,
-    tag: u32,
-    offset: u8,
-    rows: Vec<(u32, u32)>,
-    ram: Option<memory::Ram>,
-) {
-    let id = w.srel.tables.len() as u16;
-    let t = circuit(layout, tag, offset, id, links(w));
-    let base = 2 + layout.size();
-    let is_mem = matches!(tag & 127, 3 | 0x23);
-    let shift = shift::Shift::new(tag);
-    let l = links(w);
-    copies(
-        l,
-        (0, packet),
-        (id, 2),
-        layout.size() as u16,
-        rows.iter()
-            .enumerate()
-            .map(|(i, &(cycle, _))| (cycle, i as u32)),
-    );
-    if is_mem {
-        let r = ram.unwrap();
-        copies(
-            l,
-            (id, base),
-            (r.id, r.old),
-            128 + u16::from(layout.address_bits() + layout.time),
-            rows.iter()
-                .enumerate()
-                .map(|(i, &(_, aux))| (i as u32, r.first + aux)),
-        );
-    }
-    let data = data.clone();
-    let len = rows.len();
-    let emit = move |i: usize, r: &mut Row| {
-        let (cycle, aux) = rows[i];
-        let idx = cycle as usize;
-        let tr = &data.trace;
-        let d = data.at(idx);
-        layout.write_packet(r, &data, idx);
-        if is_mem {
-            let (time, a, delta, old) = tr.mem[aux as usize];
-            layout.write_memory(r, time, a, old, old.wrapping_add(delta));
-            if d.op == 0x23 && !layout.chase {
-                let gap = u64::from(layout.image_bytes.saturating_sub(offset.into()).div_ceil(8));
-                let above = a >= START / 8 + gap;
-                let slack = if above {
-                    a.wrapping_sub((1 << 19) + gap)
-                } else {
-                    a
-                };
-                let lo = slack & 8191;
-                let hi = (lo.wrapping_sub(slack) >> 13) & 63;
-                r.put(lo | (hi << 13) | (u64::from(above) << 19), 20);
-            }
-        } else if tag & 2048 != 0 {
-            let [x, y, ..] = tr.operands[idx];
-            let product = multiply::Product::new(x, y, d.f, d.op == 0x3b);
-            product.write(d.f, d.op == 0x3b, |value, bits| r.put(value, bits));
-        } else if let Some(shift) = shift {
-            let [x, y, ..] = tr.operands[idx];
-            shift.write(r, x, y);
-        }
-    };
-    if t.num_hints <= 320 {
-        stream::install::<5>(w, t, len, emit);
-    } else if t.num_hints <= 512 {
-        stream::install::<8>(w, t, len, emit);
-    } else {
-        stream::install::<16>(w, t, len, emit);
+// Auxiliary hints follow the DAG, in the same order as the deferred
+// product and variable shift checks.
+pub(super) fn emit_aux(r: &mut Row, data: &Data, i: usize, slot: Slot) {
+    let d = data.at(i);
+    let [x, y, _] = data.trace.operands[i];
+    let tag = opcode(d);
+    if let Some(c) = slot.factor.filter(|_| tag & 2048 != 0) {
+        multiply::write_constant(r, x, d.f, c);
+    } else if tag & 2048 != 0 {
+        let word = d.op == 0x3b;
+        multiply::Product::new(x, y, d.f, word).write(d.f, word, |v, n| r.put(v, n));
+    } else if let Some(shift) = shift::Shift::new(tag) {
+        shift.write(r, x, y);
     }
 }

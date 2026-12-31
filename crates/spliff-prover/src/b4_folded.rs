@@ -301,6 +301,12 @@ fn host_contractions(shape: &Shape, z: &[Row], privacy: PrivacyMode) -> Vec<Spli
 }
 
 fn image_response(cm: &Columns, alpha: &[Row]) -> Vec<[i64; B4_N]> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if alpha.len() == 1024 {
+        if let Some(fold) = crate::accelerate::IntegerFold::new(alpha) {
+            return fold.images(&cm.data, cm.image_words);
+        }
+    }
     let n = cm.data.len() / alpha.len() / B4_N * TAU;
     let polys = cm.image_words / B4_N;
     (0..n)

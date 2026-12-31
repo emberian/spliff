@@ -1,6 +1,7 @@
-"""Check the v0.3.0 manuscript, frozen measurements and live Lean proofs.
+"""Check the v0.3.0 manuscript, recorded measurements, live Rust constants and Lean proofs.
 
 --audit also re-emits the relation files and tests rejection of an extra axiom.
+--skip-lean skips invoking `lake` locally when validating TeX, CSVs, and Rust identifiers on a laptop.
 """
 
 import argparse
@@ -19,8 +20,8 @@ from measurements import check, here, root  # noqa: E402
 
 SECTIONS = ("intro", "arith", "fold", "closure", "extensions", "formal", "related", "eval")
 APPENDICES = ("statements", "secondary")
-BODY_TABLES = ("width", "dispatch", "status", "laws", "compare", "standalone", "fleet", "verifier")
-APP_TABLES = ("lean_core", "lean_ext", "bytes", "profiles", "b4rank", "cuda", "apps")
+BODY_TABLES = ("width", "dispatch", "status", "laws", "compare", "standalone", "fleet", "verifier", "peers")
+APP_TABLES = ("lean_core", "lean_ext", "bytes", "profiles", "b4rank", "rv64im", "cuda", "apps")
 TABLES = BODY_TABLES + APP_TABLES
 lean = root / "lean"
 
@@ -62,6 +63,7 @@ def manuscript():
         not re.search(r"PM60V01|Fp61|R_\{?36|LogUp|TODO|FIXME|v0\.2\.0|open problem", text, re.I),
         "stale text in core paper",
     )
+    check("[0,255)" not in text and "[0, 255)" not in text, "half-open byte range")
     for claim in (
         r"\diag(G)",
         r"\Alpha\tp\DG\Alpha",
@@ -73,10 +75,12 @@ def manuscript():
         "collision law",
         "2^{60}-399",
         "2^{27}",
-        "4{,}096",
-        "two-sided inverse",
+        "two-sided",
         "2^{-179}",
-        "72 base secret rings",
+        "B4_RANK = 6",
+        "PCS_RANK = 12",
+        "CoSpliffZk",
+        "[0,255]",
         "replay-bound",
         "Stage~1",
         "Lean 4.37.1",
@@ -126,25 +130,34 @@ def measurements(text):
         value = re.search(r"\\fact" + tag + r"\}\{([^}]+)", data["facts"])[1]
         check(value in readme and r"\fact" + tag in text, tag)
     check(m.V in readme and "v0.2.0" not in readme, "README release")
-    pq = (root / "crates/spliff-apps/src/pq_sigs.rs").read_text()
-    for per in ("7920, 64, 4352", "2468, 1408, 296", "2468, 1408, 294"):
-        check(per in pq, per)
+    field_rs = (root / "crates/spliff-core/src/field.rs").read_text()
+    check("pub const B4_RANK: usize = 6;" in field_rs and "pub const PM60_RANK: usize = 26;" in field_rs, "field.rs ranks")
     profile = (root / "crates/spliff-core/src/codec.rs").read_text()
     check(
-        re.search(r"StatisticalLhlZk\s*\|\s*Self::StatisticalLhlZk72\s*=>\s*72", profile),
-        "recheck statistical profile sizes",
+        re.search(r"StatisticalLhlZk\s*\|\s*Self::StatisticalLhlZk72\s*=>\s*78", profile)
+        and re.search(r"Self::CoSpliffZk\s*=>\s*109", profile),
+        "recheck statistical and co-SPLIFF profile sizes",
     )
-    sumcheck = (root / "crates/spliff-verify/src/sumcheck.rs").read_text()
+    wire_rs = (root / "crates/spliff-core/src/wire.rs").read_text()
     check(
-        re.search(r"StatisticalLhlZk\s*\|\s*TerminalProfile::StatisticalLhlZk72,\s*true\)\s*=>\s*92", sumcheck),
-        "recheck 2-column statistical profile base (92)",
+        "matches!(self.columns, 0 | 1 | 3 | 5)" in wire_rs
+        and "CO_SPLIFF_SIZE_LIMIT: usize = 112_000" in wire_rs,
+        "recheck wire.rs columns and co-SPLIFF cap",
     )
     for path, names in {
         "spliff-prover/src/lib.rs": ["FusedTableEngine", "try_prove_relation_with_profile"],
-        "spliff-verify/src/lib.rs": ["#![no_std]", "VerifierKey", "with_fold_binding"],
+        "spliff-verify/src/lib.rs": [
+            "#![no_std]",
+            "VerifierKey",
+            "with_fold_binding",
+            "verify_co_spliff",
+            "matches!(tag, Some(2 | 4 | 6))",
+        ],
+        "spliff-verify/src/pcs.rs": ["pub const PCS_RANK: usize = 12;"],
+        "spliff-verify/src/tensor_bin1.rs": ["pub const R: usize = 768;"],
         "spliff-core/src/codec.rs": [r["profile"] for r in m.records("paper/bench/verification.csv")],
         "spliff-cpu/src/composite.rs": ["CompositeEngine"],
-        "spliff-apps/src/rv64im.rs": ["fn carries", "retire", "byte_ops"],
+        "spliff-apps/src/rv64im.rs": ["mod multiply;", "mod ram;", "pub mod rollup;"],
     }.items():
         src = (root / "crates" / path).read_text()
         check(all(x in src for x in names), path)
@@ -154,20 +167,23 @@ def arithmetic():
     p = 2**60 - 399
     key = (root / "crates/spliff-core/src/field.rs").read_text().replace("_", "")
     for q in (2013265921, 2130706433):
-        check(str(q) in key and (q - 1) % 512 == 0, "B4 primes")
+        check(str(q) in key and (q - 1) % 512 == 0 and (q - 1) % 32768 == 0, "B4 primes")
         check(65536 * (q - 1) * 2048 + q - 1 + q * 2**27 < p // 2, "quotient residual")
         check(65536 * (q - 1) * 2040 < 2**58, "shared image")
     check(
         pow(155081206635847819, 8, p) == p - 1 and next(t for t in range(1, 9) if pow(p, t, 128) == 1) == 8,
         "slot degree",
     )
-    check(181**8 < p < 182**8, "coeff l2 unit horizon")
+    check(181**8 < p < 182**8, "coeff l2 unit bound")
     check(p**3 > 2**179 and 2 * 31 <= 63 and 4**64 == 2**128, "terminal arithmetic")
+    check(8 * 15 * 49 < 8 * 12 * 60 + 264, "singleton-slot LHL shortfall witness")
     for support in range(1, 256):
         s = support.bit_count()
         check(
-            (8 * s * (72 + 24) - 12) * 18 >= 8 * s * 60 * 27 + 256 + 8
-            and (8 * s * 212 - 36) * 18 >= 8 * s * 60 * 57 + 256 + 8,
+            (8 * s * (78 + 26) - 12) * 18 >= 8 * s * 60 * 29 + 256 + 8
+            and 8 * s * 51 * 15 >= 8 * s * 12 * 60 + 264
+            and 8 * s * 377 * 2 >= 8 * s * 12 * 60 + 264
+            and 8 * s * (109 + 14) * 13 >= 8 * s * 60 * 26 + 264,
             support,
         )
     s, t = 255, 18
@@ -175,11 +191,14 @@ def arithmetic():
     check(
         eps == m.gram(s, t) < Fraction(1, 2**142)
         and Fraction(2, s) ** t > Fraction(1, 2**126)
-        and eps + Fraction(1025, s**t) < Fraction(1, 2**133),
-        "Gram or repeat bound",
+        and eps + Fraction(1025, s**t) + Fraction(1024, 2**256) < Fraction(1, 2**133)
+        and eps + Fraction(1025, s**t) + Fraction(1024 * 7**768, 8**768) < Fraction(1, 2**133),
+        "Gram, dense, or 768-row tensor bound",
     )
-    check([(20272 * rows - 1).bit_length() for rows in (65536, 64)] == [31, 21], "row rounds")
-    check(65536 * 8 * 8 == 4 * 2**20 and 65536 * 5 * 8 == 5 * 2**19, "B4 block bytes")
+    check(
+        Fraction(1024, s**t) + Fraction(1023 + 16, p**4) < Fraction(1, 2**130),
+        "streaming co-inference 1M-token bound",
+    )
 
 
 def run(*args, stdin=None, reject=False):
@@ -197,45 +216,41 @@ def run(*args, stdin=None, reject=False):
     return result.stdout
 
 
+def extract_indexed_names(text):
+    entries = re.findall(r"\\entry\{[^\n]+\}\{([\w.]+)\}\{(\w+)\}", text)
+    names = [
+        ("PositiveConeGram." if i < 17 else "Spliff.") + ns + "." + decl
+        for i, (ns, decl) in enumerate(entries)
+    ]
+    check(len(names) == len(set(names)) == 116, ("declaration index", len(names)))
+    return names
+
+
 def lean_audit(text, full):
+    names = extract_indexed_names(text)
     check(run("lean", "--version").startswith("Lean (version 4.37.1,"), "Lean version")
     check(not json.loads((lean / "lake-manifest.json").read_text())["packages"], "external dependency")
     log = run("lake", "build", "PositiveConeGram", "SpliffCore")
     check("uses 'sorry'" not in log and "sorryAx" not in log, "proof hole")
-    counts = dict(
-        re.findall(r"(PositiveConeGram\.[\w.]+): (\d+) theorem constants checked", log)
-        + re.findall(r"(Spliff\.[\w.]+) checked (\d+) theorem constants", log)
-    )
-    modules = {
-        f.relative_to(lean).with_suffix("").as_posix().replace("/", ".")
-        for folder in ("PositiveConeGram", "Spliff")
-        for f in (lean / folder).rglob("*.lean")
-    }
-    check(set(counts) == modules, ("root audit coverage", set(counts) ^ modules))
-    total = sum(map(int, counts.values()))
-    first = sum(int(n) for mod, n in counts.items() if mod.startswith("PositiveConeGram."))
-    for n in (first, total - first, total):
-        check(
-            f"{n:,} theorem constants" in text
-            or f"{n:,} constants" in text
-            or f"{n:,} in" in text,
-            ("update Lean count", n),
-        )
-    check(
-        total >= 11142 and f"{total:,} theorem constants" in (root / "README.md").read_text(),
-        ("theorem count", total),
-    )
-    entries = re.findall(r"\\entry\{[^\n]+\}\{([\w.]+)\}\{(\w+)\}", text)
-    names = [
-        ("PositiveConeGram." if i < 16 else "Spliff.") + ns + "." + decl
-        for i, (ns, decl) in enumerate(entries)
-    ]
-    check(len(names) == len(set(names)) == 93, ("declaration index", len(names)))
     code = "import SpliffCore\n#assert_std_axioms\n  " + "\n  ".join(names) + "\n"
-    code += "open Lean Elab Command\nrun_cmd do\n  let env ← getEnv\n"
+    code += "open Lean Elab Command PositiveConeGram.AxiomAudit\nrun_cmd do\n  let env ← getEnv\n"
     code += "  for name in [" + ",".join("`" + n for n in names) + "] do\n"
     code += '    unless (env.find? name).any (·.isTheorem) do throwError "expected theorem {name}"\n'
-    run("lake", "env", "lean", "--stdin", stdin=code)
+    code += "  let mut total : Nat := 0\n"
+    code += "  for mod in env.header.moduleNames, data in env.header.moduleData do\n"
+    code += "    if Name.isPrefixOf `PositiveConeGram mod || Name.isPrefixOf `Spliff mod then\n"
+    code += "      for c in data.constants do\n"
+    code += '        if let .axiomInfo _ := c then throwError "unexpected axiom {c.name}"\n'
+    code += '        if let .opaqueInfo _ := c then throwError "unexpected opaque {c.name}"\n'
+    code += "        if c.isTheorem then\n"
+    code += "          liftCoreM <| ensureStdAxioms c.name\n"
+    code += "          total := total + 1\n"
+    code += '  logInfo m!"TOTAL_AUDITED={total}"\n'
+    out = run("lake", "env", "lean", "--stdin", stdin=code)
+    m_tot = re.search(r"TOTAL_AUDITED=(\d+)", out)
+    check(m_tot is not None, out[-2000:])
+    total = int(m_tot[1])
+    check(total >= 16000, ("theorem count", total))
     if full:
         bad = "import SpliffCore\naxiom badAudit : False\n#assert_std_axioms badAudit\n"
         check(
@@ -253,12 +268,20 @@ def lean_audit(text, full):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--skip-lean", action="store_true")
     args = parser.parse_args()
     text = manuscript()
     measurements(text)
     arithmetic()
-    count, names = lean_audit(text, args.audit)
-    print(
-        f"PASS {m.V}, {len(SECTIONS)} sections, {len(APPENDICES)} appendices, {len(TABLES)} tables, "
-        f"{names} Lean names, {count:,} theorem constants, frozen measurements, arithmetic and README links"
-    )
+    if args.skip_lean:
+        names = extract_indexed_names(text)
+        print(
+            f"PASS {m.V} (TeX/CSV/Rust/arith), {len(SECTIONS)} sections, {len(APPENDICES)} appendices, "
+            f"{len(TABLES)} tables, {len(names)} indexed Lean names"
+        )
+    else:
+        count, names = lean_audit(text, args.audit)
+        print(
+            f"PASS {m.V}, {len(SECTIONS)} sections, {len(APPENDICES)} appendices, {len(TABLES)} tables, "
+            f"{names} Lean names, {count:,} theorem constants, recorded measurements, arithmetic and README links"
+        )

@@ -152,8 +152,13 @@ impl Plan {
         Self::build(program, k, pack, key, positive, negative, None)
     }
 
-    pub fn resident(program: Program<'_>, k: u32, partial: bool) -> Result<Self, String> {
-        Self::build(program, k, 1, &[], &[], &[], Some(partial))
+    pub fn resident(
+        program: Program<'_>,
+        k: u32,
+        partial: bool,
+        chunks: &[spliff_core::OneHotChunkSpec],
+    ) -> Result<Self, String> {
+        Self::build(program, k, 1, &[], &[], &[], Some((partial, chunks)))
     }
 
     fn build(
@@ -163,7 +168,7 @@ impl Plan {
         key: &[B4Ring],
         positive: &[u32],
         negative: &[u32],
-        resident: Option<bool>,
+        resident: Option<(bool, &[spliff_core::OneHotChunkSpec])>,
     ) -> Result<Self, String> {
         let Program {
             spec: t,
@@ -200,7 +205,7 @@ impl Plan {
             0
         } else {
             let mut cone = spliff_cpu::cone::Cone::new(t)?;
-            if resident == Some(true) {
+            if matches!(resident, Some((true, _))) {
                 // Active XOR W gives zero on missing rows. All panels
                 // of a partial table contribute these complements.
                 cone.rows
@@ -241,11 +246,14 @@ impl Plan {
         // a long chunk or falls back to dense arithmetic for overlaps.
         let chunks = init.len() as u32;
         let mut selectors = Vec::new();
-        if !key.is_empty() {
-            if t.onehot_chunks.len() > (RING_WORDS / k / pack) as usize {
+        if let Some(checked) = resident
+            .map(|(_, c)| c)
+            .or_else(|| (!key.is_empty()).then_some(t.onehot_chunks.as_slice()))
+        {
+            if checked.len() > (RING_WORDS / k / pack) as usize {
                 return Err("too many Vulkan selectors".into());
             }
-            for chunk in &t.onehot_chunks {
+            for chunk in checked {
                 let len = 1u32
                     .checked_shl(chunk.log_width.into())
                     .ok_or("selector width")?;
@@ -546,7 +554,8 @@ impl Plan {
         for slot in 0..count {
             let packed = base + slot * self.ring_step;
             let mut gram = self.gram;
-            self.pack(gpu, slot, packed, gram[9] != 0);
+            // A table can have selectors even when its cone is just W.
+            self.pack(gpu, slot, packed, gram[9] != 0 || self.trace[17] != 0);
             if gram[9] == 0 {
                 gram[1] = packed;
                 gram[9] = gram[8];

@@ -18,12 +18,17 @@ fn rv64im_standalone() {
     let cpu = spliff_cpu::CpuEngine::scalar();
     for (guest, n) in [("sha256", 1024), ("sha256", 7000), ("mul_chain50", 65536)] {
         let w = spliff_apps::rv64im::execute(guest, n).unwrap();
-        assert!(
-            w.srel.tables.len() > 1
-                && w.srel.hotwire.is_some()
-                && !w.srel.twist_memories.is_empty()
-                && !w.srel.shout_roms.is_empty()
-        );
+        assert!(w.srel.tables.len() > 1);
+        let hw = w.srel.hotwire.as_ref().unwrap();
+        assert!(!hw.regions.is_empty() && !hw.bindings.is_empty());
+        for name in ["block_step", "retirement_index"] {
+            assert!(w.srel.twist_memories.iter().any(|mem| mem.name == name));
+        }
+        // Only variable image reads require a ROM. Short traces and
+        // arithmetic-only guests can resolve all reads as literals.
+        if guest == "sha256" && n == 7000 {
+            assert!(!w.srel.shout_roms.is_empty());
+        }
         let vk = VerifierKey::from_srel(w.srel.clone());
         let now = Instant::now();
         let proof = spliff_prover::try_prove_relation(

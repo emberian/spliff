@@ -27,7 +27,7 @@ Ward Beullens and Gregor Seiler.
 \newblock Secure hash standard ({SHS}).
 \newblock Technical Report FIPS PUB 180-4, NIST, 2015.
 \newblock
-  \href{https://doi.org/10.6028/NIST.FIPS.180-4}{\nolinkurl{doi:10.6028/NIST.FIPS.180-4}}.
+  \href{https://doi.org/10.1007/BF03024197}{\nolinkurl{doi:10.6028/NIST.FIPS.180-4}}.
 
 \bibitem{blake}
 Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves, and Zooko Wilcox-O'Hearn.
@@ -103,6 +103,29 @@ Tiancheng Xie, Jiaheng Zhang, Yupeng Zhang, Charalampos Papamanthou, and Dawn
   Springer, 2019.
 \newblock \url{https://eprint.iacr.org/2019/317}.
 
+\bibitem{small}
+Quang Dao, Zachary DeStefano, Suyash Bagad, Yuval Domb, and Justin Thaler.
+\newblock Speeding up sum-check proving.
+\newblock In {\em ACM CCS}, 2026.
+\newblock
+  \href{https://doi.org/10.1145/3830454.3846581}{doi:10.1145/3830454.3846581}.
+
+\bibitem{lhl}
+Marco Tomamichel, Christian Schaffner, Adam Smith, and Renato Renner.
+\newblock Leftover hashing against quantum side information.
+\newblock {\em IEEE Transactions on Information Theory}, 57(8):5524--5535,
+  2011.
+\newblock
+  \href{https://doi.org/10.1109/TIT.2011.2158473}{\nolinkurl{doi:10.1109/TIT.2011.2158473}}.
+
+\bibitem{chennguyen}
+Yuanmi Chen and Phong~Q. Nguyen.
+\newblock {BKZ} 2.0: Better lattice security estimates.
+\newblock In {\em {ASIACRYPT} 2011}, volume 7073 of {\em LNCS}, pages 1--20.
+  Springer, 2011.
+\newblock
+  \href{https://doi.org/10.1007/978-3-642-25385-0_1}{\nolinkurl{doi:10.1007/978-3-642-25385-0_1}}.
+
 \bibitem{ls18}
 Vadim Lyubashevsky and Gregor Seiler.
 \newblock Short, invertible elements in partially splitting cyclotomic rings
@@ -125,14 +148,6 @@ Quang Dao, Markos Georghiades, Amirhossein Khajehpour, Alberto Centelles, Omid
 \newblock {Whiteout: Low-Overhead Statistical Zero Knowledge for Lattice-Based
   Succinct Arguments}.
 \newblock \href{https://eprint.iacr.org/2026/3534}{ePrint 2026/3534}, 2026.
-
-\bibitem{lhl}
-Marco Tomamichel, Christian Schaffner, Adam Smith, and Renato Renner.
-\newblock Leftover hashing against quantum side information.
-\newblock {\em IEEE Transactions on Information Theory}, 57(8):5524--5535,
-  2011.
-\newblock
-  \href{https://doi.org/10.1109/TIT.2011.2158473}{\nolinkurl{doi:10.1109/TIT.2011.2158473}}.
 
 \bibitem{biniusplus}
 Vincenzo Botta and Emanuele Ragnoli.
@@ -191,12 +206,20 @@ Quang Dao, Alberto Centelles, Michael Zhu, Markos Georghiades, Andrew
   fields.
 \newblock \href{https://eprint.iacr.org/2026/3477}{ePrint 2026/3477}, 2026.
 
-\bibitem{small}
-Quang Dao, Zachary DeStefano, Suyash Bagad, Yuval Domb, and Justin Thaler.
-\newblock Speeding up sum-check proving.
-\newblock In {\em ACM CCS}, 2026.
-\newblock
-  \href{https://doi.org/10.1145/3830454.3846581}{doi:10.1145/3830454.3846581}.
+\bibitem{binius}
+Benjamin~E. Diamond and Jim Posen.
+\newblock Polylogarithmic proofs for multilinear polynomials over binary
+  towers.
+\newblock In {\em {FOCS} 2024}, pages 1730--1749. IEEE, 2024.
+\newblock \href{https://eprint.iacr.org/2023/1784}{ePrint 2023/1784}.
+
+\bibitem{dory}
+Jonathan Lee.
+\newblock {Dory}: Efficient, transparent arguments for generalised inner
+  products and polynomial commitments.
+\newblock In {\em {TCC} 2021}, volume 13043 of {\em LNCS}, pages 1--34.
+  Springer, 2021.
+\newblock \href{https://eprint.iacr.org/2020/1274}{ePrint 2020/1274}.
 
 \bibitem{odagiri}
 Yuri Odagiri.
@@ -204,12 +227,6 @@ Yuri Odagiri.
   Doubling over Finite Fields}.
 \newblock \href{https://hexagonmath.org/abs/2612.08207}{Hexagon 2612.08207},
   2026.
-
-\bibitem{simoncipher}
-Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
-  and Louis Wingers.
-\newblock The {SIMON} and {SPECK} families of lightweight block ciphers.
-\newblock \href{https://eprint.iacr.org/2013/404}{ePrint 2013/404}, 2013.
 
 \bibitem{slh}
 {National Institute of Standards and Technology}.
@@ -224,5 +241,11 @@ Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
 \newblock Technical Report FIPS PUB 204, NIST, 2024.
 \newblock
   \href{https://doi.org/10.6028/NIST.FIPS.204}{\nolinkurl{doi:10.6028/NIST.FIPS.204}}.
+
+\bibitem{simoncipher}
+Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
+  and Louis Wingers.
+\newblock The {SIMON} and {SPECK} families of lightweight block ciphers.
+\newblock \href{https://eprint.iacr.org/2013/404}{ePrint 2013/404}, 2013.
 
 \end{thebibliography}

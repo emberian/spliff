@@ -416,7 +416,8 @@ fn parallel_link_histograms_match_row_order() {
         pool.install(|| {
             let result = lp.histograms(&terms, &zeta).unwrap();
             assert_eq!(result.len(), 1);
-            assert_eq!(result[0][0], want);
+            assert_eq!(result[0].0, E4::ONE);
+            assert_eq!(result[0].1[0], want);
             assert!(lp.histograms(&terms, &zeta[..4]).is_none());
         });
     });

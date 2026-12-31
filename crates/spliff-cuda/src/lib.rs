@@ -1,5 +1,5 @@
 //! Ampere Stage 1. No CUDA runtime or SDK is linked into the host binary.
-//! A session binds its primary context on the calling thread, reuses a 16 MiB
+//! A session binds its primary context on the calling thread, reuses a 32 MiB
 //! witness arena, and serializes its public API through one mutex.
 mod driver;
 mod plan;
@@ -8,7 +8,10 @@ mod session;
 mod tests;
 
 use driver::Result;
-use plan::{Plan, Work, CAP, PROJECTIONS};
+use plan::{Plan, Work, KEY_TILE_BITS, PROJECTIONS};
+#[cfg(feature = "spliff-apps")]
+pub use session::moe::{IntegerMoe, MoeTimings};
+pub use session::resident::dense::DenseDeviceRows;
 pub use session::KernelTimes;
 use session::Session;
 use spliff_core::b4;
@@ -26,6 +29,8 @@ enum Source<'a> {
 
 pub struct CudaAmpereEngine {
     session: Mutex<Session>,
+    // The projection can be drawn while a ResidentFold holds the main session.
+    linear: Mutex<Option<session::qwen4::Linear>>,
 }
 
 fn draw(seed: &[u8; 32], label: &[u8], panel: usize) -> blake3::OutputReader {
@@ -96,10 +101,11 @@ impl Drop for Scrub<'_> {
 impl CudaAmpereEngine {
     pub fn try_new() -> Result<Self> {
         let mut session = Session::new()?;
-        session.load_key(&b4::key(CAP / 256))?;
+        session.load_key(&b4::key(KEY_TILE_BITS / 256))?;
         session.complete();
         Ok(Self {
             session: Mutex::new(session),
+            linear: Mutex::new(None),
         })
     }
 
@@ -184,17 +190,8 @@ impl CudaAmpereEngine {
             let batch = plan.batch.min(count as usize - idx);
             let start = (idx * pack * k) as u64;
             let n = (rows - start).min((pack * k * batch) as u64) as u32;
-            s.gpu.enqueue(
-                &plan,
-                source,
-                start,
-                n,
-                seed,
-                idx,
-                batch,
-                &mut public,
-                None,
-            )?;
+            s.gpu
+                .enqueue(&plan, source, start, n, seed, idx, batch, &mut public, None)?;
         }
         #[cfg(test)]
         if matches!(source, Source::Compact(..)) && rows > 0 {
@@ -237,6 +234,53 @@ impl CudaAmpereEngine {
     }
 }
 impl FusedTableEngine for CudaAmpereEngine {
+    fn dominance_raw(
+        &self,
+        raw: &[i64],
+        shifts: &[u8],
+        winner: usize,
+        winner_q20: i32,
+    ) -> std::result::Result<Vec<i64>, spliff_prover::ProveError> {
+        self.with_linear(|gpu| gpu.dominance(raw, shifts, winner, winner_q20))
+            .map_err(|msg| {
+                eprintln!("CUDA dominance check failed: {msg}");
+                spliff_prover::ProveError::InvalidRow
+            })
+    }
+
+    fn project_i16(
+        &self,
+        weights: &[i16],
+        r: &[spliff_core::E4],
+    ) -> std::result::Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
+        self.with_linear(|gpu| gpu.project(weights, r)).map_err(|msg| {
+            eprintln!("CUDA weight projection failed: {msg}");
+            spliff_prover::ProveError::Layout
+        })
+    }
+
+    fn resident_digits(
+        &self,
+        digits: spliff_prover::stage1::DigitSource<'_>,
+        width: usize,
+        privacy: PrivacyMode,
+    ) -> std::result::Result<
+        Box<dyn spliff_prover::stage1::DigitsHandle + '_>,
+        spliff_prover::ProveError,
+    > {
+        session::resident::radix4::upload(self, digits, width, privacy)
+    }
+
+    fn radix4_blocks(
+        &self,
+        key: &[[u64; 128]],
+        digits: &[i8],
+        privacy: PrivacyMode,
+    ) -> std::result::Result<Vec<spliff_prover::stage1::BlockSpectrum>, spliff_prover::ProveError>
+    {
+        session::resident::radix4::blocks(self, key, digits, privacy)
+    }
+
     fn radix4_tail(
         &self,
         input: &spliff_prover::stage1::Radix4Tail<'_>,
@@ -261,7 +305,6 @@ impl FusedTableEngine for CudaAmpereEngine {
         session::resident::packed(self, fl, words, privacy)
     }
 
-
     fn resident_fold<'a>(
         &'a self,
         s: &'a spliff_core::SrelBundle,
@@ -273,7 +316,17 @@ impl FusedTableEngine for CudaAmpereEngine {
         Box<dyn spliff_prover::stage1::ResidentFold + 'a>,
         spliff_prover::ProveError,
     > {
-        session::resident::trace(self, s, fl, streams, statement, privacy, false)
+        match session::resident::trace(self, s, fl, streams, statement, privacy, false) {
+            // A packed trace must stay on the device. Unsupported normally
+            // requests a host retry, which would silently expand the rows.
+            Err(spliff_prover::ProveError::Unsupported)
+                if streams.iter().any(|s| s.packed_words().is_some()) =>
+            {
+                eprintln!("packed trace exceeds CUDA resident layout or memory limits");
+                Err(spliff_prover::ProveError::Size)
+            }
+            other => other,
+        }
     }
 
     fn resident_b4_fold<'a>(

@@ -8,8 +8,8 @@ import Spliff.ZeroKnowledge.Base
     hypotheses. The two-column hop at the end is historical.
     Coordinates follow `Spliff.mle` (least significant bit first).
 
-    The host selects `folded/hiding/v4`, `folded/hiding/v4/k1024` or
-    `folded/b4/hiding/v2`. It draws `tensor-bin1/v3` after `folded/u-c`
+    The host selects `folded/hiding/v6`, `folded/hiding/v6/k1024` or
+    `folded/b4/hiding/v4`. It draws `tensor-bin1/v3` after `folded/u-c`
     and `shared-alpha` after `folded/u-ygz`. B4 also binds `folded/u-z`
     before `folded/u-0` and draws separate `b4/lo` and `b4/hi` weights.
     The equations take these challenges as inputs. -/
@@ -479,6 +479,60 @@ theorem b4_split_quotient (lo hi image p : Int) (hp : p = 2013265921 ∨ p = 213
   dsimp only
   rcases hp with rfl | rfl <;> omega
 
+/-- The two full digit boxes in `b4_folded::residual_bounds`. The dot
+length counts padded wires across the panels in one packed group. -/
+def b4ResidualBounds (m : Nat) : Nat × Nat :=
+  let p := 2130706433
+  let b := 32768
+  let c := 2048
+  let t := 4096
+  let q := 512
+  let lo := m * (b - 1) + 1024 * 127 * (1 + c + c*c) + 1 + b * (1 + t + t*t)
+  let hi := m * (p / b) + (1 + t + t*t) + p / b + p * (1 + q)
+  (lo * 16384, hi * 16384)
+
+private theorem b4_residual_cap (m : Nat) (hm : m ≤ 1048576) :
+    (b4ResidualBounds m).1 < P60 / 2 ∧ (b4ResidualBounds m).2 < P60 / 2 := by
+  have cap : (b4ResidualBounds 1048576).1 < P60 / 2 ∧
+      (b4ResidualBounds 1048576).2 < P60 / 2 := by decide +kernel
+  refine ⟨Nat.lt_of_le_of_lt ?_ cap.1, Nat.lt_of_le_of_lt ?_ cap.2⟩ <;>
+    simp only [b4ResidualBounds] <;> omega
+
+/-- Both residuals lift for every admitted pack. Even after rounding
+the width up to whole B4 rings, a pack of eight always fits. -/
+theorem b4_keccak_131072_wire_residual_nowrap (width pack stride : Nat)
+    (hw : width ≤ 131072) (hm : pack * stride ≤ 1048576) :
+    (b4ResidualBounds (pack * stride)).1 < P60 / 2 ∧
+    (b4ResidualBounds (pack * stride)).2 < P60 / 2 ∧
+    8 * ((width + 255) / 256 * 256) ≤ 1048576 := by
+  obtain ⟨lo, hi⟩ := b4_residual_cap _ hm
+  exact ⟨lo, hi, by omega⟩
+
+/-- `panel_pack` first rounds the wire count to PM60 rings, then to
+groups of four such rings. `Shape::stride` rounds to B4 rings directly. -/
+def b4PanelStride (width : Nat) := ((width + 63) / 64 + 3) / 4 * 256
+
+def b4PanelPack (width panels : Nat) :=
+  min (min panels.nextPowerOfTwo 32) (2 ^ (1048576 / b4PanelStride width).log2)
+
+theorem b4_panel_pack_cap (width panels : Nat) (pos : 0 < width) (hw : width ≤ 131072) :
+    b4PanelStride width = (width + 255) / 256 * 256 ∧
+    b4PanelPack width panels * b4PanelStride width ≤ 1048576 := by
+  have stride : b4PanelStride width = (width + 255) / 256 * 256 := by
+    unfold b4PanelStride
+    omega
+  have positive : 0 < b4PanelStride width := by omega
+  have bounded : b4PanelStride width ≤ 1048576 := by omega
+  exact ⟨stride, (Nat.le_div_iff_mul_le positive).mp
+    (Nat.le_trans (Nat.min_le_right _ _)
+      (Nat.log2_self_le (Nat.ne_of_gt (Nat.div_pos bounded positive))))⟩
+
+theorem b4_keccak_packed_layout :
+    b4PanelStride 102724 = 102912 ∧
+    b4PanelPack 102724 (65536 / 1024) = 8 ∧ 65536 / 1024 = 8 * 8 ∧
+    (b4ResidualBounds (8 * 102912)).1 < P60 / 2 ∧
+    (b4ResidualBounds (8 * 102912)).2 < P60 / 2 := by decide +kernel
+
 /-- Standalone coefficient check with a split key. Both key digits carry
     the negacyclic sign. The unreduced inner product uses image coefficients
     C and the shared Alpha. C has radix 2048, the carry radix 4096 and the upper
@@ -507,11 +561,14 @@ theorem b4_split_to_pm60_nowrap_sound {M K : Nat}
   have dl := dotBound L Z hl hz
   have dh := dotBound H Z hh hz
   have dc := dotBound C α hc ha
+  obtain ⟨lo, hi⟩ := b4_residual_cap M hm
   have low : (a - 32768*t).natAbs < P60 / 2 := by
-    unfold a l c P60
+    apply Nat.lt_of_le_of_lt _ lo
+    simp only [a, l, c, b4ResidualBounds]
     omega
   have high : (b - p*q₁).natAbs < P60 / 2 := by
-    unfold b h P60
+    apply Nat.lt_of_le_of_lt _ hi
+    simp only [b, h, b4ResidualBounds]
     rcases hp with rfl | rfl <;> omega
   refine ⟨low, high, fun x y => ?_⟩
   have le := liftSmall _ _ low x

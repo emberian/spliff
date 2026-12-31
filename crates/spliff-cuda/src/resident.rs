@@ -75,6 +75,7 @@ struct State<'a> {
     buffers: Vec<DevicePtr>,
     spectrum: Option<DevicePtr>,
     tree_key_loaded: bool,
+    rollout_owns_scratch: bool,
     w0: w0::Cache,
 }
 
@@ -86,11 +87,84 @@ impl Drop for State<'_> {
         let w0 = self.w0.release(&mut self.gpu);
         self.buffers.extend(self.spectrum.take());
         let own = self.gpu.retire_buffers(&self.buffers);
-        let scratch = self.gpu.scrub();
+        let scratch = if self.rollout_owns_scratch && own.is_ok() {
+            Ok(())
+        } else {
+            self.gpu.scrub()
+        };
         if let Err(msg) = w0.and(scratch).and(own) {
             eprintln!("CUDA standalone fold could not clear device memory: {msg}");
         }
     }
+}
+
+enum Stripe<'a> {
+    Short(DevicePtr, &'a [[i16; 64]]),
+    Byte(&'a [i8]),
+}
+
+// The final partial byte stripe is zero-extended by splf_spectrum.
+// All complete stripes reuse the same key, spectrum and pinned pages.
+fn tree_stripe(
+    gpu: &mut Session,
+    privacy: PrivacyMode,
+    ptr: DevicePtr,
+    key: Option<&[[u64; 128]]>,
+    stripe: Stripe<'_>,
+    out: &mut Vec<spliff_prover::stage1::BlockSpectrum>,
+) -> Result<()> {
+    const WIDTH: usize = 2048;
+    const KEY: usize = WIDTH * S1_RANK;
+    const _: () = assert!((KEY + 64) * 128 * 8 <= PROJECTION_BYTES);
+    let (input, rings, byte_rings) = match stripe {
+        Stripe::Short(p, d) if d.len().is_multiple_of(WIDTH) => (p, d.len(), 0),
+        Stripe::Byte(d) if d.len().is_multiple_of(64) => {
+            (gpu.ring, d.len() / 64, (d.len() / 64) as u32)
+        }
+        _ => return Err("invalid digit stripe".into()),
+    };
+    if rings == 0 || rings > 64 * WIDTH || key.is_some_and(|k| k.len() != KEY) {
+        return Err("invalid digit stripe".into());
+    }
+    let spectrum = gpu.d.function(c"splf_spectrum")?;
+    let dot = gpu.d.function(c"splf_tree_dot")?;
+    let basis = gpu.projection + (KEY * 128 * 8) as u64;
+    gpu.begin()?;
+    if let Some(rows) = key {
+        gpu.stage_u64s(
+            gpu.projection,
+            [rows.as_flattened(), SPECTRUM_BASIS.as_flattened()],
+        )?;
+    }
+    match stripe {
+        Stripe::Short(_, d) => gpu.stage_digits(input, d.as_flattened())?,
+        Stripe::Byte(d) => gpu.stage_bytes(input, d)?,
+    }
+    let n = rings.div_ceil(WIDTH);
+    let active = match privacy {
+        PrivacyMode::ZkStructuralZeroSkip => gpu.program,
+        PrivacyMode::ZkConstantTime => 0,
+    };
+    gpu.start_interval("splf_spectrum")?;
+    launch!(gpu,@spectrum,[(n * WIDTH) as u32,1,1],128,input,basis,ptr,active,byte_rings,2048u32,0u64);
+    gpu.end_interval()?;
+    gpu.start_interval("splf_tree_dot")?;
+    launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile,active,2048u32,1u32);
+    gpu.end_interval()?;
+    out.extend(spectra(gpu.read(gpu.tile, n * S1_RANK * 256)?));
+    gpu.complete();
+    Ok(())
+}
+
+fn spectra(words: &[u32]) -> impl Iterator<Item = spliff_prover::stage1::BlockSpectrum> + '_ {
+    words.chunks_exact(S1_RANK * 256).map(|row| {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|i| {
+                let off = k * 256 + i * 2;
+                u64::from(row[off]) | (u64::from(row[off + 1]) << 32)
+            })
+        })
+    })
 }
 
 fn failure(msg: String) -> ProveError {
@@ -98,21 +172,97 @@ fn failure(msg: String) -> ProveError {
     ProveError::Layout
 }
 
-pub(crate) fn trace<'a>(
-    engine: &'a CudaAmpereEngine,
-    tables: &'a SrelBundle,
-    fl: &'a FoldedLayout,
-    streams: &[&dyn TableInputStream],
+// The CUDA projection reads whole 64-bit masks. For short tensors (e.g.
+// Fibonacci) combine adjacent factors, retaining the same logical index.
+fn word_axes(l1: usize, l2: usize, l3: usize) -> (usize, usize, usize) {
+    if l3 >= 6 {
+        (l1, l2, l3)
+    } else if l2 + l3 >= 6 {
+        (l1, 0, l2 + l3)
+    } else {
+        (0, 0, l1 + l2 + l3)
+    }
+}
+
+fn join_short_axes(j: &TensorBin1) -> TensorBin1 {
+    let (l1, l2, l3) = word_axes(j.l1, j.l2, j.l3);
+    let mut b3 = Vec::with_capacity(BIN1_R << l3);
+    for r in 0..BIN1_R {
+        for x in 0..1 << l3 {
+            let b = j.b3[(r << j.l3) + (x & ((1 << j.l3) - 1))];
+            let m = j.s2[(r << j.l2) + ((x >> j.l3) & ((1 << j.l2) - 1))];
+            let a = if l1 == 0 {
+                j.s1[(r << j.l1) + (x >> (j.l2 + j.l3))]
+            } else {
+                1
+            };
+            b3.push(a * m * b);
+        }
+    }
+    TensorBin1 {
+        l1,
+        l2,
+        l3,
+        s1: if l1 == 0 {
+            vec![1; BIN1_R]
+        } else {
+            j.s1.clone()
+        },
+        s2: vec![1; BIN1_R],
+        b3,
+    }
+}
+
+#[test]
+fn short_projection_preserves_tensor_entries() {
+    let mut tr = spliff_core::Transcript::new(&[7; 32], &[9; 32]);
+    for log_j in 6..18 {
+        let j = TensorBin1::new(&mut tr, log_j).unwrap();
+        let wide = join_short_axes(&j);
+        assert!(wide.l3 >= 6);
+        let masks = bin1_masks(&wide);
+        for r in [0, 1, BIN1_R - 1] {
+            for x in 0..1usize << log_j {
+                let ix = (r << log_j) + x;
+                let v = j.s1[ix >> (j.l2 + j.l3)]
+                    * j.s2[(r << j.l2) + ((x >> j.l3) % (1 << j.l2))]
+                    * j.b3[(r << j.l3) + x % (1 << j.l3)];
+                let [p, n] = masks[((r << wide.l3) + x % (1 << wide.l3)) / 64];
+                let bit = |w: u64| ((w >> (x % 64)) & 1) as i8;
+                assert_eq!(v, wide.s1[ix >> wide.l3] * (bit(p) - bit(n)));
+            }
+        }
+    }
+}
+
+#[path = "dense.rs"]
+pub(crate) mod dense;
+#[path = "wide_hints.rs"]
+mod wide_hints;
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Generic(&'a dyn TableInputStream),
+    Dense(dense::Batch<'a>),
+}
+
+pub(super) fn resident_plans(
+    tables: &SrelBundle,
+    fl: &FoldedLayout,
+    streams: &[u64],
     statement: &[u8],
-    privacy: PrivacyMode,
     b4: bool,
-) -> Proof<Box<dyn ResidentFold + 'a>> {
+) -> Proof<Vec<Plan>> {
     let k = fl.k;
     let (l1, l2, l3) = TensorBin1::dimensions(fl.log_j).ok_or(ProveError::Unsupported)?;
+    let (l1, l2, l3) = word_axes(l1, l2, l3);
     // The innermost factor must contain whole 64-bit words. Each of
     // its entries needs two mask bits, while the signs use a byte.
     let tensor_bytes = BIN1_R * ((1usize << l1) + (1 << l2) + (1 << l3) / 4);
-    if b4 && (tables.tables.len() != 1 || tables.tables[0].num_wires > 32768) {
+    if b4
+        && (tables.tables.len() != 1
+            || tables.tables[0].num_wires as usize > spliff_verify::b4_folded::MAX_WIDTH)
+    {
         return Err(ProveError::Unsupported);
     }
     if !(32..=MAX_K).contains(&k) || !k.is_power_of_two() || l3 < 6 || tensor_bytes > 4 * PLAN_WORDS
@@ -142,10 +292,7 @@ pub(crate) fn trace<'a>(
         return Err(ProveError::Layout);
     }
     for (t, spec) in tables.tables.iter().enumerate() {
-        if spec.num_wires as usize > RING_BYTES / size_of::<FoldRow>() {
-            return Err(ProveError::Unsupported);
-        }
-        let n = streams[t].total_rows();
+        let n = streams[t];
         let wr = (spec.num_wires as usize).div_ceil(64);
         if wr == 0
             || n == 0
@@ -158,7 +305,7 @@ pub(crate) fn trace<'a>(
             || fl.has_partial[t] != (fl.n[t] % k != 0)
             || fl.c_pack[t] == 0
             || if b4 {
-                fl.c_pack[t] != fl.p_cnt[t].next_power_of_two().min(32)
+                Some(fl.c_pack[t]) != spliff_verify::b4_folded::panel_pack(wr, fl.p_cnt[t])
             } else {
                 fl.c_pack[t] > (S1_BLOCK / wr).max(1)
             }
@@ -170,6 +317,14 @@ pub(crate) fn trace<'a>(
         bytes += fl.p_cnt[t] as u64 * k as u64 * wr as u64 * 8;
         if bytes > (4u64 << 30).min(usize::MAX as u64) || (b4 && fl.p_cnt[t] > 64) {
             return Err(ProveError::Unsupported);
+        }
+        if wide_hints::needed(spec.num_wires, k) {
+            plans.push(wide_hints::plan(spec, k)?);
+            continue;
+        }
+        if let Some(plan) = Plan::compiled(tables, k) {
+            plans.push(plan);
+            continue;
         }
         let plan = Plan::build(spec, 1, k, Work::Resident).map_err(|_| {
             if spec.check_schedule() {
@@ -183,7 +338,10 @@ pub(crate) fn trace<'a>(
     if tables.tables.iter().any(|t| !t.onehot_chunks.is_empty())
         || !tables.shout_roms.is_empty()
         || !tables.twist_memories.is_empty()
-        || tables.hotwire.as_ref().is_some_and(|h| !h.regions.is_empty())
+        || tables
+            .hotwire
+            .as_ref()
+            .is_some_and(|h| !h.regions.is_empty())
     {
         // Use the verifier's registration of implicit link selectors and
         // shifted address windows as well as explicit one-hot chunks.
@@ -199,6 +357,78 @@ pub(crate) fn trace<'a>(
                 .map_err(|_| ProveError::Unsupported)?;
         }
     }
+    Ok(plans)
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+fn rv64im_resident_plans() {
+    use spliff_apps::rv64im::{execute, rollup};
+    use spliff_verify::links::fold::Layout;
+
+    let check = |w: spliff_apps::Witness| {
+        let streams = w.streams();
+        let n = streams.iter().map(|s| s.total_rows() as usize).collect();
+        let l = Layout::for_folded(&w.srel, n, &w.statement, false).unwrap();
+        let fl = FoldedLayout::new(&w.srel, &l).unwrap();
+        let lengths: Vec<_> = streams.iter().map(|s| s.total_rows()).collect();
+        let plans = resident_plans(&w.srel, &fl, &lengths, &w.statement, false).unwrap();
+        assert_eq!(plans.len(), streams.len());
+    };
+    for guest in ["fibonacci", "sha256", "mul_chain50", "mul_chain88"] {
+        for rows in [8192, 65536] {
+            check(execute(guest, rows).unwrap());
+        }
+    }
+    check(execute("ram_pointer_chase", 131072).unwrap());
+    let chain = rollup::Chain::example(1024).unwrap();
+    check(rollup::execute(chain).unwrap().witness);
+}
+
+pub(crate) fn trace<'a>(
+    engine: &'a CudaAmpereEngine,
+    tables: &'a SrelBundle,
+    fl: &'a FoldedLayout,
+    streams: &[&dyn TableInputStream],
+    statement: &[u8],
+    privacy: PrivacyMode,
+    b4: bool,
+) -> Proof<Box<dyn ResidentFold + 'a>> {
+    let lengths: Vec<_> = streams.iter().map(|s| s.total_rows()).collect();
+    let plans = resident_plans(tables, fl, &lengths, statement, b4)?;
+    for (plan, stream) in plans.iter().zip(streams) {
+        if wide_hints::needed(plan.wires, fl.k) && stream.packed_words().is_none() {
+            return Err(ProveError::Unsupported);
+        }
+    }
+    let inputs: Vec<_> = streams
+        .iter()
+        .enumerate()
+        .map(|(t, &stream)| {
+            match stream
+                .dense_rows()
+                .and_then(|rows| dense::Batch::host(&tables.tables[t], fl.n[t], rows))
+            {
+                Some(batch) if plans[t].checks == 0 => Input::Dense(batch),
+                _ => Input::Generic(stream),
+            }
+        })
+        .collect();
+    Ok(trace_inputs(
+        engine, tables, fl, &inputs, statement, privacy, &plans,
+    )?)
+}
+
+fn trace_inputs<'a>(
+    engine: &'a CudaAmpereEngine,
+    tables: &'a SrelBundle,
+    fl: &'a FoldedLayout,
+    streams: &[Input<'_>],
+    statement: &[u8],
+    privacy: PrivacyMode,
+    plans: &[Plan],
+) -> Proof<Box<State<'a>>> {
+    let k = fl.k;
     let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
     let _context = gpu.d.bind().map_err(failure)?;
     gpu.touch(privacy);
@@ -212,10 +442,16 @@ pub(crate) fn trace<'a>(
         buffers: Vec::new(),
         spectrum: None,
         tree_key_loaded: false,
+        rollout_owns_scratch: false,
         w0: w0::Cache::default(),
     };
     for t in 0..plans.len() {
-        let bytes = fl.p_cnt[t] * k * fl.w_rings[t] * 8;
+        let mut bytes = fl.p_cnt[t] * k * fl.w_rings[t] * 8;
+        if wide_hints::needed(plans[t].wires, k) {
+            bytes = bytes
+                .checked_add(plans[t].words as usize * k * 4)
+                .ok_or(ProveError::Size)?;
+        }
         let ptr = state
             .gpu
             .d
@@ -223,7 +459,7 @@ pub(crate) fn trace<'a>(
             .map_err(|_| ProveError::Unsupported)?;
         state.buffers.push(ptr);
     }
-    match state.run_trace(streams, statement, &plans) {
+    match state.run_trace(streams, statement, plans) {
         Ok(()) => {}
         Err(_) if state.gpu.valid => return Err(ProveError::InvalidRow),
         Err(msg) => return Err(failure(msg)),
@@ -250,11 +486,7 @@ pub(crate) fn packed(
     if !(32..=MAX_K).contains(&fl.k) || !fl.k.is_power_of_two() {
         return Err(ProveError::Unsupported);
     }
-    if !(1..=512).contains(&wr)
-        || !(1..=64).contains(&np)
-        || pack != np.next_power_of_two().min(32)
-        || words.len() != np * fl.k * wr
-    {
+    if Some(pack) != spliff_verify::b4_folded::panel_pack(wr, np) || words.len() != np * fl.k * wr {
         return Err(ProveError::Layout);
     }
     let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
@@ -286,6 +518,16 @@ fn stacked_images(
     src: DevicePtr,
     privacy: PrivacyMode,
 ) -> Result<Vec<u32>> {
+    stack(gpu, fl, src, privacy, None)
+}
+
+fn stack(
+    gpu: &mut Session,
+    fl: &FoldedLayout,
+    src: DevicePtr,
+    privacy: PrivacyMode,
+    digest: Option<&mut [u8; 32]>,
+) -> Result<Vec<u32>> {
     let pack = fl.c_pack[0] as u32;
     let k = fl.k as u32;
     let wr = fl.w_rings[0] as u32;
@@ -305,21 +547,49 @@ fn stacked_images(
     // The prefix is shared across groups. Stripe columns, never key
     // coordinates, so no partial image needs a second reduction.
     let stripe = (RING_BYTES as u32 / (32 * rings)).min(k) & !31;
-    let mut out = Vec::with_capacity(n as usize * CM_WORDS);
+    let mut out = Vec::new();
+    if digest.is_some() {
+        gpu.d.clear(gpu.compute, gpu.seed, 32)?;
+    } else {
+        out.reserve_exact(n as usize * CM_WORDS);
+    }
     for first in (0..n).step_by(stripe as usize) {
         let count = stripe.min(n - first);
+        // A final stack may contain far fewer panels than its power-of-two
+        // capacity (e.g. 4 of 16). Its trailing public zero polynomials
+        // contribute nothing to A W. Use the identical key prefix and keep
+        // stripe boundaries, including a stripe spanning two stacks.
+        let tail = np % pack;
+        let (src, np, pack, offset, rings) = if tail != 0 && first >= n - k {
+            let base = u64::from(np - tail) * u64::from(k) * u64::from(wr) * 8;
+            (src + base, tail, tail, first % k, wr.div_ceil(4) * tail)
+        } else {
+            (src, np, pack, first, rings)
+        };
         let words = count * rings * 8;
         gpu.start_interval("splf_stack")?;
         launch!(gpu,@kernel,[words.div_ceil(256),1,1],256,
-                    src,gpu.ring,wr,k,np,pack,first,words);
+                    src,gpu.ring,wr,k,np,pack,offset,words);
         gpu.end_interval()?;
         gpu.start_interval("b4_commit")?;
         gpu.commit_dense_with_key(
-            gpu.ring, rings, count, gpu.serialized, 0, gpu.key,
+            gpu.ring,
+            rings,
+            count,
+            gpu.serialized,
+            0,
+            gpu.key,
             privacy == PrivacyMode::ZkStructuralZeroSkip,
         )?;
         gpu.end_interval()?;
-        out.extend_from_slice(gpu.read(gpu.serialized, count as usize * CM_WORDS)?);
+        if digest.is_some() {
+            gpu.chain_local(gpu.serialized, count * CM_WORDS as u32, first != 0)?;
+        } else {
+            out.extend_from_slice(gpu.read(gpu.serialized, count as usize * CM_WORDS)?);
+        }
+    }
+    if let Some(dst) = digest {
+        gpu.read_local(dst)?;
     }
     gpu.complete();
     Ok(out)
@@ -374,9 +644,7 @@ fn public_words_ignore_padding_but_check_every_live_bit() {
     for offset in 0..8 {
         for ties in [1usize, 7, 8, 31, 32, 33, 64, 67] {
             let end = offset + 3 * ties;
-            let mut bytes: Vec<u8> = (0..end.div_ceil(8))
-                .map(|i| (i * 173 + 13) as u8)
-                .collect();
+            let mut bytes: Vec<u8> = (0..end.div_ceil(8)).map(|i| (i * 173 + 13) as u8).collect();
             let stride = ties.div_ceil(32);
             let mut words = vec![u32::MAX; 3 * stride];
             for row in 0..3 {
@@ -394,7 +662,12 @@ fn public_words_ignore_padding_but_check_every_live_bit() {
             if stride > 1 {
                 assert!(!check_public(&bytes, &mut base, ties, &words[1..]));
             }
-            assert!(!check_public(&bytes[..bytes.len() - 1], &mut base, ties, &words));
+            assert!(!check_public(
+                &bytes[..bytes.len() - 1],
+                &mut base,
+                ties,
+                &words
+            ));
             bytes[(end - 1) / 8] ^= 1 << ((end - 1) % 8);
             base = offset;
             assert!(!check_public(&bytes, &mut base, ties, &words));
@@ -403,12 +676,7 @@ fn public_words_ignore_padding_but_check_every_live_bit() {
 }
 
 impl State<'_> {
-    fn run_trace(
-        &mut self,
-        streams: &[&dyn TableInputStream],
-        statement: &[u8],
-        plans: &[Plan],
-    ) -> Result<()> {
+    fn run_trace(&mut self, streams: &[Input<'_>], statement: &[u8], plans: &[Plan]) -> Result<()> {
         let gpu = &mut *self.gpu;
         let fl = self.layout;
         let k = fl.k as u32;
@@ -425,24 +693,41 @@ impl State<'_> {
             let partial = u32::from(fl.has_partial[t]);
             let ties = spec.public_ties as usize;
             let stride = ties.div_ceil(32);
-            let mut public = vec![0; stride * fl.k * plan.batch];
-            gpu.setup_copy(gpu.program, &plan.data)?;
-            gpu.times.upload_bytes += 4 * plan.data.len() as u64;
-            for p in (0..fl.p_cnt[t]).step_by(plan.batch) {
-                let count = plan.batch.min(fl.p_cnt[t] - p);
+            if wide_hints::needed(plan.wires, fl.k) {
+                let Input::Generic(stream) = streams[t] else {
+                    return Err("expected packed hints".into());
+                };
+                let rows = stream.packed_words().ok_or("missing packed hints")?;
+                wide_hints::trace(gpu, plan, rows, fl.n[t], self.buffers[t])?;
+                continue;
+            }
+            let batch = match streams[t] {
+                Input::Generic(_) => {
+                    gpu.setup_copy(gpu.program, &plan.data)?;
+                    gpu.times.upload_bytes += 4 * plan.data.len() as u64;
+                    plan.batch
+                }
+                Input::Dense(input) => input.batch(plan),
+            };
+            let mut public = vec![0; stride * fl.k * batch];
+            for p in (0..fl.p_cnt[t]).step_by(batch) {
+                let count = batch.min(fl.p_cnt[t] - p);
                 let start = p * fl.k;
                 let n = (fl.n[t] - start).min(count * fl.k);
-                gpu.enqueue(
-                    plan,
-                    Source::Table(spec, streams[t]),
-                    start as u64,
-                    n as u32,
-                    &[0; 32],
-                    p,
-                    count,
-                    &mut public,
-                    None,
-                )?;
+                match streams[t] {
+                    Input::Dense(input) => input.enqueue(gpu, plan, start, n, count)?,
+                    Input::Generic(stream) => gpu.enqueue(
+                        plan,
+                        Source::Table(spec, stream),
+                        start as u64,
+                        n as u32,
+                        &[0; 32],
+                        p,
+                        count,
+                        &mut public,
+                        None,
+                    )?,
+                }
                 // check_schedule prevents any later write to a public wire.
                 if !check_public(statement, &mut public_base, ties, &public[..n * stride]) {
                     // Settle both input queues before allowing another proof.
@@ -556,62 +841,27 @@ impl State<'_> {
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>> {
-        const WIDTH: usize = 2048;
-        const KEY: usize = WIDTH * S1_RANK;
-        const _: () = assert!((KEY + 64) * 128 * 8 <= PROJECTION_BYTES);
-        if digits.is_empty()
-            || digits.len() % WIDTH != 0
-            || digits.len() > 64 * WIDTH
-            || key.is_some_and(|k| k.len() != KEY)
-        {
-            return Err("invalid digit stripe".into());
-        }
         let gpu = &mut *self.gpu;
         let ptr = self.spectrum.ok_or("missing spectrum buffer")?;
-        let spectrum = gpu.d.function(c"splf_spectrum")?;
-        let dot = gpu.d.function(c"splf_tree_dot")?;
-        // Keep the prepared key separate from the program scratch used
-        // by link gathers, projections, quotient transforms and folds.
-        let basis = gpu.projection + (KEY * 128 * 8) as u64;
-        gpu.begin()?;
-        if let Some(rows) = key {
-            gpu.stage_u64s(
-                gpu.projection,
-                [rows.as_flattened(), SPECTRUM_BASIS.as_flattened()],
-            )?;
-            self.tree_key_loaded = true;
-        }
         let input = self.w0.stripe(gpu.ring, digits.len(), key.is_some())?;
-        gpu.stage_digits(input, digits.as_flattened())?;
-        let n = digits.len() / WIDTH;
-        // One byte per ring. Both kernels run before the next use of program.
-        let active = match self.privacy {
-            PrivacyMode::ZkStructuralZeroSkip => gpu.program,
-            PrivacyMode::ZkConstantTime => 0,
-        };
-        gpu.start_interval("splf_spectrum")?;
-        launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr,active);
-        gpu.end_interval()?;
-        gpu.start_interval("splf_tree_dot")?;
-        launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.projection,gpu.tile,active);
-        gpu.end_interval()?;
-        let out = gpu
-            .read(gpu.tile, n * S1_RANK * 256)?
-            .chunks_exact(S1_RANK * 256)
-            .map(|row| {
-                std::array::from_fn(|k| {
-                    std::array::from_fn(|i| {
-                        let off = k * 256 + i * 2;
-                        u64::from(row[off]) | (u64::from(row[off + 1]) << 32)
-                    })
-                })
-            })
-            .collect();
-        gpu.complete();
+        let mut out = Vec::new();
+        tree_stripe(
+            gpu,
+            self.privacy,
+            ptr,
+            key,
+            Stripe::Short(input, digits),
+            &mut out,
+        )?;
+        self.tree_key_loaded = true;
         Ok(out)
     }
 
-    fn yg(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u64>)> {
+    fn yg(
+        &mut self,
+        j: &TensorBin1,
+        digest: Option<&mut [u8; 32]>,
+    ) -> Result<(Vec<i32>, Vec<u64>)> {
         let gpu = &mut *self.gpu;
         let fl = self.layout;
         let k = fl.k as u32;
@@ -622,6 +872,20 @@ impl State<'_> {
         {
             return Err("unexpected tensor shape".into());
         }
+        let joined = if j.l3 < 6 {
+            if j.s1
+                .iter()
+                .chain(&j.s2)
+                .chain(&j.b3)
+                .any(|&x| !(-1..=1).contains(&x))
+            {
+                return Err("invalid Bin1 sign".into());
+            }
+            Some(join_short_axes(j))
+        } else {
+            None
+        };
+        let j = joined.as_ref().unwrap_or(j);
         let kernel = gpu.d.function(c"splf_project")?;
         let mut data = Vec::with_capacity((j.s1.len() + j.s2.len()) / 4 + j.b3.len() / 16);
         for axis in [&j.s1, &j.s2] {
@@ -651,14 +915,38 @@ impl State<'_> {
             let np = fl.p_cnt[t] as u32;
             let table = fl.j_base(t, 0) >> 6;
             gpu.start_interval("splf_project")?;
-            launch!(gpu,@kernel,[k,BIN1_R as u32 / 4,1],256,
+            // The temporary signs fit in the idle trace arena. Keep the
+            // projection buffer intact for callers caching a tree key.
+            if k >= 64
+                && wr.is_multiple_of(2)
+                && wr as usize * BIN1_R * 16 <= RING_BYTES
+                && sparse == 0
+                && dense::shape(&self.tables.tables[t]).is_some()
+            {
+                let expand = gpu.d.function(c"dense_masks")?;
+                let project = gpu.d.function(c"dense_bin1")?;
+                for p in 0..np {
+                    let offset = table + (u64::from(p) << pitch);
+                    let src = w + u64::from(p) * u64::from(k) * u64::from(wr) * 8;
+                    launch!(gpu,@expand,[wr.div_ceil(256),BIN1_R as u32,1],256,
+                        gpu.program,s2,mask,gpu.ring,wr,offset,l1,l2,l3);
+                    launch!(gpu,@project,[k/64,BIN1_R as u32/64,1],128,
+                        src,gpu.ring,gpu.bin,2*wr,u32::from(t!=0 || p!=0));
+                }
+            } else {
+                launch!(gpu,@kernel,[k,BIN1_R as u32 / 4,1],256,
                     w,gpu.program,s2,mask,gpu.bin,wr,k,np,table,pitch,l1,l2,l3,sparse);
+            }
             gpu.end_interval()?;
         }
-        let [y, g] = gpu.read_many([
-            (gpu.bin, fl.k * BIN1_R),
-            (gpu.gram, fl.k * (fl.k + 1)),
-        ])?;
+        if let Some(dst) = digest {
+            gpu.chain_local(gpu.bin, k * BIN1_R as u32, false)?;
+            gpu.chain_local(gpu.gram, k * (k + 1), true)?;
+            gpu.read_local(dst)?;
+            gpu.complete();
+            return Ok((vec![], vec![]));
+        }
+        let [y, g] = gpu.read_many([(gpu.bin, fl.k * BIN1_R), (gpu.gram, fl.k * (fl.k + 1))])?;
         let y = y.iter().map(|&x| x as i32).collect();
         let g = g
             .chunks_exact(2)
@@ -668,7 +956,7 @@ impl State<'_> {
         Ok((y, g))
     }
 
-    fn z(&mut self, alpha: &[FoldRow]) -> Result<Vec<Vec<FoldRow>>> {
+    fn z(&mut self, alpha: &[FoldRow], norm: bool) -> Result<Vec<Vec<FoldRow>>> {
         let gpu = &mut *self.gpu;
         let fl = self.layout;
         if alpha.len() != fl.k {
@@ -689,6 +977,12 @@ impl State<'_> {
         }
         gpu.begin()?;
         gpu.stage_copy(gpu.program, &bits)?;
+        if norm {
+            gpu.stage_digits(gpu.projection, alpha.as_flattened())?;
+            gpu.d.clear(gpu.compute, gpu.tile, TAU * 8)?;
+            let gram = gpu.d.function(c"dense_gram_norm")?;
+            launch!(gpu,@gram,[k,TAU as u32,1],128,gpu.gram,gpu.projection,gpu.tile);
+        }
         gpu.times.upload_bytes += 4 * bits.len() as u64;
         // The narrow fold fits one W0 digit without a device range flag.
         // Wide B4 also uses one digit, but must still check the raw sum.
@@ -703,33 +997,60 @@ impl State<'_> {
         for (t, &w) in self.buffers.iter().enumerate() {
             let wires = self.tables.tables[t].num_wires;
             let wr = fl.w_rings[t] as u32;
-            let batch = RING_BYTES / (size_of::<FoldRow>() * wires as usize);
-            let mut table = Vec::with_capacity(fl.p_cnt[t] * wires as usize);
+            let capacity = RING_BYTES / size_of::<FoldRow>();
+            let batch = (capacity / wires as usize).max(1);
+            let stripe = (capacity & !31) as u32;
+            if norm && wires > stripe {
+                return Err("dense norm exceeds the fold arena".into());
+            }
+            let mut table = Vec::with_capacity(if norm {
+                0
+            } else {
+                fl.p_cnt[t] * wires as usize
+            });
             for p in (0..fl.p_cnt[t]).step_by(batch) {
                 let count = batch.min(fl.p_cnt[t] - p) as u32;
                 let first = p as u32;
-                let tiles = count * wires.div_ceil(32);
-                gpu.start_interval("splf_z")?;
-                launch!(gpu,@kernel,[tiles.div_ceil(8),1,1],256,
-                        w,gpu.program,gpu.ring,wr,wires,k,first,count,invalid,sparse);
-                gpu.end_interval()?;
-                let last = t + 1 == self.buffers.len() && p + count as usize == fl.p_cnt[t];
-                let rows = count as usize * wires as usize;
-                let [data, flag] = gpu.read_many([
-                    (gpu.ring, rows * (TAU / 2)),
-                    (invalid, usize::from(last && invalid != 0)),
-                ])?;
-                if flag.iter().any(|&v| v != 0) {
-                    gpu.complete();
-                    return Err("signed fold exceeds i16".into());
+                for offset in (0..wires).step_by(stripe as usize) {
+                    let width = stripe.min(wires - offset);
+                    let tiles = count * width.div_ceil(32);
+                    gpu.start_interval("splf_z")?;
+                    launch!(gpu,@kernel,[tiles.div_ceil(8),1,1],256,
+                        w + u64::from(offset/8),gpu.program,gpu.ring,wr,width,k,first,count,invalid,sparse);
+                    gpu.end_interval()?;
+                    if norm {
+                        let reduce = gpu.d.function(c"dense_norm")?;
+                        launch!(gpu,@reduce,[wires.div_ceil(256),count,1],256,gpu.ring,gpu.tile,wires,u32::from(fl.has_partial[t]));
+                        continue;
+                    }
+                    let last = t + 1 == self.buffers.len()
+                        && p + count as usize == fl.p_cnt[t]
+                        && offset + width == wires;
+                    let rows = count as usize * width as usize;
+                    let [data, flag] = gpu.read_many([
+                        (gpu.ring, rows * (TAU / 2)),
+                        (invalid, usize::from(last && invalid != 0)),
+                    ])?;
+                    if flag.iter().any(|&v| v != 0) {
+                        gpu.complete();
+                        return Err("signed fold exceeds i16".into());
+                    }
+                    // SAFETY: each little-endian short2 writes one u32. FoldRow
+                    // is an array of TAU i16s, with weaker alignment and no padding.
+                    table.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(data.as_ptr().cast::<FoldRow>(), rows)
+                    });
                 }
-                // SAFETY: each little-endian short2 writes one u32. FoldRow
-                // is an array of TAU i16s, with weaker alignment and no padding.
-                table.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(data.as_ptr().cast::<FoldRow>(), rows)
-                });
             }
             out.push(table);
+        }
+        if norm {
+            let [norms, flag] =
+                gpu.read_many([(gpu.tile, 2 * TAU), (invalid, usize::from(invalid != 0))])?;
+            if norms.iter().chain(flag).any(|&v| v != 0) {
+                gpu.complete();
+                return Err("dense Gram norm mismatch or signed fold overflow".into());
+            }
         }
         gpu.complete();
         Ok(out)
@@ -770,10 +1091,6 @@ impl ResidentFold for State<'_> {
         self.tree(key, digits).map_err(failure)
     }
 
-    fn supports_w0_tree(&self) -> bool {
-        true
-    }
-
     fn retain_w0(&mut self, source: W0Source) {
         // Reserve the tree scratch first. A cache miss must leave the
         // regular GPU commitment path available.
@@ -801,9 +1118,13 @@ impl ResidentFold for State<'_> {
         self.gather(t, indices).map_err(failure)
     }
     fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u64>)> {
-        self.yg(j).map_err(failure)
+        self.yg(j, None).map_err(failure)
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {
-        self.z(alpha).map_err(failure)
+        self.z(alpha, false).map_err(failure)
     }
 }
+
+#[cfg(test)]
+#[path = "resident_tests.rs"]
+mod resident_tests;

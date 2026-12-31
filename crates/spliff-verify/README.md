@@ -20,9 +20,9 @@ requires a particular [terminal profile](TERMINAL.md). The shorter
 `verify(statement, receipt)` accepts ordinary profiles 1 through 4. Three-party
 receipts require `verify_co_spliff` or an explicit `CoSpliffZk` profile.
 
-The PM60 fold uses `folded/hiding/v4` or its `/k1024` domain for
+The PM60 fold uses `folded/hiding/v6` or its `/k1024` domain for
 wide linked panels. Each table must carry the same computed stage-one
-digest. The B4 family uses `folded/b4/hiding/v2`. Regenerate older
+digest. The B4 family uses `folded/b4/hiding/v4`. Regenerate older
 folded receipts. Mode byte 1 is reserved and rejected. The total active
 row count is capped at 2^30 before deriving folded layouts.
 
@@ -51,8 +51,9 @@ transcript has been established.
 
 ## Which receipts hide the witness
 
-The terminal profile selects the final opening and the folded root
-blinding distribution. `VerifierKey::masks_transcript` classifies headers
+The terminal profile selects the final opening and the leaf blinding
+distribution. Each internal tree root uses 51 independent 15-bit blinding
+rings before digit expansion. `VerifierKey::masks_transcript` classifies headers
 by magic and mode byte. It does not authenticate a receipt or check
 which transcript domain produced it.
 
@@ -106,6 +107,21 @@ Verification needs no witness stream or backend replay. See [the link
 guide](LINKS.md) for row claims and [the terminal guide](TERMINAL.md)
 for the final opening.
 
+The B4 schedule accepts up to 131,072 wires and 65,536 rows. Each stack
+contains at most 32 panels and at most 1,048,576 coefficients including
+polynomial padding. The radix-four PCS accepts up to 65,536 blocks of
+8,192 digit rings including pads. Recursive widths step down through
+4,096, 2,048 and 1,024 as the input shrinks. The 512-ring stage-one
+key and the 2,048-ring tree key remain prefixes of the wide matrix.
+The prover rejects any recursive fold coefficient outside signed i16.
+Layout capacity alone does not guarantee successful narrowing.
+
+The last fold takes up to 24,576 digit rings in groups of 1,024. Each
+group sends a rounded image and 64 masked partial evaluations. The
+verifier uses these and one mask image to derive the commitment and
+evaluation for a single Whiteout opening. The [layout measurements](../spliff-prover/benchmarks/pcs-layout.md)
+break down the wire cost, including the terminal response.
+
 ## Explicit replay bindings
 
 A tag-0 replay receipt opens a contracted column for a specific execution.
@@ -130,7 +146,9 @@ with medians of 169.5 µs native and 0.697 ms in Node. Large folded workloads
 also pay for their relation, links and PCS checks.
 
 Run the standalone checks from the workspace root. The last two commands
-include the full RV64IM and SHA-256 batches.
+include the full RV64IM and SHA-256 batches. The opt-in `hash64k` test
+also enforces the outstanding 300,000-byte target. The [current folded
+receipts](../spliff-prover/benchmarks/pcs-layout.md) exceed that target.
 
 ```sh
 cargo test --release -p spliff-prover --test standalone --test folded_standalone
@@ -157,6 +175,11 @@ Run `node scripts/bench_wasm_verify.mjs --check-folded-size` with Binaryen's
 size below 48 KiB. The standalone single-table example includes the relation
 decoder and standalone PCS checks. `make wasm` benchmarks that larger module
 and reports its size separately.
+
+Use `node crates/spliff-verify/tests/wasm.mjs standalone MODULE.wasm FIXTURE_DIR`
+to verify a [folded_profile](../spliff-prover/examples/folded_profile.rs)
+fixture with the `wasm` library. This checks the statement, intact proof and
+25 single-bit changes on the same key.
 
 With the `wasm32-unknown-unknown` target and Node installed, run the ABI
 tests. They check zero host imports, buffer alignment, oversized requests,

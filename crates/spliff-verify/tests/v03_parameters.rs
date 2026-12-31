@@ -42,8 +42,8 @@ fn gram_digits_and_integer_rows() {
 #[test]
 fn one_column_terminal_budgets() {
     assert_eq!((DROP_T, MAX_UNARY_Q), (18, 24));
-    assert_eq!(TERMINAL_DATA_RINGS, 1048);
-    assert_eq!(TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK, 1176);
+    assert_eq!(TERMINAL_DATA_RINGS, 1152);
+    assert_eq!(TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK, 1280);
     for (profile, rank, secret, rice, op, bank) in [
         (CompactZk, 22, 24, 24, 80, 36),
         (ZeroAbortZk, 24, 26, 25, 160, 38),
@@ -73,10 +73,14 @@ fn one_column_terminal_budgets() {
 fn folded_grids_and_leaf_capacity() {
     assert_eq!((range::degree(0, false), range::degree(1, false)), (9, 5));
     assert_eq!(range::degree(0, true), 5);
-    assert_eq!(layers::LEAF_WIDTH + layers::LEAF_LOW_RINGS, 256);
+    assert_eq!(layers::LEAF_WIDTH + layers::LEAF_LOW_RINGS, 1152);
     assert_eq!(layers::BLIND_START, layers::COLUMN + layers::PARTIAL_RINGS);
     assert_eq!(layers::MASK_START + layers::MASK_CAP, layers::LEAF_WIDTH);
     let blind = layers::MASK_START - layers::BLIND_START;
-    assert_eq!((layers::BLIND_START, blind, layers::MASK_CAP), (88, 126, 30));
-    assert_eq!(layers::BLIND.div_ceil(blind), 3);
+    assert_eq!(
+        (layers::BLIND_START, blind, layers::MASK_CAP),
+        (1048, 64, 28)
+    );
+    assert_eq!(layers::BLIND.div_ceil(blind), 6);
+    assert_eq!(layers::TREE_BLIND, 51);
 }

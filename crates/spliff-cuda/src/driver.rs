@@ -271,9 +271,9 @@ impl Driver {
         let (mut major, mut minor) = (0, 0);
         call!(api, cuDeviceGetAttribute(&mut major, 75, device))?;
         call!(api, cuDeviceGetAttribute(&mut minor, 76, device))?;
-        if (major, minor) < (8, 6) {
+        if major < 8 {
             return Err(format!(
-                "sm_86 PTX requires compute capability 8.6, found {major}.{minor}"
+                "sm_80 PTX requires compute capability 8.0, found {major}.{minor}"
             ));
         }
         let mut context = null_mut();

@@ -1,8 +1,163 @@
-//! Transpose dense weighted gates once per relation. The verifier still
+//! Compile sparse gates and transpose dense weighted gates once per relation. The verifier still
 //! evaluates every gate at fresh transcript weights on every opening.
 use super::*;
 
-pub(crate) struct Columns {
+// Common terms use one word (a 24-bit wire and a signed byte). A zero
+// coefficient is an escape for a large wire or shifted coefficient.
+// Repeated wires, empty rows and the original equation order all matter.
+#[derive(Default)]
+struct FlatRows {
+    ends: Vec<usize>,
+    terms: Vec<u32>,
+    wide: Vec<(u32, i64)>,
+}
+
+impl FlatRows {
+    fn push(&mut self, terms: impl Iterator<Item = (u32, i64)>) {
+        for (wire, k) in terms {
+            if k == 0 {
+                continue;
+            }
+            if wire < (1 << 24) && i8::try_from(k).is_ok() {
+                self.terms.push(wire | ((k as u32) << 24));
+            } else {
+                self.terms.push(0);
+                self.wide.push((wire, k));
+            }
+        }
+        self.ends.push(self.terms.len());
+    }
+
+    fn add(&self, dst: &mut [E4], weights: impl Iterator<Item = E4>) {
+        let mut wide = self.wide.iter();
+        let mut start = 0;
+        for (&end, weight) in self.ends.iter().zip(weights) {
+            let twice = weight.add(weight);
+            for &term in &self.terms[start..end] {
+                if term == 0 {
+                    let &(wire, k) = wide.next().unwrap();
+                    add_scaled_i64(&mut dst[wire as usize], weight, k);
+                    continue;
+                }
+                let slot = &mut dst[(term & 0xff_ffff) as usize];
+                match (term as i32) >> 24 {
+                    1 => *slot = slot.add(weight),
+                    -1 => *slot = slot.sub(weight),
+                    2 => *slot = slot.add(twice),
+                    -2 => *slot = slot.sub(twice),
+                    k => add_scaled_i64(slot, weight, i64::from(k)),
+                }
+            }
+            start = end;
+        }
+    }
+}
+
+enum Linear {
+    Sparse(FlatRows),
+    Dense(Columns),
+}
+
+// All tables use the same Gram point. Factor it once so only the
+// nonlinear suffix needs a multiplication per virtual row.
+pub(super) struct ConePoint<'a> {
+    point: &'a [E4],
+    low: Vec<E4>,
+    high: Vec<E4>,
+}
+
+impl<'a> ConePoint<'a> {
+    pub(super) fn new(point: &'a [E4]) -> Self {
+        let (a, b) = point.split_at(point.len() / 2);
+        Self {
+            point,
+            low: eq_e4(a),
+            high: eq_e4(b),
+        }
+    }
+}
+
+/// Compiled once per relation. The physical wire prefix and its optional
+/// complements depend on the active rows, so only the cone suffix is stored.
+pub(crate) struct FoldedTablePlan {
+    linear: Linear,
+    cone: FlatRows,
+}
+
+impl FoldedTablePlan {
+    pub(super) fn prepare(spec: &TableSpec) -> Self {
+        let mut linear = Columns::prepare(spec)
+            .map(Linear::Dense)
+            .unwrap_or_else(|| Linear::Sparse(FlatRows::default()));
+        let mut cone = FlatRows::default();
+        for g in &spec.constraints {
+            if g.is_linear() {
+                if let Linear::Sparse(rows) = &mut linear {
+                    rows.push(g.coefficients());
+                }
+            } else if let Some(product) = g.bilinear() {
+                for form in product.cone_forms() {
+                    cone.push(form);
+                }
+            } else {
+                cone.push(g.coefficients());
+                if let Some((a, b)) = g.mul_pair {
+                    cone.push(
+                        [(a, 1), (b, 1)]
+                            .into_iter()
+                            .chain(g.coefficients().map(|(w, k)| (w, -2 * k))),
+                    );
+                }
+            }
+        }
+        Self { linear, cone }
+    }
+
+    pub(super) fn add(&self, dst: &mut [E4], power: E4, gamma: E4) {
+        match &self.linear {
+            Linear::Dense(columns) => columns.add(dst, power, gamma),
+            Linear::Sparse(rows) => rows.add(
+                dst,
+                core::iter::successors(Some(power), |v| Some(v.mul(gamma))),
+            ),
+        }
+    }
+
+    pub(super) fn cone_dot(
+        &self,
+        width: usize,
+        partial: bool,
+        gram: &ConePoint<'_>,
+        wire: &[E4],
+        coeff: &[E4; PM60_D],
+    ) -> E4 {
+        // Physical rows are the identity. For a partial table the low
+        // bit chooses wire i or its complement (active minus wire i).
+        let gv = &gram.point[usize::from(partial)..];
+        let mut sum = if gv.len() >= wire.len() {
+            panel_dot(gv, wire, width)
+        } else {
+            panel_dot(wire, gv, width)
+        };
+        if partial {
+            let x = gram.point[0];
+            let active = lt_prefix_e4(width, gv).mul(crate::pcs::eq_bits_e4(wire, 1));
+            sum = sum.add(x.mul(active.sub(sum.add(sum))));
+        }
+        if self.cone.ends.is_empty() {
+            return sum;
+        }
+        let first = width << usize::from(partial);
+        let n = gram.low.len();
+        let weights =
+            (first..first + self.cone.ends.len()).map(|i| gram.low[i % n].mul(gram.high[i / n]));
+        let mut w = vec![E4::ZERO; width];
+        self.cone.add(&mut w, weights);
+        sum.add(ring_dot(&w, &eq_e4(&wire[6..]), coeff))
+    }
+}
+
+struct Columns {
     rows: usize,
     ends: Vec<usize>,
     entries: Vec<(u32, i32)>,
@@ -123,6 +278,62 @@ impl Columns {
 mod tests {
     use super::*;
     use spliff_core::srel::SparseRow;
+
+    #[test]
+    fn prepared_rows_match_sparse_linear_and_cone_forms() {
+        let spec = TableSpec {
+            name: "mixed".into(),
+            num_wires: 9,
+            public_ties: 0,
+            num_hints: 0,
+            onehot_chunks: vec![],
+            forward_schedule: vec![],
+            constraints: vec![
+                SparseRow::linear(vec![(3, -1), (3, 2), (4, -2)]),
+                SparseRow::product(vec![(1, 1), (2, -1), (3, -128)], 6, 6),
+                SparseRow::linear(vec![]),
+                SparseRow::weighted([(6, -3, 36), (7, 1, 1), (8, -1, 0)]),
+                SparseRow::affine_bit(vec![(4, 2), (7, -3)]),
+                SparseRow::bilinear_product(
+                    vec![(7, 1), (2, -1)],
+                    vec![(3, 2), (6, -1)],
+                    vec![(4, -1), (5, 1)],
+                ),
+                SparseRow::bilinear_product(vec![(4, 1)], vec![(2, 1)], vec![(1, 1), (7, -1)]),
+            ],
+        };
+        let plan = FoldedTablePlan::prepare(&spec);
+        let mut tr = Transcript::cascade();
+        for partial in [false, true] {
+            let gamma = tr.draw_e4(b"gamma");
+            let mut first = tr.draw_e4(b"first");
+            let mut got = [E4::ONE; 9];
+            let mut expected = got;
+            plan.add(&mut got, first, gamma);
+            for g in spec.constraints.iter().filter(|g| g.is_linear()) {
+                for (w, k) in g.coefficients() {
+                    add_scaled_i64(&mut expected[w as usize], first, k);
+                }
+                first = first.mul(gamma);
+            }
+            assert_eq!(got, expected);
+            for (width, bits) in [(9, 0), (64, 3), (129, 0)] {
+                let mut table = spec.clone();
+                table.num_wires = width;
+                let count = table_v_count(&table, partial);
+                let n = count.next_power_of_two().ilog2() as usize + bits;
+                let gv = draw_e4_vec(&mut tr, b"cone", n);
+                let nw = (width.next_power_of_two().ilog2() as usize).max(6);
+                let wire = draw_e4_vec(&mut tr, b"wire", nw);
+                let coeff = eq_e4(&wire[..6]).try_into().unwrap();
+                let w = transpose_v_spec(&table, partial, &eq_e4(&gv)[..count]);
+                assert_eq!(
+                    plan.cone_dot(width as usize, partial, &ConePoint::new(&gv), &wire, &coeff),
+                    e4_dot(&w, &eq_e4(&wire))
+                );
+            }
+        }
+    }
 
     #[test]
     fn weighted_columns_match_scalar_equations_and_fall_back_on_overflow() {

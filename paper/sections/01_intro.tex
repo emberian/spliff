@@ -11,15 +11,17 @@ Summing $v_i(v_i-1)$ across a column $v\in\Z^N$ admits no cancellation between c
  v\in\B^N \quad\Longleftrightarrow\quad v\tp v=\one\tp v
  \qquad(v\in\Z^N).
 \end{equation}
-Any non-Boolean entry contributes at least $2$ to the discrepancy $v\tp v-\one\tp v$, and adding rows cannot decrease the total defect.
+Any non-Boolean entry contributes at least $2$ to $v\tp v-\one\tp v$, and adding rows cannot decrease the total defect.
 
-Let a batch arrange $K$ columns of $M$ stored integer witness coordinates into $W\in\Z^{M\times K}$, expand them to $N$ virtual wires $V=LW+D$, and bind $n_{\rm pub}$ linear port equations $OW=U$ (\cref{sec:arith}).
-For certified bits $a,b$, requiring $a+b-2z\in\B$ forces $z=a\land b$ and evaluates to $a\oplus b$, so one affine bit test realizes both conjunction and parity; multi-bit addition compiles at single-bit, weighted-word, and byte-carry granularities.
-Separately, keeping linear ports exact over $\Z$ allows $\sum_v e_v=1$ on certified indicators to fix a unique one-hot address without modular ambiguity, turning one-chunk ROM reads into linear ports.
-Because folding challenges are short integers rather than ring elements, pre-fold partial evaluations of a batched row linear form cost one extension-field element per column.
+Fix dimensions $M,N,K,\tau,R,s\ge 1$.
+A batch arranges $K$ columns of $M$ stored integer witness coordinates into $W\in\Z^{M\times K}$, expands them via a shared sparse matrix $L\in\Z^{N\times M}$ and public offsets $D\in\Z^{N\times K}$ into $N$ virtual wires $V=LW+D$, and enforces $n_{\rm pub}$ exact linear integer port equations $OW=U$ (\cref{sec:arith}).
+On certified input bits $a,b$, requiring $a+b-2z\in\B$ forces $z=a\land b$ and evaluates to $a\oplus b$.
+Multi-bit addition compiles through five-input skip adders, 31-input population-count compressors with zero quadratic gates, weighted-word decompositions, and eight-equation byte carries over $[0,255]$.
+Separately, on certified indicator bits, the integer equation $\sum_v e_v=1$ fixes one address without modular ambiguity, turning one-chunk public ROM reads into linear ports.
+Because folding challenges are short integers rather than ring elements, pre-fold partial evaluations of a batched row linear form require one extension-field element per column.
 
-To verify all $K$ columns after folding without losing the positivity of \eqref{eq:sphere}, the prover commits to each column under a Module-SIS key, answers an $R$-row projection challenge $J\gets\binlaw^{R\times M}$, and sends the integer Gram matrix $G=V\tp V$ before drawing a short integer folding matrix $\Alpha\in S^{K\times\tau}$ of width $\tau$ over an alphabet $S$ of size $s$ (\cref{sec:fold}), following the commit--project--fold structure of LaBRADOR~\cite{lab}.
-For an honest binary witness, each entry $G_{c,c'}$ counts shared ones by bitwise \textsc{and} and population count.
+To verify all $K$ columns after folding without losing the positivity of \eqref{eq:sphere}, the prover commits to each column under a Module-SIS key, answers an $R$-row projection challenge $J$ with entries distributed as differences of fair bits, and sends the integer Gram matrix $G=V\tp V$ before drawing a short integer folding matrix $\Alpha\in S^{K\times\tau}$ over an alphabet $S\subset\Z$ of size $s$ (\cref{sec:fold}), following the commit--project--fold structure of LaBRADOR~\cite{lab}.
+For a binary witness, each entry $G_{c,c'}$ counts shared ones by bitwise \textsc{and} and population count.
 Sending the full symmetric matrix $G$ allows the verifier to check the folded response $V\Alpha$ through the coupled equations
 \begin{equation}\label{eq:pair}
  (V\Alpha)\tp(V\Alpha)=\Alpha\tp G\Alpha,
@@ -28,8 +30,9 @@ Sending the full symmetric matrix $G$ allows the verifier to check the folded re
 \end{equation}
 The off-diagonal terms couple the $\tau$ folded columns so that at $s=255$ and $\tau=18$, the coupled upper bound is below $2^{-142}$, while the diagonal-only upper bound exceeds $2^{-126}$.
 Toggling one fair bit in a projection row clears fixed fractional openings without a central limit theorem.
-The interactive extractor uses at most $K+1$ expected prover calls for $K$ columns, and the Module-SIS uniqueness reduction uses at most $2(K+1)$ expected calls and enters the error bound linearly.
+The interactive extractor uses at most $K+1$ expected prover calls for $K$ columns.
+The Module-SIS uniqueness reduction uses at most $2(K+1)$ expected calls and enters the error bound linearly.
 
-The Gram sumcheck over \eqref{eq:pair} has no column rounds, reducing the remaining row summation to linear evaluations bound in the splitting cyclotomic ring $R_{60}=\F_p[X]/(X^{64}+1)\cong\E^8$ at $p=P_{60}=2^{60}-399$ and $\E=\F_{p^8}$ (\cref{sec:closure}).
-Bounded commitment residues lift directly to exact integer quotients in $\F_p$, three constant-term linear checks bind terminal evaluations with projection miss probability $p^{-3}<2^{-179}$, and mod-4 challenge lifts with $|c_i|\le 31$ guarantee invertible differences for zero-knowledge openings.
-We also examine the communication cost of collaborative proving over replicated shares and the in-circuit verification of direct receipts (\cref{sec:extensions}).
+The Gram sumcheck over \eqref{eq:pair} has no column rounds, reducing row summation to linear evaluations opened in the splitting cyclotomic ring $R_{60}=\F_p[X]/(X^{64}+1)\cong\E^8$ at $p=P_{60}=2^{60}-399$ and $\E=\F_{p^8}$ (\cref{sec:closure}).
+Bounded commitment residues lift to exact integer quotients in $\F_p$, three constant-term linear checks bind terminal evaluations with projection miss probability $p^{-3}<2^{-179}$, and a rank-12 hiding small-radix polynomial commitment scheme reduces standalone folded witnesses to a single Whiteout terminal column with mod-4 challenge lifts $|c_i|\le 31$.
+Because column folding occurs over $\Z$ before any field round, the same structure yields three-party replicated-share collaborative proving (\code{co-SPLIFF}), bounded-memory streaming two-sided co-inference, and an in-circuit verifier for direct receipts (\cref{sec:extensions}).

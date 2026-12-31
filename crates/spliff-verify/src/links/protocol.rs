@@ -802,7 +802,7 @@ pub fn links(
     tr: &mut Transcript,
     io: &mut dyn Channel,
 ) -> Option<Opening> {
-    run(s, l, tr, &mut Session::clear(io))
+    run(s, l, tr, &mut Session::clear(io), None)
 }
 
 /// Hiding transcript. Afterwards `sess.ledger` holds one linear equation
@@ -814,17 +814,47 @@ pub fn links_hiding(
     tr: &mut Transcript,
     sess: &mut Session<'_>,
 ) -> Option<Opening> {
+    projected_links(s, l, tr, sess, None)
+}
+
+/// One two's-complement port with a public coefficient per live row.
+pub struct SignedColumn {
+    pub table: usize,
+    pub wire: usize,
+    pub bits: usize,
+    pub weights: Vec<F>,
+}
+
+/// A verifier-defined linear claim on the same witness as the Hotwire
+/// links. Domain, public parameters and row order must be bound by the
+/// application key and statement. Only the coins depend on the first root.
+pub trait Projection {
+    fn columns(&self) -> usize;
+    /// Opt in to the linked K = 1024 schedule for this public shape.
+    fn wide_panels(&self) -> bool {
+        false
+    }
+    fn draw(&self, tr: &mut Transcript) -> Option<(Vec<SignedColumn>, F)>;
+}
+
+pub fn projected_links(
+    s: &SrelBundle,
+    l: &Layout,
+    tr: &mut Transcript,
+    sess: &mut Session<'_>,
+    projection: Option<&dyn Projection>,
+) -> Option<Opening> {
     if !sess.masked() {
         return None;
     }
-    run(s, l, tr, sess)
+    run(s, l, tr, sess, projection)
 }
 
 /// Pads consumed by the hiding transcript. The schedule depends on the
 /// relation and the layout only, never on a message.
 pub fn pad_count(s: &SrelBundle, l: &Layout) -> Option<usize> {
     let mut tr = Transcript::new(&[0; 32], &[0; 32]);
-    Session::count(|sess| run(s, l, &mut tr, sess).map(|_| ()))
+    Session::count(|sess| run(s, l, &mut tr, sess, None).map(|_| ()))
 }
 
 fn run(
@@ -832,6 +862,7 @@ fn run(
     l: &Layout,
     tr: &mut Transcript,
     sess: &mut Session<'_>,
+    projection: Option<&dyn Projection>,
 ) -> Option<Opening> {
     let hidden = sess.masked();
     if hidden {
@@ -841,8 +872,7 @@ fn run(
     }
     let tau = point(tr, b"tau", l.row_bits);
     let mut rows = vec![];
-    let mut memories: Vec<Vec<(Read, Aff)>> =
-        (0..s.twist_memories.len()).map(|_| vec![]).collect();
+    let mut memories: Vec<Vec<(Read, Aff)>> = (0..s.twist_memories.len()).map(|_| vec![]).collect();
     let mut roms = vec![vec![]; s.shout_roms.len()];
     let mut reads = vec![];
     let mut operands = vec![];
@@ -857,11 +887,56 @@ fn run(
         &mut roms,
         &mut operands,
     )?;
-    let claim = claim.add(&twist(s, l, &tau, tr, sess, &mut rows, memories, &mut reads)?);
+    let claim = claim.add(&twist(
+        s, l, &tau, tr, sess, &mut rows, memories, &mut reads,
+    )?);
     let claim = claim.add(&bindings(
         s, l, tr, &tau, &roms, &reads, &operands, &mut rows,
     )?);
     let degree = rows.iter().map(|row| row.factors.len()).max()?;
+    let mut claim = claim;
+    if let Some(projection) = projection {
+        // Each new term has one public selector and one masked opening.
+        // This preserves the round degree and costs one extra pad per port.
+        if degree < 2 || !hidden {
+            return None;
+        }
+        tr.absorb_bytes(b"links/signed-projection/v1", &[]);
+        let (columns, target) = projection.draw(tr)?;
+        if columns.len() != projection.columns() {
+            return None;
+        }
+        claim = claim.add_public(target);
+        for SignedColumn {
+            table: t,
+            wire,
+            bits,
+            weights,
+        } in columns
+        {
+            if weights.len() != *l.n.get(t)?
+                || !(1..=59).contains(&bits)
+                || wire.checked_add(bits)? > s.tables.get(t)?.num_wires as usize
+            {
+                return None;
+            }
+            let mut selectors = Selectors::default();
+            for item in weights.into_iter().enumerate() {
+                selectors.push(item);
+            }
+            rows.push(Term {
+                t,
+                coeff: F::ONE,
+                factors: vec![
+                    Factor::Select(selectors),
+                    Factor::Limbs(vec![
+                        (wire, bits, F::ONE),
+                        (wire + bits - 1, 1, F::from_scalar(P60 - (1 << bits))),
+                    ]),
+                ],
+            });
+        }
+    }
     let mut st = sess.reduce(
         tr,
         Work::Rows(&rows),

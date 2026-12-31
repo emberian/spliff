@@ -118,12 +118,15 @@ checks the 16,380 acceptance bound before committing the single Z digit.
 For one unlinked table without selectors or memory protocols, PM60 keeps
 W resident through 128 columns, 64 panels and 512 rings per row. The
 device transforms packed binary columns or signed 2,048-ring PCS blocks
-and evaluates six rank products. Each key load feeds up to four blocks.
+and evaluates twelve rank products. Each key load feeds up to four blocks.
 The CPU finishes the inverse transforms and the upper tree levels.
-Both schedules use this path for full-width bottom blocks of the
-radix-four W₀ tree. Each proof reuses the transform buffers across batches.
-Page-aligned PCS inputs and eligible Gram, B4, Bin1 and fold outputs
-use shared no-copy storage. Other slices use owned shared buffers.
+Both schedules use `radix4_blocks` for full-width bottom blocks of the
+W₀ tree. The shader reads the prover's signed bytes directly, while C
+and Z trees use signed 16-bit digits. The plan reuses its prepared key
+and transform buffers across batches of up to 64 blocks. Page-aligned
+full blocks and eligible Gram, B4, Bin1 and fold outputs use shared
+no-copy storage. Other slices use owned shared buffers. Only the final
+partial block needs zero extension.
 
 ## Measurements
 

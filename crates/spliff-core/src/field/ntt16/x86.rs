@@ -112,27 +112,77 @@ pub(super) unsafe fn avx2(dst: &mut Pointwise, row: &[Spectrum], input: &[Spectr
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn normalize<const DIV8: bool>(v: &mut [u64]) {
+pub(super) unsafe fn normalize_avx2<const DIV8: bool>(v: &mut [u64]) {
     let mask = _mm256_set1_epi64x((1 << 60) - 1);
     let p = _mm256_set1_epi64x(super::P60 as i64);
-    for group in v.as_chunks_mut::<4>().0 {
-        // SAFETY: each chunk is exactly one unaligned vector.
+    // The caller supplies whole eight-word slots. Keep two independent
+    // vectors in flight across the multiply and the borrow correction.
+    for slot in v.as_chunks_mut::<8>().0 {
+        for group in slot.as_chunks_mut::<4>().0 {
+            // SAFETY: each chunk is exactly one unaligned vector.
+            unsafe {
+                let ptr = group.as_mut_ptr().cast();
+                let a = _mm256_loadu_si256(ptr);
+                let r = if DIV8 {
+                    // For k = a mod 8, (a - kP)/8 = (a >> 3) + 50k - k*2^57.
+                    // Both sides of the subtraction fit i64. Since a < 8P,
+                    // the difference is in (-P,P), needing just one borrow fix.
+                    let k = _mm256_and_si256(a, _mm256_set1_epi64x(7));
+                    let hi = _mm256_slli_epi64::<57>(k);
+                    let lo = _mm256_add_epi64(
+                        _mm256_srli_epi64::<3>(a),
+                        _mm256_mul_epu32(k, _mm256_set1_epi64x(50)),
+                    );
+                    let borrow = _mm256_cmpgt_epi64(hi, lo);
+                    _mm256_add_epi64(_mm256_sub_epi64(lo, hi), _mm256_and_si256(borrow, p))
+                } else {
+                    let top = _mm256_mul_epu32(_mm256_srli_epi64::<60>(a), _mm256_set1_epi64x(399));
+                    let r = _mm256_add_epi64(_mm256_and_si256(a, mask), top);
+                    _mm256_sub_epi64(r, _mm256_andnot_si256(_mm256_cmpgt_epi64(p, r), p))
+                };
+                _mm256_storeu_si256(ptr, r);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(super) fn avx512f() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx512f")
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn normalize_avx512<const DIV8: bool>(v: &mut [u64]) {
+    let p = _mm512_set1_epi64(super::P60 as i64);
+    let small = _mm512_set1_epi64(399);
+    for group in v.as_chunks_mut::<8>().0 {
+        // SAFETY: the chunk contains eight words, no alignment required.
         unsafe {
             let ptr = group.as_mut_ptr().cast();
-            let a = _mm256_loadu_si256(ptr);
-            let small = _mm256_set1_epi64x(399);
+            let a = _mm512_loadu_si512(ptr);
             let r = if DIV8 {
-                // Add kP for k = -a mod 8 before the exact division.
-                let neg = _mm256_sub_epi64(_mm256_setzero_si256(), a);
-                let k = _mm256_and_si256(neg, _mm256_set1_epi64x(7));
-                let t = _mm256_add_epi64(a, _mm256_slli_epi64::<60>(k));
-                _mm256_srli_epi64::<3>(_mm256_sub_epi64(t, _mm256_mul_epu32(k, small)))
+                let k = _mm512_and_si512(a, _mm512_set1_epi64(7));
+                let hi = _mm512_slli_epi64::<57>(k);
+                let lo = _mm512_add_epi64(
+                    _mm512_srli_epi64::<3>(a),
+                    _mm512_mul_epu32(k, _mm512_set1_epi64(50)),
+                );
+                let diff = _mm512_sub_epi64(lo, hi);
+                _mm512_mask_add_epi64(diff, _mm512_cmplt_epu64_mask(lo, hi), diff, p)
             } else {
-                let top = _mm256_mul_epu32(_mm256_srli_epi64::<60>(a), small);
-                _mm256_add_epi64(_mm256_and_si256(a, mask), top)
+                let top = _mm512_mul_epu32(_mm512_srli_epi64::<60>(a), small);
+                let r =
+                    _mm512_add_epi64(_mm512_and_si512(a, _mm512_set1_epi64((1 << 60) - 1)), top);
+                _mm512_mask_sub_epi64(r, _mm512_cmpge_epu64_mask(r, p), r, p)
             };
-            let less = _mm256_cmpgt_epi64(p, r);
-            _mm256_storeu_si256(ptr, _mm256_sub_epi64(r, _mm256_andnot_si256(less, p)));
+            _mm512_storeu_si512(ptr, r);
         }
     }
 }

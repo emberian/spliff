@@ -21,6 +21,10 @@ pub fn contract_e4(row: &[Ring60], weights: &[E4]) -> Output {
             return x86::avx2(row, weights);
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if row.len() >= 32 {
+        return neon(row, weights);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     return simd128(row, weights);
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -48,6 +52,76 @@ fn scalar(row: &[Ring60], weights: &[E4]) -> Output {
             for j in 0..4 {
                 for k in 0..2 {
                     out[j][i + k] = red128_p60(acc[j][k] + u128::from(out[j][i + k]));
+                }
+            }
+        }
+    }
+    out
+}
+
+// Split the four weights once per row. Each broadcast lane feeds a
+// pair of adjacent key coefficients. Eight products fit in each outer
+// sum, and the mixed sum has at most 16 products strictly below 2^60.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn neon(row: &[Ring60], weights: &[E4]) -> Output {
+    use core::arch::aarch64::*;
+    const BLOCK: usize = 128;
+    const MASK: u64 = (1 << 30) - 1;
+    let mut out = [[0; PM60_D]; 4];
+    let mut split = [[0u32; 8]; BLOCK];
+    for (xs, ws) in row.chunks(BLOCK).zip(weights.chunks(BLOCK)) {
+        for (pack, w) in split.iter_mut().zip(ws) {
+            for k in 0..4 {
+                pack[k] = (w.0[k] & MASK) as u32;
+                pack[k + 4] = (w.0[k] >> 30) as u32;
+            }
+        }
+        for i in (0..PM60_D).step_by(2) {
+            // SAFETY: NEON is enabled. Each x has a pair at i, and each
+            // packed weight contains two disjoint groups of four u32s.
+            unsafe {
+                let mut acc = [[vdupq_n_u64(0); 4]; 4];
+                for (rows, coeffs) in xs.chunks(8).zip(split.chunks(8)) {
+                    let mut sums = [[vdupq_n_u64(0); 3]; 4];
+                    for (x, w) in rows.iter().zip(coeffs) {
+                        let v = vld1q_u64(x.as_ptr().add(i));
+                        let a = vand_u32(vmovn_u64(v), vdup_n_u32(MASK as u32));
+                        let h = vshrn_n_u64::<30>(v);
+                        let b = vld1q_u32(w.as_ptr());
+                        let g = vld1q_u32(w.as_ptr().add(4));
+                        macro_rules! product {
+                            ($j:literal) => {{
+                                let [lo, mid, hi] = &mut sums[$j];
+                                *lo = vmlal_laneq_u32::<$j>(*lo, a, b);
+                                *mid = vmlal_laneq_u32::<$j>(*mid, a, g);
+                                *mid = vmlal_laneq_u32::<$j>(*mid, h, b);
+                                *hi = vmlal_laneq_u32::<$j>(*hi, h, g);
+                            }};
+                        }
+                        product!(0);
+                        product!(1);
+                        product!(2);
+                        product!(3);
+                    }
+                    // Split before adding another group. Each uncarried
+                    // digit grows by < 2^35 per group, for at most 16 groups.
+                    let mask = vdupq_n_u64(MASK);
+                    for (dst, [lo, mid, hi]) in acc.iter_mut().zip(sums) {
+                        dst[0] = vaddq_u64(dst[0], vandq_u64(lo, mask));
+                        dst[1] = vaddq_u64(vsraq_n_u64::<30>(dst[1], lo), vandq_u64(mid, mask));
+                        dst[2] = vaddq_u64(vsraq_n_u64::<30>(dst[2], mid), vandq_u64(hi, mask));
+                        dst[3] = vsraq_n_u64::<30>(dst[3], hi);
+                    }
+                }
+                for (plane, digits) in out.iter_mut().zip(acc) {
+                    let [a, b, c, d] = digits.map(|v| core::mem::transmute::<_, [u64; 2]>(v));
+                    for k in 0..2 {
+                        let t = a[k] as u128
+                            + ((b[k] as u128) << 30)
+                            + ((c[k] as u128) << 60)
+                            + ((d[k] as u128) << 90);
+                        plane[i + k] = red128_p60(t + u128::from(plane[i + k]));
+                    }
                 }
             }
         }

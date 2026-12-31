@@ -104,14 +104,27 @@ pub fn trace<'a>(
     {
         return Err(Unsupported);
     }
-    // The host checks exact-one selectors and restricted address windows.
-    if s.tables.iter().any(|t| !t.onehot_chunks.is_empty())
+    // Include selectors registered implicitly by Shout, Twist and Hotwire.
+    // A shifted window needs an additional upper bound beyond exact-one.
+    let selectors = if s.tables.iter().any(|t| !t.onehot_chunks.is_empty())
         || !s.shout_roms.is_empty()
         || !s.twist_memories.is_empty()
         || s.hotwire.as_ref().is_some_and(|h| !h.regions.is_empty())
     {
-        return Err(Unsupported);
-    }
+        let layout = spliff_verify::links::fold::Layout::for_folded(
+            s,
+            fl.n.clone(),
+            statement,
+            !b4 && k == 1024,
+        )
+        .ok_or(Unsupported)?;
+        if !layout.windows.is_empty() {
+            return Err(Unsupported);
+        }
+        Some(layout.chunks)
+    } else {
+        None
+    };
     let mut plans = Vec::new();
     let mut tables = Vec::new();
     let gram_words = k * (k + 1);
@@ -153,7 +166,11 @@ pub fn trace<'a>(
             .filter(|&n| n <= u32::MAX as usize / 4)
             .ok_or(Unsupported)?;
         let program = Program::new(spec).map_err(|_| Unsupported)?;
-        plans.push(Plan::resident(program, k as u32, fl.has_partial[t]).map_err(|_| Unsupported)?);
+        let chunks = selectors.as_ref().map_or(&[][..], |all| &all[t]);
+        plans.push(
+            Plan::resident(program, k as u32, fl.has_partial[t], chunks)
+                .map_err(|_| Unsupported)?,
+        );
     }
     if b4 {
         shape(fl)?;
@@ -221,8 +238,7 @@ fn shape(fl: &FoldedLayout) -> Proof<(u32, u32, u32)> {
     ) else {
         return Err(Layout);
     };
-    if !(1..=512).contains(wr) || !(1..=64).contains(np) || *pack != np.next_power_of_two().min(32)
-    {
+    if Some(*pack) != spliff_verify::b4_folded::panel_pack(*wr, *np) {
         return Err(Layout);
     }
     Ok((*wr as u32, *pack as u32, *np as u32))
@@ -335,11 +351,7 @@ impl ResidentFold for State<'_> {
             W0Source::C => self.fl.c_total,
             W0Source::Z => self.fl.z_total,
         };
-        // A smaller C/Z level stays on the host. Do not accidentally
-        // retain the subsequent, much larger radix-four tree as C or Z.
-        if len > 16384 {
-            self.cache.select(source, len);
-        }
+        self.cache.select(source, len);
     }
 
     fn finish_w0<'a>(mut self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>

@@ -71,7 +71,7 @@ def check(root, fields):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("mode", choices=["pack", "install", "check"])
+    ap.add_argument("mode", choices=["pack", "install", "check", "blocks"])
     ap.add_argument("root", type=Path)
     ap.add_argument("packet", type=Path)
     args = ap.parse_args()
@@ -102,6 +102,16 @@ def main():
             at += size
         if args.mode == "check":
             check(args.root, fields)
+        if args.mode == "blocks":
+            # Two single-token epochs. Each Q8_K block carries a scale,
+            # 256 signed bytes and 16 group sums. Use only its signed bytes.
+            with (args.root / "inputs.q8").open("xb") as out:
+                for pos, token in enumerate(struct.unpack("<II", fields["0-tokens"])):
+                    out.write(struct.pack("<QQIB", 42, pos, token, 1))
+                    for layer in range(40):
+                        raw = fields[f"{pos}-xk-{layer}"]
+                        for off in range(0, len(raw), 292):
+                            out.write(raw[off+4:off+260])
     print(hashlib.sha256(packet).hexdigest())
 
 

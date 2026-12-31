@@ -11,7 +11,7 @@ spliff-verify = { workspace = true, features = ["std"] }
 rayon.workspace = true
 zeroize = { version = "1.9", features = ["derive"] }
 getrandom = "0.3"
-blake3 = { workspace = true, features = ["std", "pure"] }
+blake3 = { workspace = true, features = ["std"] }
 sha2 = { version = "0.10", features = ["compress", "force-soft"] }
 keccak = "0.1"
 sha3 = "0.10"
@@ -28,6 +28,14 @@ ark-serialize = "0.5"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[target.'cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+spliff-cpu.workspace = true
+
+# Cargo unifies features across the CLI. Allow BLAKE3's native NEON
+# implementation on Apple Silicon when binding large panel transcripts.
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+blake3 = { workspace = true, features = ["pure"] }
 
 [dev-dependencies]
 spliff-cpu = { workspace = true }

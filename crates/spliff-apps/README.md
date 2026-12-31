@@ -23,7 +23,7 @@ fresh verifier key. Proving time excludes workload preparation. The
 verification timer measures a call to `vk.verify` with a prepared key.
 The demo total includes device initialization. Use `--profile compact`,
 `zero-abort` or `stat-lhl` to select an experimental terminal profile.
-Demos and shielded transfers default to compact.
+Demos, co-inference and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
 `recursion::split` verifies an ordered batch of private product proofs in
@@ -180,7 +180,7 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   rejection, signs and the shuffle, normally using one permutation. Each
   extra squeeze adds one permutation and 136 byte trials. The verification
   key fixes the number of squeezes per record.
-* The [six RV64IM guests](guest/README.md) link at 0x10000. The compiled
+* The [eight RV64IM guests](guest/README.md) link at 0x10000. The compiled
   rollup authenticates two accounts and executes two payments per block.
   One proof covers all blocks, including root and balance continuity.
   Use `spliff rv64im rollup-chain --blocks 3 --statement chain.pub --out chain.receipt`
@@ -190,13 +190,15 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   proves the additions of the loop and takes the exit PC, the loop counter
   and the remaining registers as constants the host computes from the
   retirement count. The general retirement relation, used by the other
-  four trace guests, decodes each instruction from the image and checks
+  six trace guests, decodes each instruction from the image and checks
   both source reads, arithmetic, control flow, memory accesses and
   destination writes. The public prefix binds the image digest, PC,
-  registers and 32 output bytes. Its verification key is not a function
-  of the image alone: it fixes the kernel of every cycle, the low three
-  bits of every memory address and the order of memory operations.
-  `rv64im::verifier` derives it by executing the prefix again.
+  registers and 32 output bytes. The verification key reveals the PC of
+  every retirement, memory order, byte lanes and selected addresses.
+  `rv64im::verifier` derives it by executing the prefix again. For flat
+  binaries use `rv64im::execute_image` and `rv64im::image_verifier`.
+  The [SSA measurements](../../benchmarks/e2e/rv64im_ssa.md) include
+  ChaCha20 and an IPv4 header parser.
 * Solana reads `blocks/shreds-*.bin`, the epoch footer and the SBNK journal.
   Each public FEC signature and root is checked against the scheduled
   epoch-1117 identity. The relation links SHA-256 Merkle paths to the
@@ -315,6 +317,75 @@ must supply the expected context independently. In particular,
   derive the program relation. For net changes, supply the expected bank
   hash from the trusted footer. A digest in the trailer alone proves no
   link to these inputs.
+
+## Streaming co-inference
+
+The [Qwen4 integer block reader](src/co_inference/qwen4.rs) checks 40 layers
+per token with a single folded SPLF60 receipt. Each layer has a 2048-channel
+router input, 256 scores, eight routed experts and one shared expert. Each
+expert has 512 intermediate channels. The public statement reveals all
+block inputs, ordered winners, mixed outputs, token IDs and epoch boundaries.
+The caller supplies authenticated openings of the active matrices. See the
+[wire format, arithmetic and reproduction commands](../../benchmarks/e2e/qwen4_blocks.md).
+
+```sh
+spliff zkml co-infer --input "$MODEL" --trace inputs.q8 --statement blocks.stmt --out blocks.spliff
+spliff zkml co-infer --input "$MODEL" --statement blocks.stmt --verify blocks.spliff --tamper
+```
+
+Use `qwen4::Session::push_layer` to supply full traces, or
+`qwen4::LayerTrace::execute` to run the integer block. Call `commit` after
+the fortieth layer, `pause` at turn boundaries and `seal` for a snapshot.
+Use `qwen4::verify` with the expected statement. The proof covers the MoE
+blocks. Attention, input conversion, sampling and the source of the log
+remain external.
+
+### Unit-test fixture
+
+The self-contained demo runs a two-layer integer MoE with eight token IDs,
+four activation lanes and two selected experts out of four. Each turn
+starts with a prompt ID and feeds each output back as the next input.
+
+```sh
+spliff zkml co-infer --fixture --tokens 4096 --turns 4 --tamper \
+  --model-pub model.pub --statement tokens.bin --out proof.bin
+spliff zkml co-infer --fixture --verify proof.bin --model-pub model.pub --statement tokens.bin
+```
+
+Use the same `--profile compact|zero-abort|stat-lhl` on both commands.
+The second command needs no weights or trace. For an independent check,
+pin the model key and supply the expected token log. The in-tree
+`ModelCommitment::digest()` is
+`ed6c88d62dcd22afb858a4a52e1c0bba9f0b687db4c648de976ee44f14a8c0d0`.
+The Rust helper
+`co_inference::encode_statement` builds that log from ordered input/output
+pairs and epoch boundaries. A valid proof authenticates those pairs. The
+caller determines which inputs are prompts. Changes to speculative drafts
+that were discarded before sealing are outside the statement.
+
+The sidecar seals each 1,024-token epoch and each turn's partial tail.
+The in-band timer includes time blocked on the bounded background queue.
+The CLI reports process RSS separately from allocated bit-plane and
+selector bytes. The private buffer is reused. The public log takes
+`40 + tokens + 2 * epochs` bytes and is separate from the receipt.
+
+One masked SPLF60 direct opening binds the eight transition columns and
+the PM60 model image. Public selections determine each epoch's Gram,
+Bin1 and 18 signed folds. The prover checks Gram and Bin1 locally. The
+verifier checks the bit and routing equations on the committed columns
+and reconstructs the selection coefficients for the final E4 identity.
+The receipt discloses the model projection `V = eq(r)ᵀ W`. Use
+`verify_co_inference` for this application-specific transcript. The
+sidecar skips inactive expert projections, so timing and memory access
+patterns can depend on routing.
+
+With `--input DIRECTORY`, supply `ud-q4km.pub` and both pinned shards
+under `DIRECTORY/UD-Q4_K_M/`. The demo authenticates 13 layer-zero
+matrices and selects 64 integer coefficients for a one-layer model.
+Four shared gate rows serve as the router. The pinned catalog selects
+the corresponding [public setup key](fixtures/qwen4/ud-submatrix.pub)
+for standalone verification. This claim excludes floating-point
+dequantization, attention, KV state and full Qwen generation.
 
 ## Qwen4-35B-A3B
 

@@ -88,22 +88,37 @@ fn deployed_key_shapes() {
     );
     assert_eq!(pcs::PCS_GAMMA, pcs::PCS_DIGITS * pcs::PCS_RANK);
     assert_eq!(pcs::layers::BLIND, 377);
-    assert_eq!(pcs::layers::LEAF_WIDTH, 244);
+    assert_eq!(pcs::layers::LEAF_WIDTH, 1140);
+    assert_eq!((pcs::layers::MAX_WIDTH, pcs::layers::COLUMN), (8192, 1024));
     for (i, p) in PROFILES.into_iter().enumerate() {
         assert_eq!(pcs::layers::blind_rings(p), [64, 64, 377, 377][i]);
-        assert_eq!(256 + sumcheck::bank_width(p, 0, false), [292, 294, 334, 334][i]);
+        assert_eq!(
+            1152 + sumcheck::bank_width(p, 0, false),
+            [1188, 1190, 1230, 1230][i]
+        );
     }
     let vk = VerifierKey::from_srel(s);
     let key = vk.pcs_key();
     assert_eq!(key.inner.len(), pcs::PCS_RANK * pcs::PCS_BLOCK);
     // Exercise the final input and output rows of the actual shared PCS matrix.
-    for width in [folded::S1_BLOCK, pcs::PCS_BLOCK, pcs::PCS_LEAF_MAX] {
+    for width in [
+        folded::S1_BLOCK,
+        pcs::PCS_BLOCK,
+        pcs::PCS_LEAF_MAX,
+        4096,
+        8192,
+    ] {
         let mut x = vec![[0; PM60_D]; width];
         x[width - 1][0] = 1;
         spliff_core::transform_ring60(&mut x[width - 1], false);
         let image = key.commit_block_coeff(&x);
         for (row, actual) in image.iter().enumerate() {
-            let mut expected = key.inner[row * pcs::PCS_BLOCK + width - 1];
+            let (slots, stride) = key.slots_for_width(width);
+            assert_eq!(
+                &slots[row * stride..][..pcs::PCS_BLOCK],
+                &key.inner[row * pcs::PCS_BLOCK..][..pcs::PCS_BLOCK]
+            );
+            let mut expected = slots[row * stride + width - 1];
             spliff_core::transform_ring60(&mut expected, true);
             assert_eq!(*actual, expected);
         }
@@ -121,6 +136,11 @@ fn deployed_key_shapes() {
     assert_eq!(hop::coordinate_limit(1), 13_312);
     assert_eq!(hop::coordinate_limit(2), 13_312);
     for p in PROFILES {
+        let width = pcs::layers::LEAF_WIDTH
+            + pcs::layers::LEAF_LOW_RINGS
+            + sumcheck::bank_width(p, 0, false);
+        assert!(width > direct_stride && width <= folded_stride);
+        assert!(std::ptr::eq(vk.terminal_key_for_width(width), folded_key));
         assert!(
             folded_stride
                 >= pcs::PCS_LEAF_MAX + pcs::PCS_ULO_RINGS + sumcheck::bank_width(p, 0, false)
@@ -186,7 +206,10 @@ fn check(vk: &VerifierKey, bytes: &[u8], p: TerminalProfile, columns: u8) {
     }
     if columns == 1 {
         let t = &proof.tables[0];
-        assert_eq!((t.num_panels, t.pack_rows, t.stage1_digest), (1, 1, [0; 32]));
+        assert_eq!(
+            (t.num_panels, t.pack_rows, t.stage1_digest),
+            (1, 1, [0; 32])
+        );
     }
     if columns >= 3 {
         let opening = vk.verify_folded_opening(STATEMENT, bytes, p).unwrap();
@@ -229,7 +252,12 @@ fn replay_requires_an_independent_binding() {
     let binding = replay_binding(&vk, STATEMENT, &states).unwrap();
     let pinned = VerifierKey::from_srel(relation()).with_fold_binding(binding);
     let ordinary = try_prove_relation_with_profile(
-        &CpuEngine::scalar(), &vk.srel, STATEMENT, &[&Rows], PRIVACY, CompactZk,
+        &CpuEngine::scalar(),
+        &vk.srel,
+        STATEMENT,
+        &[&Rows],
+        PRIVACY,
+        CompactZk,
     )
     .unwrap();
     assert!(vk.verify_single_table(STATEMENT, &ordinary));

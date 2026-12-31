@@ -4,9 +4,12 @@
 //! before evaluating the polynomial on each distinct pattern.
 use crate::pcs::E4Sink;
 use rayon::prelude::*;
-use spliff_core::{Transcript, E4};
+use spliff_core::{field::E4Products, Transcript, E4};
 use spliff_verify::{
-    pcs::{e4_dot, layers::Linear},
+    pcs::{
+        e4_dot,
+        layers::{Linear, COLUMN_VARS},
+    },
     range::{self, p2, p4, Vanish},
     tensor_bin1::eq_e4,
 };
@@ -252,24 +255,71 @@ struct Terms {
     quartic: [E4; 5],
 }
 
-impl Terms {
+// At a pair with W(t) = w + t*d, z(t) = W(t)(W(t)+1) has constant
+// second difference 2d². P4 = z² - 2z and P2 = z - 2W. Cache both
+// endpoints of the first coefficient round in the 16-bit lookup table.
+#[derive(Clone, Copy)]
+struct Sample {
+    w: E4,
+    z: E4,
+    four: E4,
+}
+
+impl Sample {
     #[inline]
-    fn add_pair(&mut self, [mut w, y]: [E4; 2], [l, r]: [E4; 2], eq: E4, binary: bool) {
-        let step = y.sub(w);
-        let ls = [l, r, r.add(r.sub(l))];
-        for (i, dst) in self.quartic.iter_mut().enumerate() {
-            let z = w.mul(w.add(E4::ONE));
-            *dst = dst.add(eq.mul(z.mul(z.sub(E4::from_scalar(2)))));
-            if i < 3 {
-                self.linear[i] = self.linear[i].add(ls[i].mul(w));
-                if binary {
-                    self.binary[i] = self.binary[i].add(eq.mul(z.sub(w.add(w))));
-                }
-            }
-            w = w.add(step);
+    fn new(w: E4) -> Self {
+        let z = w.square().add(w);
+        Self {
+            w,
+            z,
+            four: z.square().sub(z.add(z)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Sums {
+    linear: [E4Products; 3],
+    binary: [E4Products; 3],
+    quartic: [E4Products; 5],
+}
+
+impl Sums {
+    #[inline]
+    fn add_pair(&mut self, [x, y]: [Sample; 2], [l, r]: [E4; 2], eq: E4, binary: bool) {
+        let step = y.w.sub(x.w);
+        let w2 = y.w.add(step);
+        self.linear[0].push(l, x.w);
+        self.linear[1].push(r, y.w);
+        self.linear[2].push(r.add(r.sub(l)), w2);
+        self.quartic[0].push(eq, x.four);
+        self.quartic[1].push(eq, y.four);
+        let sq = step.square();
+        let dd = sq.add(sq);
+        let mut delta = y.z.sub(x.z).add(dd);
+        let mut z = y.z.add(delta);
+        if binary {
+            self.binary[0].push(eq, x.z.sub(x.w.add(x.w)));
+            self.binary[1].push(eq, y.z.sub(y.w.add(y.w)));
+            self.binary[2].push(eq, z.sub(w2.add(w2)));
+        }
+        for dst in &mut self.quartic[2..] {
+            dst.push(eq, z.square().sub(z.add(z)));
+            delta = delta.add(dd);
+            z = z.add(delta);
         }
     }
 
+    fn finish(self) -> Terms {
+        Terms {
+            linear: self.linear.map(E4Products::finish),
+            binary: self.binary.map(E4Products::finish),
+            quartic: self.quartic.map(E4Products::finish),
+        }
+    }
+}
+
+impl Terms {
     fn merge(mut self, other: Self) -> Self {
         for (x, y) in self
             .linear
@@ -319,11 +369,16 @@ fn tail_grid(items: &[Item], a: E4, b: E4, tau: E4) -> Grid {
     items
         .par_chunks(4096)
         .map(|rows| {
-            let mut poly = Terms::default();
+            let mut poly = Sums::default();
             for &[u, v] in rows.as_chunks::<2>().0 {
-                poly.add_pair([u.w, v.w], [u.l, v.l], u.eq.add(v.eq), b != E4::ZERO);
+                poly.add_pair(
+                    [Sample::new(u.w), Sample::new(v.w)],
+                    [u.l, v.l],
+                    u.eq.add(v.eq),
+                    b != E4::ZERO,
+                );
             }
-            poly
+            poly.finish()
         })
         .reduce(Terms::default, Terms::merge)
         .grid(a, b, tau)
@@ -331,6 +386,7 @@ fn tail_grid(items: &[Item], a: E4, b: E4, tau: E4) -> Grid {
 
 pub(crate) fn prove(
     engine: Option<&dyn crate::FusedTableEngine>,
+    resident: Option<&dyn crate::stage1::DigitsHandle>,
     privacy: spliff_core::PrivacyMode,
     tr: &mut Transcript,
     sink: &mut E4Sink,
@@ -360,11 +416,33 @@ pub(crate) fn prove(
     let low = eq_e4(&linear.point[..6]);
     let tau_lo = eq_e4(&v.tau[3..9]);
     let tau_hi = eq_e4(&v.tau[9..]);
+    let device_range = match resident.filter(|_| engine.is_some() && !leaf).map(|h| {
+        h.range(crate::stage1::Radix4Weights {
+            linear,
+            high: &high,
+            low: &low,
+            tau_hi: &tau_hi,
+            tau_lo: &tau_lo,
+        })
+    }) {
+        Some(Ok(p)) if p.quads().len() == 512 => Some(p),
+        None | Some(Err(crate::ProveError::Unsupported)) => None,
+        _ => return None,
+    };
+    let mut recovered = zeroize::Zeroizing::new(Vec::new());
+    let digits = if device_range.is_none() && digits.is_empty() {
+        recovered.resize(shape.size * 64, 0);
+        resident?.download(&mut recovered).ok()?;
+        &recovered[..]
+    } else {
+        digits
+    };
     // Amortize the 16-bit histogram on large structural-mode inputs.
-    let mut packed = (privacy == spliff_core::PrivacyMode::ZkStructuralZeroSkip
+    let mut packed = (device_range.is_none()
+        && privacy == spliff_core::PrivacyMode::ZkStructuralZeroSkip
         && shape.data >= 4096)
         .then(|| packed::Packed::new(digits, linear, &high, &tau_hi));
-    let mut items = if packed.is_some() {
+    let mut items = if device_range.is_some() || packed.is_some() {
         Vec::new()
     } else {
         vec![Item::default(); tau_hi.len() * 64]
@@ -386,9 +464,10 @@ pub(crate) fn prove(
     });
     sink.reserve(shape.masks());
     timer.next("buckets");
-    let (even_odd, quads) = match &mut packed {
-        Some(p) => p.buckets(linear, &low, &tau_lo),
-        None => buckets(digits, &items),
+    let (even_odd, quads) = match (&device_range, &mut packed) {
+        (Some(p), _) => (marginalize(p.quads()), p.quads().to_vec()),
+        (_, Some(p)) => p.buckets(linear, &low, &tau_lo),
+        _ => buckets(digits, &items),
     };
     timer.next("prefix");
     let digits4 = alphabet();
@@ -418,7 +497,8 @@ pub(crate) fn prove(
     };
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
-    if let Some(device) = engine.filter(|_| !leaf) {
+    if let Some(device) = engine.filter(|_| !leaf && (resident.is_none() || device_range.is_some()))
+    {
         let input = crate::stage1::Radix4Tail {
             digits,
             linear,
@@ -437,12 +517,17 @@ pub(crate) fn prove(
             let (l, a, b) = *fixed.get_or_insert_with(|| factors(v, &mask.r));
             Some([x, l, a, b])
         };
-        match device.radix4_tail(&input, &mut bind) {
+        let prepared = device_range.is_some();
+        let result = match device_range {
+            Some(p) => p.tail(&input.table, &input.factors, &mut bind),
+            None => device.radix4_tail(&input, &mut bind),
+        };
+        match result {
             Ok(w) if mask.r.len() == mask.rounds => {
                 sink.push_e4(w);
                 return Some((mask.r, mask.claim, w));
             }
-            Err(crate::ProveError::Unsupported) if mask.r.len() == 2 => {}
+            Err(crate::ProveError::Unsupported) if mask.r.len() == 2 && !prepared => {}
             _ => return None,
         }
     }
@@ -503,7 +588,7 @@ pub(crate) fn prove(
     let Item { w, l, .. } = items[0];
     if leaf {
         let coeff = eq_e4(&mask.r[..6]);
-        let cols = eq_e4(&mask.r[12..]);
+        let cols = eq_e4(&mask.r[COLUMN_VARS..]);
         let pad = partial_pads
             .iter()
             .zip(cols)
@@ -561,7 +646,7 @@ mod tests {
         use spliff_core::PrivacyMode;
         use spliff_verify::pcs::{
             draw_e4_vec,
-            layers::{vars, Shape},
+            layers::{vars, Shape, COLUMN},
         };
         for (n, narrow) in [(4097, true), (16385, false)] {
             let shape = Shape::new(n, narrow).unwrap();
@@ -570,7 +655,7 @@ mod tests {
             let mut linear = Linear::new(shape, &point, tr.draw_e4(b"scale"), E4::ZERO);
             let v = Vanish::draw(&mut tr, vars(shape.size), narrow);
             let pads = draw_e4_vec(&mut tr, b"pads", shape.masks());
-            let partials: Vec<[E4; 64]> = (0..shape.size.div_ceil(64))
+            let partials: Vec<[E4; 64]> = (0..shape.size.div_ceil(COLUMN))
                 .map(|_| core::array::from_fn(|_| tr.draw_e4(b"partial")))
                 .collect();
             let mut digits = vec![0i8; shape.size * 64];
@@ -602,7 +687,7 @@ mod tests {
                 let mut tr = tr.clone();
                 let mut sink = E4Sink::default();
                 let end = prove(
-                    None, privacy, &mut tr, &mut sink, &linear, &v, &digits, &pads, &partials,
+                    None, None, privacy, &mut tr, &mut sink, &linear, &v, &digits, &pads, &partials,
                 )
                 .unwrap();
                 (end, sink.finish(), tr.squeeze_digest(b"next"))

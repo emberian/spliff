@@ -54,11 +54,14 @@ impl Shift {
     pub fn constrain(
         self,
         t: &mut TableSpec,
+        x: u32,
+        y: Word,
+        z: u32,
         base: u32,
         table: u16,
         links: &mut Vec<WireLink>,
     ) -> Word {
-        let (x, y, result) = (2 + RS1 + 6, 2 + RS2 + 6, bits(2 + RESULT));
+        let result = bits(z);
         // The active position is s for left shifts and its complement
         // for right shifts. Higher register bits are architecturally ignored.
         t.onehot_chunks.push(OneHotChunkSpec {
@@ -71,7 +74,7 @@ impl Shift {
                 (0..self.width)
                     .filter(|i| (i ^ self.start) >> k & 1 != 0)
                     .map(|i| (base + i, 1))
-                    .chain([(y + k, -1)]),
+                    .chain([(y[k as usize], -1)]),
             );
         }
         let mut out = base + self.width;
@@ -103,7 +106,7 @@ impl Shift {
             }
             out += n + 32;
         }
-        assert_eq!(out, t.num_hints + 2);
+        assert_eq!(out, base + self.hints());
         t.constraints
             .extend(rows.into_iter().map(SparseRow::linear));
         result

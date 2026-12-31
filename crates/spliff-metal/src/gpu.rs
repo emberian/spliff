@@ -19,6 +19,28 @@ use std::time::Instant;
 const MAX_PANELS: usize = 8;
 const WIDE_COLS: usize = 1024;
 const STRIPE_RINGS: usize = 16;
+// Low bits give the first wire of an uninterrupted suffix of hints.
+const DIRECT_HINTS: u32 = 1 << 31;
+
+fn hint_suffix(t: &TableSpec) -> Option<u32> {
+    let first = t.num_wires.checked_sub(t.num_hints)?;
+    if t.public_ties != 0
+        || t.num_wires % 256 != 0
+        || !(2..DIRECT_HINTS).contains(&first)
+        || t.num_hints == 0
+        || t.forward_schedule.len() != t.num_hints as usize
+    {
+        return None;
+    }
+    t.forward_schedule
+        .iter()
+        .enumerate()
+        .all(|(i, op)| {
+            matches!(*op, spliff_core::BitSliceOp::Hint { dst, hint_idx }
+            if hint_idx == i as u32 && dst == first + hint_idx)
+        })
+        .then_some(first)
+}
 
 #[derive(Clone, Copy)]
 struct Grid {
@@ -72,7 +94,7 @@ pub(super) struct TracePlan {
 
 impl TracePlan {
     pub fn new(d: &Job<'_>, t: &TableSpec) -> Self {
-        let kind = plan::compiled(t);
+        let kind = hint_suffix(t).map_or_else(|| plan::compiled(t), |first| DIRECT_HINTS | first);
         let program = if kind == 0 {
             d.upload(&plan::windows(t))
         } else {
@@ -104,7 +126,9 @@ impl TracePlan {
     }
 
     pub fn scratch(&self, d: &Job<'_>, t: &TableSpec, rows: usize) -> Buffer {
-        d.buffer(if self.kind == 0 {
+        d.buffer(if self.kind & DIRECT_HINTS != 0 {
+            0
+        } else if self.kind == 0 {
             rows.div_ceil(32) * t.num_wires as usize
         } else {
             rows * (t.num_hints as usize / 32)
@@ -120,19 +144,24 @@ impl TracePlan {
         [rows, cols, stride]: [usize; 3],
         cone: Option<(&'a Buffer, &'a Buffer)>,
     ) {
-        if self.kind == 0 {
-            cmd.dispatch(
-                Kernel::bitslice_trace_32,
-                &[shape, &self.program, inputs, scratch],
-                [rows.div_ceil(32), 1, 1],
-            );
+        if self.kind == 0 || self.kind & DIRECT_HINTS != 0 {
+            let planes = if self.kind == 0 {
+                cmd.dispatch(
+                    Kernel::bitslice_trace_32,
+                    &[shape, &self.program, inputs, scratch],
+                    [rows.div_ceil(32), 1, 1],
+                );
+                scratch
+            } else {
+                inputs
+            };
             let grid = if self.aligned_words > 0 {
                 let padded_rows = cols * (stride / self.aligned_words);
                 [self.aligned_words, padded_rows.div_ceil(32), 1]
             } else {
                 [stride, cols, 1]
             };
-            cmd.dispatch(Kernel::pack_columns, &[shape, scratch, w], grid);
+            cmd.dispatch(Kernel::pack_columns, &[shape, planes, w], grid);
         } else {
             cmd.dispatch(
                 Kernel::unpack_hints,
@@ -201,6 +230,7 @@ enum Source<'a> {
 
 struct Static {
     fused_cone: bool,
+    gram_from_w: bool,
     rings: Vec<u32>,
     active: Buffer,
     max_splits: usize,
@@ -267,7 +297,7 @@ impl Slot {
                 .as_ref()
                 .map_or_else(|| d.buffer(0), |t| t.scratch(d, s.spec, rows)),
             w: d.buffer(cols * s.stride),
-            v: d.buffer(cols * s.vstride),
+            v: d.buffer(if a.gram_from_w { 0 } else { cols * s.vstride }),
             cm: d.buffer(cols * SLOTS * 2),
             gram: d.buffer(cols * s.capacity),
         }
@@ -364,7 +394,8 @@ impl Slot {
         let splits = self.splits;
         // SAFETY: the queue orders these reads after trace and packing.
         unsafe {
-            if !self.direct && !a.fused_cone {
+            let pack_cone = !self.direct && !a.fused_cone && !a.gram_from_w;
+            if pack_cone {
                 cmd.dispatch(
                     Kernel::pack_cone,
                     &[&self.shape, &self.w, &a.indices, &self.v, &self.check],
@@ -377,7 +408,7 @@ impl Slot {
             }
             // Only split the serial encoder when collecting GPU timestamps.
             // Queue all the work before waiting, as in the normal path.
-            let cone = (profile && !self.direct && !a.fused_cone)
+            let cone = (profile && pack_cone)
                 .then(|| std::mem::replace(&mut cmd, d.commands(pool)).commit());
             if grid.cols == WIDE_COLS && !a.starts.is_empty() {
                 self.encode_wide(&mut cmd, a);
@@ -408,9 +439,10 @@ impl Slot {
                 &[&self.shape, &self.w, &a.j, &self.bin1, &a.bias],
                 [grid.cols.div_ceil(8), PROJECTIONS / 4, 1],
             );
+            let gram_input = if a.gram_from_w { &self.w } else { &self.v };
             cmd.dispatch(
                 Kernel::gram_popcount_simd,
-                &[&self.shape, &self.v, &self.gram],
+                &[&self.shape, gram_input, &self.gram],
                 [tiles, tiles, grid.panels],
             );
             (cone, b4, cmd.commit())
@@ -580,7 +612,18 @@ impl<'a> Pipeline<'a> {
             .max((s.capacity * hot.chunks.len()).div_ceil(2));
         let limit = batch_limit(largest).min(s.count);
         let plan = Static::new(d, s, limit, direct.is_some(), hot);
-        let n = s.count.div_ceil(limit).min(2);
+        // Narrow dense tables can keep more grids in flight. Overlap
+        // CPU packing and digest reduction with the serial Metal queue.
+        // Bound input storage by the old two 16 MiB pages.
+        let depth = if plan.gram_from_w
+            && largest * limit <= 2 * 1024 * 1024
+            && matches!(source, Source::Table(t) if t.dense_rows().is_some())
+        {
+            4
+        } else {
+            2
+        };
+        let n = s.count.div_ceil(limit).min(depth);
         Self {
             d,
             source,
@@ -725,6 +768,12 @@ impl Static {
         let fused_cone = trace
             .as_ref()
             .is_some_and(|t| t.writes_cone(spec.num_wires as usize, s.cone.rows.len()));
+        // Aligned hint-only tables have no virtual coordinates when the
+        // cone contains just physical wires. Gram can consume the packed
+        // columns directly, avoiding a second full-size shared buffer.
+        let gram_from_w = trace.as_ref().is_some_and(|t| t.kind & DIRECT_HINTS != 0)
+            && s.cone.rows.len() == spec.num_wires as usize
+            && s.stride == s.vstride;
         let (diff, neg, bias) = s.signed_j();
         let mut j = d.buffer(diff.len() + neg.len());
         j.write(diff);
@@ -767,7 +816,8 @@ impl Static {
             powers: d.upload(&hot.powers),
             chunks: d.upload(hot.chunks.as_flattened()),
             fused_cone,
-            indices: if direct || fused_cone {
+            gram_from_w,
+            indices: if direct || fused_cone || gram_from_w {
                 d.buffer(0)
             } else {
                 d.upload(&s.cone.encode())
@@ -1151,5 +1201,66 @@ impl MetalAmxEngine {
         // SAFETY: the encoder has finished writing every image.
         let data = unsafe { cm.read(cols * SLOTS * 2) };
         Ok(data.to_vec())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_hint_suffix_matches_cpu() {
+    use spliff_core::BitSliceOp::Hint;
+    struct Example(u64);
+    impl TableInputStream for Example {
+        fn total_rows(&self) -> u64 {
+            self.0
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+            for (wire, words) in h.chunks_mut(n.div_ceil(32)).enumerate() {
+                for (j, x) in words.iter_mut().enumerate() {
+                    let group = start as u32 / 32 + j as u32;
+                    *x = (wire as u32 + group + 1).wrapping_mul(0x9e3779b9);
+                }
+            }
+            // Force untrusted high padding to ones.
+            if n % 32 != 0 {
+                for plane in h.chunks_mut(n.div_ceil(32)) {
+                    *plane.last_mut().unwrap() |= !0u32 << (n % 32);
+                }
+            }
+        }
+    }
+    let gpu = MetalAmxEngine::try_new().unwrap();
+    let cpu = spliff_cpu::CpuEngine::new();
+    for (width, first, n) in [
+        (256u32, 2, 67),
+        (22784, 192, 129),
+        (94464, 192, 131),
+        (23296, 192, 257),
+        (45312, 192, 1025),
+        (57600, 192, 513),
+    ] {
+        let mut t = TableSpec {
+            name: String::new(),
+            num_wires: width,
+            public_ties: 0,
+            num_hints: width - first,
+            onehot_chunks: vec![],
+            constraints: vec![],
+            forward_schedule: (first..width)
+                .map(|dst| Hint {
+                    dst,
+                    hint_idx: dst - first,
+                })
+                .collect(),
+        };
+        assert_eq!(hint_suffix(&t), Some(first));
+        let run = |e: &dyn FusedTableEngine| {
+            e.prove_table_fused(0, &t, &Example(n), &[9; 32], PrivacyMode::default())
+        };
+        let (a, b) = (run(&cpu), run(&gpu));
+        assert_eq!(a.panel_commitments_digest, b.panel_commitments_digest);
+        assert_eq!(a.folded_z, b.folded_z);
+        assert_eq!(a.folded_b4_cm, b.folded_b4_cm);
+        t.forward_schedule.swap(0, 1);
+        assert_eq!(hint_suffix(&t), None);
     }
 }

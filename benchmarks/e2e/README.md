@@ -15,13 +15,31 @@ unmodified community UD-Q4_K_M weights. Its [CSV](unsloth_qwen4_35b_q4km.csv)
 records all 80 layer receipts, the routing receipt and two direct runs.
 The public inputs cover two tokens. Floating-point transitions are external.
 
-The [RV64IM comparison](rv64im_v03.csv) covers five instruction traces
-and a [compiled BLAKE3 rollup](../../crates/spliff-apps/guest/README.md).
-Each row records one CPU proof and the median of three standalone
-one-core verifications. At 1,024 blocks, K=128 gave 5.22 effective MHz
-and a 176,900-byte proof. K=1024 reduced peak RSS from 838 to 708 MiB
-and gave 4.48 effective MHz and a 230,285-byte proof. The [driver](rv64im_v03.py)
-checks the panel counts in the serialized receipt.
+The [integer Qwen4 block benchmark](qwen4_blocks.md) proves all 40 layers
+for each supplied token in one folded receipt, with standalone native and
+Wasm readers and authenticated full-width matrix openings.
+
+The [Colab A100 comparison](colab_gpu_qwen4_35b.md) measures llama.cpp
+decode and prefill, CUDA dense local checks through 4,096 inputs, and
+standalone integer MoE receipts for one and 64 inputs. Its [CSV](colab_gpu_qwen4_35b.csv)
+includes the individual timings and CUDA breakdowns.
+
+The [streaming co-inference benchmark](co_inference_4096.md) uses 64
+authenticated integer coefficients from the same GGUF pair in a reduced
+MoE checkpoint. Its [CSV](co_inference_4096.csv) covers 1–4,096 tokens,
+epoch folds, memory, sealing and one-core native and Wasm verification.
+
+The [RV64IM SSA comparison](rv64im_ssa.md) covers all eight guests,
+including new ChaCha20 and IPv4 images. It reports active widths and
+K=128 padding separately and includes alternate compiler builds.
+
+The earlier [compact RV64IM measurements](rv64im_compact.md) cover four general
+instruction traces, the Fibonacci loop and a compiled BLAKE3 rollup.
+All [18 CPU runs](rv64im_compact.csv) used fewer than 100 committed bits
+per instruction. The [driver](rv64im_v03.py) checks the serialized panel
+counts, runs standalone verification on one CPU and optionally mutates
+25 bits per receipt, one at a time. The [earlier results](rv64im_v03.csv)
+use a different layout.
 
 The [co-SPLIFF experiment](co_spliff.md) has its own [CSV](co_spliff.csv)
 and timing conventions. The SIMON128/128 circuit and shielded transfer

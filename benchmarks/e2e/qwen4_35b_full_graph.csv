@@ -1,0 +1,6 @@
+T,native_mean_tok_s,native_sd_tok_s,native_trial_ns,status,generated_ids,proved_tok_s,generation_and_proof_ms,init_ms,forward_ms,embedding_ms,ple_ms,hc_ms,gdn_ms,gqa_ms,moe_ms,head_ms,prove_ms,folded_openings_ms,resident_segments,first_segment_packed_bits,receipt_bytes,statement_bytes,self_verify_ms,native_1core_ms,wasm_simd128_1core_ms,tamper_rejections
+1,45.136325,14.519271,34949309 19630841 17903227,native_and_wasm_verified,11,0.003799395495226083,263199.764609,462.452504,7928.761409,0.906821,113.59547,960.834386,2410.661533,667.80697,2567.853078,1206.963024,255270.97655700002,231545.095,41,130809856,24234394,48,152800.362732,163857.22966399998,217941.538784,25
+16,55.18363,3.913214,314730468 284256760 273847866,resident_limit,,,,,,,,,,,,,,,,1730150400,,,,,,
+64,63.355267,0.946599,1027476942 1004988071 998518588,resident_limit,,,,,,,,,,,,,,,,11410866176,,,,,,
+256,64.308522,0.61977,4025574441 3957332499 3960266306,statement_limit,,,,,,,,,,,,,,,,,,,,,,
+1024,63.822851,0.09836,16051305635 16017015137 16064985550,statement_limit,,,,,,,,,,,,,,,,,,,,,,

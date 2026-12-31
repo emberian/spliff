@@ -337,18 +337,18 @@ fn compile_gate(
 /// A different relation identity still needs a new verifier key.
 pub struct RelationKey {
     bundle: SrelBundle,
-    pub(crate) columns: crate::LazyKey<Vec<Option<crate::folded::columns::Columns>>>,
+    pub(crate) folded_tables: crate::LazyKey<Vec<crate::folded::columns::FoldedTablePlan>>,
     prepared: crate::LazyKey<Option<PreparedRelation>>,
-    pub(crate) linked_layout: crate::LazyKey<crate::folded::FoldedLayout>,
+    pub(crate) folded_schedule: crate::LazyKey<crate::folded::Schedule>,
 }
 
 impl From<SrelBundle> for RelationKey {
     fn from(bundle: SrelBundle) -> Self {
         Self {
             bundle,
-            columns: crate::LazyKey::new(),
+            folded_tables: crate::LazyKey::new(),
             prepared: crate::LazyKey::new(),
-            linked_layout: crate::LazyKey::new(),
+            folded_schedule: crate::LazyKey::new(),
         }
     }
 }
@@ -363,8 +363,8 @@ impl core::ops::Deref for RelationKey {
 impl core::ops::DerefMut for RelationKey {
     fn deref_mut(&mut self) -> &mut SrelBundle {
         self.prepared.take();
-        self.columns.take();
-        self.linked_layout.take();
+        self.folded_tables.take();
+        self.folded_schedule.take();
         &mut self.bundle
     }
 }
@@ -493,6 +493,20 @@ mod tests {
                 bindings: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn mutable_relation_discards_cached_folded_schedule() {
+        let mut s = RelationKey::from(dummy_bundle("cache", false));
+        let plan =
+            crate::folded::Schedule::new::<true>(&s, alloc::vec![1], &[0; 128], false, false, 0)
+                .unwrap();
+        assert!(s.folded_schedule.set(plan).is_ok());
+        assert!(s.folded_tables.set(Vec::new()).is_ok());
+        assert!(s.folded_schedule.get().is_some());
+        s.tables[0].num_wires += 1;
+        assert!(s.folded_schedule.get().is_none());
+        assert!(s.folded_tables.get().is_none());
     }
 
     #[test]

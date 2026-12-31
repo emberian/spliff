@@ -1094,6 +1094,12 @@ impl<'a> PackedWitness<'a> {
 
     fn compute_z_dense(&self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError> {
         let k = self.fl.k;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let integer = if k == 1024 {
+            crate::accelerate::IntegerFold::new(alpha)
+        } else {
+            None
+        };
         let mut result = Vec::with_capacity(self.s.tables.len());
         for (t, spec) in self.s.tables.iter().enumerate() {
             let width = spec.num_wires as usize;
@@ -1104,6 +1110,12 @@ impl<'a> PackedWitness<'a> {
                 .try_for_each(|(p, panel)| {
                     let live = (self.fl.n[t] - p * k).min(k);
                     let data = &self.tables[t][p * k * stride..];
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if let Some(fold) = &integer {
+                        return fold
+                            .packed(&data[..live * stride], stride, panel)
+                            .ok_or(ProveError::InvalidRow);
+                    }
                     panel
                         .par_chunks_mut(64)
                         .enumerate()
@@ -1124,6 +1136,10 @@ impl<'a> PackedWitness<'a> {
     fn compute_z_wide(&self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError> {
         use crate::binary::FoldTable;
         let k = self.fl.k;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if k == 1024 && crate::accelerate::native_m2_max() {
+            return self.compute_z_dense(alpha);
+        }
         let tables = FoldTable::build(alpha);
         let mut result = Vec::with_capacity(self.s.tables.len());
         for (t, spec) in self.s.tables.iter().enumerate() {
@@ -1504,15 +1520,15 @@ impl<'a> LinkProver<'a> {
         }
     }
 
-    fn add_histogram(&self, term: &Index<'_>, hist: &mut [E4]) -> Option<()> {
+    fn add_histogram(&self, term: &Index<'_>, coeff: E4, hist: &mut [E4]) -> Option<()> {
         let mut weights = self.factor(term.t, &term.weight);
         let rows = weights.get_mut(..self.pw.l.n[term.t])?;
         let index = |u| usize::try_from(self.pw.address(term.t, u, term.addr)?).ok();
         let scale = |v| {
-            if term.coeff == E4::ONE {
+            if coeff == E4::ONE {
                 v
             } else {
-                term.coeff.mul(v)
+                coeff.mul(v)
             }
         };
         if rows.len() < 4096 || rayon::current_num_threads() == 1 {
@@ -1555,34 +1571,37 @@ impl<'a> LinkProver<'a> {
         Some(())
     }
 
-    fn histograms(&self, terms: &[Index<'_>], zeta: &[E4]) -> Option<Vec<[Vec<E4>; 2]>> {
+    fn histograms(&self, terms: &[Index<'_>], zeta: &[E4]) -> Option<Vec<(E4, [Vec<E4>; 2])>> {
         let cycle = eq_e4(zeta);
         let n = cycle.len();
-        // Terms with the same public target can share both columns:
-        // sum_i c_i H_i(x) T(x) = (sum_i c_i H_i(x)) T(x). In
-        // particular all regions reading one operand lane share T.
-        let mut products: Vec<[Vec<E4>; 2]> = Vec::new();
+        // A masked virtual read queries the unscaled histogram by its
+        // original term index after the reduction. Keep term order and
+        // coefficients separate for that schedule. For public targets
+        // alone, combine equal targets by summing c_i H_i before binding.
+        let separate = terms.iter().any(|t| matches!(t.target, Target::Memory(..)));
+        let mut products: Vec<(E4, [Vec<E4>; 2])> = Vec::new();
         let mut targets = Vec::new();
         for term in terms {
             let same = |target: &&Target| match (*target, &term.target) {
                 (Target::Coverage, Target::Coverage)
                 | (Target::Start, Target::Start)
                 | (Target::End, Target::End) => true,
-                (Target::Memory(i, a), Target::Memory(j, b)) => i == j && a == b,
                 _ => false,
             };
-            let index = targets.iter().position(same);
-            let mut hist = if let Some(i) = index {
-                core::mem::take(&mut products[i][0])
-            } else {
-                vec![E4::ZERO; n]
-            };
-            self.add_histogram(term, &mut hist)?;
-            if let Some(i) = index {
-                products[i][0] = hist;
-                continue;
+            if !separate {
+                if let Some(i) = targets.iter().position(same) {
+                    self.add_histogram(term, term.coeff, &mut products[i].1[0])?;
+                    continue;
+                }
+                targets.push(&term.target);
             }
-            targets.push(&term.target);
+            let mut hist = vec![E4::ZERO; n];
+            let (coeff, scale) = if separate {
+                (term.coeff, E4::ONE)
+            } else {
+                (E4::ONE, term.coeff)
+            };
+            self.add_histogram(term, scale, &mut hist)?;
             let mut target = vec![E4::ZERO; n];
             match &term.target {
                 Target::Coverage => target.copy_from_slice(&cycle),
@@ -1607,7 +1626,7 @@ impl<'a> LinkProver<'a> {
                     }
                 }
             }
-            products.push([hist, target]);
+            products.push((coeff, [hist, target]));
         }
         Some(products)
     }
@@ -1759,11 +1778,11 @@ impl Channel for LinkProver<'_> {
             Work::Index(terms, pt) => self
                 .histograms(terms, pt)?
                 .into_iter()
-                .map(|pair| {
+                .map(|(coeff, pair)| {
                     let i = self.columns.len();
                     self.columns.extend(pair.map(LinkColumn::Dense));
                     LinkPoly {
-                        coeff: E4::ONE,
+                        coeff,
                         cols: vec![i, i + 1],
                     }
                 })
@@ -1826,24 +1845,36 @@ type CoeffRow = [[E4; 2]; PM60_D];
 /// Each accumulator takes up to 2^16 signed 16-bit digits or 2^18
 /// signed 15-bit digits.
 #[derive(Clone, Copy)]
-struct Weight([i32; 8]);
+pub(crate) struct Weight([i32; 8]);
 
 impl Weight {
-    fn new(e: E4) -> Self {
+    pub(crate) fn new(e: E4) -> Self {
         Self(core::array::from_fn(|i| {
             ((e.0[i % 4] >> (30 * (i / 4))) & ((1 << 30) - 1)) as i32
         }))
     }
 
     #[inline(always)]
-    fn add(self, acc: &mut [i64; 8], digit: i32) {
+    pub(crate) fn add(self, acc: &mut [i64; 8], digit: i32) {
         debug_assert!(i16::try_from(digit).is_ok());
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: four disjoint pairs span both eight-element arrays.
+        unsafe {
+            use std::arch::aarch64::*;
+            let d = vdup_n_s32(digit);
+            for k in [0, 2, 4, 6] {
+                let a = acc.as_mut_ptr().add(k);
+                let w = vld1_s32(self.0.as_ptr().add(k));
+                vst1q_s64(a, vmlal_s32(vld1q_s64(a), w, d));
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for (a, w) in acc.iter_mut().zip(self.0) {
             *a += i64::from(w) * i64::from(digit);
         }
     }
 
-    fn finish(acc: [i64; 8]) -> E4 {
+    pub(crate) fn finish(acc: [i64; 8]) -> E4 {
         E4(core::array::from_fn(|i| {
             let value = i128::from(acc[i]) + (i128::from(acc[i + 4]) << 30);
             // Adding a multiple of P60 makes even the most negative
@@ -1989,6 +2020,60 @@ pub(crate) fn prove_with_width(
     use_b4: bool,
     claimed: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, ProveError> {
+    prove_with_ports(
+        engine, vk, statement, streams, privacy, profile, wide, use_b4, claimed, None,
+    )
+}
+
+/// Masked PM60 proof with additional public linear claims on the linked rows.
+pub fn prove_projected(
+    vk: &VerifierKey,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    profile: TerminalProfile,
+    projection: &dyn protocol::Projection,
+) -> Result<Vec<u8>, ProveError> {
+    prove_projected_with_engine(None, vk, statement, streams, profile, projection)
+}
+
+/// Use the same masked projected transcript with resident device products.
+pub fn prove_projected_with_engine(
+    engine: Option<&dyn FusedTableEngine>,
+    vk: &VerifierKey,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    profile: TerminalProfile,
+    projection: &dyn protocol::Projection,
+) -> Result<Vec<u8>, ProveError> {
+    if projection.columns() == 0 {
+        return Err(ProveError::Layout);
+    }
+    prove_with_ports(
+        engine,
+        vk,
+        statement,
+        streams,
+        PrivacyMode::default(),
+        profile,
+        projection.wide_panels(),
+        false,
+        None,
+        Some(projection),
+    )
+}
+
+fn prove_with_ports(
+    engine: Option<&dyn FusedTableEngine>,
+    vk: &VerifierKey,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+    wide: bool,
+    use_b4: bool,
+    claimed: Option<[u8; 32]>,
+    projection: Option<&dyn protocol::Projection>,
+) -> Result<Vec<u8>, ProveError> {
     let s = &vk.srel;
     if streams.len() != s.tables.len() || streams.is_empty() || streams.len() > u16::MAX as usize {
         return Err(ProveError::Layout);
@@ -2008,7 +2093,9 @@ pub(crate) fn prove_with_width(
             None,
         )
     };
-    let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref()).ok_or(ProveError::Layout)?;
+    let fl =
+        FoldedLayout::with_projection(s, &l, b4.as_ref(), projection.map_or(0, |p| p.columns()))
+            .ok_or(ProveError::Layout)?;
     let leaf_rings = fl.terminal_rings();
     if leaf_rings == 0 {
         return Err(ProveError::Size);
@@ -2045,7 +2132,14 @@ pub(crate) fn prove_with_width(
         let mut tables = Zeroizing::new(Vec::with_capacity(s.tables.len()));
         let mut maps = Vec::new();
         for t in 0..s.tables.len() {
-            let indices = link_indices(s, t);
+            // Projected columns are drawn after C, and can reference
+            // words absent from the public Hotwire descriptors. Gather
+            // the full physical row before that challenge in this case.
+            let indices = if projection.is_some() {
+                (0..u32::try_from(fl.w_rings[t]).map_err(|_| ProveError::Size)?).collect()
+            } else {
+                link_indices(s, t)
+            };
             let mut map = vec![usize::MAX; fl.w_rings[t]];
             for (slot, &i) in indices.iter().enumerate() {
                 map[i as usize] = slot;
@@ -2068,6 +2162,7 @@ pub(crate) fn prove_with_width(
             tables: std::mem::take(&mut *tables),
             link_map: Some(maps),
         }
+        .check_hotwire()?
     } else if let Some(eng) = engine.filter(|e| {
         // Native CPU engines use names such as spliff-cpu-avx2. Keep
         // their trace in 64-row planes through the matrix checks.
@@ -2193,7 +2288,7 @@ pub(crate) fn prove_with_width(
         privacy,
         &[],
     )?;
-    let tree_c = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
+    let tree_c = layers::hide_tree(levels, pcs_key, &[], privacy)?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
     let stage1 = tr.squeeze_digest(b"folded/stage1");
@@ -2242,8 +2337,8 @@ pub(crate) fn prove_with_width(
             partials: Vec::new(),
         };
         let mut session = protocol::Session::prove(&mut lp, &link_values);
-        let op =
-            protocol::links_hiding(s, &l, &mut tr, &mut session).ok_or(ProveError::Sumcheck)?;
+        let op = protocol::projected_links(s, &l, &mut tr, &mut session, projection)
+            .ok_or(ProveError::Sumcheck)?;
         if session.pads() != fl.link_pads {
             return Err(ProveError::Layout);
         }
@@ -2317,7 +2412,7 @@ pub(crate) fn prove_with_width(
     let (gram_bank, gram_values) = layers::pads(7 + 2 * fl.gram_vars())?;
     x_ygz[fl.mask_seg.offset..][..fl.mask_seg.len].copy_from_slice(&gram_bank);
     let levels = PcsTree::build_levels(pcs_key, x_ygz, privacy);
-    let tree_ygz = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
+    let tree_ygz = layers::hide_tree(levels, pcs_key, &[], privacy)?;
     extra_roots.extend_from_slice(&tree_ygz.root);
     tr.absorb_rings(b"folded/u-ygz", &tree_ygz.root);
 
@@ -2390,7 +2485,7 @@ pub(crate) fn prove_with_width(
             privacy,
             &[],
         )?;
-        let tree = layers::hide_tree(levels, pcs_key, &[], profile, privacy)?;
+        let tree = layers::hide_tree(levels, pcs_key, &[], privacy)?;
         extra_roots.extend_from_slice(&tree.root);
         tr.absorb_rings(b"folded/u-z", &tree.root);
         Some(tree)
@@ -2404,12 +2499,7 @@ pub(crate) fn prove_with_width(
         }
         None
     };
-    // Other backends can release the trace and session lock immediately.
-    let (mut w0_device, pending_w0) = match resident {
-        Some(gpu) if gpu.supports_w0_tree() => (Some(gpu), None),
-        other => (None, other.and_then(|gpu| gpu.finish_w0())),
-    };
-
+    let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
     mark("commit_z");
     // W0 binds the two earlier trees and the Z input before the Gram challenges.
     let get_w0 = |i: usize| {
@@ -2445,15 +2535,7 @@ pub(crate) fn prove_with_width(
     };
     let shape =
         spliff_verify::pcs::layers::Shape::new(fl.w0_total, true).ok_or(ProveError::Layout)?;
-    let w0 = layers::Committed::new(
-        pcs_key,
-        shape,
-        &get_w0,
-        profile,
-        privacy,
-        w0_device.as_deref_mut(),
-    )?;
-    let pending_w0 = pending_w0.or_else(|| w0_device.and_then(|gpu| gpu.finish_w0()));
+    let w0 = layers::Committed::new(pcs_key, shape, &get_w0, profile, privacy, engine)?;
     extra_roots.extend_from_slice(&w0.roots);
     tr.absorb_rings(b"folded/u-0", &w0.roots);
     mark("commit_w0");
@@ -3195,6 +3277,7 @@ pub(crate) fn prove_with_width(
         let offset = terms.len();
         match op {
             RingOp::Sparse { entries, b } => {
+                let _span = spliff_verify::profile::Span::new("weighted_sparse");
                 let sums = entries
                     .par_chunks(chunk_size)
                     .map(|v| weighted_rings(v.iter().copied(), &get_w0, privacy))
@@ -3215,6 +3298,7 @@ pub(crate) fn prove_with_width(
                 blocks,
                 base,
             } => {
+                let _span = spliff_verify::profile::Span::new("weighted_matrix");
                 terms.par_extend((0..cols).into_par_iter().map(|rho| {
                     let entries = blocks.iter().map(|&(i, w)| (seg_off + i + rho, w));
                     let sums = weighted_rings(entries, &get_w0, privacy);
@@ -3232,6 +3316,7 @@ pub(crate) fn prove_with_width(
                 tau_w,
                 scale,
             } => {
+                let _span = spliff_verify::profile::Span::new("weighted_tensor");
                 let wpr = fl.w_pad_rings[t];
                 let nw = s.tables[t].num_wires as usize;
                 wire_w.resize(pack * wpr * PM60_D, E4::ZERO);

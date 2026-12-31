@@ -11,6 +11,12 @@ const ROOT: &str = "27519b97340198798ee90b05e67e065f96475b0c95066cca81ec1851af85
 
 pub(super) struct Catalog(Vec<u8>);
 
+pub(crate) fn is_pinned_catalog(data: &[u8]) -> bool {
+    data.len() == SIZE
+        && data.starts_with(&header())
+        && blake3::hash(data).to_hex().as_str() == ROOT
+}
+
 fn header() -> Vec<u8> {
     [
         MAGIC.as_slice(),
@@ -108,10 +114,7 @@ impl Catalog {
         File::open(root.join("ud-q4km.pub"))?
             .take(SIZE as u64 + 1)
             .read_to_end(&mut data)?;
-        if data.len() != SIZE
-            || !data.starts_with(&header())
-            || blake3::hash(&data).to_hex().as_str() != ROOT
-        {
+        if !is_pinned_catalog(&data) {
             return Err("incorrect UD-Q4_K_M model key".into());
         }
         Ok(Self(data))

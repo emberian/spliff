@@ -4,8 +4,112 @@
 use super::*;
 use spliff_verify::pcs::layers::PLANES;
 
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 const CODES: usize = 1 << 16;
 const WIDTH: usize = 64;
+
+// Each lane can hold sixteen canonical residues. Keep the counters
+// separate so the two weights of one pattern occupy one cache line.
+#[derive(Clone, Copy, Default)]
+struct BucketSum([[u64; 4]; 2]);
+
+impl BucketSum {
+    #[inline(always)]
+    fn push(&mut self, weights: Bucket, count: &mut u8) {
+        for (dst, w) in self.0.iter_mut().zip(weights) {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: both arrays contain two complete pairs of u64s.
+            unsafe {
+                use std::arch::aarch64::*;
+                for i in [0, 2] {
+                    let x = dst.as_mut_ptr().add(i);
+                    vst1q_u64(x, vaddq_u64(vld1q_u64(x), vld1q_u64(w.0.as_ptr().add(i))));
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            for (d, v) in dst.iter_mut().zip(w.0) {
+                *d += v;
+            }
+        }
+        self.carry(count);
+    }
+
+    #[inline(always)]
+    fn carry(&mut self, count: &mut u8) {
+        *count += 1;
+        if *count == 16 {
+            self.0 = self.finish().map(|v| v.0);
+            *count = 1;
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Bucket {
+        use spliff_core::field::canon60;
+        self.0
+            .map(|limbs| E4(limbs.map(|v| canon60((v & ((1 << 60) - 1)) + (v >> 60) * 399))))
+    }
+}
+
+#[test]
+fn bucket_carries_match_canonical_sums() {
+    use spliff_core::field::P60;
+    let mut bucket = BucketSum::default();
+    let mut count = 0;
+    let mut want = [E4::ZERO; 2];
+    for i in 0..257 {
+        let pair = [E4([P60 - 1; 4]), E4([0, P60 - 1 - i, i, P60 / 2])];
+        bucket.push(pair, &mut count);
+        merge(&mut want, pair);
+        assert_eq!(bucket.finish(), want);
+    }
+}
+
+// Prepare each public table once, outside the parallel row loop. Later
+// rounds halve the width, so the last few products can use scalar E4.
+struct Weights<'a> {
+    values: &'a [E4],
+    #[cfg(target_arch = "x86_64")]
+    table: Option<x86::Table>,
+}
+
+impl<'a> Weights<'a> {
+    fn new(values: &'a [E4]) -> Self {
+        Self {
+            values,
+            #[cfg(target_arch = "x86_64")]
+            table: x86::Table::new(values),
+        }
+    }
+
+    #[inline]
+    fn fill(&self, row: E4, dst: &mut [E4]) {
+        let dst = &mut dst[..self.values.len()];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(table) = &self.table {
+            return table.fill(row, dst);
+        }
+        for (d, &w) in dst.iter_mut().zip(self.values) {
+            *d = row.mul(w);
+        }
+    }
+}
+
+fn encode(ring: &[i8; WIDTH * PLANES]) -> [u16; WIDTH] {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: dispatch on the required ISA and read exactly one ring.
+    unsafe {
+        if is_x86_feature_detected!("avx512bw") {
+            return x86::encode_avx512(ring);
+        }
+        if is_x86_feature_detected!("avx2") {
+            return x86::encode_avx2(ring);
+        }
+    }
+    core::array::from_fn(|k| code(&ring[k * PLANES..][..PLANES]) as u16)
+}
 
 struct Row {
     index: usize,
@@ -27,7 +131,7 @@ impl Packed {
             .par_chunks_exact(WIDTH * PLANES)
             .enumerate()
             .filter_map(|(i, ring)| {
-                let codes = core::array::from_fn(|k| code(&ring[k * PLANES..][..PLANES]) as u16);
+                let codes = encode(ring.try_into().unwrap());
                 if i < n && codes == [zero; WIDTH] {
                     return None;
                 }
@@ -88,22 +192,35 @@ impl Packed {
             .min(rayon::current_num_threads())
             .min(16);
         let n = linear.shape.data;
+        let low = Weights::new(low);
+        let tau_lo = Weights::new(tau_lo);
         self.hist = self
             .rows
             .par_chunks(self.rows.len().div_ceil(workers))
             .map(|rows| {
-                let mut hist = vec![[E4::ZERO; 2]; CODES];
+                let mut hist = vec![BucketSum::default(); CODES];
+                let mut counts = vec![0u8; CODES];
+                let mut left = [E4::ZERO; WIDTH];
+                let mut eq = [E4::ZERO; WIDTH];
                 for row in rows {
+                    let l = if row.index < n {
+                        low.fill(row.l, &mut left);
+                        &left
+                    } else {
+                        &linear.pads[row.index - n]
+                    };
+                    tau_lo.fill(row.eq, &mut eq);
+                    #[cfg(target_arch = "x86_64")]
+                    if is_x86_feature_detected!("avx2") {
+                        // SAFETY: keep the ISA transition outside all 64 updates.
+                        unsafe { x86::scatter(&mut hist, &mut counts, &row.codes, l, &eq) };
+                        continue;
+                    }
                     for (k, &id) in row.codes.iter().enumerate() {
-                        let l = if row.index < n {
-                            row.l.mul(low[k])
-                        } else {
-                            linear.pads[row.index - n][k]
-                        };
-                        merge(&mut hist[id as usize], [l, row.eq.mul(tau_lo[k])]);
+                        hist[id as usize].push([l[k], eq[k]], &mut counts[id as usize]);
                     }
                 }
-                hist
+                hist.into_iter().map(BucketSum::finish).collect::<Vec<_>>()
             })
             .reduce_with(|mut a, b| {
                 for (dst, src) in a.iter_mut().zip(b) {
@@ -161,7 +278,7 @@ impl Packed {
         let (scale, a, b) = factors(v, &mask.r);
         let x = mask.r[2];
         let bound: Vec<_> = (0..CODES)
-            .map(|k| lerp(table[k & 255], table[k >> 8], x))
+            .map(|k| Sample::new(lerp(table[k & 255], table[k >> 8], x)))
             .collect();
         // Only W varies independently across all coefficients. Keep L
         // and eq factored, with the small pad bank as the exception.
@@ -182,32 +299,42 @@ impl Packed {
             for j in 0..width / 2 {
                 eq[j] = tau_lo[2 * j].add(tau_lo[2 * j + 1]);
             }
+            let left = Weights::new(&low[..width]);
+            let right = Weights::new(&eq[..width / 2]);
             let poly = self
                 .rows
                 .par_chunks(128)
                 .enumerate()
                 .map(|(block, rows)| {
-                    let mut poly = Terms::default();
+                    let mut poly = Sums::default();
+                    let mut ls = [E4::ZERO; WIDTH];
+                    let mut eqs = [E4::ZERO; WIDTH / 2];
                     for (offset, row) in rows.iter().enumerate() {
+                        let l = if row.index < n {
+                            left.fill(row.l, &mut ls);
+                            &ls
+                        } else {
+                            &pads[row.index - n]
+                        };
+                        right.fill(row.eq, &mut eqs);
                         let at = |i: usize| {
                             if width == WIDTH {
                                 bound[row.codes[i] as usize]
                             } else {
-                                values[128 * block + offset][i]
+                                Sample::new(values[128 * block + offset][i])
                             }
                         };
                         for j in 0..width / 2 {
                             let i = j * 2;
-                            let l = if row.index < n {
-                                [row.l.mul(low[i]), row.l.mul(low[i + 1])]
-                            } else {
-                                let pad = &pads[row.index - n];
-                                [pad[i], pad[i + 1]]
-                            };
-                            poly.add_pair([at(i), at(i + 1)], l, row.eq.mul(eq[j]), b != E4::ZERO);
+                            poly.add_pair(
+                                [at(i), at(i + 1)],
+                                [l[i], l[i + 1]],
+                                eqs[j],
+                                b != E4::ZERO,
+                            );
                         }
                     }
-                    poly
+                    poly.finish()
                 })
                 .reduce(Terms::default, Terms::merge);
             let grid = poly.grid(a, b, v.tau[mask.r.len()]);
@@ -223,7 +350,7 @@ impl Packed {
                     .par_iter()
                     .map(|row| {
                         core::array::from_fn(|j| {
-                            let at = |i: usize| bound[row.codes[i] as usize];
+                            let at = |i: usize| bound[row.codes[i] as usize].w;
                             lerp(at(2 * j), at(2 * j + 1), x)
                         })
                     })
@@ -259,5 +386,108 @@ impl Packed {
             items[r.index].w = w[0];
         }
         Some(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spliff_core::P60;
+    use spliff_verify::pcs::layers::Shape;
+
+    #[test]
+    fn histogram_keeps_logical_zero_and_outer_padding_distinct() {
+        let n = 65;
+        let weight = |i: usize| E4([P60 - 1, i as u64, P60 / 2, i as u64 * 33]);
+        let high: Vec<_> = (0..n).map(weight).collect();
+        let tau: Vec<_> = (0..128).map(|i| weight(3 * i)).collect();
+        let low: Vec<_> = (0..WIDTH).map(|k| weight(5 * k)).collect();
+        let tau_lo: Vec<_> = (0..WIDTH).map(|k| weight(9 * k)).collect();
+        for narrow in [false, true] {
+            let linear = Linear {
+                shape: Shape::new(n, narrow).unwrap(),
+                point: &[],
+                scale: weight(100),
+                pads: vec![core::array::from_fn(weight)],
+                target: E4::ZERO,
+            };
+            let mut digits = vec![-2; (n + 1) * WIDTH * PLANES];
+            for (i, ring) in digits.chunks_exact_mut(WIDTH * PLANES).enumerate() {
+                for (k, d) in ring.chunks_exact_mut(PLANES).enumerate() {
+                    d[7] = i8::from(narrow);
+                    if i % 3 != 0 {
+                        d[0] = (k % 4) as i8 - 2;
+                        d[3] = (i % 4) as i8 - 2;
+                    }
+                }
+            }
+            let mut p = Packed::new(&digits, &linear, &high, &tau);
+            p.buckets(&linear, &low, &tau_lo);
+            let mut want = vec![[E4::ZERO; 2]; CODES];
+            for (i, &t) in tau.iter().enumerate() {
+                for k in 0..WIDTH {
+                    let start = (i * WIDTH + k) * PLANES;
+                    let id = code(digits.get(start..start + PLANES).unwrap_or(&[0; PLANES]));
+                    let l = if i < n {
+                        high[i].mul(linear.scale).mul(low[k])
+                    } else if i == n {
+                        linear.pads[0][k]
+                    } else {
+                        E4::ZERO
+                    };
+                    merge(&mut want[id], [l, t.mul(tau_lo[k])]);
+                }
+            }
+            for (got, expected) in p.hist.iter().zip(want) {
+                assert_eq!(*got, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_range_weights() {
+        use std::{hint::black_box, time::Instant};
+        let mut tr = Transcript::cascade();
+        let base = core::array::from_fn::<_, 6, _>(|_| tr.draw_e4(b"base"));
+        let low = eq_e4(&base);
+        let table = Weights::new(&low);
+        let rows: Vec<_> = (0..32768).map(|_| tr.draw_e4(b"row")).collect();
+        let mut ring = [-2; WIDTH * PLANES];
+        for (i, d) in ring.iter_mut().enumerate() {
+            *d += (i * i.wrapping_add(7) / 11 % 4) as i8;
+        }
+        for i in 0..9 {
+            for simd in [i % 2 == 0, i % 2 != 0] {
+                let start = Instant::now();
+                for _ in 0..262144 {
+                    let r = black_box(&ring);
+                    let codes = if simd {
+                        encode(r)
+                    } else {
+                        core::array::from_fn(|k| code(&r[k * PLANES..][..PLANES]) as u16)
+                    };
+                    black_box(codes);
+                }
+                let encode = start.elapsed();
+                let mut dst = [E4::ZERO; WIDTH];
+                let start = Instant::now();
+                for &x in &rows {
+                    if simd {
+                        table.fill(x, &mut dst);
+                    } else {
+                        for (v, &y) in dst.iter_mut().zip(&low) {
+                            *v = x.mul(y);
+                        }
+                    }
+                    black_box(&dst);
+                }
+                eprintln!(
+                    "simd={simd} encode_us={} products_us={}",
+                    encode.as_micros(),
+                    start.elapsed().as_micros()
+                );
+            }
+        }
     }
 }

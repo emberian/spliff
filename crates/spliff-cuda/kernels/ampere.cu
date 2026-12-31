@@ -57,7 +57,8 @@ D void write_plane(U *w,U *cache,U id,U x) {
 extern "C" __global__ void trace_bitslice_32_csa(
     const U *hints, const U *plan, U *W, U *V, L *live,
     U rows, U pack, U wires, U words, U vwords, U groups,
-    U pairs, U pair_offset, U hint_stride, U *invalid, const U *checks, U check_count) {
+    U pairs, U pair_offset, U hint_stride, U *invalid, const U *checks, U check_count,
+    U packed_stride) {
     U tid=threadIdx.x, slab=blockIdx.x, sub=blockIdx.y;
     U *w=W+slab*words*32+sub*wires;
     U *v=V+slab*vwords*32+sub*pairs;
@@ -70,6 +71,18 @@ extern "C" __global__ void trace_bitslice_32_csa(
     for (U i=tid;i<count;i+=blockDim.x) w[i]=i==1 ? mask : 0;
     if (!tid) cache[1]=mask;
     __syncthreads();
+    // Contiguous hint rows need no schedule interpreter. The selector,
+    // affine-pair and Gram checks below still see the same bit planes.
+    if (packed_stride) {
+        for (U j=tid/32; 32*j+2<wires; j+=blockDim.x/32) {
+            U x = row<rows ? hints[row*packed_stride+j] : 0;
+            U bit = 2+32*j+(tid&31);
+            U plane = transpose32(x);
+            if (bit<wires) w[bit]=plane;
+        }
+        __syncthreads();
+        groups=0;
+    }
     const U *op=plan+64;
     for (U g=0;g<groups;++g) {
         U n=op[0];
@@ -934,11 +947,24 @@ D L signed_dot60(long long lo,long long hi) {
 // Fused evaluation of a signed digit ring at the 8 twists and 16
 // frequencies used by the native prepared key. Each half accumulator
 // is bounded by 64 * 2^15 * 2^32, so signed 64-bit sums are exact.
-extern "C" __global__ void splf_spectrum(const short *digits,const L *basis,L *freq,
-                                        unsigned char *active) {
+extern "C" __global__ void splf_spectrum(const void *digits,const L *basis,L *freq,
+                                        unsigned char *active,U byte_rings,U width,const U *ids) {
     U ring=blockIdx.x, point=threadIdx.x;
     __shared__ short coeff[64];
-    short digit=point<64 ? digits[ring*64+point]:0;
+    // C/Z supply whole i16 blocks. The hiding tree supplies unpadded
+    // i8 rings, including the signed representation of logical zero.
+    short digit=0;
+    if (point<64) {
+        U i=ring*64+point;
+        if (!byte_rings) digit=static_cast<const short *>(digits)[i];
+        else {
+            U pitch=width<2048?2048:width;
+            U j=ring>>(__ffs(pitch)-1), off=ring&(pitch-1);
+            U src=(ids?ids[j]:j)*width+off;
+            if (off<width && src<byte_rings)
+                digit=static_cast<const signed char *>(digits)[L(src)*64+point];
+        }
+    }
     if (point<64) coeff[point]=digit;
     if (active) {
         bool empty=__syncthreads_and(digit==0);
@@ -992,10 +1018,10 @@ D void tree_product(const L *freq,const L *key,U j,L &lo,L &hi) {
 // 64 products of canonical PM60 elements sum to less than 2^126.
 // Fold the upper limb using 2^64 = 6384 (mod P), including its carry.
 extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out,
-                                        const unsigned char *active) {
+                                        const unsigned char *active,U key_stride,U tiles) {
     U block=blockIdx.x, rank=blockIdx.y, point=threadIdx.x;
     freq+=block*2048*128+point;
-    key+=rank*2048*128+point;
+    key+=(rank*key_stride+(block&(tiles-1))*2048)*128+point;
     L total=0;
     for (U group=0;group<2048;group+=64) {
         L lo=0,hi=0;
@@ -1101,6 +1127,11 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short2 *out,
 }
 
 #include "quotient.cuh"
+#include "dense.cuh"
+#include "moe.cuh"
+#include "qwen4.cuh"
 #include "radix4.cuh"
+#include "digits.cuh"
 
 #include "compact.cuh"
+#include "srel.cuh"

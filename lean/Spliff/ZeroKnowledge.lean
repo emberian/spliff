@@ -201,18 +201,18 @@ def foldedBlindRings : Ordinary → Nat
   | .compact | .zeroAbort => 64
   | .statistical | .statistical72 => blindRings 2
 
-/-- The ordinary tree stores one two-bit digit per coefficient. At the
-leaf, data and mask images use independent blind vectors in the same
-126 key columns. Each vector packs up to three digits per coefficient. -/
+/-- Data and mask images have independent blind vectors in the same
+64 key columns. The statistical bank packs up to six two-bit digits
+per coefficient. Tree tops use the separate 15-bit bank. -/
 def FoldedPacking (p : Ordinary) : Prop :=
   let n := foldedBlindRings p
-  let blindStart := 64 + 24
-  let maskStart := LEAF_MAX_RINGS_FAST - pcsRank - 30
-  PCS_RANK_FAST = pcsRank ∧ R_BLK_FAST = 2048 ∧ MAX_BLOCKS_FAST = 8192 ∧
-  LEAF_MAX_RINGS_FAST = 256 ∧ maskStart - blindStart = 126 ∧
-  n ≤ blindRings 2 ∧ n ≤ (maskStart - blindStart) * 3 ∧
-  (n + 125) / 126 = (if n = 377 then 3 else 1) ∧
-  64 + 24 + 126 + 30 + pcsRank = LEAF_MAX_RINGS_FAST ∧ 5 * (6 + 17 + 1) = 30 * 4
+  let blindStart := 1024 + 24
+  let maskStart := LEAF_RINGS_STEPPED - pcsRank - 28
+  PCS_RANK_FAST = pcsRank ∧ R_BLK_STEPPED = 8192 ∧ MAX_BLOCKS_STEPPED = 65536 ∧
+  LEAF_RINGS_STEPPED = 1152 ∧ maskStart - blindStart = 64 ∧
+  n ≤ blindRings 2 ∧ n ≤ (maskStart - blindStart) * 6 ∧
+  (n + 63) / 64 = (if n = 377 then 6 else 1) ∧
+  1024 + 24 + 64 + 28 + pcsRank = LEAF_RINGS_STEPPED ∧ (5 * (6 + 15 + 1) + 3) / 4 = 28
 
 open V4 in
 /-- LHL for a single folded root. The projection law is a hypothesis

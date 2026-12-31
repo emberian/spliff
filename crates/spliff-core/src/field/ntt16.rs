@@ -52,9 +52,14 @@ pub(super) fn normalize<const DIV8: bool, const N: usize>(values: &mut [u64; N])
         assert!(N % 8 == 0);
     }
     #[cfg(target_arch = "x86_64")]
-    if super::x86::avx2() {
-        // SAFETY: AVX2 available and N is a multiple of four.
-        return unsafe { x86::normalize::<DIV8>(values) };
+    // SAFETY: N is a multiple of eight. Check OS vector state with the ISA.
+    unsafe {
+        if x86::avx512f() {
+            return x86::normalize_avx512::<DIV8>(values);
+        }
+        if super::x86::avx2() {
+            return x86::normalize_avx2::<DIV8>(values);
+        }
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     super::neon::normalize::<DIV8>(values);
@@ -107,22 +112,87 @@ pub fn forward_binary(word: u64) -> Spectrum {
         out[64 + i] = even + odd;
         out[96 + i] = even + 2 * P60 - odd;
     }
-    // Each half is below 4P. Finish the split into degree-seven slots
-    // in place and immediately consume both in the cyclic butterflies.
+    finish_split(out)
+}
+
+/// Transform signed radix-four coefficients or quinary coins to the dot format.
+/// The first two negacyclic splits only multiply roots by digits in -2..=2.
+/// Products fit in i64. No widening multiply or digit-indexed loads.
+pub fn forward_radix4(digits: &[i8; PM60_D]) -> Spectrum {
+    finish_split(radix4_split(digits))
+}
+
+#[inline(always)]
+fn radix4_split(digits: &[i8; PM60_D]) -> Points {
+    #[inline(always)]
+    fn times(w: u64, d: i8) -> i64 {
+        i64::from(d) * w as i64
+    }
+    let (u, v, w) = (FWD[1].0, FWD[2].0, FWD[3].0);
+    let mut out = [0; 2 * PM60_D];
+    for i in 0..16 {
+        let [a, b, c, d] = [digits[i], digits[i + 16], digits[i + 32], digits[i + 48]];
+        debug_assert!([a, b, c, d].iter().all(|&x| (-2..=2).contains(&x)));
+        // v² = u, w = uv, w² = -u, w³ = v. Each signed sum has
+        // magnitude below 6P + 2. Bias before the last split so the
+        // unsigned butterflies (including their 2P bias) fit in u64.
+        let c = times(u, c);
+        let odd = times(v, b) + times(w, d);
+        let other = times(w, b) + times(v, d);
+        let even = i64::from(a);
+        let bias = |x: i64| (x as u64).wrapping_add(7 * P60);
+        out[i] = bias(even + c + odd);
+        out[32 + i] = bias(even + c - odd);
+        out[64 + i] = bias(even - c + other);
+        out[96 + i] = bias(even - c - other);
+    }
+    out
+}
+
+/// Degree-seven slots for quinary leaf products and uncached commitments.
+pub fn radix4_slots(digits: &[i8; PM60_D]) -> Ring60 {
+    let mut split = radix4_split(digits);
+    let mut out = [0; PM60_D];
+    for ((pair, root), dst) in split
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(&FWD[4..])
+        .zip(out.as_chunks_mut::<16>().0)
+    {
+        let [lo, hi] = split_slots(pair, *root);
+        dst[..8].copy_from_slice(&lo[..8]);
+        dst[8..].copy_from_slice(&hi[..8]);
+    }
+    out
+}
+
+#[inline(always)]
+fn split_slots(pair: &mut [u64; 32], root: Twiddle60) -> [&mut [u64; 16]; 2] {
+    let [lo, hi] = pair.as_chunks_mut::<16>().0 else {
+        unreachable!()
+    };
+    for i in 0..8 {
+        let a = lo[i];
+        let t = root.mul_lazy(lo[i + 8]);
+        lo[i] = super::reduce_lazy(a + t);
+        hi[i] = super::reduce_lazy(a + 2 * P60 - t);
+    }
+    [lo, hi]
+}
+
+// The low 16 entries of each pair are below 14P. Finish the split
+// into degree-seven slots and consume both in the cyclic butterflies.
+#[inline(always)]
+fn finish_split(mut out: Points) -> Spectrum {
     for (pair, root) in out.as_chunks_mut::<32>().0.iter_mut().zip(&FWD[4..]) {
-        let [lo, hi] = pair.as_chunks_mut::<16>().0 else {
-            unreachable!()
-        };
-        for i in 0..8 {
-            let a = lo[i];
-            let t = root.mul_lazy(lo[i + 8]);
-            lo[i] = super::reduce_lazy(a + t);
-            hi[i] = super::reduce_lazy(a + 2 * P60 - t);
-        }
+        let [lo, hi] = split_slots(pair, *root);
         forward_slot(lo);
         forward_slot(hi);
     }
     normalize::<false, _>(&mut out);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let out = crate::wasm::pack_spectrum(&out);
     out
 }
 
@@ -267,6 +337,71 @@ mod x86;
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn normalization_extrema() {
+        fn check<const DIV8: bool>(input: [u64; 64]) {
+            let want = input.map(|v| {
+                if DIV8 {
+                    super::super::canon60(div8_lazy(v))
+                } else {
+                    super::super::reduce_lazy(v)
+                }
+            });
+            let mut got = input;
+            normalize::<DIV8, _>(&mut got);
+            assert_eq!(got, want);
+            #[cfg(target_arch = "x86_64")]
+            if super::super::x86::avx2() {
+                // SAFETY: check the lower tier even on AVX-512 hosts.
+                got = input;
+                unsafe { x86::normalize_avx2::<DIV8>(&mut got) };
+                assert_eq!(got, want);
+            }
+        }
+        // Hit both sides of the borrow at a = kP, with a mod 8 = k.
+        check::<true>(core::array::from_fn(|i| {
+            let k = (i % 8) as u64;
+            let a = k * P60 + (i / 16) as u64 * 8;
+            if k > 0 && i & 8 != 0 {
+                a - 8
+            } else {
+                a
+            }
+        }));
+        for delta in 0..16 {
+            let a = core::array::from_fn(|i| ((i / 8 + 1) as u64 * P60 - 1 - i as u64 % 8) - delta);
+            check::<true>(a);
+            check::<false>(a);
+            check::<true>(core::array::from_fn(|i| i as u64 + delta));
+            check::<false>(core::array::from_fn(|i| {
+                ((i as u64 % 16) << 60).wrapping_sub(delta)
+            }));
+        }
+    }
+
+    #[test]
+    fn radix4_spectrum_matches_slot_transform() {
+        let check = |digits: [i8; PM60_D]| {
+            let slots = super::super::slots60(&digits.map(i64::from));
+            assert_eq!(radix4_slots(&digits), slots);
+            assert_eq!(forward_radix4(&digits), forward(&slots));
+        };
+        for d in -2..=2 {
+            check([d; PM60_D]);
+            for i in 0..PM60_D {
+                let mut unit = [0; PM60_D];
+                unit[i] = d;
+                check(unit);
+            }
+        }
+        // Exhaust all four-digit inputs to the fused outer split.
+        for bits in 0..256 {
+            check(core::array::from_fn(|i| {
+                ((bits >> (2 * (i / 16))) & 3) as i8 - 2
+            }));
+        }
+    }
 
     #[test]
     fn binary_spectrum_matches_slot_transform() {

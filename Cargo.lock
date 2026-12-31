@@ -901,6 +901,7 @@ name = "spliff-cpu"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "cc",
  "libc",
  "rayon",
  "spliff-core",

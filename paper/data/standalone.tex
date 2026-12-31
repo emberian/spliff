@@ -1,14 +1,24 @@
-Shielded (1 row) & i9 / cpu (22) & Compact & 1 & 1 & 10.0 & 19.49 & 0.737 & 18.7\\
-Adder-19 (19 tbl) & i9 / cpu (22) & ZeroAbort & 2 & 1 & 20.4 & 41.10 & 1.047 & 20.4\\
-RV64IM fib (34 cyc) & i9 / cpu (22) & Compact & 1 & 1 & 15.0 & 36.74 & 1.597 & 21.5\\
-16-of-24 deleg. & i9 / cpu (22) & Compact & 4 & 1 & 323.4 & 137.67 & 4.001 & 71.9\\
-ML-DSA-44 (1 sig) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 1,366.6 & 170.26 & 8.896 & 450.3\\
-leanXMSS (1 sig) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 1,644.7 & 156.63 & 11.981 & 412.8\\
-SHA-256 (16,384) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 16,992.6 & 164.60 & 11.227 & 3,232.7\\
-RV64IM mul50 (64K) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 54,163.7 & 199.66 & 19.872 & 15,482.5\\
-SHA-256 (65,536) & i9 / cpu+vulk (22) & ZeroAbort & 4 & 1 & 65,974.1 & 172.21 & 42.206 & ---\\
-SHA-256 (65,536) & Ryzen 9 / cpu (3) & ZeroAbort & 4 & 4 & 153,945.2 & 172.24 & 16.873 & ---\\
+Shielded (1 row) & Core i9 / cpu (22) & Direct / Compact & 1 & 1 & 1 & 10.0 & 19.49 & 0.737 & 18.7\\
+16-of-24 delegation & Core i9 / cpu (22) & Direct / Compact & 4 & 1 & 1 & 323.4 & 137.67 & 4.001 & 71.9\\
+Co-inf.\ stream (4,096 tok) & Core i9 / cpu (1) & Direct / Compact & 1 & 1,024 & 5 & 27.4 & 45.65 & 1.311 & 24.8\\
 \midrule
-Recursive (1 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 80,350.6 & 194.52 & 4,477.3 & ---\\
-Recursive (4 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 182,024.5 & 198.53 & 4,925.3 & ---\\
-Recursive (16 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 517,817.7 & 202.84 & 4,507.0 & ---\\
+SHA-256 (65,536) & RTX 3080 / cpu+cuda (8) & B4 / ZeroAbort & 5 & 1,024 & 1 & 2,836.5 & 522.36 & 86.9 & 859.5\\
+BLAKE3 (65,536) & RTX 3080 / cpu+cuda (8) & B4 / ZeroAbort & 5 & 1,024 & 1 & 2,422.3 & 522.32 & 79.3 & 831.1\\
+SIMON-128 (65,536) & RTX 3080 / cpu+cuda (8) & B4 / ZeroAbort & 5 & 1,024 & 1 & 2,062.3 & 522.30 & 53.6 & 762.6\\
+Keccak-$f[1600]$ (65,536) & RTX 3080 / cpu+cuda (8) & B4 / ZeroAbort & 5 & 1,024 & 1 & 8,927.8 & 527.40 & 131.2 & 1,682.5\\
+SHA-256 (65,536) & RTX 3080 / cpu+cuda (8) & PM60 / ZeroAbort & 3 & 128 & 4 & 9,418.5 & 301.12 & 45.7 & ---\\
+SLH-DSA-128s (1 sig) & RTX 3080 / cuda (8) & PM60 / ZeroAbort & 3 & 128 & 1 & 1,554.6 & 162.41 & 50.5 & 602.3\\
+leanXMSS-BLAKE3 (1 sig) & RTX 3080 / cuda (8) & PM60 / ZeroAbort & 3 & 128 & 1 & 324.2 & 142.10 & 23.2 & 277.1\\
+ML-DSA-44 (1 sig) & RTX 3080 / cuda (8) & PM60 / ZeroAbort & 3 & 128 & 1 & 1,288.6 & 143.89 & 60.8 & 529.8\\
+SHA-256 (65,536) & TPU v5e / jax+cpu (24) & B4 / ZeroAbort & 6$^*$ & 1024 & 1 & 6,361.9 & 182.71 & 185.0 & 655.9\\
+SHA-256 (65,536) & Core i9 + RX 6750 XT (22) & PM60 / ZeroAbort & 4$^*$ & 128 & 1 & 65,974.1 & 172.21 & 42.2 & ---\\
+SHA-256 (65,536) & Ryzen AI 9 / cpu (3) & PM60 / ZeroAbort & 4$^*$ & 128 & 4 & 153,945.2 & 172.24 & 16.9 & ---\\
+\midrule
+RV64IM SHA-256 (65,536) & AMD EPYC / cpu (6) & PM60 / ZeroAbort & 3 & 128 & 1 & 2,328.5 & 572.08 & 109.9 & 440.2\\
+RV64IM rollup (15.1M) & AMD EPYC / cpu (6) & PM60 / ZeroAbort & 3 & 1,024 & 1 & 6,260.2 & 546.58 & 92.5 & 1,838.5\\
+Recursive direct (2 child.) & AMD EPYC / cpu (16) & PM60 / Compact & 3 & 128 & 1 & 1,659.2 & 196.19 & 152.2 & ---\\
+Recursive split (2 child.) & AMD EPYC / cpu (16) & PM60 / Compact & 3 & 128 & 1 & 1,727.1 & 349.06 & 265.8 & ---\\
+Qwen4-35B L0 (1 tok) & AMD EPYC / cpu (16) & PM60 / Compact & 3 & 128 & 1 & 15,665.5 & 363.99 & 3,169.6 & 3,702.1\\
+Qwen4-35B 40L (1 tok)$^\ddagger$ & M2 Max / cpu+metal (12) & PM60 / Compact & 3 & 128 & 1 & 13,704.5 & 1,669.69 & 2,812.7 & ---\\
+Qwen4-35B 40L (1 tok)$^\ddagger$ & NVIDIA A100 / cuda (8) & PM60 / Compact & 3 & 1,024 & 5 & 7,477.9 & 824.38 & 8,536.7 & 1,160.7\\
+Solana slot (48 tables) & AMD EPYC / cpu (16) & PM60 / ZeroAbort & 3 & 128 & 1 & 595,466.9 & 284.32 & 8,032.7 & 32,675.0\\

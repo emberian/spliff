@@ -132,14 +132,8 @@ fn rv64im_program_memory_and_retirement_clock() {
     let bundle = SrelBundle::decode(raw).unwrap();
     assert_eq!(bundle.name, "rv64im/sha256");
     let names: Vec<_> = bundle.tables.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(&names[..3], ["retire", "registers", "ram"]);
-    assert_eq!(names.len(), 42);
-    assert!(names.contains(&"isa_093_30") && names.contains(&"isa_29b_25"));
-    assert_eq!(names.last(), Some(&"exit"));
+    assert_eq!(names, ["retire", "ram", "alu_step", "alu_sparse", "exit"]);
     assert_eq!(bundle.tables.last().unwrap().public_ties, 328 * 8);
-    assert!(names[3..names.len() - 1]
-        .iter()
-        .all(|t| t.starts_with("isa_")));
     assert!(bundle
         .tables
         .iter()
@@ -148,7 +142,7 @@ fn rv64im_program_memory_and_retirement_clock() {
     assert_eq!(hw.regions.len(), 1);
     let (id, cycles, pc, next) = &hw.regions[0];
     assert_eq!(*id, 0);
-    assert_eq!(cycles.iter().map(|c| c.log_width).sum::<u8>(), 13);
+    assert_eq!(cycles.iter().map(|c| c.log_width).sum::<u8>(), 8);
     assert_eq!(pc.len(), next.len());
     use spliff_core::srel::WireLink;
     assert_eq!(
@@ -157,18 +151,20 @@ fn rv64im_program_memory_and_retirement_clock() {
             .iter()
             .map(|m| m.name.as_str())
             .collect::<Vec<_>>(),
-        [
-            "registers",
-            "registers_hi",
-            "retirement_index",
-            "ram",
-            "ram_hi"
-        ]
+        ["block_step", "retirement_index", "ram", "ram_hi"]
     );
     for (j, mem) in bundle.twist_memories.iter().enumerate() {
-        if j == 2 {
+        if j == 0 {
             assert_eq!(mem.delta_wires, [(1, 1)]);
+        } else if j == 1 {
+            assert_eq!(mem.delta_wires[0], (1, 1));
+            assert_eq!(mem.delta_wires.len(), 10);
+            for i in 0..9 {
+                assert_eq!(mem.delta_wires[1 + i], (48 + i as u32, 1i64 << i));
+            }
         } else {
+            assert_eq!(mem.addr_chunks.len(), 19);
+            assert!(mem.addr_chunks.iter().all(|c| c.log_width == 1));
             assert_eq!(mem.delta_wires.len(), 64);
             assert_eq!(mem.delta_wires[63].1, -(1i64 << 31));
         }
@@ -177,27 +173,32 @@ fn rv64im_program_memory_and_retirement_clock() {
             .iter()
             .any(|e| matches!(*e,WireLink::Memory(i,_,_) if i as usize==j)));
     }
-    assert_eq!(bundle.shout_roms[0].name, "decoded_program");
-    assert_eq!(bundle.shout_roms.len(), 1);
-    assert_eq!(bundle.shout_roms[0].value_cols.len(), 5);
-    assert_eq!(bundle.tables[0].num_hints, 62 + 279 + 70);
-    for (i, rom) in bundle.shout_roms.iter().enumerate() {
-        for j in 0..rom.value_cols.len() {
-            assert!(hw
-                .bindings
-                .iter()
-                .any(|e| matches!(*e,WireLink::Rom(r,c,_,_) if (r as usize,c as usize)==(i,j))));
-        }
-    }
+    let [rom] = &bundle.shout_roms[..] else {
+        panic!("expected one indexed image port")
+    };
+    assert_eq!(rom.name, "image_rodata_0");
+    assert_eq!((rom.reader_table, rom.log_entries), (2, 6));
+    assert_eq!(rom.value_cols[0].len(), 64);
+    assert_eq!(rom.value_cols[0][0], 0x428a2f98);
+    assert_eq!(rom.value_cols[0][63], 0xc67178f2);
+    assert!(hw
+        .bindings
+        .iter()
+        .any(|e| matches!(*e, WireLink::Rom(0, 0, _, 32))));
+    assert_eq!(bundle.tables[0].num_hints, 64);
+    // The last visit starts at retirement 6986 and contains 14 slots.
+    use spliff_core::srel::Port;
+    assert!(hw
+        .bindings
+        .contains(&WireLink::Pin(Port(0, 181, 26), 13, 6986)));
+    assert!(hw
+        .bindings
+        .contains(&WireLink::Pin(Port(0, 181, 39), 18, 119 + (13 << 9))));
     println!("RV64IM verification key {}", blake3::hash(raw));
-    for t in &bundle.tables[..3] {
+    for t in &bundle.tables[..2] {
         let mut hints = vec![false; t.num_hints as usize];
         for c in &t.onehot_chunks {
             hints[(c.base_wire - 2) as usize] = true;
-        }
-        if t.name == "retire" {
-            // Every destination port is a write, even the discarded x0.
-            hints[t.num_hints as usize - 70] = true;
         }
         assert!(t.check_forward_satisfies_matrix(&[], &hints));
         hints[(t.onehot_chunks[0].base_wire - 2) as usize] = false;

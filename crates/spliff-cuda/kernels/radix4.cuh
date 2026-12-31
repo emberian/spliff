@@ -54,9 +54,11 @@ D Row mix(Row a,Row b,F x) {
     return Row{mix(a.l,b.l,x),mix(a.w,b.w,x),mix(a.eq,b.eq,x)};
 }
 D F evaluate(Row r,F a,F b) {
-    F one={1},two={2};
+    F one={1};
     F p2=r.w*(r.w-one);
-    return r.eq*(p2*(a*(r.w+one)*(r.w+two)+b))+r.l*r.w;
+    // (w+1)(w+2) = p2 + 2(2w+1). Reuse the quadratic.
+    F step=r.w+r.w+one;
+    return r.eq*(p2*(a*(p2+step+step)+b))+r.l*r.w;
 }
 
 struct Input {

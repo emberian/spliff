@@ -1,4 +1,4 @@
-//! PM60 commitments over a shared 12 × 2048 ring matrix. Standalone
+//! PM60 commitments over a shared 12 × 8192 ring matrix. Standalone
 //! receipts use the hiding radix-four reduction in [layers]. The separate
 //! compact and short schedules use 15-bit digits and 28-bit root drops.
 
@@ -14,7 +14,7 @@ pub const PCS_RANK: usize = 12;
 pub const PCS_DIGITS: usize = 4;
 /// Digit rings per inner commitment (`12 * 4 = 48`).
 pub const PCS_GAMMA: usize = PCS_RANK * PCS_DIGITS;
-/// Maximum block width in rings for `A_inner` (`32x` shrink per layer).
+/// Tree and accelerator stripe width. Hiding digit folds use up to four stripes.
 pub const PCS_BLOCK: usize = 2048;
 /// Digit rings per per-block `E4[Y]/(Y^64 + 1)` partial (`4` `E4` limbs * `4` digits = `16` rings).
 pub const PCS_Z_RINGS: usize = 4 * PCS_DIGITS;
@@ -40,22 +40,22 @@ pub const W_POWERS: [u64; 3] = [1, 1 << 15, 1 << 30];
 pub const PCS_UNIVERSAL_SEED: [u8; 32] = *b"spliff/pm60/universal-pcs/v3....";
 
 /// Row-major slot storage. Mutable access through a key invalidates its spectra.
-#[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub struct PcsMatrix {
     pub inner: Vec<Ring60>,
 }
 
-/// Single fixed `PCS_RANK × PCS_BLOCK` unstructured `PM60` key in slot order.
+/// Tree operations use the leading 2048 columns. Only a wide digit
+/// layer needs the complete row-major matrix or its native spectra.
 pub struct PcsKey {
-    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-    pub inner: Vec<Ring60>,
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
     matrix: PcsMatrix,
+    seed: [u8; 32],
+    wide: crate::LazyKey<Vec<Ring60>>,
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    wide_freqs: crate::LazyKey<Vec<ntt16::Spectrum>>,
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     freq_cell: std::sync::OnceLock<Vec<ntt16::Spectrum>>,
 }
 
-#[cfg(all(feature = "std", not(target_family = "wasm")))]
 impl core::ops::Deref for PcsKey {
     type Target = PcsMatrix;
 
@@ -64,14 +64,20 @@ impl core::ops::Deref for PcsKey {
     }
 }
 
-#[cfg(all(feature = "std", not(target_family = "wasm")))]
 impl core::ops::DerefMut for PcsKey {
     fn deref_mut(&mut self) -> &mut PcsMatrix {
-        self.freq_cell.take();
+        self.wide.take();
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        {
+            self.wide_freqs.take();
+            self.freq_cell.take();
+        }
         &mut self.matrix
     }
 }
 
+// Keep SIMD selection independent of the number of Rayon workers.
+// Both dense and prefix rows use contract_e4's lazy reduction blocks.
 // Combine row contractions before the four inverse transforms. Keeping
 // partial sums on workers avoids a heap buffer of twelve full rows.
 fn finish_contraction(
@@ -116,7 +122,7 @@ fn finish_contraction(
 
 impl crate::VerifierKey {
     /// Only the immutable universal matrix is cached. Reuse full commitment
-    /// spectra when available, otherwise prepare 244 columns per row.
+    /// spectra when available, otherwise prepare just the leaf prefix.
     pub(crate) fn leaf_spectra(&self) -> (&[ntt16::Spectrum], usize) {
         let key = self.pcs_key();
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -147,10 +153,11 @@ impl PcsKey {
         let inner =
             crate::terminal::expand_matrix(seed, b"spliff/pm60/pcs-inner/v2", PCS_RANK, PCS_BLOCK);
         Self {
-            #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-            inner,
-            #[cfg(all(feature = "std", not(target_family = "wasm")))]
             matrix: PcsMatrix { inner },
+            seed: *seed,
+            wide: crate::LazyKey::new(),
+            #[cfg(all(feature = "std", not(target_family = "wasm")))]
+            wide_freqs: crate::LazyKey::new(),
             #[cfg(all(feature = "std", not(target_family = "wasm")))]
             freq_cell: std::sync::OnceLock::new(),
         }
@@ -163,6 +170,44 @@ impl PcsKey {
         // `commit_block_coeff` from inside Rayon worker threads (par_iter here would deadlock!).
         self.freq_cell
             .get_or_init(|| self.inner.iter().map(ntt16::forward).collect())
+    }
+
+    /// Return slots and their physical stride. Expansion runs in column
+    /// order, so all smaller keys are exact row prefixes. Copy the prefix
+    /// back to respect any explicit edits to the public test matrix.
+    pub fn slots_for_width(&self, cols: usize) -> (&[Ring60], usize) {
+        if cols <= PCS_BLOCK {
+            return (&self.inner, PCS_BLOCK);
+        }
+        assert!(cols <= layers::MAX_WIDTH);
+        let wide = self.wide.get_or_init(|| {
+            let mut slots = crate::terminal::expand_matrix(
+                &self.seed,
+                b"spliff/pm60/pcs-inner/v2",
+                PCS_RANK,
+                layers::MAX_WIDTH,
+            );
+            for (row, prefix) in slots
+                .chunks_exact_mut(layers::MAX_WIDTH)
+                .zip(self.inner.chunks_exact(PCS_BLOCK))
+            {
+                row[..PCS_BLOCK].copy_from_slice(prefix);
+            }
+            slots
+        });
+        (wide, layers::MAX_WIDTH)
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub fn freqs_for_width(&self, cols: usize) -> (&[ntt16::Spectrum], usize) {
+        if cols <= PCS_BLOCK {
+            return (self.prepared_freqs(), PCS_BLOCK);
+        }
+        let (slots, stride) = self.slots_for_width(cols);
+        let freqs = self
+            .wide_freqs
+            .get_or_init(|| slots.iter().map(ntt16::forward).collect());
+        (freqs, stride)
     }
 
     fn leaf_prefix(&self) -> Vec<ntt16::Spectrum> {
@@ -198,79 +243,100 @@ impl PcsKey {
         #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
         let _ = trim;
         let cols = data_slots.len();
-        assert!(cols <= PCS_BLOCK);
+        assert!(cols <= layers::MAX_WIDTH);
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
         if cols >= 32 {
-            use rayon::prelude::*;
-            // The ARM kernel revisits the same columns for each set of
-            // eight points. Bound those two streams to 64 KiB. dot carries
-            // the unreduced sums across slices up to MAX_COLUMNS.
-            const SLAB: usize = if cfg!(target_arch = "aarch64") {
-                32
-            } else {
-                ntt16::MAX_COLUMNS
-            };
-            // Keep key offsets even when an entire slab is padding. Reuse
-            // the same live spectra across all rank rows.
-            let mut spectra = zeroize::Zeroizing::new(Vec::<ntt16::Spectrum>::with_capacity(cols));
-            let mut blocks = Vec::with_capacity(cols.div_ceil(SLAB));
-            for (i, chunk) in data_slots.chunks(SLAB).enumerate() {
-                let (first, last) = if trim {
-                    let Some(first) = chunk.iter().position(|s| *s != [0; PM60_D]) else {
-                        continue;
-                    };
-                    let last = chunk.iter().rposition(|s| *s != [0; PM60_D]).unwrap();
-                    (first, last)
-                } else {
-                    (0, chunk.len() - 1)
-                };
-                let offset = i * SLAB + first;
-                let start = spectra.len();
-                spectra.extend(chunk[first..=last].iter().map(|s| {
-                    if trim && *s == [0; PM60_D] {
-                        [0; 2 * PM60_D]
-                    } else {
-                        #[cfg(test)]
-                        FORWARDS.with(|n| n.set(n.get() + 1));
-                        ntt16::forward(s)
-                    }
-                }));
-                blocks.push((offset, start, spectra.len() - start));
-            }
-            if blocks.is_empty() {
-                return [[0; PM60_D]; PCS_RANK];
-            }
-            let freqs = self.prepared_freqs();
-            let product = |r: usize| {
-                let row = &freqs[r * PCS_BLOCK..r * PCS_BLOCK + cols];
-                let mut y = ntt16::dot(
-                    blocks
-                        .iter()
-                        .map(|&(col, start, n)| (&row[col..col + n], &spectra[start..start + n])),
-                );
-                transform_ring60(&mut y, true);
-                y
-            };
-            // Lower levels already parallelize across blocks. At the
-            // root or a standalone call, distribute the rank rows.
-            if spectra.len() >= 256
-                && rayon::current_thread_index().is_none()
-                && rayon::current_num_threads() > 1
-            {
-                let mut out = [[0; PM60_D]; PCS_RANK];
-                out.par_iter_mut()
-                    .enumerate()
-                    .for_each(|(r, dst)| *dst = product(r));
-                return out;
-            }
-            return core::array::from_fn(product);
+            return self.commit_spectra(data_slots, [0; PM60_D], trim, ntt16::forward);
         }
+        let (slots, stride) = self.slots_for_width(cols);
         core::array::from_fn(|r| {
-            let row = &self.inner[r * PCS_BLOCK..r * PCS_BLOCK + cols];
+            let row = &slots[r * stride..][..cols];
             let mut y = inner60(row, data_slots);
             transform_ring60(&mut y, true);
             y
         })
+    }
+
+    /// Commit coefficient-order signed radix-four digits without forming
+    /// a second, slot-order copy of the entire block.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub fn commit_block_radix4(&self, digits: &[[i8; PM60_D]], trim: bool) -> [Ring60; PCS_RANK] {
+        assert!(digits.len() <= layers::MAX_WIDTH);
+        self.commit_spectra(digits, [0; PM60_D], trim, ntt16::forward_radix4)
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    fn commit_spectra<T: PartialEq>(
+        &self,
+        data: &[T],
+        zero: T,
+        trim: bool,
+        forward: impl Fn(&T) -> ntt16::Spectrum,
+    ) -> [Ring60; PCS_RANK] {
+        let cols = data.len();
+        use rayon::prelude::*;
+        // The ARM kernel revisits the same columns for each set of
+        // eight points. Bound those two streams to 64 KiB. dot carries
+        // the unreduced sums across slices up to MAX_COLUMNS.
+        const SLAB: usize = if cfg!(target_arch = "aarch64") {
+            32
+        } else {
+            ntt16::MAX_COLUMNS
+        };
+        // Keep key offsets even when an entire slab is padding. Reuse
+        // the same live spectra across all rank rows.
+        let mut spectra = zeroize::Zeroizing::new(Vec::<ntt16::Spectrum>::with_capacity(cols));
+        let mut blocks = Vec::with_capacity(cols.div_ceil(SLAB));
+        for (i, chunk) in data.chunks(SLAB).enumerate() {
+            let (first, last) = if trim {
+                let Some(first) = chunk.iter().position(|s| *s != zero) else {
+                    continue;
+                };
+                let last = chunk.iter().rposition(|s| *s != zero).unwrap();
+                (first, last)
+            } else {
+                (0, chunk.len() - 1)
+            };
+            let offset = i * SLAB + first;
+            let start = spectra.len();
+            spectra.extend(chunk[first..=last].iter().map(|s| {
+                if trim && *s == zero {
+                    [0; 2 * PM60_D]
+                } else {
+                    #[cfg(test)]
+                    FORWARDS.with(|n| n.set(n.get() + 1));
+                    forward(s)
+                }
+            }));
+            blocks.push((offset, start, spectra.len() - start));
+        }
+        if blocks.is_empty() {
+            return [[0; PM60_D]; PCS_RANK];
+        }
+        let (freqs, stride) = self.freqs_for_width(cols);
+        let product = |r: usize| {
+            let row = &freqs[r * stride..][..cols];
+            let mut y = ntt16::dot(
+                blocks
+                    .iter()
+                    .map(|&(col, start, n)| (&row[col..col + n], &spectra[start..start + n])),
+            );
+            transform_ring60(&mut y, true);
+            y
+        };
+        // Lower levels already parallelize across blocks. At the
+        // root or a standalone call, distribute the rank rows.
+        if spectra.len() >= 256
+            && rayon::current_thread_index().is_none()
+            && rayon::current_num_threads() > 1
+        {
+            let mut out = [[0; PM60_D]; PCS_RANK];
+            out.par_iter_mut()
+                .enumerate()
+                .for_each(|(r, dst)| *dst = product(r));
+            return out;
+        }
+        core::array::from_fn(product)
     }
 
     /// Contract all rows against the same precomputed negacyclic kernel.
@@ -281,8 +347,9 @@ impl PcsKey {
         weights: &[E4],
         w_ker: &[E4; PM60_D],
     ) -> E4 {
+        let (slots, stride) = self.slots_for_width(cols);
         let eval_row = |k: usize| -> [[u64; PM60_D]; 4] {
-            let row = &self.inner[k * PCS_BLOCK..k * PCS_BLOCK + cols];
+            let row = &slots[k * stride..][..cols];
             let wrow = &weights[k * cols..(k + 1) * cols];
             contract_e4(row, wrow)
         };
@@ -424,34 +491,41 @@ impl PcsKey {
         }
         bounds.dedup();
 
-        let mut eq_cache: Vec<(usize, Vec<E4>)> = Vec::new();
-        let mut segments: Vec<(usize, usize, usize, [E4; PCS_RANK])> =
-            Vec::with_capacity(bounds.len());
-        let mut lo = 0usize;
+        // Factor the equality tables at six low bits. Materialize only
+        // the disjoint live ranges, including a non-power-of-two tail.
+        let cols = bounds.last().copied().unwrap_or(0);
+        let low = eq_e4(&r_nr[..r_nr.len().min(6)]);
+        let mut weights = Vec::with_capacity(cols);
+        let mut segments = Vec::with_capacity(bounds.len());
+        let mut lo = 0;
         for &hi in &bounds {
-            let log_seg = hi.next_power_of_two().ilog2() as usize;
-            let eq_idx = if let Some(pos) = eq_cache.iter().position(|(l, _)| *l == log_seg) {
-                pos
+            let log = hi.next_power_of_two().ilog2() as usize;
+            if log < 6 {
+                weights.extend_from_slice(&eq_e4(&r_nr[..log])[lo..hi]);
             } else {
-                eq_cache.push((log_seg, eq_e4(&r_nr[..log_seg])));
-                eq_cache.len() - 1
-            };
-            let mut seg_eta = [E4::ZERO; PCS_RANK];
-            for &(cols_b, ref eta_b) in &batch.buckets {
-                if cols_b < hi {
-                    continue;
-                }
-                let log_b = cols_b.next_power_of_two().ilog2() as usize;
-                let mut suffix = E4::ONE;
-                for &rv in &r_nr[log_seg..log_b] {
-                    suffix = suffix.mul(E4::ONE.sub(rv));
-                }
-                for k in 0..PCS_RANK {
-                    seg_eta[k] = seg_eta[k].add(eta_b[k].mul(suffix));
-                }
+                let high = eq_e4(&r_nr[6..log]);
+                weights.extend((lo..hi).map(|i| low[i & 63].mul(high[i >> 6])));
             }
-            segments.push((lo, hi, eq_idx, seg_eta));
+            segments.push((lo, hi, [E4::ZERO; PCS_RANK]));
             lo = hi;
+        }
+
+        // Suffix products can be zero. Propagate them from long to short
+        // prefixes without inverting any challenge or rescanning all taps.
+        let mut eta = [E4::ZERO; PCS_RANK];
+        let mut bits = cols.next_power_of_two().ilog2() as usize;
+        for (_, hi, scale) in segments.iter_mut().rev() {
+            let log = hi.next_power_of_two().ilog2() as usize;
+            if log < bits {
+                let suffix = eq_bits_e4(&r_nr[log..bits], 0);
+                eta = eta.map(|x| x.mul(suffix));
+                bits = log;
+            }
+            let (_, term) = batch.buckets.iter().find(|(c, _)| c == hi).unwrap();
+            for (dst, &x) in eta.iter_mut().zip(term) {
+                *dst = dst.add(x);
+            }
+            *scale = eta;
         }
 
         let add_scaled_slots = |dst: &mut [[u64; PM60_D]; 4], src: &[[u64; PM60_D]; 4], sc: E4| {
@@ -463,29 +537,42 @@ impl PcsKey {
             }
         };
 
-        let eval_row = |k: usize| -> [[u64; PM60_D]; 4] {
-            let row = &self.inner[k * PCS_BLOCK..];
-            let mut out = [[0u64; PM60_D]; 4];
-            for &(lo, hi, eq_idx, ref seg_eta) in &segments {
-                let sc = seg_eta[k];
-                if sc == E4::ZERO {
-                    continue;
+        // Stage-one weights overlap the tree prefixes. Combine just this
+        // span before reading the matrix, then use the shared rank-one
+        // factorization for all remaining columns.
+        let overlap = batch.extras.iter().map(|x| x.0).max().unwrap_or(0);
+        let (slots, stride) = self.slots_for_width(cols.max(overlap));
+        let eval_row = |k: usize| -> [Ring60; 4] {
+            let row = &slots[k * stride..][..stride];
+            let mut out = if overlap != 0 {
+                let mut mixed = vec![E4::ZERO; overlap];
+                for &(start, end, ref eta) in &segments {
+                    if start >= overlap {
+                        break;
+                    }
+                    for i in start..end.min(overlap) {
+                        mixed[i] = eta[k].mul(weights[i]);
+                    }
                 }
-                let part = contract_e4(&row[lo..hi], &eq_cache[eq_idx].1[lo..hi]);
-                add_scaled_slots(&mut out, &part, sc);
-            }
-            for (cols, eta, ws) in &batch.extras {
-                let sc = eta[k];
-                if sc == E4::ZERO {
-                    continue;
+                for (n, eta, ws) in &batch.extras {
+                    for (dst, &w) in mixed.iter_mut().zip(&ws[..*n]) {
+                        *dst = dst.add(eta[k].mul(w));
+                    }
                 }
-                let part = contract_e4(&row[..*cols], &ws[..*cols]);
-                add_scaled_slots(&mut out, &part, sc);
+                contract_e4(&row[..overlap], &mixed)
+            } else {
+                [[0; PM60_D]; 4]
+            };
+            for &(start, end, ref eta) in &segments {
+                let start = start.max(overlap);
+                if start < end && eta[k] != E4::ZERO {
+                    let part = contract_e4(&row[start..end], &weights[start..end]);
+                    add_scaled_slots(&mut out, &part, eta[k]);
+                }
             }
             out
         };
-
-        let max_work = lo.max(batch.extras.iter().map(|x| x.0).max().unwrap_or(0));
+        let max_work = cols.max(overlap);
         finish_contraction(max_work, 64, eval_row, w_ker)
     }
 }
@@ -890,7 +977,9 @@ impl<'a> E4Cursor<'a> {
     }
     /// Each pair of slots holds four extension elements, including final padding.
     pub(crate) fn fits_tail(&self, words: usize) -> bool {
-        self.pos.checked_add(words).is_some_and(|end| end.div_ceil(4) == self.slots.len())
+        self.pos
+            .checked_add(words)
+            .is_some_and(|end| end.div_ceil(4) == self.slots.len())
     }
     /// Check the padding at the end of an E4 prefix and return the
     /// number of complete wire pairs it occupied.
@@ -1153,6 +1242,48 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn prefix_segments_and_overlapping_extras_match_dense_weights() {
+        let mut tr = Transcript::cascade();
+        let key = PcsKey::expand(&[7; 32]);
+        let kernel = core::array::from_fn(|_| tr.draw_e4(b"kernel"));
+        let mut r = draw_e4_vec(&mut tr, b"point", 9);
+        let cols = 293;
+        for extras in [false, true] {
+            let mut dense = vec![E4::ZERO; PCS_RANK * cols];
+            let mut batch = PrefixBatch::new();
+            for n in [33usize, cols, 1, 65, 64, 128, 65, 257] {
+                let eta = core::array::from_fn(|_| tr.draw_e4(b"eta"));
+                let scale = tr.draw_e4(b"scale");
+                let eq = eq_e4(&r[..n.next_power_of_two().ilog2() as usize]);
+                batch.add_prefix(n, scale, &eta);
+                for (row, e) in dense.chunks_exact_mut(cols).zip(eta) {
+                    for (x, &w) in row.iter_mut().zip(&eq[..n]) {
+                        *x = x.add(e.mul(scale).mul(w));
+                    }
+                }
+            }
+            if extras {
+                for n in [7, 127] {
+                    let eta = core::array::from_fn(|_| tr.draw_e4(b"extra"));
+                    let ws = draw_e4_vec(&mut tr, b"weight", n);
+                    for (row, e) in dense.chunks_exact_mut(cols).zip(eta) {
+                        for (x, &w) in row.iter_mut().zip(&ws) {
+                            *x = x.add(e.mul(w));
+                        }
+                    }
+                    batch.add_extra(n, eta, ws);
+                }
+            }
+            assert_eq!(
+                key.eval_prefix_batched(&batch, &r, &kernel),
+                key.eval_batched_with_kernel(cols, &dense, &kernel)
+            );
+            r[6] = E4::ONE;
+            r[8] = E4::ZERO;
+        }
+    }
+
+    #[test]
     fn partial_tree_blocks_match_dense_contraction() {
         let mut tr = Transcript::cascade();
         let key = PcsKey::expand(&[5; 32]);
@@ -1297,7 +1428,8 @@ pub fn eval_tree_check(
     (weight, target)
 }
 
-/// Reuse one input buffer for every row and extension limb of a leaf.
+/// The leaf reuses quinary coins across rows. Its changing input is
+/// consumed once, so keep both sides in degree-seven slots.
 struct LeafProduct {
     coins: Vec<Ring60>,
     scratch: Vec<Ring60>,
@@ -1306,7 +1438,7 @@ struct LeafProduct {
 impl LeafProduct {
     fn new(coins: &[[i8; PM60_D]]) -> Self {
         Self {
-            coins: coins.iter().map(|v| slots60(&v.map(i64::from))).collect(),
+            coins: coins.iter().map(ntt16::radix4_slots).collect(),
             scratch: Vec::with_capacity(coins.len()),
         }
     }
@@ -1326,6 +1458,29 @@ impl LeafProduct {
         let limbs: [Ring60; 4] =
             core::array::from_fn(|k| self.product(z.iter().map(|v| v.map(|x| x.0[k]))));
         core::array::from_fn(|i| E4(core::array::from_fn(|k| limbs[k][i])))
+    }
+}
+
+#[test]
+fn quinary_leaf_products_match_slot_products() {
+    let mut tr = Transcript::cascade();
+    for n in [1, 8, 31, 32, 33, 257] {
+        let coins = layers::fold_challenges(&mut tr, b"fold", n);
+        let slots: Vec<_> = coins.iter().map(|c| slots60(&c.map(i64::from))).collect();
+        let mut fold = LeafProduct::new(&coins);
+        for _ in 0..2 {
+            let data: Vec<Ring60> = (0..n)
+                .map(|_| core::array::from_fn(|_| tr.draw_u64_p60(b"word")))
+                .collect();
+            let got = fold.product(data.iter().copied());
+            let mut inputs = data;
+            for x in &mut inputs {
+                transform_ring60(x, false);
+            }
+            let mut want = inner60(&slots, &inputs);
+            transform_ring60(&mut want, true);
+            assert_eq!(got, want);
+        }
     }
 }
 
@@ -2068,7 +2223,10 @@ fn pcs_spectra_match_device_order_and_slot_products() {
     assert_eq!(prefix.len(), PCS_RANK * stride);
     let input = &key.inner[..stride];
     let transformed: Vec<_> = input.iter().map(ntt16::forward).collect();
-    for (row, slots) in prefix.chunks_exact(stride).zip(key.inner.chunks_exact(PCS_BLOCK)) {
+    for (row, slots) in prefix
+        .chunks_exact(stride)
+        .zip(key.inner.chunks_exact(PCS_BLOCK))
+    {
         assert_eq!(
             ntt16::dot(core::iter::once((row, transformed.as_slice()))),
             inner60(&slots[..stride], input)

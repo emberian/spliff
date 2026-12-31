@@ -13,6 +13,7 @@ pub mod accelerate;
 pub mod b4;
 pub mod composite;
 pub mod cone;
+pub mod freivalds;
 pub mod global;
 pub mod panel;
 mod product;

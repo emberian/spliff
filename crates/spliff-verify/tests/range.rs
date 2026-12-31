@@ -68,10 +68,65 @@ fn one_column_through_layer_boundaries() {
     ] {
         assert_eq!(
             leaf_width(n).unwrap() + LEAF_LOW_RINGS,
-            256,
+            1152,
             "data rings {n}"
         );
     }
     assert!(Shape::new(0, true).is_none());
     assert!(Shape::new(MAX_RINGS / PLANES, true).is_none());
+}
+
+#[test]
+fn recursive_segments_are_disjoint_and_shrink() {
+    use spliff_verify::hiding::masks::PadCodec;
+    use spliff_verify::pcs::{
+        layers::{Layer, COLUMN, MASK_CAP, MAX_BLOCKS, MAX_WIDTH, TREE_BLIND},
+        PCS_GAMMA, PCS_Z_RINGS,
+    };
+
+    assert_eq!(MAX_BLOCKS, 65_536);
+    // Layout changes only at block and power-of-two boundaries.
+    let inputs = (24..=1024)
+        .map(|i| i * 1024)
+        .chain((20..=29).map(|i| 1 << i));
+    for boundary in inputs {
+        for size in [boundary - PLANES, boundary, boundary + PLANES] {
+            if size > MAX_RINGS {
+                continue;
+            }
+            let mut shape = Shape {
+                data: size / PLANES,
+                size,
+                narrow: true,
+            };
+            while !shape.leaf() {
+                let lay = Layer::new(shape).expect("every non-leaf must reduce");
+                assert!(lay.next.size < shape.size);
+                assert_eq!(lay.r_blk, lay.w.len);
+                assert_eq!(lay.m, shape.size.div_ceil(lay.r_blk));
+                assert!(lay.m <= lay.mp && lay.mp <= MAX_BLOCKS);
+                assert!(lay.t[0].1 >= PCS_GAMMA * lay.mp);
+                assert!(lay.z[0].1 >= PCS_Z_RINGS * lay.mp);
+                let top = lay.t.last().unwrap().0;
+                assert!(top.len <= MAX_WIDTH && lay.z.last().unwrap().1 <= MAX_WIDTH);
+                assert_eq!(
+                    lay.pads + PadCodec::WIDE.rings(shape.masks()) + TREE_BLIND,
+                    top.offset + top.len
+                );
+                let mut segments = vec![lay.w, lay.low[0], lay.low[1]];
+                segments.extend(lay.t.iter().chain(&lay.z).map(|level| level.0));
+                segments.sort_by_key(|s| s.offset);
+                let mut end = 0;
+                for seg in segments {
+                    assert!(end <= seg.offset);
+                    assert_eq!(seg.offset % seg.align, 0);
+                    end = seg.offset + seg.len;
+                }
+                assert_eq!(end, lay.next.data);
+                shape = lay.next;
+            }
+            assert!(shape.size.div_ceil(COLUMN) <= 24);
+            assert!(PadCodec::WIDE.rings(shape.masks()) <= MASK_CAP);
+        }
+    }
 }

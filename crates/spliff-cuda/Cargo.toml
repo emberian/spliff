@@ -10,7 +10,7 @@ spliff-core = { workspace = true, features = ["std"] }
 spliff-prover = { workspace = true }
 spliff-cpu = { workspace = true }
 spliff-verify = { workspace = true, features = ["std"] }
-blake3 = { workspace = true, features = ["std", "pure"] }
+blake3 = { workspace = true, features = ["std"] }
 
 spliff-apps = { workspace = true, optional = true }
 
@@ -19,8 +19,21 @@ name = "cuda_roofline"
 required-features = ["spliff-apps"]
 
 [[example]]
+name = "co_inference_cuda"
+required-features = ["spliff-apps"]
+
+[[example]]
+name = "qwen4_receipt"
+required-features = ["spliff-apps"]
+
+[[example]]
 name = "standalone"
 required-features = ["spliff-apps"]
+
+# Cargo unifies features across the CLI. Allow BLAKE3's native NEON
+# implementation on Apple Silicon when binding large panel transcripts.
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+blake3 = { workspace = true, features = ["pure"] }
 
 [build-dependencies]
 spliff-core.workspace = true

@@ -7,6 +7,7 @@ license.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 spliff-core = { workspace = true, features = ["std"] }
 spliff-prover = { workspace = true }
+spliff-verify = { workspace = true, features = ["std"] }
 ash = { workspace = true }
 rayon.workspace = true
 spliff-cpu.workspace = true
@@ -20,9 +21,6 @@ required-features = ["spliff-apps"]
 [[example]]
 name = "standalone"
 required-features = ["spliff-apps"]
-
-[dev-dependencies]
-spliff-verify = { workspace = true, features = ["std"] }
 
 [build-dependencies]
 spliff-core.workspace = true

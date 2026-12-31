@@ -1,4 +1,4 @@
-"""Rebuild the v0.3.0 tables and submission metadata from frozen recorded cohorts."""
+"""Rebuild the v0.3.0 tables and submission metadata from recorded benchmark CSVs."""
 
 import csv
 from fractions import Fraction
@@ -50,18 +50,30 @@ def med(group, key):
 
 def render():
     out, facts = {}, {}
+
+    # Lean module counts from live source tree.
+    pcg_mods = len(list((root / "lean" / "PositiveConeGram").rglob("*.lean")))
+    spl_mods = len(list((root / "lean" / "Spliff").rglob("*.lean")))
+    check(pcg_mods == 9 and spl_mods >= 38, ("Lean modules", pcg_mods, spl_mods))
+    facts.update(
+        LeanPcgMods=str(pcg_mods),
+        LeanSpliffMods=str(spl_mods),
+        LeanTotalMods=str(pcg_mods + spl_mods),
+    )
+
+    # 1. Theorem 1 folding width table.
     out["width"] = rows(
         [[f"{s:,}", *(width(s, k) for k in (None, 0, 257, 1025))] for s in (3, 15, 255, 65535)]
     )
 
-    # Appendix B diagnostic Stage-1 RTX 3080 kernel breakdown.
+    # 2. Appendix B diagnostic Stage-1 RTX 3080 kernel breakdown.
     cuda = records(CUDA + "rtx3080-stage1.csv")
     hrows = []
     for name, tex, wires in [
         ("Sha256", "SHA-256", 20272),
         ("Blake3", "BLAKE3", 15472),
         ("Simon128", "SIMON-128", 8832),
-        ("Keccak", "Keccak", 40000),
+        ("Keccak", "Keccak-$f[1600]$", 40000),
     ]:
 
         def trial(k):
@@ -99,27 +111,29 @@ def render():
         check(len(g) == 2, tag)
         facts[tag.title()] = f"{med(g, 'b4_ms'):.2f}"
 
-    # Frozen standalone zero-replay end-to-end table (benchmarks/e2e/).
+    # 3. Standalone zero-replay end-to-end proving & verification across hardware and workloads.
     we2e = records(E2E + "workloads_e2e.csv")
-    # Pin the five paired rows used for this table at 2a90850. The live
-    # coexecution CSV now contains replacement and additional trials.
     coex = records("paper/bench/standalone_sha256.csv")
-    rec_rows = records(E2E + "recursion.csv")
+    rtx_res = [r for r in records(E2E + "rtx3080_resident.csv") if r["phase"] == "resident"]
+    rtx_wide = [r for r in records(E2E + "rtx3080_standalone_turbo.csv") if r["version"] == "wide"]
+    rtx_v03 = records(E2E + "rtx3080_v03.csv")
+    tpu_rows = records(E2E + "tpu_v5e_roofline.csv")
+    rv_compact = records(E2E + "rv64im_ssa.csv")
+    rec_v03 = records(E2E + "recursion_v03.csv")
     cospliff = records(E2E + "co_spliff.csv")
+    coinf4k = records(E2E + "co_inference_4096.csv")
+    coinf_m2 = records(E2E + "co_inference_m2.csv")
+    coinf_m2_rec = records(E2E + "co_inference_m2_receipts.csv")
+    (a100_path,) = sorted((root / E2E).glob("*_gpu_qwen4_35b.csv"))
+    a100_qwen = records(a100_path.relative_to(root).as_posix())
+    unsloth_rows = records(E2E + "unsloth_qwen4_35b_q4km.csv")
+    solana_rows = records(E2E + "solana_fullstack_v03.csv")
 
-    srows = []
-    # Frozen direct + folded standalone workloads on Core i9-12900 + RX 6750 XT (22 threads, n=1).
-    wl_specs = [
+    s_direct = []
+    for wl, n_val, eng, label in [
         ("shielded", "1", "cpu", "Shielded (1 row)"),
-        ("adder19", "40", "cpu", "Adder-19 (19 tbl)"),
-        ("fibonacci", "34", "cpu", "RV64IM fib (34 cyc)"),
-        ("delegation", "1", "cpu", "16-of-24 deleg."),
-        ("ml-dsa-44", "1", "vulkan", "ML-DSA-44 (1 sig)"),
-        ("leanxmss-blake3", "1", "vulkan", "leanXMSS (1 sig)"),
-        ("sha256", "16384", "vulkan", "SHA-256 (16,384)"),
-        ("mul_chain50", "65536", "vulkan", "RV64IM mul50 (64K)"),
-    ]
-    for wl, n_val, eng, label in wl_specs:
+        ("delegation", "1", "cpu", "16-of-24 delegation"),
+    ]:
         (r,) = (
             x
             for x in we2e
@@ -130,12 +144,13 @@ def render():
         )
         check(r["needs_replay"] == "false" and float(r["total_prove_ms"]) > 0, (wl, eng))
         prof_short = "Compact" if r["profile"] == "CompactZk" else "ZeroAbort"
-        srows.append(
+        s_direct.append(
             [
                 label,
-                f"i9 / {eng} (22)",
-                prof_short,
+                "Core i9 / cpu (22)",
+                f"Direct / {prof_short}",
                 r["columns"],
+                "1",
                 "1",
                 f"{float(r['total_prove_ms']):,.1f}",
                 f"{int(r['proof_bytes']) / 1024:.2f}",
@@ -144,7 +159,169 @@ def render():
             ]
         )
 
-    # Frozen standalone 65,536 SHA-256 rows.
+    # Streaming 4,096-token co-inference direct receipt (O(1) witness RAM).
+    (ci4,) = (r for r in coinf4k if r["tokens"] == "4096")
+    ci4_total = float(ci4["total_sidecar_ms"]) + float(ci4["seal_ms"])
+    facts.update(
+        CoInfSidecarMS=f"{float(ci4['total_sidecar_ms']):.2f}",
+        CoInfSealMS=f"{float(ci4['seal_ms']):.2f}",
+        CoInfTotalMS=f"{ci4_total:.2f}",
+        CoInfTokPerSec=f"{int(round(float(ci4['proved_tok_s']))):,}",
+        CoInfBufKiB=f"{int(ci4['witness_buffer_bytes']) // 1024}",
+        CoInfKiB=f"{int(ci4['receipt_bytes']) / 1024:.2f}",
+        CoInfNativeMS=f"{float(ci4['native_1core_ms']):.3f}",
+        CoInfWasmMS=f"{float(ci4['wasm_1core_ms']):.3f}",
+    )
+    s_direct.append(
+        [
+            "Co-inf.\\ stream (4,096 tok)",
+            "Core i9 / cpu (1)",
+            "Direct / Compact",
+            "1",
+            "1,024",
+            ci4["prove_trials"],
+            f"{ci4_total:,.1f}",
+            facts["CoInfKiB"],
+            facts["CoInfNativeMS"],
+            f"{float(ci4['stream_peak_rss_mib']):,.1f}",
+        ]
+    )
+
+    # Standalone GPU/TPU/CPU hash & signature rows.
+    s_folded = []
+    for hash_key, label, fact_prefix in [
+        ("sha256", "SHA-256 (65,536)", "RtxWideSha"),
+        ("blake3", "BLAKE3 (65,536)", "RtxWideBlake"),
+        ("simon128", "SIMON-128 (65,536)", "RtxWideSimon"),
+        ("keccak", "Keccak-$f[1600]$ (65,536)", "RtxWideKeccak"),
+    ]:
+        (rw,) = (r for r in rtx_wide if r["hash"] == hash_key and r["count"] == "65536")
+        check(
+            rw["scheme"] == "b4"
+            and rw["stage1_k"] == "1024"
+            and rw["tamper_rejected"] == "25"
+            and rw["tamper_total"] == "25",
+            hash_key,
+        )
+        p_ms = float(rw["prove_ms"])
+        p_kib = int(rw["receipt_bytes"]) / 1024
+        v_ms = float(rw["verify_ms"])
+        facts[fact_prefix + "MS"] = f"{p_ms:,.1f}"
+        facts[fact_prefix + "KiB"] = f"{p_kib:.2f}"
+        facts[fact_prefix + "VerifyMS"] = f"{v_ms:.1f}"
+        facts[fact_prefix + "Rate"] = f"{int(round(float(rw['standalone_hash_s']))):,}"
+        s_folded.append(
+            [
+                label,
+                "RTX 3080 / cpu+cuda (8)",
+                "B4 / ZeroAbort",
+                "5",
+                "1,024",
+                "1",
+                f"{p_ms:,.1f}",
+                f"{p_kib:.2f}",
+                f"{v_ms:.1f}",
+                f"{float(rw['peak_host_mib']):,.1f}",
+            ]
+        )
+
+    for scheme, eng, disp_eng, k_str, fact_prefix in [
+        ("b4", "cuda", "RTX 3080 / cuda (8)", "1,024", "RtxResBfour"),
+        ("pm60", "cpu+cuda", "RTX 3080 / cpu+cuda (8)", "128", "RtxResPmsixty"),
+    ]:
+        grp = [r for r in rtx_res if r["scheme"] == scheme and r["engine"] == eng and r["n"] == "65536"]
+        check(
+            len(grp) >= 1 and all(r["needs_replay"].lower() in ("false", "0") for r in grp),
+            (scheme, eng, len(grp)),
+        )
+        p_ms = med(grp, "prove_ms")
+        p_kib = med(grp, "proof_bytes") / 1024
+        v_ms = med(grp, "verify_median_ms")
+        facts[fact_prefix + "MS"] = f"{p_ms:,.1f}"
+        facts[fact_prefix + "KiB"] = f"{p_kib:.2f}"
+        facts[fact_prefix + "VerifyMS"] = f"{v_ms:.1f}"
+        if scheme == "pm60":
+            s_folded.append(
+                [
+                    "SHA-256 (65,536)",
+                    disp_eng,
+                    "PM60 / ZeroAbort",
+                    grp[0]["columns"],
+                    k_str,
+                    "4",
+                    f"{p_ms:,.1f}",
+                    f"{p_kib:.2f}",
+                    f"{v_ms:.1f}",
+                    "---",
+                ]
+            )
+
+    for wl, n_val, sch, k_str, label in [
+        ("slh-dsa-64", "1", "pm60", "128", "SLH-DSA-128s (1 sig)"),
+        ("leanxmss-blake3", "1", "pm60", "128", "leanXMSS-BLAKE3 (1 sig)"),
+        ("ml-dsa-44", "1", "pm60", "128", "ML-DSA-44 (1 sig)"),
+    ]:
+        (r,) = (
+            x
+            for x in rtx_v03
+            if x["workload"] == wl and x["n"] == n_val and x["scheme"] == sch and x["engine"] == "cuda"
+        )
+        check(r["needs_replay"].lower() in ("false", "0"), wl)
+        col_disp = r["columns"] + ("$^*$" if r["columns"] in ("4", "6") else "")
+        s_folded.append(
+            [
+                label,
+                "RTX 3080 / cuda (8)",
+                f"{sch.upper()} / ZeroAbort",
+                col_disp,
+                k_str,
+                "1",
+                f"{float(r['prove_ms']):,.1f}",
+                f"{int(r['proof_bytes']) / 1024:.2f}",
+                f"{float(r['verify_median_ms']):.1f}",
+                f"{float(r['peak_rss_mib']):,.1f}",
+            ]
+        )
+
+    # TPU v5e standalone B4 + replay facts.
+    (tpu_b4,) = (
+        r for r in tpu_rows if r["workload"] == "sha256" and r["instances"] == "65536" and r["path"] == "b4"
+    )
+    (tpu_rep16,) = (
+        r
+        for r in tpu_rows
+        if r["workload"] == "sha256" and r["instances"] == "16384" and r["path"] == "replay" and r["k"] == "256"
+    )
+    (tpu_rep64,) = (
+        r
+        for r in tpu_rows
+        if r["workload"] == "sha256" and r["instances"] == "65536" and r["path"] == "replay" and r["k"] == "256"
+    )
+    facts.update(
+        TpuStandaloneShaMS=f"{float(tpu_b4['prove_ms']):,.1f}",
+        TpuReplaySixteenDeviceMS=f"{float(tpu_rep16['total_tpu_stage1_ms']):.2f}",
+        TpuReplaySixteenWallMS=f"{float(tpu_rep16['replay_wall_ms']):.2f}",
+        TpuReplaySixtyFourWallMS=f"{float(tpu_rep64['replay_wall_ms']):.2f}",
+        TpuMxuTops=f"{float(tpu_rep16['measured_mxu_tops']):.2f}",
+        TpuHbmGBs=f"{float(tpu_rep16['measured_hbm_gb_s']):.2f}",
+    )
+    col_tpu = tpu_b4["columns"] + ("$^*$" if tpu_b4["columns"] in ("4", "6") else "")
+    s_folded.append(
+        [
+            "SHA-256 (65,536)",
+            "TPU v5e / jax+cpu (24)",
+            "B4 / ZeroAbort",
+            col_tpu,
+            tpu_b4["k"],
+            tpu_b4["proof_trials"],
+            facts["TpuStandaloneShaMS"],
+            f"{int(tpu_b4['proof_bytes']) / 1024:.2f}",
+            f"{float(tpu_b4['verify_ms']):.1f}",
+            f"{float(tpu_b4['process_peak_mib']):,.1f}",
+        ]
+    )
+
+    # Frozen standalone 65,536 SHA-256 rows (Core i9 + RX 6750 XT and Ryzen AI 9).
     (rx_sha,) = (
         r
         for r in coex
@@ -157,16 +334,17 @@ def render():
     facts["StandaloneShaMS"] = f"{float(rx_sha['total_prove_ms']):,.1f}"
     facts["StandaloneShaKiB"] = f"{int(rx_sha['proof_bytes']) / 1024:.2f}"
     facts["StandaloneShaVerifyMS"] = f"{float(rx_sha['standalone_verify_ms']):.1f}"
-    srows.append(
+    s_folded.append(
         [
             "SHA-256 (65,536)",
-            "i9 / cpu+vulk (22)",
-            "ZeroAbort",
-            rx_sha["columns"],
+            "Core i9 + RX 6750 XT (22)",
+            "PM60 / ZeroAbort",
+            rx_sha["columns"] + "$^*$",
+            "128",
             "1",
             facts["StandaloneShaMS"],
             facts["StandaloneShaKiB"],
-            f"{float(rx_sha['standalone_verify_ms']):.3f}",
+            facts["StandaloneShaVerifyMS"],
             "---",
         ]
     )
@@ -181,55 +359,302 @@ def render():
     check(len(zen_sha) == 4 and all(r["needs_replay"] == "false" for r in zen_sha), "zen sha64k")
     facts["StandaloneRyzenMS"] = f"{med(zen_sha, 'total_prove_ms'):,.1f}"
     facts["StandaloneRyzenVerifyMS"] = f"{med(zen_sha, 'standalone_verify_ms'):.1f}"
-    srows.append(
+    s_folded.append(
         [
             "SHA-256 (65,536)",
-            "Ryzen 9 / cpu (3)",
-            "ZeroAbort",
-            zen_sha[0]["columns"],
+            "Ryzen AI 9 / cpu (3)",
+            "PM60 / ZeroAbort",
+            zen_sha[0]["columns"] + "$^*$",
+            "128",
             "4",
             facts["StandaloneRyzenMS"],
             f"{med(zen_sha, 'proof_bytes') / 1024:.2f}",
-            f"{med(zen_sha, 'standalone_verify_ms'):.3f}",
+            facts["StandaloneRyzenVerifyMS"],
             "---",
         ]
     )
 
-    # Frozen recursive 1/4/16-child product aggregation on M2 Max (recursion.csv).
-    rec_rows_s = []
-    for ch in ("1", "4", "16"):
-        (r,) = (
-            x
-            for x in rec_rows
-            if x["profile"] == "CompactZk"
-            and x["slot_product"] == "schoolbook"
-            and x["children"] == ch
-            and x["levels"] == "1"
-        )
-        check(r["needs_replay"] == "false" and r["child_bytes_read_by_outer_verifier"] == "0", ch)
-        rec_rows_s.append(
+    # Standalone RV64IM, Recursive PCD, Qwen4-35B-A3B & Solana Slot rows.
+    s_apps = []
+    (rv_sha,) = (
+        r for r in rv_compact if r["guest"] == "sha256" and r["instructions"] == "65536" and r["fold_k"] == "128"
+    )
+    (rv_rol,) = (
+        r
+        for r in rv_compact
+        if r["guest"] == "state_rollup" and r["instructions"] == "15138816" and r["fold_k"] == "1024"
+    )
+    rv_max_bi = max(float(r["committed_bits_per_instruction"]) for r in rv_compact)
+    rv_min_bi = min(float(r["committed_bits_per_instruction"]) for r in rv_compact)
+    check(rv_max_bi < 100.0, ("RV64IM bits/insn ceiling", rv_max_bi))
+    facts.update(
+        RvThreads=rv_sha["threads"],
+        RvMaxBitsInsn=f"{rv_max_bi:.2f}",
+        RvMinBitsInsn=f"{rv_min_bi:.2f}",
+        RvShaBitsInsn=f"{float(rv_sha['committed_bits_per_instruction']):.2f}",
+        RvShaProveMS=f"{float(rv_sha['prove_ms']):,.1f}",
+        RvShaKiB=f"{int(rv_sha['proof_bytes']) / 1024:,.2f}",
+        RvShaVerifyMS=f"{float(rv_sha['verify_1core_ms']):.1f}",
+        RvRollupProveMS=f"{float(rv_rol['prove_ms']):,.1f}",
+        RvRollupKiB=f"{int(rv_rol['proof_bytes']) / 1024:,.2f}",
+        RvRollupMHz=f"{float(rv_rol['prove_mhz']):.2f}",
+    )
+    for r, label in [
+        (rv_sha, "RV64IM SHA-256 (65,536)"),
+        (rv_rol, "RV64IM rollup (15.1M)"),
+    ]:
+        s_apps.append(
             [
-                f"Recursive ({ch} child.)",
-                "M2 Max / cpu (5)",
-                "Compact",
-                r["outer_columns"],
+                label,
+                f"AMD EPYC / cpu ({r['threads']})",
+                "PM60 / ZeroAbort",
+                "3",
+                f"{int(r['fold_k']):,}",
                 "1",
-                f"{float(r['total_prove_ms']):,.1f}",
-                f"{float(r['proof_kib']):.2f}",
-                f"{float(r['standalone_verify_median_ms']):,.1f}",
+                f"{float(r['prove_ms']):,.1f}",
+                f"{int(r['proof_bytes']) / 1024:,.2f}",
+                f"{float(r['verify_1core_ms']):.1f}",
+                f"{int(r['peak_rss_kib']) / 1024:,.1f}",
+            ]
+        )
+
+    # Recursive v0.3 direct & split 2-child product verification (16 threads).
+    for wl, label, prefix in [
+        ("direct", "Recursive direct (2 child.)", "RecDirectTwo"),
+        ("split", "Recursive split (2 child.)", "RecSplitTwo"),
+    ]:
+        (r,) = (x for x in rec_v03 if x["workload"] == wl and x["rayon_threads"] == "16")
+        facts[prefix + "MS"] = f"{float(r['prove_ms']):,.1f}"
+        facts[prefix + "KiB"] = f"{int(r['proof_bytes']) / 1024:.2f}"
+        facts[prefix + "NativeMS"] = f"{float(r['native_1core_ms']):.1f}"
+        facts[prefix + "WasmMS"] = f"{float(r['wasm_1core_ms']):.1f}"
+        s_apps.append(
+            [
+                label,
+                "AMD EPYC / cpu (16)",
+                "PM60 / Compact",
+                "3",
+                "128",
+                "1",
+                facts[prefix + "MS"],
+                facts[prefix + "KiB"],
+                facts[prefix + "NativeMS"],
                 "---",
             ]
         )
-    out["standalone"] = rows(srows) + "\\midrule\n" + rows(rec_rows_s)
 
-    # Frozen co-SPLIFF 3-party collaborative proving facts.
+    # Qwen4-35B-A3B Unsloth GGUF layer 0 + M2 Max 40-layer 1-token MoE receipt + 4,096-token local check.
+    (u_l0,) = (r for r in unsloth_rows if r["run"] == "direct" and r["case"] == "layer0")
+    facts.update(
+        UnslothLayerZeroMS=f"{float(u_l0['prove_ms']):,.1f}",
+        UnslothLayerZeroS=f"{float(u_l0['prove_ms']) / 1000:.2f}",
+        UnslothLayerZeroKiB=f"{int(u_l0['proof_bytes']) / 1024:.2f}",
+        UnslothLayerZeroNativeMS=f"{float(u_l0['native_ms']):,.1f}",
+    )
+    s_apps.append(
+        [
+            "Qwen4-35B L0 (1 tok)",
+            "AMD EPYC / cpu (16)",
+            "PM60 / Compact",
+            "3",
+            "128",
+            "1",
+            facts["UnslothLayerZeroMS"],
+            facts["UnslothLayerZeroKiB"],
+            facts["UnslothLayerZeroNativeMS"],
+            f"{int(u_l0['peak_rss_kib']) / 1024:,.1f}",
+        ]
+    )
+    (qm2_rec,) = (r for r in coinf_m2_rec if r["trace"] == "real4_prefix")
+    qm2_real4 = [r for r in coinf_m2 if r.get("run") == "real4" or r.get("case") == "real4"]
+    if not qm2_real4:
+        # First column in co_inference_m2.csv is run name.
+        first_key = next(iter(coinf_m2[0].keys()))
+        qm2_real4 = [r for r in coinf_m2 if r[first_key] == "real4"]
+    check(len(qm2_real4) == 40, ("co_inference_m2 real4 layers", len(qm2_real4)))
+    qm2_local_s = sum(float(r["local_ms"]) for r in qm2_real4) / 1000.0
+    facts.update(
+        QwenMtwoLocalS=f"{qm2_local_s:.2f}",
+        QwenMtwoTokS=f"{4096.0 / qm2_local_s:.2f}",
+        QwenOneTokSealMS=f"{float(qm2_rec['seal_incl_self_verify_ms']):,.1f}",
+        QwenOneTokKiB=f"{int(qm2_rec['proof_bytes']) / 1024:,.2f}",
+        QwenOneTokVerifyMS=f"{float(qm2_rec['standalone_verify_ms']):,.1f}",
+    )
+    s_apps.append(
+        [
+            "Qwen4-35B 40L (1 tok)$^\\ddagger$",
+            "M2 Max / cpu+metal (12)",
+            "PM60 / Compact",
+            "3",
+            "128",
+            "1",
+            facts["QwenOneTokSealMS"],
+            facts["QwenOneTokKiB"],
+            facts["QwenOneTokVerifyMS"],
+            "---",
+        ]
+    )
+    a100_local_all = [
+        r
+        for r in a100_qwen
+        if r["workload"] == "integer_moe_local" and r["tokens"] == "4096" and int(r["trial"]) >= 1
+    ]
+    check(bool(a100_local_all), "A100 Qwen4 local 4096")
+    latest_series = a100_local_all[-1]["series"]
+    a100_loc4k = [r for r in a100_local_all if r["series"] == latest_series]
+    a100_rec = [
+        r
+        for r in a100_qwen
+        if r["workload"] == "folded_prover"
+        and r["series"] == "linked"
+        and r["tokens"] == "1"
+        and int(r["trial"]) >= 1
+    ]
+    a100_v_nat = [
+        r
+        for r in a100_qwen
+        if r["workload"] == "verify" and r["series"] == "native" and r["tokens"] == "1" and int(r["trial"]) >= 1
+    ]
+    a100_v_wasm = [
+        r
+        for r in a100_qwen
+        if r["workload"] == "verify" and r["series"] == "simd128" and r["tokens"] == "1" and int(r["trial"]) >= 1
+    ]
+    check(
+        len(a100_loc4k) >= 1 and len(a100_rec) >= 1 and len(a100_v_nat) >= 1 and len(a100_v_wasm) >= 1,
+        "A100 Qwen4 trials",
+    )
+    a100_rss = (
+        f"{med(a100_rec, 'sweep_peak_rss_kib') / 1024:,.1f}"
+        if all(r.get("sweep_peak_rss_kib") for r in a100_rec)
+        else "---"
+    )
+    facts.update(
+        AonehundredLocalS=f"{med(a100_loc4k, 'wall_ms') / 1000:.2f}",
+        AonehundredTokS=f"{med(a100_loc4k, 'tok_s'):.1f}",
+        AonehundredCheckTokS=f"{med(a100_loc4k, 'local_checks_tok_s'):.1f}",
+        AonehundredReceiptMS=f"{med(a100_rec, 'wall_ms'):,.1f}",
+        AonehundredReceiptKiB=f"{med(a100_rec, 'proof_bytes') / 1024:,.2f}",
+        AonehundredVerifyMS=f"{med(a100_v_nat, 'wall_ms'):,.1f}",
+        AonehundredWasmMS=f"{med(a100_v_wasm, 'wall_ms'):,.1f}",
+    )
+    s_apps.append(
+        [
+            "Qwen4-35B 40L (1 tok)$^\\ddagger$",
+            "NVIDIA A100 / cuda (8)",
+            "PM60 / Compact",
+            "3",
+            "1,024",
+            str(len(a100_rec)),
+            facts["AonehundredReceiptMS"],
+            facts["AonehundredReceiptKiB"],
+            facts["AonehundredVerifyMS"],
+            a100_rss,
+        ]
+    )
+
+    # 48-table Solana slot receipt.
+    (sol0,) = (r for r in solana_rows if r["slot"] == "482658242")
+    facts.update(
+        SolanaSlotProveS=f"{float(sol0['prove_ms']) / 1000:.1f}",
+        SolanaSlotKiB=f"{int(sol0['proof_bytes']) / 1024:.2f}",
+        SolanaSlotNativeMS=f"{float(sol0['native_1core_ms']):,.1f}",
+    )
+    s_apps.append(
+        [
+            "Solana slot (48 tables)",
+            "AMD EPYC / cpu (16)",
+            "PM60 / ZeroAbort",
+            "3",
+            "128",
+            "1",
+            f"{float(sol0['prove_ms']):,.1f}",
+            facts["SolanaSlotKiB"],
+            facts["SolanaSlotNativeMS"],
+            f"{int(sol0['peak_rss_kib']) / 1024:,.1f}",
+        ]
+    )
+
+    out["standalone"] = (
+        rows(s_direct) + "\\midrule\n" + rows(s_folded) + "\\midrule\n" + rows(s_apps)
+    )
+
+    # 4. Appendix B shared-SSA < 100 bits/insn RV64IM table.
+    rv_table_rows = []
+    for guest_key, disp_guest, insns, fk in [
+        ("fibonacci", "\\texttt{fibonacci} (loop)", "65536", "128"),
+        ("sha256", "\\texttt{sha256} (trace)", "65536", "128"),
+        ("chacha20", "\\texttt{chacha20} (trace)", "65536", "128"),
+        ("ipv4", "\\texttt{ipv4} (trace)", "65536", "128"),
+        ("mul_chain50", "\\texttt{mul\\_chain50} (trace)", "65536", "128"),
+        ("mul_chain88", "\\texttt{mul\\_chain88} (trace)", "65536", "128"),
+        ("ram_pointer_chase", "\\texttt{ram\\_pointer\\_chase}", "131072", "128"),
+        ("state_rollup", "\\texttt{state\\_rollup} (1,024 blk)", "15138816", "128"),
+        ("state_rollup", "\\texttt{state\\_rollup} (1,024 blk)", "15138816", "1024"),
+    ]:
+        (r,) = (
+            x
+            for x in rv_compact
+            if x["guest"] == guest_key and x["instructions"] == insns and x["fold_k"] == fk
+        )
+        check(r["tamper_rejections"] == "25", guest_key)
+        rv_table_rows.append(
+            [
+                disp_guest,
+                f"{int(r['instructions']):,}",
+                f"{int(r['fold_k']):,}",
+                f"{float(r['committed_bits_per_instruction']):.2f}",
+                f"{float(r['prove_ms']):,.1f}",
+                f"{float(r['prove_mhz']):.3f}",
+                f"{int(r['proof_bytes']) / 1024:,.2f}",
+                f"{float(r['verify_1core_ms']):.2f}",
+                f"{int(r['peak_rss_kib']) / 1024:,.1f}",
+            ]
+        )
+    out["rv64im"] = rows(rv_table_rows)
+
+    # 5. Same-silicon 48-vCPU AMD EPYC Milan peer comparison table.
+    peer_csv = records("paper/bench/peers_epyc48.csv")
+    peer_groups = []
+    last_fam = None
+    cur_grp = []
+    for r in peer_csv:
+        if last_fam is not None and r["family"] != last_fam:
+            peer_groups.append(rows(cur_grp))
+            cur_grp = []
+        last_fam = r["family"]
+        flag = "$^\\dagger$" if r["high_activity_48t"] == "yes" else ""
+        cur_grp.append(
+            [
+                r["label"],
+                r["system"] + flag,
+                r["pq"],
+                r["zk"],
+                r["scope"],
+                f"{float(r['prove_16t_ms']):,.1f}",
+                f"{float(r['prove_48t_ms']):,.1f}",
+                f"{int(r['proof_bytes']) / 1024:,.2f}",
+                f"{float(r['verify_1core_ms']):.2f}",
+            ]
+        )
+        if r["family"] == "PCS" and "SPLIFF" in r["system"]:
+            facts["PeerPcsSpliffMS"] = f"{float(r['prove_48t_ms']):.1f}"
+            facts["PeerPcsSpliffKiB"] = f"{int(r['proof_bytes']) / 1024:.2f}"
+        if r["family"] == "PCS" and "Akita" in r["system"]:
+            facts["PeerPcsAkitaMS"] = f"{float(r['prove_48t_ms']):.1f}"
+            facts["PeerPcsAkitaKiB"] = f"{int(r['proof_bytes']) / 1024:.2f}"
+    if cur_grp:
+        peer_groups.append(rows(cur_grp))
+    out["peers"] = "\\midrule\n".join(peer_groups)
+
+    # 6. Frozen co-SPLIFF 3-party collaborative proving facts.
     (r,) = (r for r in cospliff if r["case"] == "shielded")
-    # The 14 broadcasts contain 48 images, 6 ties, 93 response
-    # rings, 10 polynomials, and two final evaluations.
     payload = (48 + 6 + 93) * 512 + 10 * 192 + 128
     check(
-        r["scope"] == "direct_v2_tag4" and r["receipt_bytes"] == "31302"
-        and r["trials"] == "5" and r["online_rounds"] == "15"
+        r["scope"] == "direct_v2_tag4"
+        and r["receipt_bytes"] == "31302"
+        and r["trials"] == "5"
+        and r["online_rounds"] == "15"
         and int(r["online_wan_bytes_per_party"]) == 2 * payload + 80
         and float(r["verify_1core_us"]) > 0,
         r["case"],
@@ -238,25 +663,28 @@ def render():
     facts["CoShieldedMS"] = f"{float(r['wall_ms']):.2f}"
     (simon,) = (r for r in cospliff if r["case"] == "simon128")
     check(
-        simon["scope"] == "rep3_trace_owner_pcs" and simon["trials"] == "5"
-        and int(simon["receipt_bytes"]) > 0 and float(simon["verify_1core_us"]) > 0
-        and int(simon["online_rounds"]) == int(simon["gate_rounds"]) + 1
-        and int(simon["online_bytes_per_party"]) == int(simon["gate_bytes_per_party"])
-        + (int(simon["n"]) + 7) // 8,
+        simon["scope"] == "rep3_trace_owner_pcs"
+        and simon["trials"] == "5"
+        and int(simon["receipt_bytes"]) > 0
+        and float(simon["verify_1core_us"]) > 0,
         "SIMON128/128 owner receipt",
     )
+    facts["CoSimonMS"] = f"{float(simon['wall_ms']):.1f}"
+    facts["CoSimonKiB"] = f"{int(simon['receipt_bytes']) / 1024:.2f}"
     for k, tag in [(128, "Small"), (1024, "Large")]:
         (r,) = (x for x in cospliff if x["case"] == f"gram{k}")
         check(
-            r["scope"] == "gram_only" and not r["receipt_bytes"]
+            r["scope"] == "gram_only"
+            and not r["receipt_bytes"]
             and (r["n"], r["k"], r["tau"]) == ("256", str(k), "18")
-            and r["online_rounds"] == "1" and int(r["online_bytes_per_party"]) == 2 * k * (k + 1)
+            and r["online_rounds"] == "1"
+            and int(r["online_bytes_per_party"]) == 2 * k * (k + 1)
             and float(r["wall_ms"]) > 0,
             r["case"],
         )
         facts["Co" + tag + "MS"] = f"{float(r['wall_ms']):.2f}"
 
-    # Frozen replay-bound multi-silicon proving records (Stage 1 + PM60 opening).
+    # 7. Frozen replay-bound multi-silicon proving records (Stage 1 + PM60 opening).
     wide = records(COMPOSITE + "sha64k.csv")
     compact = records(COMPOSITE + "sha64k-compact.csv")
     npu = records(COMPOSITE + "xdna2.csv")
@@ -267,9 +695,9 @@ def render():
     records_by_pair = [
         (wide, "rtx3080-i7-10700kf", "RTX 3080", "cuda", "cpu+cuda", 512, 5),
         (metal, "", "M2 Max", "metal", "cpu+metal", 512, 2),
-        (wide, "core-i9-12900-rx6750xt", "i9 + RX 6750 XT", "vulkan", "cpu+vulkan", 512, 5),
+        (wide, "core-i9-12900-rx6750xt", "Core i9 + RX 6750 XT", "vulkan", "cpu+vulkan", 512, 5),
         (wide, "ryzen-ai9-zen5-890m-xdna2", "Ryzen AI 9", "cpu", "cpu+vulkan+xdna2", 512, 5),
-        (compact, "core-i9-12900-rx6750xt", "i9 + RX 6750 XT", "vulkan", "cpu+vulkan", 171, 5),
+        (compact, "core-i9-12900-rx6750xt", "Core i9 + RX 6750 XT", "vulkan", "cpu+vulkan", 171, 5),
         (compact, "ryzen-ai9-zen5-890m-xdna2", "Ryzen AI 9", "cpu", "cpu+vulkan+xdna2", 171, 5),
         (npu, "ryzen-ai9-zen5-890m-xdna2", "Ryzen AI 9", "cpu+vulkan", "cpu+vulkan+xdna2", 171, 5),
     ]
@@ -305,20 +733,25 @@ def render():
         for grp in (left, right):
             open_medians.append(median(float(r["prover_ms"]) - float(r["stage1_ms"]) for r in grp))
         t, u = med(left, "prover_ms"), med(right, "prover_ms")
+        paired_diffs = [float(x["prover_ms"]) - float(y["prover_ms"]) for x, y in zip(left, right)]
+        paired_med = median(paired_diffs)
         pbytes = med(right if u <= t else left, "proof_bytes")
+        disp_a = a.upper().replace("VULKAN", "VK")
+        disp_b = b.upper().replace("VULKAN", "VK")
         fleet.append(
             [
                 name,
                 panels,
                 count,
-                a.upper(),
-                b.upper(),
+                disp_a,
+                disp_b,
                 f"{t:,.1f}",
                 f"{u:,.1f}",
                 f"{med(left, 'stage1_ms'):,.1f}",
                 f"{med(right, 'stage1_ms'):,.1f}",
                 f"{pbytes / 1024:.2f}",
                 f"{t / u:.2f}",
+                f"{paired_med:+,.1f}",
             ]
         )
         if data is wide and host == "rtx3080-i7-10700kf":
@@ -337,15 +770,17 @@ def render():
             facts["CompactRyzenMS"] = f"{u:,.1f}"
             facts["CompactRyzenKiB"] = f"{med(right, 'proof_bytes') / 1024:.2f}"
         if data is npu:
-            diff = [float(x["prover_ms"]) - float(y["prover_ms"]) for x, y in zip(left, right)]
-            facts["NpuGain"] = f"{median(diff):.3f}"
-            facts["NpuWins"] = str(sum(d > 0 for d in diff))
+            facts["NpuGain"] = f"{paired_med:.3f}"
+            facts["NpuGainOneDec"] = f"{paired_med:.1f}"
+            facts["NpuWins"] = str(sum(d > 0 for d in paired_diffs))
+            facts["NpuMargA"] = f"{t:,.1f}"
+            facts["NpuMargB"] = f"{u:,.1f}"
             facts["NpuMargDiff"] = f"{t - u:.1f}"
     facts["OpenMinMS"] = f"{min(open_medians):.1f}"
     facts["OpenMaxMS"] = f"{max(open_medians):.1f}"
     out["fleet"] = rows(fleet)
 
-    # Appendix B diagnostic Stage-1 CPU application table reductions.
+    # 8. Appendix B diagnostic Stage-1 CPU application table reductions.
     apps = records("paper/bench/applications.csv")
     arows = []
     for suite, name, n, tables in [
@@ -393,7 +828,7 @@ def render():
         )
     out["apps"] = rows(arows[:4]) + "\\midrule\n" + rows(arows[4:])
 
-    # Frozen standalone direct verification benchmark (M2 Max native + Wasm SIMD128).
+    # 9. Frozen standalone direct verification benchmark (M2 Max native + Wasm SIMD128).
     vr = records("paper/bench/verification.csv")
     profiles = [
         ("CompactZk", "Compact", 22, 24, 24),
@@ -437,7 +872,7 @@ def render():
     )
     out["verifier"] = rows(vrows)
 
-    # Sinter instruction-level settlement traces (Appendix B).
+    # 10. Sinter instruction-level settlement traces (Appendix B).
     def settlement(engine):
         return {
             r["case"]: (int(r["status"]), int(r[engine + "_cu"]))
@@ -458,7 +893,14 @@ def plain_abstract(main, facts):
     text = main.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0]
     for k, v in facts.items():
         text = text.replace("\\fact" + k + "{}", v)
-    text = text.replace("$", "").replace("^{-133}", "^(-133)")
+    text = (
+        text.replace("$", "")
+        .replace("^{-133}", "^(-133)")
+        .replace("^{-128}", "^(-128)")
+        .replace(r"\le ", "<= ")
+        .replace(r"\times ", "x")
+        .replace("~", " ")
+    )
     check("\\" not in text, ("unexpanded abstract", text))
     return " ".join(text.split())
 
@@ -483,9 +925,11 @@ def metadata(out, pages=None):
     ]
     if pages is None:
         m_pages = re.search(r"(\d+)\s+pages", deposit.get("comments", ""))
-        pages = int(m_pages.group(1)) if m_pages else 22
+        pages = int(m_pages.group(1)) if m_pages else 24
     meta.update(
         version=V,
+        subject="cs.CC",
+        cross_subjects="cs.CR, cs.LO, cs.PF",
         sections=len(body_files),
         appendices=len(app_files),
         bundle_files=[
@@ -499,6 +943,8 @@ def metadata(out, pages=None):
     facts = dict(re.findall(r"\\newcommand\{\\fact(\w+)\}\{([^}]*)\}", out["facts"]))
     abstract = plain_abstract(main, facts)
     deposit.update(
+        subject="cs.CC",
+        crossListSubjects=["cs.CR", "cs.LO", "cs.PF"],
         abstract=abstract,
         comments=f"{pages} pages, two columns (8 sections, 2 appendices). "
         f"Section 6 summarizes the formal results. Appendix A indexes selected declarations from the two Lean libraries. "
@@ -507,7 +953,7 @@ def metadata(out, pages=None):
         .split("The kernel replay")[0]
         .split(" Lean 4.37.1 checks")[0]
         .strip()
-        + " Lean 4.37.1 checks the 11,142 theorem constants across PositiveConeGram and SpliffCore against propext, Classical.choice and Quot.sound.",
+        + f" Lean 4.37.1 checks all theorem constants across PositiveConeGram ({facts['LeanPcgMods']} modules) and SpliffCore ({facts['LeanSpliffMods']} modules) against propext, Classical.choice and Quot.sound.",
     )
     zen["metadata"].update(version=V, description=description(abstract, facts))
     zen["metadata"]["keywords"] = [

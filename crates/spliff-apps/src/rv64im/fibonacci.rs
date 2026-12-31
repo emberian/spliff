@@ -98,9 +98,10 @@ pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
         }
     }
     let sum = x.wrapping_add(y);
-    w.packed(t, rows, move |out| {
-        out.generated::<2>(|i| values[i]);
-        out.pointer(time, |i| i as u64);
+    stream::install(&mut w, t, rows, |i, out| {
+        out.put(values[i][0], 64);
+        out.put(values[i][1], 64);
+        out.pointer(i as u64, time);
     });
     // Public image digest, PC, 32 registers and four RAM words.
     let mut exit = public_table("exit", 328 * 8, 0);

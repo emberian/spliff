@@ -11,14 +11,65 @@ fn table_id(w: &Witness, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no table {name}"))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Site {
+    id: usize,
+    row: usize,
+    slot: kernel::Slot,
+}
+
+fn hint(t: &TableSpec, wire: u32) -> usize {
+    t.forward_schedule
+        .iter()
+        .find_map(|op| match *op {
+            BitSliceOp::Hint { dst, hint_idx } if dst == wire => Some(hint_idx as usize),
+            _ => None,
+        })
+        .unwrap()
+}
+
+// Recover a cycle's position independently of the packed stream.
+fn sites(code: &[u8], n: usize) -> Vec<Site> {
+    let (m, trace, rom) = run(code, n).unwrap();
+    let layout = Layout {
+        pc_bits: rom.len().next_power_of_two().ilog2().max(3) as u8,
+        time: n.next_power_of_two().ilog2().max(1) as u8,
+        image_bytes: code.len() as u32,
+        chase: sparse_pairs(&trace),
+    };
+    let data = Data::new(trace, rom, (m.pc - START) / 4);
+    let mut out = vec![Site::default(); n];
+    for batch in layout.compile(&data, groups(&data), code, &mut vec![], &mut vec![]) {
+        for block in batch.blocks {
+            for (row, (start, _)) in block.starts.into_iter().enumerate() {
+                for (off, &slot) in block.slots.iter().enumerate() {
+                    out[start as usize + off] = Site {
+                        id: block.id as usize,
+                        row,
+                        slot,
+                    };
+                }
+            }
+        }
+    }
+    assert!(out.iter().all(|s| s.id != 0));
+    out
+}
+
+fn public_bits(w: &Witness, id: usize) -> Vec<bool> {
+    (0..w.srel.tables[id].public_ties as usize)
+        .map(|i| w.statement[i / 8] >> (i % 8) & 1 != 0)
+        .collect()
+}
+
 fn inputs(w: &Witness, id: usize, row: usize) -> Vec<bool> {
     let t = &w.srel.tables[id];
-    assert_eq!(t.public_ties, 0);
+    let mut public = vec![0; t.public_ties.div_ceil(32) as usize];
     let mut h = vec![0; t.num_hints as usize];
-    w.streams[id].fill_batch(row as u64, 1, &mut [], &mut h);
+    w.streams[id].fill_batch(row as u64, 1, &mut public, &mut h);
     let hints = h.into_iter().map(|x| x != 0).collect::<Vec<_>>();
     assert!(
-        t.check_forward_satisfies_matrix(&[], &hints),
+        t.check_forward_satisfies_matrix(&public_bits(w, id), &hints),
         "{} row {row}",
         t.name
     );
@@ -50,7 +101,7 @@ fn reject_bit(w: &Witness, id: usize, row: usize, bit: usize) {
     let mut h = inputs(w, id, row);
     let t = &w.srel.tables[id];
     let valid = |h: &[bool]| {
-        t.checked_row(&[], h)
+        t.checked_row(&public_bits(w, id), h)
             .is_some_and(|r| products_valid(&w.srel.hotwire.as_ref().unwrap().bindings, id, &r))
     };
     assert!(valid(&h));
@@ -202,26 +253,25 @@ fn accepts(srel: SrelBundle, statement: &[u8], streams: &[&dyn TableInputStream]
 
 /// Execute `code` so that the instruction under test retires last, then
 /// substitute `result` for the value it wrote. The final machine state,
-/// the trace, the statement, the register table and every fixed link
-/// agree with the substituted value. Only the kernel row of that last
+/// the trace, the statement and every fixed link agree with the
+/// substituted value. Only the slot of that last
 /// retirement still carries the auxiliary inputs of the true result.
 fn substituted(name: &str, code: &[u8], n: usize, result: u64) -> Result<Witness> {
     let (mut m, mut t, rom) = run(code, n)?;
     let d = rom[*t.pc.last().unwrap() as usize];
     assert_ne!(d.rd, 0);
     let last = t.operands.last_mut().unwrap();
-    last[3] = result;
+    last[2] = result;
     m.regs[d.rd] = result;
     witness(name, code, m, t, rom)
 }
 
-/// High half, carries and tiles in the order of the kernel inputs,
-/// recomputed from the six tiles alone.
+/// Recompute both low-window carries from the five tile values.
 fn product_inputs(tiles: &[u64]) -> Vec<bool> {
-    let mut sums = [0u64; 4];
-    for (tile, &value) in multiply::tiles().zip(tiles) {
+    let mut sums = [0u64; 2];
+    for (tile, &value) in multiply::tiles(true).zip(tiles) {
         assert_eq!(value >> tile.width(), 0);
-        for bit in 0..tile.width() {
+        for bit in 0..tile.width().min(64 - tile.a - tile.b) {
             let k = tile.a + tile.b + bit;
             sums[(k / 32) as usize] += (value >> bit & 1) << (k % 32);
         }
@@ -232,25 +282,19 @@ fn product_inputs(tiles: &[u64]) -> Vec<bool> {
     let mut carries = 0;
     for (limb, sum) in sums.into_iter().enumerate() {
         let total = sum + carry;
-        if limb >= 2 {
-            put(total & 0xffff_ffff, 32);
-        }
         carry = total >> 32;
-        if limb < 3 {
-            assert!(carry < 8);
-            carries |= carry << (3 * limb);
-        }
+        assert!(carry < 8);
+        carries |= carry << (3 * limb);
     }
-    assert_eq!(carry, 0);
-    put(carries, 9);
-    for (tile, &value) in multiply::tiles().zip(tiles) {
+    put(carries, 6);
+    for (tile, &value) in multiply::tiles(true).zip(tiles) {
         put(value, tile.width());
     }
     assert_eq!(out.len() as u32, multiply::hints(0, false));
     out
 }
 
-fn last_cycle(code: &[u8], n: usize, tag: u32) -> Result<(usize, [u64; 4])> {
+fn last_cycle(code: &[u8], n: usize, tag: u32) -> Result<(usize, [u64; 3])> {
     let (_, t, rom) = run(code, n)?;
     let cycle =
         t.pc.iter()
@@ -263,18 +307,20 @@ fn last_cycle(code: &[u8], n: usize, tag: u32) -> Result<(usize, [u64; 4])> {
 fn product_and_division_forgeries() -> Result<()> {
     for name in ["mul_chain50", "mul_chain88"] {
         let w = execute(name, 128)?;
-        let id = table_id(&w, "isa_833_0");
-        let t = &w.srel.tables[id];
-        assert!(t.constraints.iter().all(SparseRow::is_linear));
-        assert_eq!(multiply::hints(0, false), 393);
-        let base = (t.num_hints - multiply::hints(0, false)) as usize;
-        for bit in [0, 31, 32, 63, 64, 72, 73, 96, 127, 128, 392] {
-            reject_bit(&w, id, 0, base + bit);
+        let code = image(name)?;
+        let loc = sites(code, 128);
+        let site = loc[last_cycle(code, 128, 0x833)?.0];
+        let t = &w.srel.tables[site.id];
+        assert_eq!(multiply::hints(0, false), 222);
+        let base = hint(t, site.slot.aux);
+        for bit in [0, 2, 3, 5, 6, 61, 62, 117, 118, 149, 150, 205, 206, 221] {
+            reject_bit(&w, site.id, site.row, base + bit);
         }
-        let div = table_id(&w, "isa_ab3_0");
-        reject_bit(&w, div, 0, RESULT as usize);
-        let base = (w.srel.tables[div].num_hints - multiply::hints(5, false)) as usize;
-        reject_bit(&w, div, 0, base);
+        let div = loc[last_cycle(code, 128, 0xab3)?.0];
+        let t = &w.srel.tables[div.id];
+        for wire in [div.slot.z, div.slot.aux] {
+            reject_bit(&w, div.id, div.row, hint(t, wire));
+        }
     }
     Ok(())
 }
@@ -282,7 +328,7 @@ fn product_and_division_forgeries() -> Result<()> {
 #[test]
 fn product_link_width_and_wire_bounds() -> Result<()> {
     let mut w = execute("mul_chain50", 128)?;
-    let id = table_id(&w, "isa_833_0");
+    let id = table_id(&w, "alu_step");
     let rows: Vec<_> = w
         .streams()
         .iter()
@@ -314,25 +360,21 @@ fn product_link_width_and_wire_bounds() -> Result<()> {
 }
 
 #[test]
-fn product_links_bind_the_unused_high_half() -> Result<()> {
-    // MUL x1,x0,x0. Set bit 127 of the full product and the matching
-    // top bit of the last partial together on the last active row.
-    // This preserves every local equation and the entire public state.
+fn product_links_bind_discarded_tile_bits() -> Result<()> {
+    // Change the discarded top bit of the last 8x8 product. It does
+    // not enter a limb equation but the whole product is still bound.
     for n in [1, 129] {
         let mut words = vec![0x020000b3; n];
         words.push(0x73);
         let code = program(&words);
         let w = build("mul", &code, n)?;
-        let id = table_id(&w, "isa_833_0");
-        let end = w.srel.tables[id].num_hints as usize;
+        let Site { id, row, slot } = sites(&code, n)[n - 1];
+        let end = hint(&w.srel.tables[id], slot.aux) + multiply::hints(0, false) as usize;
         let changed = Patched {
             src: w.streams[id].as_ref(),
-            row: n as u64 - 1,
+            row: row as u64,
             public: vec![],
-            hints: vec![
-                (end - multiply::hints(0, false) as usize + 63, true),
-                (end - 1, true),
-            ],
+            hints: vec![(end - 1, true)],
         };
         let vk = key("mul", &code, n);
         let mut streams = w.streams();
@@ -356,22 +398,22 @@ fn product_links_bind_the_unused_high_half() -> Result<()> {
 // A MUL whose stored product, carries, tiles and result all describe
 // a*b + 2^32. Bit 32 of the first tile carries the lie. Every equation of
 // every row holds, and so does every copy, ROM and memory link, because
-// the rest of the execution uses the forged value. The six product links
+// the rest of the execution uses the forged value. The five product links
 // of the kernel are the only statement about a*b itself.
 #[test]
 fn forged_product_is_refused_by_its_product_link() -> Result<()> {
     let code = image("mul_chain50")?;
-    let (cycle, [x, y, _, z]) = last_cycle(code, 128, 0x833)?;
+    let (cycle, [x, y, z]) = last_cycle(code, 128, 0x833)?;
     assert_eq!(z, x.wrapping_mul(y));
     let w = substituted("mul_chain50", code, cycle + 1, z.wrapping_add(1 << 32))?;
-    let id = table_id(&w, "isa_833_0");
+    let Site { id, row, slot } = sites(code, cycle + 1)[cycle];
     let table = &w.srel.tables[id];
     let honest = multiply::Product::new(x, y, 0, false);
-    let mut tiles: Vec<u64> = multiply::tiles().map(|t| t.product(honest)).collect();
+    let mut tiles: Vec<u64> = multiply::tiles(true).map(|t| t.product(honest)).collect();
     tiles[0] += 1 << 32;
     let forged = product_inputs(&tiles);
-    let first = (table.num_hints - multiply::hints(0, false)) as usize;
-    let row = w.streams[id].total_rows() - 1;
+    let first = hint(table, slot.aux);
+    let row = row as u64;
     let kernel = Patched::hints(w.streams[id].as_ref(), row, first, &forged);
     let mut streams = w.streams();
     streams[id] = &kernel;
@@ -379,9 +421,9 @@ fn forged_product_is_refused_by_its_product_link() -> Result<()> {
 
     let links = &w.srel.hotwire.as_ref().unwrap().bindings;
     let products: Vec<usize> = (0..links.len())
-        .filter(|&i| matches!(links[i], WireLink::Product { table, .. } if table == id as u16))
+        .filter(|&i| matches!(links[i], WireLink::Product { table,out, .. } if table == id as u16 && (slot.aux+6..slot.aux+222).contains(&out)))
         .collect();
-    assert_eq!(products.len(), 6);
+    assert_eq!(products.len(), 5);
     // Refused inside the link argument: the prover runs the verifier's
     // protocol over its own messages and the sumcheck does not sum to
     // its claim. The local row check has nothing to object to.
@@ -411,11 +453,11 @@ fn forged_product_is_refused_by_its_product_link() -> Result<()> {
 #[test]
 fn noncanonical_remainder_is_refused_by_the_strict_bound_row() -> Result<()> {
     let code = image("mul_chain50")?;
-    let (cycle, [x, b, _, q]) = last_cycle(code, 128, 0xab3)?;
+    let (cycle, [x, b, q]) = last_cycle(code, 128, 0xab3)?;
     let r = x % b;
     assert!(q == x / b && q > 0 && r.checked_add(b).is_some());
     let w = substituted("mul_chain50", code, cycle + 1, q - 1)?;
-    let id = table_id(&w, "isa_ab3_0");
+    let Site { id, row, slot } = sites(code, cycle + 1)[cycle];
     let table = &w.srel.tables[id];
     let mut forged = vec![];
     multiply::Product {
@@ -426,8 +468,8 @@ fn noncanonical_remainder_is_refused_by_the_strict_bound_row() -> Result<()> {
     .write(5, false, |v, n| {
         forged.extend((0..n).map(|i| v >> i & 1 != 0))
     });
-    let first = (table.num_hints - multiply::hints(5, false)) as usize;
-    let row = w.streams[id].total_rows() - 1;
+    let first = hint(table, slot.aux);
+    let row = row as u64;
     let kernel = Patched::hints(w.streams[id].as_ref(), row, first, &forged);
     let mut streams = w.streams();
     streams[id] = &kernel;
@@ -438,7 +480,10 @@ fn noncanonical_remainder_is_refused_by_the_strict_bound_row() -> Result<()> {
     let [(name, at, rows)] = &found[..] else {
         panic!("{found:?}");
     };
-    assert_eq!((name.as_str(), *at, rows.len()), ("isa_ab3_0", row, 1));
+    assert_eq!(
+        (name.as_str(), *at, rows.len()),
+        (table.name.as_str(), row, 1)
+    );
     let bound = &table.constraints[rows[0]];
     let terms: Vec<_> = bound.coefficients().collect();
     assert_eq!(bound.kind(), RowKind::Linear);
@@ -469,11 +514,11 @@ fn noncanonical_remainder_is_refused_by_the_strict_bound_row() -> Result<()> {
 fn zero_divisor_quotient_is_refused_by_the_count_row() -> Result<()> {
     // x1 = 10 ; x3 = x1 / x0 (unsigned)
     let code = program(&[0x00a00093, 0x0200d1b3, 0x73]);
-    let (_, [x, b, _, q]) = last_cycle(&code, 2, 0xab3)?;
+    let (_, [x, b, q]) = last_cycle(&code, 2, 0xab3)?;
     assert_eq!((x, b, q), (10, 0, !0));
     for quotient in [!0 ^ (1 << 7), 0] {
         let w = substituted("divide", &code, 2, quotient)?;
-        let id = table_id(&w, "isa_ab3_0");
+        let Site { id, row, slot } = sites(&code, 2)[1];
         let table = &w.srel.tables[id];
         let mut forged = vec![];
         multiply::Product {
@@ -484,8 +529,8 @@ fn zero_divisor_quotient_is_refused_by_the_count_row() -> Result<()> {
         .write(5, false, |v, n| {
             forged.extend((0..n).map(|i| v >> i & 1 != 0))
         });
-        let first = (table.num_hints - multiply::hints(5, false)) as usize;
-        let kernel = Patched::hints(w.streams[id].as_ref(), 0, first, &forged);
+        let first = hint(table, slot.aux);
+        let kernel = Patched::hints(w.streams[id].as_ref(), row as u64, first, &forged);
         let mut streams = w.streams();
         streams[id] = &kernel;
 
@@ -494,7 +539,7 @@ fn zero_divisor_quotient_is_refused_by_the_count_row() -> Result<()> {
         let [(name, 0, rows)] = &found[..] else {
             panic!("{found:?}");
         };
-        assert_eq!(name, "isa_ab3_0");
+        assert_eq!(name, &table.name);
         assert_eq!(rows.len(), 1);
         let count = &table.constraints[rows[0]];
         assert_eq!(count.kind(), RowKind::Linear);
@@ -519,54 +564,86 @@ fn sha256_write_record_and_untaken_branch() -> Result<()> {
     let code = image("sha256")?;
     let (_, tr, rom) = run(code, 7000)?;
     let w = execute("sha256", 7000)?;
-    // The value written is the last field of the retirement row.
-    let new = w.srel.tables[0].num_hints as usize - 64;
-    for tag in [0x33, 0x233, 0x103] {
-        // ADD, XOR, LW
-        let cycle = tr
-            .pc
+    let loc = sites(code, 7000);
+    // SSA definitions are computed, not result hints. Corrupt the
+    // committed assignment directly, including an upper carry limb.
+    for tag in [0x33, 0x233] {
+        let (site, result) = loc
             .iter()
-            .position(|i| opcode(rom[*i as usize]) == tag)
+            .zip(&tr.pc)
+            .filter_map(|(s, &pc)| {
+                if opcode(rom[pc as usize]) != tag {
+                    return None;
+                }
+                let z = s.slot.result?;
+                z.iter().any(|&w| w > 1).then_some((s, z))
+            })
+            .next()
+            .unwrap();
+        let t = &w.srel.tables[site.id];
+        let mut wires = t
+            .checked_row(&public_bits(&w, site.id), &inputs(&w, site.id, site.row))
             .unwrap();
         for bit in [0, 31, 32, 63] {
-            reject_bit(&w, 0, cycle, new + bit);
+            let dst = result[bit] as usize;
+            if dst <= 1 {
+                continue;
+            }
+            wires[dst] ^= true;
+            assert!(!t.check_assignment(&wires));
+            wires[dst] ^= true;
         }
-        let id = table_id(&w, &format!("isa_{tag:03x}_0"));
-        reject_bit(&w, id, 0, RESULT as usize);
     }
-    let id = table_id(&w, "isa_0e3_0");
-    let p = w.srel.shout_roms[0].log_entries as usize;
-    let (row, (cycle, &ip)) = tr
+    let s = loc
+        .iter()
+        .find(|s| matches!(s.slot.access, memory::Access::Image { bits: 1.., .. }))
+        .unwrap();
+    reject_bit(&w, s.id, s.row, hint(&w.srel.tables[s.id], s.slot.aux));
+    let (cycle, &ip) = tr
         .pc
         .iter()
         .enumerate()
-        .filter(|(_, i)| opcode(rom[**i as usize]) == 0xe3)
-        .enumerate()
-        .find(|(_, (i, ip))| tr.pc[i + 1] == **ip + 1)
+        .find(|&(i, &ip)| opcode(rom[ip as usize]) == 0xe3 && tr.pc[i + 1] == ip + 1)
         .unwrap();
+    let Site { id, row, slot } = loc[cycle];
     let mut h = inputs(&w, id, row);
-    let target = ip as i64 + (rom[ip as usize].imm as i64) / 4;
+    let target = ip as i64 + rom[ip as usize].imm as i64 / 4;
     assert_ne!(i64::from(tr.pc[cycle + 1]), target);
-    for bit in 0..p {
-        h[PC as usize + p + bit] = target >> bit & 1 != 0;
+    let field = hint(&w.srel.tables[id], slot.aux);
+    for bit in 0..9 {
+        h[field + bit] = target >> bit & 1 != 0;
     }
-    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &h));
+    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&public_bits(&w, id), &h));
     Ok(())
 }
 
 #[test]
 fn pointer_chase_address_and_store() -> Result<()> {
+    let code = image("ram_pointer_chase")?;
     let w = execute("ram_pointer_chase", 83_000)?;
     let id = table_id(&w, "ram");
-    // Change a valid radix-four digit, keeping its one-hot constraint.
-    let mut h = inputs(&w, id, 0);
-    h[..4].rotate_left(1);
-    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &h));
-    reject_bit(&w, id, 0, 28 + 128);
-    for (name, field) in [("isa_1a3_0", 64), ("isa_183_0", 128)] {
-        let id = table_id(&w, name);
-        let base = w.srel.tables[id].num_hints as usize - 128 - 14 - 17;
-        reject_bit(&w, id, 0, base + field);
+    let t = &w.srel.tables[id];
+    let mut row = t.checked_row(&[], &inputs(&w, id, 0)).unwrap();
+    row[3] ^= true;
+    assert!(!t.check_assignment(&row));
+    let loc = sites(code, 83_000);
+    let (_, tr, rom) = run(code, 83_000)?;
+    for tag in [0x1a3, 0x183] {
+        let cycle = tr
+            .pc
+            .iter()
+            .position(|i| opcode(rom[*i as usize]) == tag)
+            .unwrap();
+        let Site { id, row, slot } = loc[cycle];
+        reject_bit(&w, id, row, hint(&w.srel.tables[id], slot.aux));
+        if tag == 0x1a3 {
+            let t = &w.srel.tables[id];
+            let mut wires = t.checked_row(&[], &inputs(&w, id, row)).unwrap();
+            let bit = slot.store.unwrap()[51] as usize;
+            assert!(bit >= 2);
+            wires[bit] ^= true;
+            assert!(!t.check_assignment(&wires));
+        }
     }
     Ok(())
 }
@@ -576,7 +653,7 @@ fn pointer_chase_address_and_store() -> Result<()> {
 // binding of a public value, change the statement and the public words
 // of the exit row together, as a prover claiming another output would,
 // and keep the execution. The exit row has no equation on a register or
-// output word: the copy from the last Twist read is what refuses.
+// output word. The copy from the last producer or RAM snapshot refuses it.
 fn exit_links_bind(name: &str, code: &[u8], n: usize, bytes: &[usize]) {
     let (w, vk, proof) = accepted(name, code, n);
     let exit = w.srel.tables.len() - 1;
@@ -609,24 +686,28 @@ fn exit_links_bind(name: &str, code: &[u8], n: usize, bytes: &[usize]) {
     }
 }
 
-/// The one copy into the 64-bit public word that holds this byte.
+/// Locate the run binding the first bit of this public byte.
 fn exit_copy(w: &Witness, byte: usize) -> usize {
+    exit_bit(w, 8 * byte)
+}
+
+fn exit_bit(w: &Witness, bit: usize) -> usize {
     let exit = w.srel.tables.len() - 1;
-    let wire = 2 + 64 * (byte as u32 / 8);
+    let wire = 2 + bit as u32;
     let links = &w.srel.hotwire.as_ref().unwrap().bindings;
     let copies: Vec<usize> = (0..links.len())
         .filter(|&i| {
-            matches!(links[i], WireLink::Copy(_, Port(t, 0, w), 64)
-                if usize::from(t) == exit && w == wire)
+            matches!(links[i], WireLink::Copy(_, Port(t, 0, w), n)
+                if usize::from(t) == exit && w <= wire && wire < w+u32::from(n))
         })
         .collect();
-    assert_eq!(copies.len(), 1, "byte {byte}");
+    assert_eq!(copies.len(), 1, "bit {bit}");
     copies[0]
 }
 
 // The image digest, the PC and x0 are fixed by equations of the exit row
 // itself. The same consistent change is refused by the row found here.
-// x0 is bound a second time, by the copy from its register cell.
+// x0 is bound a second time by the chain of copies from the zero word.
 fn exit_rows_bind(name: &str, code: &[u8], n: usize, byte: usize, copied: bool) {
     let w = build(name, code, n).unwrap();
     let exit = w.srel.tables.len() - 1;
@@ -749,26 +830,61 @@ fn program(words: &[u32]) -> Vec<u8> {
 const LAYOUT: Layout = Layout {
     pc_bits: 3,
     time: 1,
-    edge: None,
     image_bytes: 16,
     chase: false,
 };
+
+// Single-slot schedules for exhaustive independent arithmetic vectors.
+fn isolated(d: Decoded) -> (TableSpec, Vec<WireLink>, kernel::Slot) {
+    let data = Data {
+        direct: memory::Pages::default(),
+        live: vec![Live {
+            read: [64; 2],
+            write: 64,
+        }],
+        trace: Trace {
+            pc: vec![0],
+            operands: vec![[0; 3]],
+            mem: vec![],
+        },
+        rom: vec![d],
+        final_pc: 1,
+    };
+    let mut t = table("alu_step", 0);
+    kernel::begin(&mut t);
+    let mut links = vec![];
+    let slot = LAYOUT.block(
+        &mut t,
+        0,
+        &mut links,
+        &mut vec![],
+        &[0; 16],
+        &data,
+        &[(0, 0)],
+        &[(0, d, None)],
+    )[0];
+    kernel::finish(&mut t);
+    (t, links, slot)
+}
+fn single(d: Decoded) -> (TableSpec, Vec<WireLink>) {
+    let (t, l, _) = isolated(d);
+    (t, l)
+}
 
 #[test]
 fn all_m_encodings_and_exceptions() -> Result<()> {
     // Test the independent interpreter and the two halves of the arithmetic
     // relation on boundary values, including arbitrary high halves on W ops.
-    let layout = LAYOUT;
     for word in [false, true] {
         for f in 0..8 {
             if word && matches!(f, 1..=3) {
                 continue;
             }
-            let tag = (if word { 0x3b } else { 0x33 }) | (f << 7) | 2048;
-            let mut bindings = Vec::new();
-            let t = kernel::circuit(layout, tag, 0, 0, &mut bindings);
+            let (t, bindings) =
+                single(decode(rtype(if word { 0x3b } else { 0x33 }, f, 1, 3, 1, 2)));
             let count = match f {
                 0 if word => 2,
+                0 => 5,
                 1 => 10,
                 2 => 8,
                 _ => 6,
@@ -798,12 +914,11 @@ fn all_m_encodings_and_exceptions() -> Result<()> {
                         h[(off + i) as usize] = v >> i & 1 != 0;
                     }
                 };
-                put(0, tag.into(), 12);
-                put(RS1 + 6, x, 64);
-                put(RS2 + 6, y, 64);
-                put(RESULT, z, 64);
-                put(layout.next(), 1, 3);
-                let mut pos = layout.size();
+                put(0, x, 64);
+                put(64, y, 64);
+                let width = if word { 32 } else { 64 };
+                put(128, z, width);
+                let mut pos = 128 + width;
                 product.write(f, word, |v, n| {
                     put(pos, v, n as u32);
                     pos += n as u32;
@@ -811,7 +926,7 @@ fn all_m_encodings_and_exceptions() -> Result<()> {
                 assert_eq!(pos, t.num_hints);
                 let row = t.checked_row(&[], &h).unwrap();
                 assert!(products_valid(&bindings, 0, &row));
-                h[RESULT as usize] ^= true;
+                h[128] ^= true;
                 assert!(!t.check_forward_satisfies_matrix(&[], &h));
             }
         }
@@ -868,10 +983,10 @@ fn signed_branch_jumps_and_subword_memory() -> Result<()> {
     assert_eq!(m.regs[15], 255);
     assert_eq!(m.ram[&0x300000], 0x0000_0001_0001_01ff);
     let (w, _, _) = accepted("control", &code, n);
-    let id = table_id(&w, "isa_263_0");
-    let p = w.srel.shout_roms[0].log_entries as usize;
-    let mut h = inputs(&w, id, 0);
-    let field = PC as usize + p;
+    let Site { id, row, slot } = sites(&code, n)[last_cycle(&code, n, 0x263)?.0];
+    let p = w.srel.hotwire.as_ref().unwrap().regions[0].2.len();
+    let mut h = inputs(&w, id, row);
+    let field = hint(&w.srel.tables[id], slot.aux);
     let next = (0..p).fold(0usize, |v, k| v | ((h[field + k] as usize) << k));
     for bit in 0..p {
         h[field + bit] = (next + 1) >> bit & 1 != 0;
@@ -904,12 +1019,23 @@ fn shift_counts_and_m_routing() -> Result<()> {
     words.push(0x73);
     let code = program(&words);
     let (w, _, _) = accepted("shifts", &code, n);
-    assert_eq!(w.srel.shout_roms.len(), 1);
-    for name in ["isa_0b3_0", "isa_2b3_0", "isa_6b3_0", "isa_0bb_0"] {
-        let id = table_id(&w, name);
-        for row in [0, 1, 31, 32, 63] {
-            for bit in [0, 31, 32, 63] {
-                reject_bit(&w, id, row, RESULT as usize + bit);
+    assert!(w.srel.shout_roms.is_empty());
+    let loc = sites(&code, n);
+    let rom = decode_image(&code)?;
+    for tag in [0xb3, 0x2b3, 0x6b3, 0xbb, 0x2bb, 0x6bb] {
+        let indices = rom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (opcode(*d) == tag).then_some(i))
+            .collect::<Vec<_>>();
+        for index in [0, 1, 31, 32, 63] {
+            let Site { id, row, slot } = loc[indices[index]];
+            let z = hint(&w.srel.tables[id], slot.z);
+            for bit in [0, 31, 32, 63]
+                .into_iter()
+                .filter(|&i| i < slot.width as usize)
+            {
+                reject_bit(&w, id, row, z + bit);
             }
         }
     }
@@ -918,12 +1044,10 @@ fn shift_counts_and_m_routing() -> Result<()> {
 
 #[test]
 fn noncanonical_division_witnesses() {
-    let layout = LAYOUT;
     // Supply both halves of an internally consistent product and adjust
     // the result too. Only the strict bound and zero rule distinguish them.
     for f in [4, 5, 6, 7] {
-        let tag = 0x833 | (f << 7);
-        let t = kernel::circuit(layout, tag, 0, 0, &mut Vec::new());
+        let (t, _) = single(decode(rtype(0x33, f, 1, 3, 1, 2)));
         for (d, q, r, valid) in [
             (3u64, 3u64, 1u64, true),
             (3, 2, 4, false),
@@ -939,12 +1063,10 @@ fn noncanonical_division_witnesses() {
                     h[(base + b) as usize] = x >> b & 1 == 1;
                 }
             };
-            put(0, tag.into(), 12);
-            put(RS1 + 6, 10, 64);
-            put(RS2 + 6, d, 64);
-            put(RESULT, if f < 6 { q } else { r }, 64);
-            put(layout.next(), 1, 3);
-            let mut pos = layout.size();
+            put(0, 10, 64);
+            put(64, d, 64);
+            put(128, if f < 6 { q } else { r }, 64);
+            let mut pos = 192;
             multiply::Product { a: q, b: d, rem: r }.write(f, false, |v, n| {
                 put(pos, v, n as u32);
                 pos += n as u32;
@@ -961,9 +1083,9 @@ fn itype(op: u32, f: u32, rd: u32, a: u32, imm: u32) -> u32 {
     (imm & 0xfff) << 20 | a << 15 | f << 12 | rd << 7 | op
 }
 
-/// The kernel table of one test instruction and the value it must write.
+/// Encoding and independent expected value of one test instruction.
 struct Case {
-    table: String,
+    tag: u32,
     expected: u64,
 }
 
@@ -999,7 +1121,7 @@ fn logic_and_shift_program() -> (Vec<u8>, usize, usize, Vec<Case>) {
             for b in 1..7 {
                 words.push(rtype(0x33, f, 0, 10, a, b));
                 cases.push(Case {
-                    table: format!("isa_{:03x}_0", 0x33 | f << 7),
+                    tag: 0x33 | f << 7,
                     expected: logic(f, values[a as usize], values[b as usize]),
                 });
             }
@@ -1007,7 +1129,7 @@ fn logic_and_shift_program() -> (Vec<u8>, usize, usize, Vec<Case>) {
                 words.push(itype(0x13, f, 10, a, imm));
                 let extended = ((imm << 20) as i32 >> 20) as u64;
                 cases.push(Case {
-                    table: format!("isa_{:03x}_0", 0x13 | f << 7),
+                    tag: 0x13 | f << 7,
                     expected: logic(f, values[a as usize], extended),
                 });
             }
@@ -1028,10 +1150,7 @@ fn logic_and_shift_program() -> (Vec<u8>, usize, usize, Vec<Case>) {
                         (_, _, true) => (x as i32 >> s) as u64,
                     };
                     let tag = op | f << 7 | u32::from(arithmetic) << 10;
-                    cases.push(Case {
-                        table: format!("isa_{tag:03x}_{s}"),
-                        expected,
-                    });
+                    cases.push(Case { tag, expected });
                 }
             }
         }
@@ -1043,198 +1162,121 @@ fn logic_and_shift_program() -> (Vec<u8>, usize, usize, Vec<Case>) {
     let (m, t, _) = run(&code, n).unwrap();
     assert_eq!(m.regs[1..7], values[1..]);
     for (case, operands) in cases.iter().zip(&t.operands[setup..]) {
-        assert_eq!(operands[3], case.expected, "{}", case.table);
+        assert_eq!(operands[2], case.expected, "{:x}", case.tag);
     }
     (code, n, setup, cases)
 }
 
-fn kernels(cases: &[Case]) -> Vec<&str> {
-    let mut names: Vec<&str> = cases.iter().map(|c| c.table.as_str()).collect();
-    names.sort_unstable();
-    names.dedup();
-    // Six logic kernels, three shifts by five amounts, three by three.
-    assert_eq!(names.len(), 6 + 3 * 5 + 3 * 3);
-    names
-}
-
-// The real prover and verifier accept the trace, no instruction of it
-// touches the byte table, and none of these kernels has inputs beyond
-// the instruction record, XOR excepted with its 64 product wires.
 #[test]
 fn logic_and_constant_shift_traces_are_accepted() {
-    let (code, n, _, cases) = logic_and_shift_program();
+    let (code, n, _, _) = logic_and_shift_program();
     let (w, _, _) = accepted("logic", &code, n);
-    assert!(w.srel.tables.iter().all(|t| t.name != "byte_ops"));
-    assert_eq!(w.srel.shout_roms.len(), 1);
+    assert_eq!(
+        w.srel
+            .tables
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["retire", "alu_step", "exit"]
+    );
+    assert!(w.srel.shout_roms.is_empty());
     locally_valid(&w, &w.streams());
-    let record = table_id(&w, "isa_013_0");
-    let record = &w.srel.tables[record];
-    assert_eq!(record.num_hints + 2 + 1, record.num_wires - 2);
-    for name in kernels(&cases) {
-        let rows = cases.iter().filter(|c| c.table == name).count() as u64;
-        // The setup also shifts left by 63, 31 and 29, right by 1, and
-        // uses one XOR.
-        let setup = matches!(
-            name,
-            "isa_093_63" | "isa_093_31" | "isa_293_1" | "isa_233_0"
-        );
-        let id = table_id(&w, name);
-        let t = &w.srel.tables[id];
-        assert_eq!(
-            w.streams[id].total_rows(),
-            rows + u64::from(setup),
-            "{name}"
-        );
-        assert_eq!(t.num_hints, record.num_hints, "{name}");
-        let products = if name == "isa_233_0" || name == "isa_213_0" {
-            64
-        } else {
-            0
-        };
-        // Two constants, the record and the XOR carries.
-        assert_eq!(t.num_wires, 2 + t.num_hints + products, "{name}");
-    }
 }
 
-// One flipped result bit violates exactly one equation of the kernel
-// row, of the expected form on the expected wires, and the prover
-// refuses a witness whose only fault is that equation.
 #[test]
 fn logic_and_constant_shift_results_are_bound() {
     let (code, n, setup, cases) = logic_and_shift_program();
-    let w = build("logic", &code, n).unwrap();
-    let (x, y, result) = (2 + RS1 + 6, 2 + RS2 + 6, 2 + RESULT);
-    let names = kernels(&cases);
-    for (k, &name) in names.iter().enumerate() {
-        let id = table_id(&w, name);
-        let t = &w.srel.tables[id];
-        let tag = u32::from_str_radix(&name[4..7], 16).unwrap();
-        for row in 0..w.streams[id].total_rows() as usize {
-            let honest = inputs(&w, id, row);
-            for bit in [0u32, 1, 30, 31, 32, 33, 62, 63] {
-                let mut h = honest.clone();
-                h[(RESULT + bit) as usize] ^= true;
-                let rows = violated(t, &[], &h);
-                assert_eq!(rows.len(), 1, "{name} row {row} bit {bit}");
-                let c = &t.constraints[rows[0]];
-                let terms: Vec<_> = c.coefficients().collect();
-                let r = result + bit;
-                // The second operand of an immediate form is the
-                // sign-extended 32-bit immediate.
-                let rhs = if tag & 32 != 0 {
-                    y + bit
-                } else {
-                    2 + IMM + bit.min(31)
-                };
-                match (tag & 127, tag >> 7 & 7) {
-                    (0x13 | 0x33, 7) => {
-                        assert_eq!(c.kind(), RowKind::Product(x + bit, rhs));
-                        assert_eq!(terms, [(r, 1)]);
-                    }
-                    (0x13 | 0x33, 6) => {
-                        assert_eq!(c.kind(), RowKind::Product(x + bit, rhs));
-                        assert_eq!(terms, [(x + bit, 1), (rhs, 1), (r, -1)]);
-                    }
-                    (0x13 | 0x33, 4) => {
-                        assert_eq!(c.kind(), RowKind::Linear);
-                        let [a, b, (_, -2), last] = terms[..] else {
-                            panic!("{terms:?}");
-                        };
-                        assert_eq!([a, b, last], [(x + bit, 1), (rhs, 1), (r, -1)]);
-                    }
-                    (0x13 | 0x1b, 1 | 5) => {
-                        // One of the two 32-bit result equalities.
-                        assert_eq!(c.kind(), RowKind::Weighted);
-                        assert!(terms.contains(&(r, 1 << (bit % 32))));
-                    }
-                    other => panic!("{name}: {other:?}"),
-                }
-            }
+    let (_, tr, rom) = run(&code, n).unwrap();
+    let mut tags = std::collections::BTreeSet::new();
+    for (index, case) in cases.iter().enumerate().rev() {
+        let cycle = setup + index;
+        let d = rom[cycle];
+        let (t, links, slot) = isolated(d);
+        let [x, y, _] = tr.operands[cycle];
+        let h: Vec<_> = slot
+            .read
+            .into_iter()
+            .zip([x, y])
+            .filter(|(w, _)| *w != 0)
+            .flat_map(|(_, v)| (0..64).map(move |i| v >> i & 1 != 0))
+            .collect();
+        assert!(links.is_empty());
+        let mut row = t.checked_row(&[], &h).unwrap();
+        let bits = slot.result.unwrap();
+        assert_eq!(
+            bits.iter()
+                .rev()
+                .fold(0u64, |v, &w| (v << 1) | u64::from(row[w as usize])),
+            case.expected
+        );
+        if matches!(d.f, 1 | 5) {
+            assert_eq!(t.num_wires, 4 + 64);
         }
-        // Once per opcode: let the last instruction of this kernel retire
-        // last and carry one flipped bit through the retirement row, the
-        // register table and the statement. Only the kernel row is left
-        // to object, and the prover evaluates it before it sends any
-        // message of the argument.
-        if names.get(k + 1).is_some_and(|next| next[..7] == name[..7]) {
+        for i in [0, 1, 30, 31, 32, 33, 62, 63] {
+            let dst = bits[i] as usize;
+            if dst < 4 + h.len() {
+                continue;
+            } // aliases are tied by the exit copy
+            row[dst] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[dst] ^= true;
+        }
+        if !tags.insert(case.tag) {
             continue;
         }
-        let index = cases.iter().rposition(|c| c.table == name).unwrap();
-        let n = setup + index + 1;
-        let forged = substituted("logic", &code, n, cases[index].expected ^ 1 << 63).unwrap();
-        let id = table_id(&forged, name);
-        let last = forged.streams[id].total_rows() - 1;
-        let found = local_violations(&forged, &forged.streams());
-        let [(table, at, rows)] = &found[..] else {
-            panic!("{name}: {found:?}");
-        };
-        assert_eq!((table.as_str(), *at, rows.len()), (name, last, 1));
-        let top = result + 63;
-        assert!(forged.srel.tables[id].constraints[rows[0]]
-            .coefficients()
-            .any(|(w, _)| w == top));
-        match prove(&forged.srel, &forged.statement, &forged.streams()) {
-            Err(ProveError::InvalidRow) => (),
-            other => panic!("{name}: {other:?}"),
-        }
-        assert!(
-            accepts(
-                without_rows(&forged.srel, id, rows),
-                &forged.statement,
-                &forged.streams()
-            ),
-            "{name}"
-        );
+        let forged = substituted("logic", &code, cycle + 1, case.expected ^ (1 << 63)).unwrap();
+        locally_valid(&forged, &forged.streams());
+        assert!(matches!(
+            prove(&forged.srel, &forged.statement, &forged.streams()),
+            Err(ProveError::Sumcheck)
+        ));
+        assert!(accepts(
+            without_link(&forged.srel, exit_bit(&forged, 8 * (40 + 8 * 10) + 63)),
+            &forged.statement,
+            &forged.streams()
+        ));
     }
+    assert_eq!(tags.len(), 12);
 }
 
-// A constant-shift kernel is built for one amount. A row whose
-// instruction carries another amount, with the result of that other
-// shift, breaks the equation on the immediate field.
 #[test]
 fn constant_shift_kernel_checks_its_amount() {
+    // The amount is now hardwired in the slot selected by the ROM PC.
     for tag in [0x093, 0x293, 0x693, 0x09b, 0x29b, 0x69b] {
-        let word = tag & 8 != 0;
-        let t = kernel::circuit(LAYOUT, tag, 5, 0, &mut vec![]);
-        assert_eq!(t.num_hints, LAYOUT.size());
+        let d = decode(itype(tag & 127, tag >> 7 & 7, 2, 1, tag & 1024 | 5));
+        let (t, links, slot) = isolated(d);
+        assert_eq!(t.constraints.len(), 2); // only the scratch reset
+        assert_eq!(t.num_hints, 64);
+        assert!(links.is_empty());
         let x = 0x8123_4567_89ab_cdefu64;
-        let shifted = |s: u32| match tag {
-            0x093 => x << s,
-            0x293 => x >> s,
-            0x693 => (x as i64 >> s) as u64,
-            0x09b => ((x as u32) << s) as i32 as u64,
-            0x29b => (x as u32 >> s) as i32 as u64,
-            _ => (x as i32 >> s) as u64,
-        };
-        let row = |s: u32| {
-            let mut h = vec![false; t.num_hints as usize];
-            let mut put = |off: u32, v: u64, len: u32| {
-                for i in 0..len {
-                    h[(off + i) as usize] = v >> i & 1 != 0;
-                }
-            };
-            put(0, tag.into(), 12);
-            put(IMM, u64::from(tag & 1024 | s), 32);
-            put(RS1 + 6, x, 64);
-            put(RESULT, shifted(s), 64);
-            put(LAYOUT.next(), 1, 3);
-            h
-        };
-        assert!(violated(&t, &[], &row(5)).is_empty(), "tag {tag:x}");
-        let amount = |c: &SparseRow| {
-            c.kind() == RowKind::Weighted
-                && c.coefficients()
-                    .all(|(w, _)| w < 2 || (2 + IMM..2 + IMM + 6).contains(&w))
-        };
-        assert_eq!(t.constraints.iter().filter(|c| amount(c)).count(), 1);
-        for other in [4, 6, 37] {
-            if word && other > 31 {
+        for s in [5, 4, 6, 37] {
+            if tag & 8 != 0 && s >= 32 {
                 continue;
             }
-            let rows = violated(&t, &[], &row(other));
-            // The amount, and the result equalities that now disagree.
-            assert!(rows.len() > 1, "tag {tag:x} amount {other}");
-            assert!(rows.iter().any(|&k| amount(&t.constraints[k])));
+            let z = match tag {
+                0x093 => x << s,
+                0x293 => x >> s,
+                0x693 => (x as i64 >> s) as u64,
+                0x09b => ((x as u32) << s) as i32 as u64,
+                0x29b => (x as u32 >> s) as i32 as u64,
+                _ => (x as i32 >> s) as u64,
+            };
+            let h = [x]
+                .into_iter()
+                .flat_map(|v| (0..64).map(move |b| v >> b & 1 != 0))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                {
+                    let r = t.checked_row(&[], &h).unwrap();
+                    slot.result
+                        .unwrap()
+                        .into_iter()
+                        .enumerate()
+                        .all(|(j, w)| r[w as usize] == (z >> j & 1 != 0))
+                },
+                s == 5,
+                "{tag:x} {s}"
+            );
         }
     }
 }
@@ -1268,12 +1310,21 @@ fn packed_rv64im_links_and_tamper() -> Result<()> {
     let n = words.len();
     words.push(0x73);
     let vm = build("packed", &program(&words), n)?;
-    let reg = table_id(&vm, "registers");
-    reject_bit(&vm, reg, 1, (memory::OLD - 2 + 63) as usize);
-    reject_bit(&vm, table_id(&vm, "isa_6b3_0"), 63, RESULT as usize + 63);
-    reject_bit(&vm, table_id(&vm, "isa_ab3_0"), 0, RESULT as usize + 7);
-    let store = table_id(&vm, "isa_1a3_0");
-    reject_bit(&vm, store, 0, vm.srel.tables[store].num_hints as usize - 1);
+    let code = program(&words);
+    let loc = sites(&code, n);
+    let rom = decode_image(&code)?;
+    for (tag, index, bit) in [(0x6b3, 63, 63), (0xab3, 0, 7), (0x1a3, 0, 0)] {
+        let cycle = rom
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| opcode(**d) == tag)
+            .nth(index)
+            .unwrap()
+            .0;
+        let Site { id, row, slot } = loc[cycle];
+        let wire = if tag == 0x1a3 { slot.aux } else { slot.z + bit };
+        reject_bit(&vm, id, row, hint(&vm.srel.tables[id], wire));
+    }
     let rollup = rollup::execute(rollup::Chain::example(2)?)?.witness;
     assert!(rollup.srel.tables[0].num_wires < 211_357);
     for w in [vm, execute("fibonacci", 511)?, rollup] {
@@ -1337,4 +1388,500 @@ fn packed_rv64im_links_and_tamper() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn partial_block_and_ram_address_are_bound() -> Result<()> {
+    // Execute the back edge twice, then stop after the ADDI. There is
+    // no subsequent clock read to expose an extra instruction at the end.
+    let code = program(&[0x00100093, 0x00108093, 0xffdff06f, 0x73]);
+    let w = build("partial", &code, 6)?;
+    assert_eq!(w.streams[0].total_rows(), 4);
+    let hw = w.srel.hotwire.as_ref().unwrap();
+    let (_, _, pc, _) = &hw.regions[0];
+    let len = pc[0] + pc.len() as u32;
+    let length_pin = hw
+        .bindings
+        .iter()
+        .position(|link| {
+            matches!(link,
+        WireLink::Pin(Port(0,3,w),6,1) if *w==pc[0])
+        })
+        .unwrap();
+    let changed = Patched::hints(
+        w.streams[0].as_ref(),
+        3,
+        hint(&w.srel.tables[0], len),
+        &[true],
+    );
+    let mut streams = w.streams();
+    streams[0] = &changed;
+    locally_valid(&w, &streams);
+    assert!(matches!(
+        prove(&w.srel, &w.statement, &streams),
+        Err(ProveError::Sumcheck)
+    ));
+    assert!(accepts(
+        without_link(&w.srel, length_pin),
+        &w.statement,
+        &streams
+    ));
+
+    // A load of zero at address zero. Swap the two wires of the first
+    // address pair to read a different zero cell, preserving one-hotness.
+    let code = program(&[itype(3, 3, 1, 0, 0), 0x73]);
+    let w = build("load", &code, 1)?;
+    let changed = Patched::hints(w.streams[1].as_ref(), 0, 0, &[false, true]);
+    let mut streams = w.streams();
+    streams[1] = &changed;
+    locally_valid(&w, &streams);
+    let address_edge = w
+        .srel
+        .hotwire
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .position(|link| matches!(link, WireLink::Copy(_, Port(1, 0, 3), 1)))
+        .unwrap();
+    assert!(matches!(
+        prove(&w.srel, &w.statement, &streams),
+        Err(ProveError::Sumcheck)
+    ));
+    assert!(accepts(
+        without_link(&w.srel, address_edge),
+        &w.statement,
+        &streams
+    ));
+    Ok(())
+}
+
+#[test]
+fn compact_dynamic_traces() -> Result<()> {
+    for (guest, n) in [
+        ("sha256", 8192),
+        ("sha256", 65536),
+        ("chacha20", 8192),
+        ("chacha20", 65536),
+        ("ipv4", 8192),
+        ("ipv4", 65536),
+        ("mul_chain50", 8192),
+        ("mul_chain88", 8192),
+        ("mul_chain50", 65536),
+        ("mul_chain88", 65536),
+        ("ram_pointer_chase", 131072),
+    ] {
+        let w = execute(guest, n)?;
+        let mut bits = 0;
+        let mut padded = 0;
+        for (t, s) in w.srel.tables.iter().zip(w.streams()) {
+            let count = s.total_rows() as usize;
+            bits += count * t.num_wires as usize;
+            padded += count.next_multiple_of(128) * t.num_wires as usize;
+            assert!(matches!(
+                t.name.as_str(),
+                "retire" | "alu_step" | "alu_sparse" | "ram" | "exit"
+            ));
+        }
+        let routes = w.srel.hotwire.as_ref().unwrap().bindings.len();
+        eprintln!(
+            "{guest} {n}: {:.2} bits/instruction, {:.2} with K=128 padding, {} tables, {routes} bindings",
+            bits as f64 / n as f64,
+            padded as f64 / n as f64,
+            w.srel.tables.len()
+        );
+        let bound = match (guest, n) {
+            ("sha256" | "chacha20" | "ipv4", 65536) => 35,
+            _ => 100,
+        };
+        assert!(bits < bound * n, "{guest} {bits} bits for {n} retirements");
+        assert!(padded <= 400 * n);
+        assert!(w.srel.tables.len() <= 5);
+        assert!(w
+            .srel
+            .twist_memories
+            .iter()
+            .all(|m| !m.name.starts_with("register")));
+        let alu = table_id(&w, "alu_step");
+        for i in [
+            0,
+            w.streams[alu].total_rows() / 2,
+            w.streams[alu].total_rows() - 1,
+        ] {
+            crate::tests::check_row(&w, alu, i);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_invariant_products_and_divisors() -> Result<()> {
+    let code = image("mul_chain50")?;
+    let (w, _, _) = accepted("mul_chain50", code, 512);
+    let loc = sites(code, 512);
+    for tag in [0x833, 0x9b3, 0xab3] {
+        let Site { id, row, slot } = loc[last_cycle(code, 512, tag)?.0];
+        let t = &w.srel.tables[id];
+        let c = slot.factor.unwrap();
+        let aux = hint(t, slot.aux);
+        let carry = aux
+            + match tag {
+                0x833 => 0,
+                0xab3 => 2 * (64 - c.leading_zeros() as usize),
+                _ => 64,
+            };
+        let last = carry
+            + (32 - c.count_ones().leading_zeros()) as usize * if tag == 0x9b3 { 3 } else { 2 }
+            - 1;
+        for bit in [hint(t, slot.z), hint(t, slot.z) + 63, aux, carry, last] {
+            reject_bit(&w, id, row, bit);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lane_alignment_and_partial_rom_word() {
+    for store in [false, true] {
+        for f in 0..if store { 4 } else { 7 } {
+            let log = f & 3;
+            let d = decode(if store {
+                2 << 20 | 1 << 15 | f << 12 | 0x23
+            } else {
+                itype(3, f, 3, 1, 0)
+            });
+            let (t, links, s) = isolated(d);
+            assert!(links.is_empty());
+            for x in (START - 8..START + 24).chain([0, (1 << 22) - 8]) {
+                let mut buf = [0; 8];
+                let mut out = Row {
+                    data: &mut buf,
+                    pos: 0,
+                };
+                out.put(x, 64);
+                out.put(0, if store { 64 } else { 8 << log });
+                LAYOUT.emit_access(&mut out, s, d, x);
+                assert_eq!(out.pos, t.num_hints as usize);
+                let h: Vec<_> = (0..t.num_hints as usize)
+                    .map(|i| buf[i / 64] >> (i % 64) & 1 != 0)
+                    .collect();
+                assert_eq!(t.checked_row(&[], &h).is_some(), x % (1 << log) == 0);
+            }
+        }
+    }
+    // The writable half of the final cell is visible to LD together
+    // with the low four immutable bytes. The image is 20 bytes long.
+    let code = program(&[0x000100b7, 0x02a00113, 0x0020aa23, 0x0100b183, 0x12345678]);
+    let (w, _, _) = accepted("tail", &code, 4);
+    assert_eq!(&w.statement[64..72], &0x0000002a12345678u64.to_le_bytes());
+    assert_eq!(w.streams[1].total_rows(), 1 + 2 + 4);
+}
+
+#[test]
+fn live_register_source_is_bound_across_a_jump() -> Result<()> {
+    // x1 = 1, JAL x0,+4, x2 = x1+1. Change the incoming x1 and both
+    // public results consistently. The initial write remains unchanged.
+    let code = program(&[0x00100093, 0x0040006f, 0x00108113, 0x73]);
+    let (mut state, mut trace, rom) = run(&code, 3)?;
+    trace.operands[2][0] = 3;
+    trace.operands[2][2] = 4;
+    state.regs[1] = 3;
+    state.regs[2] = 4;
+    let forged = witness("register", &code, state, trace, rom)?;
+    let loc = sites(&code, 3);
+    let src = Port(
+        loc[0].id as u16,
+        loc[0].row as u32,
+        loc[0].slot.result.unwrap()[1],
+    );
+    let dst = Port(loc[2].id as u16, loc[2].row as u32, loc[2].slot.read[0] + 1);
+    let index = forged
+        .srel
+        .hotwire
+        .as_ref()
+        .unwrap()
+        .bindings
+        .iter()
+        .position(|&b| b == WireLink::Copy(src, dst, 1))
+        .unwrap();
+    let streams = forged.streams();
+    locally_valid(&forged, &streams);
+    assert!(matches!(
+        prove(&forged.srel, &forged.statement, &streams),
+        Err(ProveError::Sumcheck)
+    ));
+    assert!(accepts(
+        without_link(&forged.srel, index),
+        &forged.statement,
+        &streams
+    ));
+    Ok(())
+}
+
+// A new address expression can share an origin across SP updates.
+// An unknown base must invalidate it even when the concrete values agree.
+#[test]
+fn stack_aliases_and_dead_subword_stores() -> Result<()> {
+    let store = |a: u32, b: u32, f: u32, off: u32| b << 20 | a << 15 | f << 12 | off << 7 | 0x23;
+    let code = program(&[
+        0x00300137, // sp = public output area
+        itype(0x13, 0, 1, 0, 0xff1),
+        store(2, 1, 2, 0),
+        store(2, 1, 2, 4),
+        store(2, 0, 2, 0), // kills only the first low word
+        itype(0x13, 0, 2, 2, 8),
+        itype(3, 2, 3, 2, 0xffc), // signed and unsigned views of the same word
+        itype(3, 6, 4, 2, 0xffc),
+        itype(3, 3, 5, 2, 0xff8), // mixed lanes need a complete RAM read
+        itype(3, 4, 6, 2, 0xffc), // byte from the low end of the same word
+        0x73,
+    ]);
+    let loc = sites(&code, 10);
+    assert_eq!(loc[2].slot.access, memory::Access::Dead);
+    for i in [6, 7, 9] {
+        assert_eq!(loc[i].slot.access, memory::Access::Forward(3));
+        assert_eq!((loc[i].slot.z, loc[i].slot.aux), (0, 0));
+    }
+    let (w, _, _) = accepted("stack", &code, 10);
+    assert_eq!(w.streams[1].total_rows(), 3 + 4);
+    for (r, v) in [
+        (3, (-15i64) as u64),
+        (4, 0xfffffff1),
+        (5, 0xfffffff100000000),
+        (6, 0xf1),
+    ] {
+        assert_eq!(&w.statement[40 + 8 * r..48 + 8 * r], &v.to_le_bytes());
+    }
+    let alias = program(&[
+        0x00300137,
+        itype(0x13, 0, 1, 0, 7),
+        rtype(0x33, 6, 0, 3, 2, 0),
+        store(2, 1, 3, 0),
+        store(3, 0, 0, 0),
+        itype(3, 3, 4, 2, 0),
+        0x73,
+    ]);
+    let loc = sites(&alias, 6);
+    assert_eq!(loc[5].slot.access, memory::Access::Ram);
+    let (w, _, _) = accepted("alias", &alias, 6);
+    assert_eq!(w.streams[1].total_rows(), 3 + 4);
+    assert_eq!(&w.statement[72..80], &[0; 8]);
+    Ok(())
+}
+
+#[test]
+fn indexed_image_reads_and_value_tamper() -> Result<()> {
+    // Read five consecutive u32s with a single recurring LWU port.
+    let code = program(&[
+        0x000100b7,
+        itype(0x13, 0, 1, 1, 24),
+        itype(3, 6, 2, 1, 0),
+        itype(0x13, 0, 1, 1, 4),
+        0xff9ff06f,
+        0x73,
+        0x89abcdef,
+        0x01234567,
+        0xfedcba98,
+        0,
+        17,
+        42,
+    ]);
+    let (w, vk, mut receipt) = accepted("image", &code, 17);
+    assert!(w.srel.tables.iter().all(|t| t.name != "ram"));
+    let [rom] = &w.srel.shout_roms[..] else {
+        panic!("one indexed load")
+    };
+    assert_eq!(
+        rom.value_cols[0],
+        [0x89abcdef, 0x01234567, 0xfedcba98, 0, 17, 42, 0, 0]
+    );
+    assert_eq!(rom.value_cols[1], [1, 1, 1, 1, 1, 1, 0, 0]);
+    assert_eq!(w.srel.encode(), execute_image(&code, 17)?.srel.encode());
+    assert!(image_verifier(&code, 17, &w.statement, &receipt)?.verify(&w.statement, &receipt));
+    // The first load is overwritten. Its only consumer is the ROM tie.
+    let site = sites(&code, 17)[2];
+    let bit = hint(&w.srel.tables[site.id], site.slot.z);
+    let changed = Patched::hints(w.streams[site.id].as_ref(), site.row as u64, bit, &[false]);
+    let mut streams = w.streams();
+    streams[site.id] = &changed;
+    locally_valid(&w, &streams);
+    assert!(prove(&w.srel, &w.statement, &streams).is_err());
+    let mut altered = w.srel.clone();
+    altered.shout_roms[0].value_cols[0][0] ^= 1;
+    assert!(accepts(altered, &w.statement, &streams));
+    let last = receipt.len() - 1;
+    receipt[last] ^= 1;
+    assert!(!vk.verify(&w.statement, &receipt));
+    Ok(())
+}
+
+#[test]
+fn high_addresses_use_all_pointer_bits() -> Result<()> {
+    let code = program(&[
+        itype(0x13, 0, 1, 0, 1),
+        itype(0x13, 1, 1, 1, 63),
+        itype(0x13, 0, 2, 0, 123),
+        0x0020b023,
+        0x0040006f,
+        itype(3, 3, 3, 1, 0),
+        itype(3, 3, 4, 0, 0),
+        0x73,
+    ]);
+    let (w, _, _) = accepted("high", &code, 7);
+    assert_eq!(w.statement[64], 123);
+    assert_eq!(w.statement[72], 0);
+    let site = sites(&code, 7)[5];
+    assert_eq!(site.slot.address_bits, 61);
+    reject_bit(
+        &w,
+        site.id,
+        site.row,
+        hint(&w.srel.tables[site.id], site.slot.aux) + 60,
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_guest_outputs() -> Result<()> {
+    // Stop immediately after the first complete output, independently
+    // of the compiler's choice of instruction scheduling.
+    for (name, words) in [
+        (
+            "chacha20",
+            &[
+                0xade0b876u32,
+                0x903df1a0,
+                0xe56a5d40,
+                0x28bd8653,
+                0xb819d2bd,
+                0x1aed8da0,
+                0xccef36a8,
+                0xc70d778b,
+            ][..],
+        ),
+        ("ipv4", &[0xb861, 95, 0xc0a80001, 0xc0a800c7][..]),
+    ] {
+        let code = image(name)?;
+        let (_, t, rom) = run(code, 4096)?;
+        let mut seen = 0;
+        let n = t
+            .mem
+            .iter()
+            .find_map(|&(cycle, _, _, _)| {
+                let d = rom[t.pc[cycle as usize] as usize];
+                let a = t.operands[cycle as usize][0].wrapping_add(d.imm);
+                if d.op == 0x23 && (0x300000..0x300000 + 4 * words.len() as u64).contains(&a) {
+                    seen |= 1usize << ((a - 0x300000) / 4);
+                }
+                (seen == (1 << words.len()) - 1).then_some(cycle as usize + 1)
+            })
+            .unwrap();
+        let w = execute_image(code, n)?;
+        for (j, x) in words.iter().enumerate() {
+            assert_eq!(
+                &w.statement[296 + 4 * j..300 + 4 * j],
+                &x.to_le_bytes(),
+                "{name} word {j}"
+            );
+        }
+        locally_valid(&w, &w.streams());
+    }
+    Ok(())
+}
+
+#[test]
+fn block_fuses_only_observable_prefixes() {
+    for f in [0, 4] {
+        // Four live-in registers, one overwritten accumulator, then
+        // SEXT.W. The upper 32 bits are never observed, even on XLEN ops.
+        let words = [
+            rtype(0x33, f, 0, 7, 1, 2),
+            rtype(0x33, f, 0, 7, 7, 3),
+            rtype(0x33, f, 0, 7, 7, 4),
+            itype(0x1b, 0, 7, 7, 0),
+        ];
+        let rom: Vec<_> = words.map(decode).into();
+        let trace = Trace {
+            pc: vec![0, 1, 2, 3],
+            mem: vec![],
+            operands: vec![[0; 3]; 4],
+        };
+        let mut data = Data::new(trace, rom, 4);
+        for l in &mut data.live {
+            l.read = [64; 2];
+        }
+        let insns: Vec<_> = data
+            .rom
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (i, d, None))
+            .collect();
+        let mut t = table("alu", 0);
+        kernel::begin(&mut t);
+        let slots = LAYOUT.block(
+            &mut t,
+            0,
+            &mut vec![],
+            &mut vec![],
+            &[],
+            &data,
+            &[(0, 0)],
+            &insns,
+        );
+        assert_eq!(t.num_hints, 256);
+        assert_eq!(t.num_wires - 260, if f == 0 { 34 } else { 32 * 3 });
+        assert!(slots[..3].iter().all(|s| s.result.is_none()));
+        assert!(t.constraints.iter().all(|r| r.is_linear()));
+        kernel::finish(&mut t);
+        let out = slots[3].result.unwrap();
+        for xs in [
+            [!0u64, 1, 2, 3],
+            [0x8182_8384, !0, 0x7fff_ffff, 0xfedc_ba98],
+            [!0; 4],
+        ] {
+            let hints: Vec<_> = xs
+                .into_iter()
+                .flat_map(|x| (0..64).map(move |i| x >> i & 1 == 1))
+                .collect();
+            let row = t.checked_row(&[], &hints).unwrap();
+            let expected = xs
+                .into_iter()
+                .fold(0u64, |a, b| if f == 0 { a.wrapping_add(b) } else { a ^ b })
+                as i32 as u64;
+            assert_eq!(
+                out.iter()
+                    .rev()
+                    .fold(0u64, |a, &w| 2 * a + u64::from(row[w as usize])),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn image_lane_aliases_need_no_value_hints() {
+    // Five visited u32s, lookup result 0xffffff00 | index. The last two
+    // padded entries and the sixth, unvisited word must be handled too.
+    let code = program(&[
+        0x000100b7,
+        itype(0x13, 0, 1, 1, 24),
+        itype(3, 6, 2, 1, 0),
+        itype(0x13, 0, 1, 1, 4),
+        0xff9ff06f,
+        0x73,
+        0xffffff00,
+        0xffffff01,
+        0xffffff02,
+        0xffffff03,
+        0xffffff04,
+        0xffffff05,
+    ]);
+    let (w, _, _) = accepted("affine", &code, 17);
+    let s = sites(&code, 17)[2].slot;
+    assert_eq!((s.z, s.width), (0, 0));
+    assert_eq!(
+        w.srel.shout_roms[0].value_cols,
+        [vec![1, 1, 1, 1, 1, 1, 0, 0]]
+    );
+    assert_eq!(&w.statement[56..64], &0xffffff04u64.to_le_bytes());
 }

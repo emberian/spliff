@@ -164,6 +164,15 @@ impl FoldedLayout {
     }
 
     pub fn for_schedule(s: &SrelBundle, l: &Layout, b4: Option<&Shape>) -> Option<Self> {
+        Self::with_projection(s, l, b4, 0)
+    }
+
+    pub fn with_projection(
+        s: &SrelBundle,
+        l: &Layout,
+        b4: Option<&Shape>,
+        ports: usize,
+    ) -> Option<Self> {
         let joint_z = b4.is_none();
         let t_cnt = s.tables.len();
         let k = l.k;
@@ -287,8 +296,11 @@ impl FoldedLayout {
 
         // Link pads are fixed by the first root. The Gram pads need
         // only be fixed before the Gram challenges.
+        if ports > 0 && (!non_linear || b4.is_some()) {
+            return None;
+        }
         let link_pads = if non_linear {
-            protocol::pad_count(s, l)?
+            protocol::pad_count(s, l)?.checked_add(ports)?
         } else {
             0
         };
@@ -324,7 +336,7 @@ impl FoldedLayout {
         // Each separately committed tree contributes 24 low-digit rings.
         let blinded = |n| {
             let mut levels = aligned_tree_levels(n);
-            levels.last_mut().unwrap().0 += layers::BLIND;
+            levels.last_mut().unwrap().0 += layers::TREE_BLIND;
             levels
         };
         let c_lvls = blinded(c_total);
@@ -536,17 +548,27 @@ fn panel_weights_match_dense_tables() {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn alpha_mix(alpha: &[[i16; TAU]], beta: &[E4; TAU]) -> Vec<E4> {
-    let mut out = Vec::with_capacity(alpha.len());
-    for row in alpha {
-        let mut acc = E4::ZERO;
-        for (&c, &b) in row.iter().zip(beta) {
-            if c != 0 {
-                acc = acc.add(b.scale(signed60(i128::from(c))));
+    // Even a full i16 multiplier gives |sum| < TAU * 2^47 per half.
+    // A fixed positive multiple of P60 covers all negative lifts.
+    const _: () = assert!(TAU <= 32);
+    let halves = beta.map(|v| [v.0.map(|x| x as u32), v.0.map(|x| (x >> 32) as u32)]);
+    alpha
+        .iter()
+        .map(|row| {
+            let mut sums = [[0i64; 4]; 2];
+            for (&c, b) in row.iter().zip(&halves) {
+                for j in 0..2 {
+                    for i in 0..4 {
+                        sums[j][i] += i64::from(b[j][i]) * i64::from(c);
+                    }
+                }
             }
-        }
-        out.push(acc);
-    }
-    out
+            E4(core::array::from_fn(|i| {
+                let x = i128::from(sums[0][i]) + (i128::from(sums[1][i]) << 32);
+                red128_p60((x + (i128::from(P60) << 20)) as u128)
+            }))
+        })
+        .collect()
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -564,65 +586,70 @@ fn eval_z_planes(digits: usize, r_plane: &[E4], tau_w: &[E4; TAU]) -> E4 {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn ring_dot(v: &[E4], eq_r: &[E4], eq_c: &[E4; PM60_D]) -> E4 {
-    let mut total = E4::ZERO;
-    for (chunk, &er) in v.chunks(PM60_D).zip(eq_r) {
-        let mut inner = E4::ZERO;
-        for (&val, &ec) in chunk.iter().zip(eq_c) {
-            if val != E4::ZERO {
-                inner = inner.add(val.mul(ec));
-            }
+    E4::sum_products(v.chunks(PM60_D).zip(eq_r).filter_map(|(chunk, &er)| {
+        if chunk.iter().all(|&x| x == E4::ZERO) {
+            return None;
         }
-        if inner != E4::ZERO {
-            total = total.add(inner.mul(er));
-        }
-    }
-    total
+        Some((e4_dot(chunk, eq_c), er))
+    }))
 }
 
-// Row a starts at triangular index a(a+1)/2. Off the diagonal the
-// symmetric weight is l[a] m[b] + m[a] l[b]. Contract the b axis first.
-// Each full ring uses one of K-63 sliding windows, independent of a.
-fn gram_dot(l: &[E4], m: &[E4], diag: E4, rings: &[E4], coeff: &[E4; PM60_D]) -> E4 {
-    let windows: Vec<_> = if l.len() >= 4 * PM60_D {
-        l.windows(PM60_D)
-            .zip(m.windows(PM60_D))
-            .map(|(x, y)| (e4_dot(x, coeff), e4_dot(y, coeff)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut total = E4::ZERO;
+// The coefficient weights are themselves an equality polynomial. Build
+// overlapping windows of length 1, 2, ..., 64 by binding one bit per level.
+// This shares the work for the two ragged ends of each triangular row as
+// well as the full rings. No division by a challenge is required.
+fn gram_dot(l: &[E4], m: &[E4], diag: E4, rings: &[E4], point: &[E4; 6]) -> E4 {
+    let mut windows = vec![l.iter().copied().zip(m.iter().copied()).collect::<Vec<_>>()];
+    let mut suffix = Vec::new();
+    for (j, &r) in point.iter().enumerate() {
+        suffix.push(eq_e4(&point[j..]));
+        let prev = &windows[j];
+        let half = 1 << j;
+        if prev.len() <= half {
+            break;
+        }
+        let next = prev
+            .iter()
+            .zip(&prev[half..])
+            .map(|(&(x, y), &(u, v))| (x.add(r.mul(u.sub(x))), y.add(r.mul(v.sub(y)))))
+            .collect();
+        windows.push(next);
+    }
+
+    let mut total = E4Products::default();
     for a in 0..l.len() {
         let start = a * (a + 1) / 2;
         let mut b = 0;
-        let (mut left, mut right) = (E4::ZERO, E4::ZERO);
+        let mut left = E4Products::default();
+        let mut right = E4Products::default();
         while b < a {
-            let offset = (start + b) % PM60_D;
-            let n = (PM60_D - offset).min(a - b);
-            let weight = rings[(start + b) / PM60_D];
-            let (x, y) = if n == PM60_D && !windows.is_empty() {
-                windows[b]
-            } else {
-                let w = &coeff[offset..offset + n];
-                (e4_dot(&l[b..b + n], w), e4_dot(&m[b..b + n], w))
-            };
-            left = left.add(weight.mul(x));
-            right = right.add(weight.mul(y));
-            b += n;
+            let i = start + b;
+            // Largest aligned interval within both this ring and b < a.
+            let j = i.trailing_zeros().min((a - b).ilog2()).min(6) as usize;
+            let mut w = rings[i / PM60_D];
+            if j < 6 {
+                w = w.mul(suffix[j][(i % PM60_D) >> j]);
+            }
+            let (x, y) = windows[j][b];
+            left.push(w, x);
+            right.push(w, y);
+            b += 1 << j;
         }
         let i = start + a;
-        let d = rings[i / PM60_D].mul(coeff[i % PM60_D]);
-        right = right.add(d.mul(m[a].sub(diag)));
-        total = total.add(l[a].mul(right)).add(m[a].mul(left));
+        let d = rings[i / PM60_D].mul(suffix[0][i % PM60_D]);
+        right.push(d, m[a].sub(diag));
+        total.push(l[a], right.finish());
+        total.push(m[a], left.finish());
     }
-    total
+    total.finish()
 }
 
 #[test]
 fn gram_projection_matches_packed_triangle() {
     let mut tr = Transcript::cascade();
     let diag = tr.draw_e4(b"diag");
-    let coeff = core::array::from_fn(|_| tr.draw_e4(b"coeff"));
+    let point = core::array::from_fn(|_| tr.draw_e4(b"coeff"));
+    let coeff = eq_e4(&point).try_into().unwrap();
     for k in [1, 16, 64, 128, 256, 1024] {
         let l = draw_e4_vec(&mut tr, b"l", k);
         let m = draw_e4_vec(&mut tr, b"m", k);
@@ -635,7 +662,10 @@ fn gram_projection_matches_packed_triangle() {
             dense.push(l[a].mul(m[a]).sub(diag.mul(l[a])));
         }
         assert_eq!(e4_sum(&dense), e4_sum(&l).mul(e4_sum(&m).sub(diag)));
-        assert_eq!(gram_dot(&l, &m, diag, &rings, &coeff), ring_dot(&dense, &rings, &coeff));
+        assert_eq!(
+            gram_dot(&l, &m, diag, &rings, &point),
+            ring_dot(&dense, &rings, &coeff)
+        );
     }
 }
 
@@ -697,6 +727,70 @@ pub fn linear_port_table(
     )
 }
 
+// Each byte selects one canonical element. Sixteen residues fit in a u64
+// when the accumulator starts at zero. Fold each group separately, then
+// combine the lazy residues before the final canonical reduction.
+#[inline(always)]
+fn byte_dot(bytes: &[u8], tables: &[[E4; 256]]) -> E4 {
+    #[inline(always)]
+    fn group(bytes: &[u8], tables: &[[E4; 256]]) -> [u64; 4] {
+        let mut sum = [0; 4];
+        for (&byte, table) in bytes.iter().zip(tables) {
+            let v = table[byte as usize].0;
+            for i in 0..4 {
+                sum[i] += v[i];
+            }
+        }
+        sum
+    }
+    #[inline(always)]
+    fn fold(x: u64) -> u64 {
+        (x & ((1 << 60) - 1)) + (x >> 60) * 399
+    }
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    let (lookup, rest) = tables.as_chunks::<16>();
+    let mut sum = [0; 4];
+    for (b, tab) in blocks.iter().zip(lookup) {
+        let v = group(b, tab);
+        for i in 0..4 {
+            sum[i] = fold(sum[i]) + fold(v[i]);
+        }
+    }
+    let v = group(tail, rest);
+    E4(core::array::from_fn(|i| canon60(fold(sum[i] + fold(v[i])))))
+}
+
+#[test]
+fn byte_groups_and_signed_alpha_match_field_arithmetic() {
+    let mut tr = Transcript::cascade();
+    let mut tables = vec![[E4([P60 - 1; 4]); 256]; 65];
+    for (i, table) in tables.iter_mut().enumerate() {
+        table[i] = tr.draw_e4(b"table");
+    }
+    for n in [1, 15, 16, 17, 31, 32, 63, 64, 65] {
+        for bytes in [vec![255; n], (0..n as u8).collect()] {
+            let expected = bytes
+                .iter()
+                .zip(&tables)
+                .fold(E4::ZERO, |v, (&x, tab)| v.add(tab[x as usize]));
+            assert_eq!(byte_dot(&bytes, &tables[..n]), expected);
+        }
+    }
+    let beta = core::array::from_fn(|_| tr.draw_e4(b"beta"));
+    let alpha = [
+        [i16::MIN; TAU],
+        [i16::MAX; TAU],
+        [0; TAU],
+        crate::links::fold::alpha(&mut tr, 1)[0],
+    ];
+    for (a, got) in alpha.iter().zip(alpha_mix(&alpha, &beta)) {
+        let expected = a.iter().zip(beta).fold(E4::ZERO, |v, (&k, b)| {
+            v.add(b.scale(signed60(i128::from(k))))
+        });
+        assert_eq!(got, expected);
+    }
+}
+
 fn linear_ports(
     spec: &TableSpec,
     l: &Layout,
@@ -706,7 +800,7 @@ fn linear_ports(
     ab: &[E4],
     r_p: &[E4],
     gamma_lin: E4,
-    columns: Option<&columns::Columns>,
+    columns: Option<&columns::FoldedTablePlan>,
 ) -> (Vec<E4>, E4) {
     let nw = spec.num_wires as usize;
     let pt = spec.public_ties as usize;
@@ -757,33 +851,13 @@ fn linear_ports(
             }
             let eval_panel = |p: usize| -> E4 {
                 let live = (nt - p * k).min(k);
-                let mut panel_acc = E4::ZERO;
-                for a in 0..live {
-                    let u = p * k + a;
-                    let row_bytes =
-                        &statement[base_byte + u * n_bytes..base_byte + (u + 1) * n_bytes];
-                    // Accumulate in `u64` in chunks of 15 bytes (`15 * P60 < 2^64` -> zero `u128`!).
-                    let mut sum = [0u64; 4];
-                    let mut b = 0usize;
-                    while b < n_bytes {
-                        let end = (b + 15).min(n_bytes);
-                        let mut acc = [sum[0], sum[1], sum[2], sum[3]];
-                        for j in b..end {
-                            let e = btab[j][usize::from(row_bytes[j])].0;
-                            acc[0] += e[0];
-                            acc[1] += e[1];
-                            acc[2] += e[2];
-                            acc[3] += e[3];
-                        }
-                        const MASK60: u64 = (1u64 << 60) - 1;
-                        for c in 0..4 {
-                            sum[c] = canon60((acc[c] & MASK60) + (acc[c] >> 60) * 399);
-                        }
-                        b = end;
-                    }
-                    panel_acc = panel_acc.add(ab[a].mul(E4(sum)));
-                }
-                eq_p[p].mul(panel_acc)
+                let start = base_byte + p * k * n_bytes;
+                let rows = statement[start..start + live * n_bytes].chunks_exact(n_bytes);
+                let acc = E4::sum_products(
+                    rows.zip(ab)
+                        .map(|(bytes, &weight)| (byte_dot(bytes, &btab), weight)),
+                );
+                eq_p[p].mul(acc)
             };
             #[cfg(all(feature = "std", not(target_family = "wasm")))]
             {
@@ -1159,9 +1233,9 @@ fn offdiag_chain_dot(chain_len: usize, eq_gr: &[E4], eq0_c: &[E4; PM60_D]) -> E4
 /// Current standalone transcript. Both panel widths use the universal CRS.
 pub fn folded_domain(wide: bool) -> &'static [u8] {
     if wide {
-        b"folded/hiding/v4/k1024"
+        b"folded/hiding/v6/k1024"
     } else {
-        b"folded/hiding/v4"
+        b"folded/hiding/v6"
     }
 }
 
@@ -1190,12 +1264,56 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         && p.tables.iter().any(|t| {
             t.active_rows > 512 && u64::from(t.num_panels) == t.active_rows.div_ceil(1024)
         });
-    let l = if WITH_LINKS {
-        Layout::for_folded(s, active_rows, statement, wide)?
-    } else {
-        single_table_layout(s, active_rows, statement)?
-    };
-    verify_schedule::<WITH_LINKS>(vk, statement, p, summary, l, wide, None)
+    verify_schedule::<WITH_LINKS>(vk, statement, p, summary, active_rows, wide, false)
+}
+
+/// A validated layout is specific to a relation, active lengths, column
+/// family and entry point. No statement bytes or challenges are cached.
+pub(crate) struct Schedule {
+    layout: Layout,
+    folded: FoldedLayout,
+    b4: Option<Shape>,
+    wide: bool,
+    with_links: bool,
+    public_bits: usize,
+    ports: usize,
+}
+
+impl Schedule {
+    pub(crate) fn new<const WITH_LINKS: bool>(
+        s: &SrelBundle,
+        rows: Vec<usize>,
+        statement: &[u8],
+        wide: bool,
+        is_b4: bool,
+        ports: usize,
+    ) -> Option<Self> {
+        let (layout, b4) = if is_b4 {
+            let (l, shape) = b4_folded::layout(s, *rows.first()?, statement)?;
+            (l, Some(shape))
+        } else if WITH_LINKS {
+            (Layout::for_folded(s, rows, statement, wide)?, None)
+        } else {
+            (single_table_layout(s, rows, statement)?, None)
+        };
+        let folded = FoldedLayout::with_projection(s, &layout, b4.as_ref(), ports)?;
+        // Layout construction checked these products and their sum.
+        let public_bits = s
+            .tables
+            .iter()
+            .zip(&layout.n)
+            .map(|(t, &n)| n * t.public_ties as usize)
+            .sum();
+        Some(Self {
+            layout,
+            folded,
+            b4,
+            wide,
+            with_links: WITH_LINKS,
+            public_bits,
+            ports,
+        })
+    }
 }
 
 pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
@@ -1203,14 +1321,67 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     statement: &[u8],
     p: &SpliffProof,
     summary: Option<&mut terminal::OpeningSummary>,
-    l: Layout,
+    active_rows: Vec<usize>,
     wide: bool,
-    b4: Option<Shape>,
+    is_b4: bool,
 ) -> Option<()> {
+    verify_with_ports::<WITH_LINKS>(vk, statement, p, summary, active_rows, wide, is_b4, None)
+}
+
+/// Verify the canonical masked PM60 schedule with application projection
+/// ports. The caller reconstructs both the expected lengths and projection.
+pub fn verify_projected(
+    vk: &crate::VerifierKey,
+    statement: &[u8],
+    bytes: &[u8],
+    profile: crate::TerminalProfile,
+    rows: Vec<usize>,
+    projection: &dyn protocol::Projection,
+) -> Option<()> {
+    let p = SpliffProof::from_bytes(bytes)?;
+    if p.columns != 3
+        || p.profile != profile
+        || p.needs_replay()
+        || vk.binding.is_some()
+        || !vk.masks_transcript(bytes)
+        || p.vk_digest != vk.vk_digest
+        || p.statement_digest != *blake3::hash(statement).as_bytes()
+        || projection.columns() == 0
+        || rows.len() != vk.srel.tables.len()
+        || rows.len() != p.tables.len()
+        || p.tables
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.table_idx as usize != i || t.active_rows != rows[i] as u64)
+    {
+        return None;
+    }
+    // The first root binds the width-specific domain. Older narrow
+    // receipts remain readable. Both paths check the same signed ports.
+    let verify = |rows, wide| {
+        verify_with_ports::<true>(vk, statement, &p, None, rows, wide, false, Some(projection))
+    };
+    if projection.wide_panels() && verify(rows.clone(), true).is_some() {
+        return Some(());
+    }
+    verify(rows, false)
+}
+
+fn verify_with_ports<const WITH_LINKS: bool>(
+    vk: &crate::VerifierKey,
+    statement: &[u8],
+    p: &SpliffProof,
+    summary: Option<&mut terminal::OpeningSummary>,
+    active_rows: Vec<usize>,
+    wide: bool,
+    is_b4: bool,
+    projection: Option<&dyn protocol::Projection>,
+) -> Option<()> {
+    let ports = projection.map_or(0, |p| p.columns());
     let s = &vk.srel;
 
     let mut timer = crate::profile::Span::new("schedule");
-    let expected_tag = if b4.is_some() { 5 } else { 3 };
+    let expected_tag = if is_b4 { 5 } else { 3 };
     if p.columns != expected_tag || p.cascade_commitments.len() < 3 * PCS_RANK {
         return None;
     }
@@ -1221,7 +1392,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let (uc_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
     let u_c: [Ring60; PCS_RANK] = uc_slice.try_into().ok()?;
-    let domain = if b4.is_some() {
+    let domain = if is_b4 {
         b4_folded::DOMAIN
     } else {
         folded_domain(wide)
@@ -1239,23 +1410,33 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     if p.tables.iter().any(|t| t.stage1_digest != stage1) {
         return None;
     }
-    let joint_z = b4.is_none();
-    // The dry link session counts pads by running the whole schedule.
-    // Cache one public layout per relation. Layout::for_folded still checks
-    // every statement and row count, and the real masked session runs below.
+    // Recheck the statement even on a hit. Build outside the cell since
+    // counting link pads can enter Rayon. A different schedule remains
+    // valid and is evaluated locally, keeping resident storage bounded.
     let fresh;
-    let fl = if let Some(cached) = s.linked_layout.get()
-        .filter(|fl| joint_z && fl.k == l.k && fl.n == l.n)
-    {
+    let schedule = if let Some(cached) = s.folded_schedule.get().filter(|c| {
+        c.layout.n == active_rows
+            && c.ports == ports
+            && c.with_links == WITH_LINKS
+            && c.wide == wide
+            && c.b4.is_some() == is_b4
+    }) {
+        crate::relation::check_app_statement(s, &active_rows, cached.public_bits, statement)?;
         cached
     } else {
-        fresh = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
-        if joint_z && fresh.non_linear && s.linked_layout.get().is_none() {
-            // Compute outside the cell: the dry session may use Rayon.
-            let _ = s.linked_layout.set(fresh.clone());
+        let plan = Schedule::new::<WITH_LINKS>(s, active_rows, statement, wide, is_b4, ports)?;
+        match s.folded_schedule.set(plan) {
+            Ok(()) => s.folded_schedule.get()?,
+            Err(other) => {
+                fresh = other;
+                &fresh
+            }
         }
-        &fresh
     };
+    let l = &schedule.layout;
+    let fl = &schedule.folded;
+    let b4 = schedule.b4.as_ref();
+    let joint_z = b4.is_none();
     let z_bits = (fl.z_digits * TAU).next_power_of_two().ilog2() as usize;
     let shape = layers::Shape::new(fl.w0_total, true)?;
     let (opening_roots, opening_words) = shape.opening_counts()?;
@@ -1274,7 +1455,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let mut link_ledger = Ledger::default();
     let link_op = if WITH_LINKS && fl.non_linear {
         let mut session = protocol::Session::verify(&mut cursor);
-        let op = protocol::links_hiding(s, &l, &mut tr, &mut session)?;
+        let op = protocol::projected_links(s, l, &mut tr, &mut session, projection)?;
         if session.pads() != fl.link_pads {
             return None;
         }
@@ -1397,9 +1578,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         draw_tree_params(&mut tr, &fl.w0_z_levels)
     };
 
-    let weights = b4
-        .as_ref()
-        .map(|shape| b4_folded::Weights::draw(&mut tr, shape.rings()));
+    let weights = b4.map(|shape| b4_folded::Weights::draw(&mut tr, shape.rings()));
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
     let gram_coin = tr.draw_e4(b"folded/gram-ledger");
     let link_coin = tr.draw_e4(b"folded/link-ledger");
@@ -1411,20 +1590,23 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let mut lin_wire_w = Vec::with_capacity(s.tables.len());
     let mut lin_rhs = Vec::with_capacity(s.tables.len());
     let mut pub_off = 0usize;
-    let plans = s
-        .columns
-        .get_or_init(|| s.tables.iter().map(columns::Columns::prepare).collect());
+    let plans = s.folded_tables.get_or_init(|| {
+        s.tables
+            .iter()
+            .map(columns::FoldedTablePlan::prepare)
+            .collect()
+    });
     for (t, spec) in s.tables.iter().enumerate() {
         let (ww, trhs) = linear_ports(
             spec,
-            &l,
+            l,
             t,
             pub_off,
             statement,
             &alpha_lin,
             &r_lin_p[t],
             gamma_lin,
-            plans[t].as_ref(),
+            Some(&plans[t]),
         );
         lin_wire_w.push(ww);
         lin_rhs.push(trhs);
@@ -1508,7 +1690,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let r0_c: [E4; 6] = r_0[..6].try_into().ok()?;
     let r0_r = &r_0[6..];
     let eq0_c: [E4; PM60_D] = eq_e4(&r0_c).try_into().unwrap();
-    let eq_gv = eq_e4(r_gv);
+    let cone = columns::ConePoint::new(r_gv);
 
     let z0_root_seg = fl.w0_z_levels[0].0;
     let c0_root_seg = fl.w0_c_levels[0].0;
@@ -1542,11 +1724,18 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                 let lw = fl.w_pad_rings[t].ilog2() as usize;
                 let lp = fl.p_pad[t].ilog2() as usize;
                 let rt = &r_z0[..zseg.log_align];
-                let eq_wr = eq_e4(&rt[..lw]);
                 let r_pl = &rt[lw + lp..lw + lp + z_bits];
                 let p_dot = panel_dot(r_gp, &rt[lw..lw + lp], fl.p_cnt[t]);
-                let vw = transpose_v_spec(spec, fl.has_partial[t], &eq_gv[..fl.v_cnt[t]]);
-                let w_dot = ring_dot(&vw, &eq_wr, &eq0_c);
+                let mut wire = Vec::with_capacity(6 + lw);
+                wire.extend_from_slice(&r0_c);
+                wire.extend_from_slice(&rt[..lw]);
+                let w_dot = plans[t].cone_dot(
+                    spec.num_wires as usize,
+                    fl.has_partial[t],
+                    &cone,
+                    &wire,
+                    &eq0_c,
+                );
                 let base = pt.mul(wt).mul(p_dot).mul(w_dot);
                 ef_eval = ef_eval.add(base.mul(eval_z_planes(fl.z_digits, r_pl, &lambda)));
                 eg_eval = eg_eval.add(base.mul(eval_z_planes(fl.z_digits, r_pl, &mu)));
@@ -1568,7 +1757,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                 let eq_gr = eq_e4(&rg[..lg]);
                 let plane_bits = G_DIGITS.next_power_of_two().ilog2() as usize;
                 let digit_w = eval_g_planes(&rg[lg..lg + plane_bits]);
-                let g_dot = gram_dot(&alpha_lam, &alpha_mu, gamma_diag, &eq_gr, &eq0_c);
+                let g_dot = gram_dot(&alpha_lam, &alpha_mu, gamma_diag, &eq_gr, &r0_c);
                 l0_eval = l0_eval.add(g_pow.mul(pg).mul(digit_w).mul(g_dot));
                 if fl.uniform_chain >= 2 {
                     let g_off = g_pow.mul(gamma_0);
@@ -1609,11 +1798,11 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
 
     timer.next("bridge");
-    if let (Some(shape), Some(weights)) = (&b4, &weights) {
+    if let (Some(shape), Some(weights)) = (b4, &weights) {
         let bridge = weights.eval(
             vk,
             shape,
-            &fl,
+            fl,
             &eq_e4(&r_c_p[0]),
             &alpha_bc,
             &beta_c,

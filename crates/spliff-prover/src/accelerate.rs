@@ -1,8 +1,12 @@
-//! Expand at most one witness stripe to f32 per Bin1 multiply. Accelerate
-//! selects the execution units. A single signed fold on ARM consumes
-//! packed words directly, after the transcript has supplied its weights.
+//! Integer folds on Apple Silicon and the legacy striped Bin1 SGEMM.
+//! Only the latter expands a witness stripe to f32.
 use rayon::prelude::*;
 use zeroize::Zeroizing;
+
+#[cfg(target_arch = "aarch64")]
+mod integer;
+#[cfg(target_arch = "aarch64")]
+pub use integer::{native_m2_max, IntegerFold};
 
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {

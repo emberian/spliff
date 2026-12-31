@@ -75,7 +75,7 @@ of K.
 The experimental CPU K=1024 fold applies to linked PM60 proofs with
 more than 512 rows in at least one table. The verifier identifies the
 schedule from the panel count, validates every table count, and uses a
-distinct `folded/hiding/v4/k1024` transcript domain. The normal K cap remains
+distinct `folded/hiding/v6/k1024` transcript domain. The normal K cap remains
 128 for both ordinary folds and explicit responses.
 
 The optional `SPLIFF-APP\x01` trailer follows the dense public bits.

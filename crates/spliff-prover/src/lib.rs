@@ -7,6 +7,7 @@ pub use b4_folded::prove_b4_standalone_with_engine;
 mod binary;
 pub mod bridge;
 pub mod cascade;
+pub mod direct_bits;
 pub mod folded;
 pub mod links;
 pub mod pcs;
@@ -64,10 +65,29 @@ pub struct FoldedTableState {
     pub telemetry: EngineTelemetry,
 }
 
+/// Optional row-major view of a hint stream. Each row encodes its key,
+/// signed bytes and i32 results, low bit first. The dense table width
+/// selects ordinary i24, ranked router margins or signed i28 mixtures.
+/// The view must describe exactly the hints returned by `fill_batch`.
+#[derive(Clone, Copy)]
+pub struct DenseRows<'a> {
+    pub keys: &'a [u64],
+    pub x: &'a [i8],
+    pub y: &'a [i32],
+}
+
 /// Stream of compact domain inputs or pre-packed bit-plane hints for one table.
 pub trait TableInputStream: Send + Sync {
     /// Total logical rows `N_t` (need NOT be a power of two; `Hotwire` `prefix_closed` handles exact `T`).
     fn total_rows(&self) -> u64;
+    fn dense_rows(&self) -> Option<DenseRows<'_>> {
+        None
+    }
+    /// Row-major hints, least significant bit first, with each row padded
+    /// to a whole u64. Must encode the same bits as `fill_batch`.
+    fn packed_words(&self) -> Option<&[u64]> {
+        None
+    }
     /// Fill compact per-instance input words + hint bit-planes for `rows = start_row .. start_row + count`.
     fn fill_batch(
         &self,
@@ -84,10 +104,53 @@ pub trait TableInputStream: Send + Sync {
 pub trait FusedTableEngine: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Margins before per-row nearest rounding (ties away from zero).
+    /// Exclude the winner and enforce strict loss at every earlier index.
+    fn dominance_raw(
+        &self,
+        _raw: &[i64],
+        _shifts: &[u8],
+        _winner: usize,
+        _winner_q20: i32,
+    ) -> Result<Vec<i64>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Contract the rows of a row-major signed matrix with the E4 challenge.
+    /// The result has one extension-field element per input column.
+    fn project_i16(
+        &self,
+        _weights: &[i16],
+        _r: &[spliff_core::E4],
+    ) -> Result<Vec<spliff_core::E4>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
     /// Select the B4 standalone transcript for large unlinked tables.
     /// Replay-only engines leave this off.
     fn accelerated_b4(&self) -> bool {
         false
+    }
+
+    /// Retain a layer through commitment, range, partial evaluation and folding.
+    fn resident_digits(
+        &self,
+        _digits: stage1::DigitSource<'_>,
+        _width: usize,
+        _privacy: PrivacyMode,
+    ) -> std::result::Result<Box<dyn stage1::DigitsHandle + '_>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// First level of a non-leaf hiding commitment. Each group of 64
+    /// signed bytes is one ring. Zero-extend the last 2048-ring block.
+    fn radix4_blocks(
+        &self,
+        _key: &[[u64; 128]],
+        _digits: &[i8],
+        _privacy: PrivacyMode,
+    ) -> Result<Vec<stage1::BlockSpectrum>, ProveError> {
+        Err(ProveError::Unsupported)
     }
 
     /// Optional structural-mode range reduction. Decline only before

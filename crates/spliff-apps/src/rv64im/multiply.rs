@@ -1,6 +1,5 @@
-//! Full products use six bounded links. MUL and MULHU reuse the
-//! architectural result for one half. Division folds the remainder into
-//! the same four windows, with zero high limbs and no final carry.
+//! MUL uses five truncated tiles. High products and division need all
+//! six full tiles and forbid carry out of the fourth window.
 use super::{gates::*, *};
 use spliff_core::srel::WireLink;
 
@@ -13,7 +12,8 @@ fn unsigned_full(f: u32, word: bool) -> bool {
 pub(super) fn hints(f: u32, word: bool) -> u32 {
     match f {
         0 if word => 48 + 32 + 1,
-        0 | 3 => 64 + TILES,
+        0 => 6 + 56 + 56 + 32 + 56 + 16,
+        3 => 64 + TILES,
         1 | 2 => 128 + TILES,
         _ if unsigned_full(f, word) => 64 + 7 + TILES,
         _ => 192 + 7 + TILES,
@@ -27,56 +27,72 @@ pub(super) fn hints(f: u32, word: bool) -> u32 {
 pub(super) struct Tile {
     pub a: u32,
     pub b: u32,
+    a_bits: u32,
+    b_bits: u32,
 }
 impl Tile {
     pub fn width(self) -> u32 {
-        32 + (64 - self.b).min(24)
+        self.a_bits + self.b_bits
     }
-    #[cfg(test)]
     pub fn product(self, p: Product) -> u64 {
-        let x = p.a >> self.a & 0xffff_ffff;
-        let y = p.b >> self.b & 0xff_ffff;
+        let x = p.a >> self.a & ((1 << self.a_bits) - 1);
+        let y = p.b >> self.b & ((1 << self.b_bits) - 1);
         x * y
     }
 }
 
-pub(super) fn tiles() -> impl Iterator<Item = Tile> {
-    [0, 32]
-        .into_iter()
-        .flat_map(|a| [0, 24, 48].map(|b| Tile { a, b }))
+// For the low product, only the lowest 64-a-b bits of either operand
+// can reach the output. Still bind the entire bounded product, including
+// any high bits discarded by the two window equations.
+pub(super) fn tiles(low: bool) -> impl Iterator<Item = Tile> {
+    let end = if low { 64u32 } else { 128 };
+    [0, 32].into_iter().flat_map(move |a| {
+        [0, 24, 48].into_iter().filter_map(move |b| {
+            let n = end.saturating_sub(a + b);
+            (n > 0).then_some(Tile {
+                a,
+                b,
+                a_bits: 32.min(n),
+                b_bits: 24.min(64 - b).min(n),
+            })
+        })
+    })
 }
 
 fn constrain(
     t: &mut TableSpec,
     carries: u32,
-    [lo, hi]: [Word; 2],
+    lo: Word,
+    hi: Option<Word>,
     rem: Option<Word>,
     [a, b]: [u32; 2],
     table_id: u16,
     links: &mut Vec<WireLink>,
 ) {
     let mut sums = std::array::from_fn::<_, 4, _>(|_| Vec::new());
-    let mut out = carries + 9;
-    for tile in tiles() {
+    let low = hi.is_none();
+    let limbs = if low { 2 } else { 4 };
+    let mut out = carries + if low { 6 } else { 9 };
+    for tile in tiles(low) {
         links.push(WireLink::Product {
             table: table_id,
             a: a + tile.a,
             b: b + tile.b,
             out,
-            a_bits: 32,
-            b_bits: (tile.width() - 32) as u8,
+            a_bits: tile.a_bits as u8,
+            b_bits: tile.b_bits as u8,
         });
-        for bit in 0..tile.width() {
+        for bit in 0..tile.width().min(32 * limbs - tile.a - tile.b) {
             let k = tile.a + tile.b + bit;
             sums[(k / 32) as usize].push((out + bit, 1, (k % 32) as u8));
         }
         out += tile.width();
     }
-    assert_eq!(out, carries + TILES);
+    assert_eq!(out, carries + if low { hints(0, false) } else { TILES });
     // At most seven 32-bit terms including the remainder. Incoming
     // carry <= 6 therefore implies outgoing carry <= 6.
-    for (limb, mut eq) in (0..4).zip(sums) {
-        let half = if limb < 2 { lo } else { hi };
+    for (limb, mut eq) in (0..limbs).zip(sums) {
+        let half = if limb < 2 { lo } else { hi.unwrap() };
         for i in 0..32 {
             let j = (limb % 2) as usize * 32 + i;
             eq.push((half[j], -1, i as u8));
@@ -152,21 +168,25 @@ impl Product {
                 },
                 7,
             );
-        } else {
+        } else if f != 0 {
             let p = u128::from(self.a) * u128::from(self.b);
-            if f != 0 {
-                put(p as u64, 64);
-            }
+            put(p as u64, 64);
             if f != 3 {
                 put((p >> 64) as u64, 64);
             }
         }
-        let (a, b) = (self.a as u32 as u64, self.a >> 32);
-        let (u, v, w) = (self.b & 0xff_ffff, (self.b >> 24) & 0xff_ffff, self.b >> 48);
-        let products = [a * u, a * v, a * w, b * u, b * v, b * w];
-        put(carries(products, self.rem), 9);
-        for (value, bits) in products.into_iter().zip([56, 56, 48, 56, 56, 48]) {
-            put(value, bits);
+        let mut products = [0; 6];
+        for (tile, value) in tiles(f == 0).zip(&mut products) {
+            *value = tile.product(self);
+        }
+        let c = carries(products, self.rem);
+        if f == 0 {
+            put(c & 63, 6);
+        } else {
+            put(c, 9);
+        }
+        for (tile, value) in tiles(f == 0).zip(products) {
+            put(value, tile.width() as usize);
         }
     }
 }
@@ -219,14 +239,19 @@ pub(super) fn result(
     }
     if f < 4 {
         let halves = match f {
-            0 => [out, bits(base)],
+            0 => [out, [0; 64]],
             3 => [bits(base), out],
             _ => [bits(base), bits(base + 64)],
         };
         constrain(
             t,
-            base + hints(f, word) - TILES,
-            halves,
+            if f == 0 {
+                base
+            } else {
+                base + hints(f, word) - TILES
+            },
+            halves[0],
+            (f != 0).then_some(halves[1]),
             None,
             [x[0], y[0]],
             table,
@@ -269,7 +294,8 @@ pub(super) fn result(
     constrain(
         t,
         carries,
-        [dividend, [0; 64]],
+        dividend,
+        Some([0; 64]),
         Some(r),
         [q[0], b[0]],
         table,
@@ -347,4 +373,104 @@ fn masked(
         });
     }
     out
+}
+
+// Loop-invariant RHS. The reaching definition is separately pinned to c.
+// Each set bit in c contributes at most one 32-bit shifted limb per
+// window. Even with a remainder, the carry is at most popcount(c).
+// MUL stops at the second carry. DIVU by a u16 needs no fourth window.
+fn carry_layout(f: u32, c: u64) -> (u32, u32) {
+    let width = (32 - c.count_ones().leading_zeros()).max(1);
+    (width, if f == 3 { 3 } else { 2 })
+}
+
+pub(super) fn constant_rhs(t: &mut TableSpec, x: Word, out: Word, f: u32, c: u64) -> u32 {
+    use super::relation::hints;
+    let div = f == 5;
+    let n = if div { 64 - c.leading_zeros() } else { 32 };
+    let (width, count) = carry_layout(f, c);
+    let base = hints(
+        t,
+        match f {
+            0 => 0,
+            5 => 2 * n,
+            _ => 64,
+        },
+    );
+    let carry = hints(t, width * count);
+    let other = bits(base);
+    let (a, lo, hi) = match f {
+        0 => (x, out, [0; 64]),
+        3 => (x, other, out),
+        5 => {
+            let mut eq = Vec::new();
+            for i in 0..n {
+                eq.extend([(base + i, 1, i as u8), (base + n + i, 1, i as u8)]);
+                if (c - 1) >> i & 1 != 0 {
+                    eq.push((1, -1, i as u8));
+                }
+            }
+            t.constraints.push(SparseRow::weighted(eq));
+            (out, x, [0; 64])
+        }
+        _ => unreachable!(),
+    };
+    let mut sums = [const { Vec::new() }; 4];
+    for (i, wire) in a.into_iter().enumerate() {
+        let mut mask = c;
+        while mask != 0 {
+            let bit = i + mask.trailing_zeros() as usize;
+            if f != 0 || bit < 64 {
+                sums[bit / 32].push((wire, 1, (bit % 32) as u8));
+            }
+            mask &= mask - 1;
+        }
+    }
+    let limbs = count as usize + usize::from(f != 0);
+    for (k, mut terms) in sums.into_iter().take(limbs).enumerate() {
+        let half = if k < 2 { lo } else { hi };
+        for i in 0..32 {
+            terms.push((half[k % 2 * 32 + i], -1, i as u8));
+            if div && k == 0 && i < n as usize {
+                terms.push((base + i as u32, 1, i as u8));
+            }
+        }
+        for i in 0..width {
+            if k > 0 {
+                terms.push((carry + width * (k as u32 - 1) + i, 1, i as u8));
+            }
+            if k < count as usize {
+                terms.push((carry + width * k as u32 + i, -1, 32 + i as u8));
+            }
+        }
+        t.constraints.push(SparseRow::weighted(terms));
+    }
+    base
+}
+
+pub(super) fn write_constant(r: &mut Row, x: u64, f: u32, c: u64) {
+    let (a, rem) = if f == 5 {
+        let n = 64 - c.leading_zeros() as usize;
+        r.put(x % c, n);
+        r.put(c - 1 - x % c, n);
+        (x / c, x % c)
+    } else {
+        if f == 3 {
+            r.put(x.wrapping_mul(c), 64);
+        }
+        (x, 0)
+    };
+    let mut sums = [rem, 0, 0];
+    for i in 0..64 {
+        let term = u128::from(c & 0u64.wrapping_sub(a >> i & 1)) << i;
+        for (k, sum) in sums.iter_mut().enumerate() {
+            *sum += (term >> (32 * k)) as u32 as u64;
+        }
+    }
+    let mut carry = 0;
+    let (width, count) = carry_layout(f, c);
+    for s in sums.into_iter().take(count as usize) {
+        carry = (s + carry) >> 32;
+        r.put(carry, width as usize);
+    }
 }

@@ -39,15 +39,18 @@ void main() {
     // Four independent waves, one ring each. No workgroup barriers.
     uint lane=gl_SubgroupInvocationID;
     uint ring=4u*(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)+gl_SubgroupID;
-    uint src=p.digits+ring*32u+(lane>>1);
-    uint lo=a[src], hi=a[src+16u];
+    // In tree mode basis gives the signed digit width. Radix-four
+    // commitments arrive as native bytes, C and Z trees as i16.
+    uint bits=p.basis;
+    uint src=p.digits+ring*(2u*bits)+((lane*bits)>>5);
+    uint lo=a[src], hi=a[src+bits];
     uint dst=p.dst/8u+ring*32u+lane;
     if(p.mode!=0u && subgroupAll((lo|hi)==0u)) {
         freq[dst]=u64vec4(0ul);
         return;
     }
-    int shift=int(16u*(lane&1u));
-    uint64_t x=signed60(int64_t(bitfieldExtract(int(lo),shift,16)));
-    uint64_t y=signed60(int64_t(bitfieldExtract(int(hi),shift,16)));
+    int shift=int((lane*bits)&31u);
+    uint64_t x=signed60(int64_t(bitfieldExtract(int(lo),shift,int(bits))));
+    uint64_t y=signed60(int64_t(bitfieldExtract(int(hi),shift,int(bits))));
     freq[dst]=forwardSpectrum(x,y,false);
 }

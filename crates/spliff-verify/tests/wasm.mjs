@@ -4,12 +4,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [mode, binary, dir] = process.argv.slice(2);
-assert.ok(["direct", "single", "folded"].includes(mode));
+assert.ok(["direct", "single", "folded", "standalone"].includes(mode));
+// folded_profile writes a self-contained proof alongside the public inputs.
+// Only legacy folded fixtures need an independently supplied replay reference.
 const fixture = mode === "single" ? "direct" : mode;
-const load = name => readFileSync(join(dir, `spliff-${fixture}-${name}`));
-const key = load(fixture === "direct" ? "srel" : "reference");
-const statement = load("stmt");
-const proof = load("proof");
+const load = (name, standalone) => readFileSync(join(dir,
+    mode === "standalone" ? standalone : `spliff-${fixture}-${name}`));
+const key = load(fixture === "folded" ? "reference" : "srel", "relation.srel");
+const statement = load("stmt", "statement.bin");
+const proof = load("proof", "proof.bin");
 const bytes = readFileSync(binary);
 const mod = new WebAssembly.Module(bytes);
 assert.deepEqual(WebAssembly.Module.imports(mod), []);

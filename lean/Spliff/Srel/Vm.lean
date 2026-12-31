@@ -1,4 +1,4 @@
-import Spliff.Srel.Codec
+import Spliff.Srel.VmSsa
 
 /-! The RV64IM bundle fixes the SHA-256 guest's first 7,000 retirements.
     This prefix uses RAM, direct logic and immediate shifts. Register
@@ -163,6 +163,98 @@ theorem mul_iff (x y lo : UInt64) :
   · intro eq
     exact ⟨UInt64.ofNatLT _ lt,(productRows_iff ..).mpr ⟨eq,rfl⟩⟩
 
+/-- A bounded link whose two inputs may both be narrower than 32 bits. -/
+def BoundedTile (m n a b z : Nat) : Prop :=
+  z < 2^(m+n) ∧ a*b % (2^60-399) = z % (2^60-399)
+
+private theorem boundedTile_iff {m n a b : Nat} (ha : a < 2^m) (hb : b < 2^n)
+    (hn : m+n ≤ 59) (z : Nat) : BoundedTile m n a b z ↔ z = a*b := by
+  constructor
+  · exact fun h => (product_exact _ _ _ _ _ ha hb h.1 hn h.2).symm
+  · rintro rfl
+    exact ⟨by rw [Nat.pow_add]; exact Nat.mul_lt_mul_of_lt_of_lt ha hb,rfl⟩
+
+/-- Two 32-bit windows, each with an explicit three-bit outgoing carry.
+    The second carry is discarded after checking the second equality. -/
+def LowWindows (xs : List Nat) (lo : UInt64) : Prop :=
+  ∃ c₀ c₁ : Fin 8,
+    window xs 0 = lo.toNat % 2^32 + 2^32*c₀.val ∧
+    window xs 1 + c₀.val = lo.toNat / 2^32 + 2^32*c₁.val
+
+private theorem lowWindows_iff (a b c d e : Nat) (lo : UInt64) :
+    let xs := [a,b,c,d,e]
+    LowWindows xs lo ↔ lo.toNat = xs.sum % 2^64 := by
+  intro xs
+  have := lo.toNat_lt
+  have hsum : (window xs 0 + 2^32*window xs 1) % 2^64 = xs.sum % 2^64 := by
+    simp only [xs,window,List.map_cons,List.map_nil,List.sum_cons,List.sum_nil]
+    omega
+  rw [← hsum]
+  constructor
+  · rintro ⟨c₀,c₁,h₀,h₁⟩
+    omega
+  · intro h
+    let c₀ := window xs 0 / 2^32
+    let c₁ := (window xs 1 + c₀) / 2^32
+    have bound (j carry : Nat) (hc : carry ≤ 4) : (window xs j + carry) / 2^32 ≤ 4 := by
+      simp only [xs,window,List.map_cons,List.map_nil,List.sum_cons,List.sum_nil]
+      omega
+    have h₀ : c₀ ≤ 4 := bound 0 0 (by decide)
+    have h₁ : c₁ ≤ 4 := bound 1 c₀ h₀
+    refine ⟨⟨c₀,by omega⟩,⟨c₁,by omega⟩,?_⟩
+    dsimp only [c₁,c₀]
+    omega
+
+private theorem truncate_tiles (a b u v w : Nat) :
+    (a*u + 2^24*(a*v) + 2^48*(a%2^16*w) + 2^32*(b*u) +
+      2^56*(b%2^8*(v%2^8))) % 2^64 =
+    ((a + 2^32*b) * (u + 2^24*v + 2^48*w)) % 2^64 := by
+  have hw : a*w = a%2^16*w + 2^16*(a/2^16*w) := by
+    rw [← Nat.mul_assoc, ← Nat.add_mul, Nat.mod_add_div]
+  have hv : b*v = b%2^8*(v%2^8) + 2^8*(b/2^8*v + b%2^8*(v/2^8)) := by
+    have h₁ := Nat.mod_add_div b (2^8)
+    have h₂ := Nat.mod_add_div v (2^8)
+    grind only
+  have h : (a + 2^32*b) * (u + 2^24*v + 2^48*w) =
+      a*u + 2^24*(a*v) + 2^48*(a*w) + 2^32*(b*u) + 2^56*(b*v) + 2^80*(b*w) := by
+    grind only
+  rw [h,hw,hv]
+  omega
+
+/-- The five Product links and six carry wires of RV64 MUL. No high
+    product is existentially assumed. Each full link output is bounded
+    even where the window only consumes its least significant bits. -/
+def LowMulRows (x y lo : UInt64) : Prop :=
+  let a := x.toNat % 2^32
+  let b := x.toNat / 2^32
+  let u := y.toNat % 2^24
+  let v := y.toNat / 2^24 % 2^24
+  let w := y.toNat / 2^48
+  ∃ p q r s t,
+    Tile 24 a u p ∧ Tile 24 a v q ∧ BoundedTile 16 16 (a%2^16) w r ∧
+    Tile 24 b u s ∧ BoundedTile 8 8 (b%2^8) (v%2^8) t ∧
+    LowWindows [p,2^24*q,2^48*r,2^32*s,2^56*t] lo
+
+theorem lowMulRows_iff (x y lo : UInt64) : LowMulRows x y lo ↔ lo = x*y := by
+  have := x.toNat_lt
+  have := y.toNat_lt
+  have ha : x.toNat % 2^32 < 2^32 := by omega
+  have hb : x.toNat / 2^32 < 2^32 := by omega
+  have hu : y.toNat % 2^24 < 2^24 := by omega
+  have hv : y.toNat / 2^24 % 2^24 < 2^24 := by omega
+  have hw : y.toNat / 2^48 < 2^16 := by omega
+  have ha' : x.toNat % 2^32 % 2^16 < 2^16 := by omega
+  have hb' : x.toNat / 2^32 % 2^8 < 2^8 := by omega
+  have hv' : y.toNat / 2^24 % 2^24 % 2^8 < 2^8 := by omega
+  simp only [LowMulRows,tile_iff ha hu (by decide),tile_iff ha hv (by decide),
+    boundedTile_iff ha' hw (by decide),tile_iff hb hu (by decide),
+    boundedTile_iff hb' hv' (by decide),exists_and_left,exists_eq_left,
+    lowWindows_iff,List.sum_cons,List.sum_nil,Nat.add_zero,← Nat.add_assoc]
+  rw [truncate_tiles,
+    show x.toNat % 2^32 + 2^32*(x.toNat / 2^32) = x.toNat by omega,
+    show y.toNat % 2^24 + 2^24*(y.toNat / 2^24 % 2^24) + 2^48*(y.toNat / 2^48) = y.toNat by omega,
+    ← UInt64.toNat_inj,UInt64.toNat_mul]
+
 /-- Factored specification of the dividend sum. The fused form
     includes the remainder directly in the product windows. -/
 def ExactSum (lo r x : UInt64) : Prop :=
@@ -302,7 +394,8 @@ private def tag (op f hi : Nat) : Nat := Id.run do
   if top == 0 then return base
   return if top == 32 && (f == 5 || reg && f == 0) then base + 1024 else 0
 
-/-- Decode into the five columns of the Rust program ROM. -/
+/-- Decode the tag, register numbers and immediate used to build the slots.
+    Only the PC and direct successor are stored in the fetch ROM. -/
 def decode (x : Nat) : Array Int64 :=
   let op := x%128
   let reg := fun i => (x >>> i)%32
@@ -363,39 +456,11 @@ private def digit (cs : Array OneHotChunkSpec) (base : Wire) : Gen Unit := do
       row (eq.push (w,-1))
       w := w+1
 
-private def inv (a : Wire) : Gen Wire := do
-  if a < 2 then return 1-a
-  let d ← alloc
-  op (.not d a)
-  row #[(d,1),(a,1),(1,-1)]
-  return d
-
-private def anyBit (x : Word) : Gen Wire := do
-  let mut a := x[0]!
-  for b in x.extract 1 x.size do
-    let d ← alloc
-    op (.maj3 d a b 1)
-    row #[(a,1),(b,1),(d,-1)] (.product a b)
-    a := d
-  return a
-
-private def countBitsOf (xs : Word) : Gen Word := do
-  let n := popcountWidth xs.size
-  let d ← alloc n
-  op (.popCount d xs)
-  row ((xs.map (·,1)) ++ ((Array.range n).map fun i => (d+i,-(2^i : Nat).toInt8)))
-  return wires d n
-
-private def nonzero64 (xs : Word) : Gen Wire := do
-  let lo ← countBitsOf (xs.extract 0 31)
-  let hi ← countBitsOf (xs.extract 31 62)
-  anyBit (← countBitsOf (lo ++ hi ++ xs.extract 62 64))
-
 -- When z is already a port, majority computes just the carry. A fresh
 -- result uses SkipAdd. The limb equation is identical in both cases.
 private def add (x y : Word) (cin := 0) (sub := false)
     (output : Option Word := none) (limbs := 2) : Gen (Word × Wire) := do
-  let scratch := (← get).numHints+2
+  let scratch := (← get).publicTies+2
   let mut carry := cin
   let mut z := output.getD (lit 0)
   for j in [:limbs] do
@@ -426,312 +491,506 @@ theorem readMask_iff (read : Bool) (old new : Nat) :
       (read = true → old = new) := by
   cases read <;> simp [eq_comm]
 
-/-- The low thirteen and negative high six slack bits exclude all words
-    occupied by the image at a fixed byte lane. -/
-theorem storeGap_iff (a gap : Nat) (ha : a < 2^19) (hg : gap ≤ 2^15) :
-    (∃ lo hi : Nat, ∃ above : Bool, lo < 2^13 ∧ hi < 64 ∧
-      a + 8192*hi = lo + above.toNat * (2^19 + gap)) ↔ a < 8192 ∨ 8192 + gap ≤ a := by
+/-- The low sixteen and negative high six slack bits exclude all bytes
+    occupied by the image, including a partial last word. -/
+theorem storeGap_iff (a gap : Nat) (ha : a < 2^22) (hg : gap ≤ 2^18) :
+    (∃ lo hi : Nat, ∃ above : Bool, lo < 2^16 ∧ hi < 64 ∧
+      a + 65536*hi = lo + above.toNat * (2^22 + gap)) ↔ a < 65536 ∨ 65536 + gap ≤ a := by
   constructor
   · rintro ⟨lo,hi,b,hl,hh,h⟩
     cases b <;> simp at h <;> omega
   · rintro (h|h)
     · exact ⟨a,0,false,h,by decide,by simp⟩
-    · refine ⟨(a-gap)%8192,64-(a-gap)/8192,true,by omega,by omega,?_⟩
+    · refine ⟨(a-gap)%65536,64-(a-gap)/65536,true,by omega,by omega,?_⟩
       simp
       omega
 
--- In this image the PC has nine bits and the clock has thirteen.
--- The current PC, cycle and successor occupy 18 + 26 + 18 hints.
-private def ip := chunks 2 9
-private def cycles := chunks 20 13
-private def successor := chunks 46 9
-private def packet := 64
-private def size := 279
-private def write := packet + size
-
+-- Each step commits a block ordinal, retirement prefix, leader,
+-- length minus one and successor. The two counters use separate Twist lanes.
+private def cycles := chunks 2 8
 private def retire : TableSpec :=
-  let t := {startTable "retire" (write+70-2) 0 with
-    onehotChunks := ip ++ cycles ++ successor}
-  (do
-    digit ip (packet+248)
-    digit cycles (packet+266)
-    digit successor (packet+257)
-    row #[(packet+44,1),(packet+114,1)]
-    row #[(write,1),(1,-1)]
-    let pad ← alloc
-    op (.xor pad 0 0)
-    let enabled ← anyBit (wires (write+1) 5)
-    for i in [:6] do
-      row #[(write+6+i,1)] (.product (packet+184+i) enabled) : Gen Unit).run t |>.2
+  let t := {startTable "retire" 64 0 with onehotChunks := cycles}
+  (digit cycles 18).run t |>.2
 
-private def registers : TableSpec :=
-  let t := {startTable "registers" 144 0 with onehotChunks := chunks 136 5}
-  (do
-    digit t.onehotChunks 3
-    let read ← inv 2
-    for j in [0,32] do
-      let d ← alloc 33
-      for i in [:32] do op (.and (d+i) read (72+j+i))
-      op (.xor (d+32) 0 0) : Gen Unit).run t |>.2
+private def addressPairs : Array OneHotChunkSpec :=
+  (Array.range 19).map fun i => ⟨2+2*i,1⟩
 
 private def ram : TableSpec :=
-  let t := {startTable "ram" 198 0 with onehotChunks := chunks 2 19}
-  (digit t.onehotChunks 168).run t |>.2
+  let t := {startTable "ram" 166 0 with onehotChunks := addressPairs}
+  (do
+    for c in addressPairs do
+      row #[(c.baseWire,1),(c.baseWire+1,1),(1,-1)] : Gen Unit).run t |>.2
 
-private def lanes (name : String) (id width old new : Nat)
-    (ptr : Array OneHotChunkSpec) : Array TwistMemSpec :=
+private def lanes : Array TwistMemSpec :=
   #[0,32].map fun j =>
     let delta := (Array.range 32).flatMap fun k =>
       let v := (2^k : Nat).toInt64
-      #[(new+j+k,v),(old+j+k,-v)]
-    ⟨if j == 0 then name else name ++ "_hi",width.toUInt8,2,id,ptr,delta⟩
+      #[(104+j+k,v),(40+j+k,-v)]
+    ⟨if j == 0 then "ram" else "ram_hi",19,2,1,addressPairs,delta⟩
 
--- This emitter is for the fixed SHA image. Only generate kernels for
--- instructions used by its 7,000-step prefix.
-private def x := wires 52
-private def y := wires 122
-private def imm := sext (wires 14 32)
-private def pc (w : Wire) : Word :=
-  lit 0 2 ++ wires w 9 ++ lit 32 53
-private def extra := 2+size
+private def hints (n : Nat) : Gen Wire := do
+  let w ← alloc n
+  let h := (← get).numHints
+  for i in [:n] do op (.hint (w+i) (h+i))
+  modify fun t => {t with numHints := h+n}
+  return w
 
-private def advance (opcode : Nat) : Gen Unit := do
-  if opcode == 0x67 then
-    let low ← alloc
-    op (.xor low x[0]! imm[0]!)
-    let _ ← add x imm 0 false (some ((pc 259).set! 0 low))
-    return
-  let mut take := 0
-  if opcode == 0xe3 then
-    let (diff,ge) ← add x y 1 true
-    let _ ← inv ge
-    take ← nonzero64 diff
-  let mut eq := #[term 1 1 2,term take (-1) 2]
-  for i in [:9] do
-    eq := eq ++ #[term (250+i) 1 (i+2),term (259+i) (-1) (i+2)]
-  if take != 0 then
-    let d ← alloc 14
-    for i in [:13] do
-      op (.and (d+i) take imm[i]!)
-      eq := eq.push (term (d+i) (if i == 12 then -1 else 1) i)
-    op (.xor (d+13) 0 0)
-  row eq .weighted
-
-private def memoryResult (opcode offset : Nat) : Gen Word := do
-  let old := wires extra
-  let new := wires (extra+64)
-  let addr := wires (extra+128) 19
-  let width := if opcode.testBit 7 then 64 else 32
-  let start := offset*8
-  same (wires (extra+147) 13) (wires 268 13)
-  let _ ← add x imm 0 false (some (lit offset 3 ++ addr ++ lit 0 42))
-  if opcode%128 == 0x23 then
-    let gap := (1192-offset+7)/8
-    let z := extra+160
-    let mut eq := #[term (z+19) (-1) 19]
-    for i in [:19] do
-      eq := eq ++ #[term addr[i]! 1 i,term (z+i) (if i < 13 then -1 else 1) i]
-      if gap.testBit i then eq := eq.push (term (z+19) (-1) i)
-    row eq .weighted
-    same new (old.extract 0 start ++ y.extract 0 width ++ old.extract (start+width) 64)
-  else same new old
-  return sext (old.extract start (start+width))
-
-def immediateShift (opcode : Nat) := opcode == 0x93 || opcode == 0x29b
-
-private def shiftResult (opcode amount : Nat) : Gen Word := do
-  same (wires 14 6) (lit amount 6)
-  return (Array.range 64).map fun i =>
-    if opcode == 0x93 then (if i < amount then 0 else x[i-amount]!)
-    else if i+amount < 32 then x[i+amount]! else 0
-
-private def logicResult (opcode : Nat) : Gen Word := do
-  let out := wires 186
-  for a in x, b in y, r in out do
-    if opcode == 0x3b3 then row #[(r,1)] (.product a b)
-    else if opcode == 0x333 then row #[(a,1),(b,1),(r,-1)] (.product a b)
-    else
-      let p ← alloc
-      op (.and p a b)
-      row #[(a,1),(b,1),(p,-2),(r,-1)]
-  return out
-
--- Iterate in the same (tag, offset) order as the Rust BTreeMap.
-def kernelKeys : Array (Nat × Nat) := Id.run do
-  let mut keys := #[]
-  for opcode in [0x13,0x17,0x1b,0x33,0x37,0x67,0x93,0xe3,0x103,0x123,0x183,0x1a3,
-                 0x233,0x29b,0x333,0x3b3] do
-    let offsets := if immediateShift opcode then Array.range (if opcode == 0x93 then 64 else 32)
-      else if opcode == 0x103 || opcode == 0x123 then #[0,4] else #[0]
-    for offset in offsets do keys := keys.push (opcode,offset)
-  return keys
-
-def kernelName (opcode offset : Nat) : String :=
-  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
-  s!"isa_{hex (opcode/256)}{hex (opcode/16)}{hex opcode}_{offset}"
-
-private def accesses (opcode : Nat) : Array Bool :=
-  let code := opcode % 128
-  #[![0x37,0x17,0x6f].contains code, [0x33,0x3b,0x63,0x23].contains code,
-    ![0x63,0x23].contains code]
-
--- Coalesce adjacent copies with the same two strides. Every run in
--- this image fits in the 16-bit count field.
-private def copies (links : Array WireLink) (src a dst b width : Nat)
-    (rows : Array (Nat × Nat)) : Array WireLink := Id.run do
-  let mut result := links
-  let mut i := 0
-  while i < rows.size do
-    let (x,y) := rows[i]!
-    let p : Port := ⟨src,x,a⟩
-    let q : Port := ⟨dst,y,b⟩
-    if i+1 == rows.size then
-      result := result.push (.copy p q width)
-      break
-    let da := rows[i+1]!.1 - x
-    let db := rows[i+1]!.2 - y
-    let mut n := 2
-    while i+n < rows.size && rows[i+n]! == (x+n*da,y+n*db) do n := n+1
-    result := result.push (.copyStride p q width n da db)
-    i := i+n
-  return result
-
-private def kernel (opcode offset : Nat) : TableSpec :=
-  let mem := opcode%128 == 3 || opcode%128 == 0x23
-  let len := if opcode%128 == 0x23 then 180 else if mem then 160 else 0
-  let temps := if opcode == 0xe3 then 2 else if mem || [0x13,0x17,0x1b,0x33,0x67].contains opcode then 1 else 0
-  (do
-    let scratch ← alloc temps
-    same (wires 2 12) (lit opcode 12)
-    if !(accesses opcode)[0]! then same x (lit 0)
-    if !(accesses opcode)[1]! then same y (lit 0)
-    advance opcode
-    let mut out := lit 0
-    if mem then out ← memoryResult opcode offset
-    else if immediateShift opcode then out ← shiftResult opcode offset
-    else if [0x233,0x333,0x3b3].contains opcode then out ← logicResult opcode
-    else if opcode == 0x37 then out := imm
-    else if opcode == 0x17 || opcode == 0x67 then
-      out := (← add (pc 250) (if opcode == 0x17 then imm else lit 4) 0 false (some (wires 186))).1
-    else if opcode != 0xe3 then
-      out := (← add x (if opcode == 0x33 then y else imm) 0 false (some (wires 186))
-        (if opcode == 0x1b then 1 else 2)).1
-    if opcode == 0x1b || opcode == 0x29b then out := sext (out.extract 0 32)
-    same (wires 186) out
-    for i in [:temps] do
-      op (.xor (scratch+i) 0 0)
-      row #[(scratch+i,1)] : Gen Unit).run (startTable (kernelName opcode offset) (size+len) 0) |>.2
-
--- The image digest is pinned independently of the witness.
 private def exitTable : TableSpec :=
   (do
+    let _ ← alloc 2
+    let zeros ← alloc 64
+    for i in [:64] do op (.xor (zeros+i) 0 0)
+    same (wires zeros) (lit 0)
     let digest := #[0x241a51831a2ec40f,0x57af8dc2efbf8dab,0x8e249ad33d2032e6,0xd98250da66a4d7d9]
     for v in digest, i in [:4] do same (wires (2+64*i)) (lit v)
-    row (#[term 1 1 16] ++ ((Array.range 9).map fun i => term (2626+i) 1 (i+2)) ++
+    let pc ← hints 9
+    row (#[term 1 1 16] ++ ((Array.range 9).map fun i => term (pc+i) 1 (i+2)) ++
         ((Array.range 32).map fun i => term (258+i) (-1) i)) .weighted
     same (wires 290 32) (lit 0 32)
-    same (wires 322) (lit 0) : Gen Unit).run (startTable "exit" 9 2624) |>.2
+    same (wires 322) (lit 0)
+    Ssa.finish 2626 : Gen Unit).run (startTable "exit" 0 2624) |>.2
 
--- Only the route (kernel, subword lane and auxiliary row) is fixed.
--- In both inner loops the address registers advance by four bytes.
--- The branch outcomes and every effective address are still checked.
-private def route (cols : Array (Array Int64)) : Array (Nat × Nat × Nat × Nat) := Id.run do
-  let mut path := #[]
-  for i in [:48] do
-    if i != 3 then path := path.push (i,0)
-  for _ in [:2] do
-    for i in [48:81] do path := path.push (i,0)
-    for j in [:48] do
-      for i in [81:109] do path := path.push (i,j%2*4)
-    for i in [109:119] do path := path.push (i,0)
-    for j in [:64] do
-      for i in [119:172] do path := path.push (i,j%2*4)
-    for i in [172:203] do path := path.push (i,0)
-  let mut mem := 0
-  let mut rows := #[]
-  for (pcIdx,lo) in path, cycle in [:7000] do
-    let opcode := cols[0]![pcIdx]!.toInt.toNat
-    if opcode%128 == 3 || opcode%128 == 0x23 then
-      let lane := (cols[4]![pcIdx]!.toInt.toNat+lo)%8
-      rows := rows.push (opcode,lane,cycle,mem)
-      mem := mem+1
+private abbrev Columns := Array (Array Int64)
+private def field (cols : Columns) (pc j : Nat) := cols[j]![pc]!.toInt.toNat
+
+-- Sorted by (leader,length), as in the Rust column allocator.
+-- The short final visit to PC 119 has its own sparse column.
+private def blocks : Array (Nat × Nat × Nat) :=
+  #[(0,3,3),(4,48,3),(48,81,3),(81,109,2),(109,119,3),
+    (119,133,3),(119,172,2),(172,203,3)]
+
+private def visits : Array Nat :=
+  #[0,1,2] ++ Array.replicate 48 3 ++ #[4] ++ Array.replicate 64 6 ++
+    #[7,2] ++ Array.replicate 48 3 ++ #[4] ++ Array.replicate 14 6 ++ #[5]
+
+private structure Meta where
+  addr : Nat := 0
+  read : Array Nat := #[0,0]
+  write : Nat := 0
+  deriving Inhabited
+
+private def imm64 (cols : Columns) (pc : Nat) : Nat :=
+  (signed (field cols pc 4) 32).toUInt64.toNat
+
+private def imageWord (image : ByteArray) (addr n : Nat) : Nat := Id.run do
+  let mut x := 0
+  for i in [:n] do x := x + (image[addr-65536+i]!.toNat <<< (8*i))
+  return x
+
+private def activeB (code : Nat) := [0x33,0x63,0x23].contains code
+
+-- Compute address classes and live register prefixes independently from
+-- the guest. The public path is fixed by the retirement schedule. Every
+-- selected lane, image index and branch target is checked again below.
+private def metadata (image : ByteArray) (cols : Columns) :
+    Array Meta × Array (Array Nat) := Id.run do
+  let mut starts := Array.replicate blocks.size #[]
+  let mut pcs := #[]
+  let mut info := #[]
+  let mut regs := Array.replicate 32 0
+  let mut ram : Std.HashMap Nat Nat := {}
+  for block in visits do
+    let (start,last,_) := blocks[block]!
+    let cycle := pcs.size
+    starts := starts.modify block (·.push cycle)
+    for pc in [start:last] do
+      pcs := pcs.push pc
+      let tag := field cols pc 0
+      let code := tag%128
+      let rd := field cols pc 1
+      let x := regs[field cols pc 2]!
+      let y := regs[field cols pc 3]!
+      let imm := imm64 cols pc
+      let addr := (x+imm)%2^64
+      info := info.push ({addr} : Meta)
+      let mut z := 0
+      if code == 0x37 then z := imm
+      else if code == 0x17 then z := 65536+4*pc+imm
+      else if code == 0x67 then z := 65536+4*pc+4
+      else if code == 3 || code == 0x23 then
+        let width := if tag.testBit 7 then 8 else 4
+        if code == 0x23 then
+          for i in [:width] do ram := ram.insert (addr+i) ((y >>> (8*i))%256)
+        else if 65536 ≤ addr && addr+width ≤ 65536+image.size then z := imageWord image addr width
+        else
+          for i in [:width] do z := z + ((ram.getD (addr+i) 0) <<< (8*i))
+      else if tag == 0x93 then z := x <<< (imm%64)
+      else if tag == 0x29b then z := (x%2^32) >>> (imm%32)
+      else if tag == 0x233 then z := x ^^^ y
+      else if tag == 0x333 then z := x ||| y
+      else if tag == 0x3b3 then z := x &&& y
+      else z := x + if code == 0x33 then y else imm
+      if [0x103,0x1b,0x29b].contains tag then z := (signed (z%2^32) 32).toUInt64.toNat
+      if rd != 0 then regs := regs.set! rd (z%2^64)
+  let mut need := Array.replicate 32 64
+  for j in [:pcs.size] do
+    let i := pcs.size-1-j
+    let pc := pcs[i]!
+    let tag := field cols pc 0
+    let code := tag%128
+    let rd := field cols pc 1
+    let a := field cols pc 2
+    let b := field cols pc 3
+    let write := if rd == 0 then 0 else need[rd]!
+    if rd != 0 then need := need.set! rd 0
+    let n := if code == 0x1b then min write 32 else write
+    let sh := field cols pc 4 % 64
+    let x := if [3,0x23,0x63,0x67].contains code then 64
+      else if tag == 0x93 then n-sh else if tag == 0x29b then min (n+sh) 32
+      else if [0x13,0x1b,0x33].contains code then n else 0
+    let y := if tag == 0x123 then 32 else if code == 0x33 then n else 64
+    need := need.modify a (max x)
+    if activeB code then need := need.modify b (max y)
+    info := info.modify i fun m => {m with write,read := #[need[a]!,need[b]!]}
+  return (info,starts)
+
+private structure Slot where
+  ports : Array Nat := #[0,0]
+  widths : Array Nat := #[0,0]
+  result : Word := #[]
+  aux : Nat := 0
+  load : Nat := 0
+  base : Nat := 0
+  digits : Nat := 0
+  x : Word := #[]
+  y : Word := #[]
+  take : Nat := 0
+  deriving Inhabited
+
+private def branch (pc imm next take : Nat) : Gen Unit := do
+  let mut eq := #[]
+  for i in [:19] do
+    if (pc+1).testBit i then eq := eq.push (term 1 1 (i+2))
+    if i < 9 then eq := eq.push (term (next+i) (-1) (i+2))
+  eq := eq.push (term take (-1) 2)
+  for i in [:13] do
+    if imm.testBit i then eq := eq.push (term take (if i == 12 then -1 else 1) i)
+  row eq .weighted
+
+private def blockSlots (image : ByteArray) (cols : Columns) (info : Array Meta)
+    (starts : Array Nat) (start last table : Nat) (roms : Array ShoutRomSpec) :
+    Gen (Array Slot × Array ShoutRomSpec × Array WireLink) := do
+  let mut regs := (Array.replicate 32 #[]).set! 0 (lit 0)
+  let mut defined := Array.replicate 32 last
+  let mut slots : Array Slot := #[]
+  let mut g : Ssa.Graph := {}
+  let mut roots := #[]
+  let mut rs := roms
+  let mut links := #[]
+  for pc in [start:last] do
+    let tag := field cols pc 0
+    let code := tag%128
+    let rd := field cols pc 1
+    let a := field cols pc 2
+    let b := field cols pc 3
+    let imm := imm64 cols pc
+    let instances := starts.map fun i => info[i+(pc-start)]!
+    let mut s : Slot := {}
+    for r in [a,b], use in [![0x37,0x17].contains code,activeB code], j in [:2] do
+      if use && regs[r]!.isEmpty then
+        let n := instances.foldl (fun n m => max n m.read[j]!) 0
+        if n > 0 then
+          let w ← hints n
+          s := {s with ports := s.ports.set! j w,widths := s.widths.set! j n}
+          let (v,g') := (Ssa.external (wires w n ++ lit 0 (64-n))).run g
+          regs := regs.set! r v
+          g := g'
+        else regs := regs.set! r (lit 0)
+    let x := regs[a]!
+    let y := regs[b]!
+    let mut z := #[]
+    if code == 0x37 then z := lit imm
+    else if code == 0x17 then z := lit (65536+4*pc+imm)
+    else if code == 0x63 || code == 0x67 then
+      s := {s with aux := ← hints 9}
+      if code == 0x63 then
+        let (diff,g') := (Ssa.plus x y true).run g
+        let (take,g'') := (diff.foldlM (Ssa.logic 6) 0).run g'
+        g := g''
+        s := {s with take}
+        roots := roots.push take
+      else
+        s := {s with x}
+        roots := roots ++ x
+        z := lit (65536+4*pc+4)
+    else if code == 3 || code == 0x23 then
+      s := {s with x}
+      roots := roots ++ x
+      let n := if tag.testBit 7 then 64 else 32
+      let lo := instances.foldl (fun v m => min v m.addr) (2^64)
+      let hi := instances.foldl (fun v m => max v m.addr) 0
+      if code == 3 && 65536 ≤ lo && hi+n/8 ≤ 65536+image.size then
+        s := {s with base := lo}
+        if lo == hi then z := sext (lit (imageWord image lo (n/8)) n)
+        else
+          let k := max 2 (((hi-lo)/(n/8)).log2+1)
+          let load ← hints n
+          let aux ← hints (2*k)
+          let digits : Array OneHotChunkSpec := (Array.range k).map fun i => ⟨aux+2*i,1⟩
+          modify fun t => {t with onehotChunks := t.onehotChunks ++ digits}
+          let col := (Array.range (2^k)).map fun i => (imageWord image (lo+i*n/8) (n/8)).toInt64
+          links := links.push (.rom rs.size 0 load n.toUInt8)
+          rs := rs.push ⟨s!"image_rodata_{rs.size}",k.toUInt8,#[col],table,digits,rs.size⟩
+          s := {s with load,aux,digits := k}
+      else
+        if code == 3 then s := {s with load := ← hints n}
+        s := {s with aux := ← hints (if n == 64 then 19 else 20)}
+      if code == 0x23 then
+        s := {s with y := y.extract 0 n}
+        roots := roots ++ s.y
+      else if s.load != 0 then
+        let (v,g') := (Ssa.external (sext (wires s.load n))).run g
+        g := g'
+        z := v
+    else if tag == 0x93 || tag == 0x29b then
+      let sh := imm%64
+      z := (Array.range 64).map fun j =>
+        if tag == 0x93 then (if j < sh then 0 else x[j-sh]!)
+        else if j+sh < 32 then x[j+sh]! else 0
+      if tag == 0x29b then z := sext (z.extract 0 32)
+    else if [0x233,0x333,0x3b3].contains tag then
+      let (v,g') := ((x.zip y).mapM fun (i,j) => Ssa.logic (tag/128) i j).run g
+      g := g'
+      z := v
     else
-      let offset := if immediateShift opcode then cols[4]![pcIdx]!.toInt.toNat%64 else 0
-      rows := rows.push (opcode,offset,cycle,0)
-  return rows
+      let (v,g') := (Ssa.plus x (if code == 0x33 then y else lit imm)).run g
+      g := g'
+      z := if code == 0x1b then sext (v.extract 0 32) else v
+    if rd != 0 then
+      regs := regs.set! rd z
+      defined := defined.set! rd pc
+    slots := slots.push s
+  for r in [:32] do
+    let pc := defined[r]!
+    if pc == last then continue
+    let n := starts.foldl (fun v i => max v info[i+(pc-start)]!.write) 0
+    if n != 0 then
+      roots := roots ++ regs[r]!.extract 0 n
+      slots := slots.modify (pc-start) fun s => {s with result := regs[r]!.extract 0 n ++ lit 0 (64-n)}
+  let ws ← Ssa.lower g roots
+  for pc in [start:last] do
+    let s := slots[pc-start]!
+    let imm := imm64 cols pc
+    let tag := field cols pc 0
+    let x := s.x.map (ws[·]!)
+    if tag == 0xe3 then branch pc imm s.aux ws[s.take]!
+    else if tag == 0x67 then
+      let low ← alloc
+      op (.xor low x[0]! (imm%2))
+      let _ ← add x (lit imm) 0 false (some (#[low,0] ++ wires s.aux 9 ++ lit 32 53))
+    else if !x.isEmpty then
+      let mut target := lit 0
+      if s.base != 0 then
+        for k in [:s.digits] do target := target.set! (2+k) (s.aux+2*k+1)
+      else
+        if !tag.testBit 7 then target := target.set! 2 (s.aux+19)
+        for k in [:19] do target := target.set! (3+k) (s.aux+k)
+      let _ ← add x (lit (imm+2^64-s.base)) 0 false (some target)
+    slots := slots.set! (pc-start) {s with result := s.result.map (ws[·]!), y := s.y.map (ws[·]!)}
+  return (slots,rs,links)
+
+private def alu (image : ByteArray) (cols : Columns) (info : Array Meta) (starts : Array (Array Nat)) :
+    Array (Array Slot) × Array ShoutRomSpec × Array WireLink × Array TableSpec := Id.run do
+  let mut tables := #[(alloc 2).run (startTable "alu_step" 0 0) |>.2,
+    (alloc 2).run (startTable "alu_sparse" 0 0) |>.2]
+  let mut slots := #[]
+  let mut roms := #[]
+  let mut links := #[]
+  for (start,last,id) in blocks, visitsOfBlock in starts do
+    let some prev := tables[id-2]? | unreachable!
+    let ((ss,rs,ls),t) := (blockSlots image cols info visitsOfBlock start last id roms).run prev
+    tables := tables.set! (id-2) t
+    slots := slots.push ss
+    roms := rs
+    links := links ++ ls
+  return (slots,roms,links,tables.map fun t => ((Ssa.finish 2).run t).2)
+
+private abbrev Interval := Nat × Nat × Nat × Nat × Nat × UInt64
+
+-- Strides always advance both physical row numbers. Keep the order in
+-- which distinct runs first appear, even across interleaved columns.
+private def extendRun : WireLink → WireLink → Option WireLink
+  | .pin a n v, .pin b _ _ =>
+    if b.row > a.row then some (.pinStride a n v 2 (b.row-a.row)) else none
+  | .pinStride a n v k s, .pin b _ _ =>
+    if k < 65535 && b.row == a.row+s*k then some (.pinStride a n v (k+1) s) else none
+  | .copy a b n, .copy c d _ =>
+    if c.row > a.row && d.row > b.row then
+      some (.copyStride a b n 2 (c.row-a.row) (d.row-b.row)) else none
+  | .copyStride a b n k s t, .copy c d _ =>
+    if k < 65535 && c.row == a.row+s*k && d.row == b.row+t*k then
+      some (.copyStride a b n (k+1) s t) else none
+  | _,_ => none
+
+private def coalesce (edges : Array (WireLink × Nat)) : Array WireLink := Id.run do
+  let mut last : Std.HashMap Interval Nat := {}
+  let mut runs : Array WireLink := #[]
+  for (edge,pc) in edges do
+    let key : Interval := match edge with
+      | .pin a n v => (a.table,a.wire,0,0,n.toNat,v)
+      | .copy a b n => (a.table,a.wire,b.table,b.wire,n,pc.toUInt64)
+      | _ => unreachable!
+    if let some j := last[key]? then
+      if let some prev := runs[j]? then
+        if let some new := extendRun prev edge then
+          runs := runs.set! j new
+          continue
+    last := last.insert key runs.size
+    runs := runs.push edge
+  return runs
+
+private abbrev Source := Nat × Nat × Word
+
+-- Split an arbitrary wire vector into maximal contiguous copies.
+private def copies (src : Source) (dst : Port) (n := 64) : Array WireLink := Id.run do
+  let (id,j,x) := src
+  let mut links := #[]
+  let mut start := 0
+  for i in [1:n+1] do
+    if i == n || x[i]! != x[i-1]! + 1 then
+      links := links.push (.copy ⟨id,j,x[start]!⟩ {dst with wire := dst.wire+start} (i-start))
+      start := i
+  return links
+
+private def control (cols : Columns) : Option (Array WireLink) := do
+  let mut edges : Array (WireLink × Nat) := #[]
+  let mut retired := 0
+  let mut lastStart := 0
+  for index in visits, step in [:visits.size] do
+    let (start,last,_) := blocks[index]!
+    lastStart := retired
+    retired := retired + (last-start)
+    for i in [start:last] do
+      let tag := field cols i 0
+      guard ([0x13,0x17,0x1b,0x33,0x37,0x67,0x93,0xe3,0x103,0x123,0x183,0x1a3,
+              0x233,0x29b,0x333,0x3b3].contains tag)
+      if i+1 < last then guard (tag != 0xe3 && tag != 0x67)
+    edges := edges.push (.pin ⟨0,step,39⟩ 18 (start+512*(last-start-1)).toUInt64,0)
+    let tag := field cols (last-1) 0
+    if tag != 0xe3 && tag != 0x67 then edges := edges.push (.pin ⟨0,step,57⟩ 9 last.toUInt64,0)
+  guard (retired == 7000)
+  return #[.memory 0 18 8,.memory 1 26 13,
+    .pin ⟨0,visits.size-1,26⟩ 13 lastStart.toUInt64] ++ coalesce edges
+
+private def wire (cols : Columns) (info : Array Meta) (slots : Array (Array Slot)) :
+    Array WireLink × Array Source × Nat := Id.run do
+  let mut edges : Array (WireLink × Nat) := #[]
+  let mut regs : Array Source := Array.replicate 32 (4,0,wires 2628)
+  let mut cnt := Array.replicate blocks.size 0
+  let mut mem := 0
+  let mut cycle := 0
+  for index in visits, step in [:visits.size] do
+    let (start,last,id) := blocks[index]!
+    let j := cnt[index]!
+    cnt := cnt.set! index (j+1)
+    let port := fun w => Port.mk id j w
+    for i in [start:last], s in slots[index]! do
+      let opcode := field cols i 0
+      let code := opcode%128
+      if code == 0x63 || code == 0x67 then
+        edges := edges.push (.copy (port s.aux) ⟨0,step,57⟩ 9,0)
+      let m := info[cycle]!
+      cycle := cycle+1
+      for r in [field cols i 2,field cols i 3], w in s.ports, n in m.read, width in s.widths do
+        if w != 0 then
+          for link in copies regs[r]! (port w) n do edges := edges.push (link,0)
+          if n < width then edges := edges.push (.pin (port (w+n)) (width-n).toUInt8 0,0)
+          if n == 64 then regs := regs.set! r (id,j,wires w)
+      if (code == 3 || code == 0x23) && s.base == 0 then
+        let cell := fun off => Port.mk 1 mem (40+off)
+        let width := if opcode.testBit 7 then 64 else 32
+        let off := m.addr%8*8
+        if width == 32 then edges := edges.push (.pin (port (s.aux+19)) 1 (off/32).toUInt64,0)
+        edges := edges.push (.pin (port (s.aux+13)) 6 (m.addr/65536).toUInt64,0)
+        for k in [:19] do
+          edges := edges.push (.copy (port (s.aux+k)) ⟨1,mem,3+2*k⟩ 1,0)
+        if code == 3 then
+          edges := edges ++ #[(.copy (cell off) (port s.load) width,0),
+            (.copy (cell 0) (cell 64) 64,i)]
+        else
+          for link in copies (id,j,s.y) (cell (64+off)) width do edges := edges.push (link,s.aux)
+          if width == 32 then
+            let other := 32-off
+            edges := edges.push (.copy (cell other) (cell (64+other)) 32,i)
+        mem := mem+1
+      let rd := field cols i 1
+      if rd != 0 && !s.result.isEmpty then regs := regs.set! rd (id,j,s.result)
+  return (coalesce edges,regs,mem)
 
 def rv64im (code : ByteArray) : Option SrelBundle := do
   guard (code.size == 1192)
   let cols := program code 9
-  let rows := route cols
-  let count := rows.size
-  let mut tables := #[retire,registers,ram]
-  let mut bindings : Array WireLink := #[
-    .pin ⟨0,0,packet+248⟩ 9 0,.product 0 417 (packet+190) (write+12) 1 58,
-    .rom 0 0 packet 12,.rom 0 1 (write+1) 5,.rom 0 2 (packet+45) 5,
-    .rom 0 3 (packet+115) 5,.rom 0 4 (packet+12) 32]
-  for j in [:2] do
-    for w in [72,8] do
-      bindings := bindings.push (.product 1 146 (w+32*j) (147+33*j) 1 32)
-  let mut ports : Array (Array (Nat × Nat)) := #[#[],#[],#[]]
-  let mut lastReg := 0
-  for (opcode,_,cycle,_) in rows do
-    for active in accesses opcode, j in [:3] do
-      if active then
-        ports := ports.modify j (·.push (cycle,lastReg))
-        lastReg := lastReg+1
-  for port in ports, w in [packet+44,packet+114,write] do
-    bindings := copies bindings 0 w 1 2 70 port
-  for i in [:32] do bindings := bindings.push (.pin ⟨1,lastReg+i,2⟩ 6 (2*i).toUInt64)
-  bindings := bindings ++ #[.memory 0 72 32,.memory 1 104 32,.memory 2 (packet+266) 13]
-  let first := code.size/8
-  let last := first + (rows.filter fun r => r.1%128 == 3 || r.1%128 == 0x23).size
-  for i in [:last+4] do
-    if i < first || i ≥ last then
-      let address := if i < first then 0x10000/8+i else 0x300000/8+(i-last)
-      let mut v := 0
-      if i < first then
-        for j in [:8] do v := v + (code[8*i+j]!.toNat <<< (8*j))
-      bindings := bindings ++ #[.pin ⟨2,i,168⟩ 32 address.toUInt64,
-        .pin ⟨2,i,104⟩ 64 v.toUInt64]
-  bindings := bindings ++ #[.memory 3 40 32,.memory 4 72 32]
-  let mut bound := 0
-  for (opcode,lane) in kernelKeys do
-    let id := tables.size
-    let mut packets := #[]
-    let mut memory := #[]
-    for (tagId,k,cycle,aux) in rows do
-      if tagId != opcode || k != lane then continue
-      let rowIdx := packets.size
-      packets := packets.push (cycle,rowIdx)
-      if opcode%128 == 3 || opcode%128 == 0x23 then
-        memory := memory.push (rowIdx,first+aux)
-    if packets.isEmpty then continue
-    if opcode == 0xe3 then bindings := bindings.push (.product id 366 14 367 1 13)
-    bindings := copies bindings 0 packet id 2 size packets
-    bindings := copies bindings id extra 2 40 160 memory
-    tables := tables.push (kernel opcode lane)
-    bound := bound + packets.size
-  guard (bound == count && count == 7000)
-  let out := tables.size
-  bindings := bindings.push (.copy ⟨0,count-1,packet+257⟩ ⟨out,0,2626⟩ 9)
-  for i in [:32] do
-    bindings := bindings.push (.copy ⟨1,lastReg+i,72⟩ ⟨out,0,322+64*i⟩ 64)
+  let mut bindings ← control cols
+  let (info,starts) := metadata code cols
+  let (slots,roms,reads,tables) := alu code cols info starts
+  let (routes,regs,last) := wire cols info slots
+  for i in [last:last+4] do
+    let address := 0x300000/8+(i-last)
+    let mut pairs := 0
+    for k in [:19] do pairs := pairs + 2^(2*k+(address.testBit k).toNat)
+    bindings := bindings ++ #[.pin ⟨1,i,2⟩ 38 pairs.toUInt64, .pin ⟨1,i,104⟩ 64 0]
+  bindings := bindings ++ #[.memory 2 40 32,.memory 3 72 32] ++ reads ++ routes
+  bindings := bindings.push (.copy ⟨0,visits.size-1,57⟩ ⟨4,0,2692⟩ 9)
+  for reg in regs, i in [:32] do
+    bindings := bindings ++ copies reg ⟨4,0,322+64*i⟩
   for i in [:4] do
-    bindings := bindings.push (.copy ⟨2,last+i,40⟩ ⟨out,0,2370+64*i⟩ 64)
-  let clock : TwistMemSpec := ⟨"retirement_index",1,1,0,#[⟨0,1⟩],#[(1,1)]⟩
-  let region : Region := ⟨0,cycles,wires 2 18,wires 46 18⟩
+    bindings := bindings.push (.copy ⟨1,last+i,40⟩ ⟨4,0,2370+64*i⟩ 64)
+  let step : TwistMemSpec := ⟨"block_step",1,1,0,#[⟨0,1⟩],#[(1,1)]⟩
+  let length := #[(1,1)] ++ ((Array.range 9).map fun i => (48+i,(2^i : Nat).toInt64))
+  let clock : TwistMemSpec := ⟨"retirement_index",1,1,0,#[⟨0,1⟩],length⟩
+  let region : Region := ⟨0,cycles,wires 39 9,wires 57 9⟩
   return {
-    name := "rv64im/sha256", tables := tables.push exitTable
-    shoutRoms := #[⟨"decoded_program",9,cols,0,ip,0⟩]
-    twistMemories := lanes "registers" 1 5 72 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 40 104 (chunks 2 19)
+    name := "rv64im/sha256", tables := #[retire,ram] ++ tables ++ #[exitTable]
+    shoutRoms := roms, twistMemories := #[step,clock] ++ lanes
     hotwire := some ⟨#[region],#[],bindings⟩ }
 
-/-- Build the canonical local smoke hint vector for a VM table. -/
-def smokeHints (t : TableSpec) : Array Bool :=
-  let h0 := t.onehotChunks.foldl (fun hints c => hints.set! (c.baseWire - 2) true)
-    (Array.replicate t.numHints false)
-  if t.name == "retire" then h0.set! (write - 2) true else h0
+/-- In a fused row, hints and computed wires can alternate. -/
+def digitHint (t : TableSpec) (c : OneHotChunkSpec) : Nat :=
+  (t.forwardSchedule.findSome? fun op => match op with
+    | .hint w h => if w == c.baseWire then some h else none
+    | _ => none).getD 0
+
+/-- First packed rows of the two ALU tables for the SHA prefix.
+    These are input examples only. Neither table synthesis nor the
+    verifier key reads them. Omit zero limbs of the little-endian rows. -/
+private def sampleWords (name : String) : Array (Nat × UInt64) :=
+  if name == "alu_step" then #[
+    (0,0x1ffed8),(1,0x380bffd300000000),(2,0x3ffd361626),(3,0xa00000000bffd700),
+    (4,0x1fff983ffdb3ffd),(5,0x3ccce51000000000),(6,0xf5d0a00000000d41),(7,0xca4fe0000000176c),
+    (8,0xad11800000000a21),(9,0x7b35600000001360),(10,0x19a32000000003f0),(11,0xde6e400000000b7c),
+    (12,0x206d00000000078d),(13,0x45f3000000000000),(14,0x3ffd30aaa851),(15,0xa6c2c4c700000000),
+    (16,0x14a9fea747ff),(17,0x208d0000),(18,0xee000)]
+  else if name == "alu_sparse" then #[
+    (0,0x40000004),(1,0x2001800),(2,0x7fffe00),(3,0x3fffe0000000),
+    (4,0xfffe800000000000),(5,0x1),(6,0xffff0),(7,0x7fff600000),
+    (8,0x3fffa0000000000),(9,0xc800000000000000),(10,0x1fff),(11,0xfffe0000),
+    (12,0x7ffee00000000),(13,0xff60000000000000),(14,0x3f),(15,0x1fffa80),
+    (16,0xfffd0000000),(17,0x7ffe600000000000),(18,0x9efff41ffe8bffd2),(19,0x82343ffce7ff),
+    (20,0xfff3800000000),(21,0xfe99ffe980000000),(22,0xffeadffea1ffea5f),(23,0xdffeb1ffeb5ffea9),
+    (24,0xc1ffec5ffeb9ffeb),(25,0xed5ffec9ffecdffe),(26,0xfff385ffed1ff),(27,0x81b400000000),
+    (28,0x2df0668c80000000),(29,0xfc1ecd580000000),(30,0xcd82b80000000000),(31,0x2887293fffffffff),
+    (32,0xd4e9ffe700000000),(33,0xff3ffffffffe953f),(34,0x78dde6e4f),(35,0xffbb67ae857ffa00),
+    (36,0x4f333bffd1ffffff),(37,0x9ffe900000000350),(38,0x1380cce1364cbac5),(39,0x869dc55f61e44a64),
+    (40,0x3c8f396a5d169237),(41,0x5209d4b84795e086),(42,0x37ced5d9e05bf5ba),(43,0x34e68859541b8c16),
+    (44,0xc0000),(45,0x34935b3800018000),(46,0x6e178b3a5800041),(47,0x5c0017bd43c93800),
+    (48,0x8000bfffffffe6c1),(49,0x38000bec484841),(50,0x6d8000000007e0f8),(51,0x16f83400252349),
+    (52,0x2587d225000000),(53,0x38000d8000c00000),(54,0x400),(55,0xc)]
+  else #[]
+
+def smokeHints (t : TableSpec) : Array Bool := Id.run do
+  let mut hs := Array.replicate t.numHints false
+  let words := sampleWords t.name
+  if words.isEmpty then
+    for c in t.onehotChunks do hs := hs.set! (digitHint t c) true
+  for (index,value) in words do
+    for i in [:64] do
+      if value.toNat.testBit i then hs := hs.set! (64*index+i) true
+  return hs
+
+private def flipDigit (t : TableSpec) (c : OneHotChunkSpec) : Array Bool :=
+  let hs := smokeHints t
+  let i := digitHint t c
+  hs.set! i (!hs[i]!)
 
 /-- Local smoke check for one VM table: schedule validity, non-empty matrix,
     and positive + negative one-hot satisfaction when chunks are present. -/
@@ -743,11 +1002,10 @@ def checkTableSmoke (t : TableSpec) : Bool :=
     | some c =>
       let hints := smokeHints t
       checkForwardSatisfiesMatrix t #[] hints &&
-        !checkForwardSatisfiesMatrix t #[] (hints.set! (c.baseWire - 2) false)
+        !checkForwardSatisfiesMatrix t #[] (flipDigit t c)
 
-/-- Local smoke rows for each address port. The register write flag
-    is always one, including a discarded write to x0. The ROM and
-    temporal reads are tested on the full trace by the linked prover. -/
+/-- Local smoke rows for the VM tables. Full traces also check the
+    register, memory, instruction and temporal links. -/
 def checkTables (vm : SrelBundle) : Bool :=
   vm.tables.all checkTableSmoke
 
@@ -1038,14 +1296,13 @@ theorem logicRows_iff (op : Logic) (x y z : UInt64) :
   simp only [LogicRows,lane]
   cases op <;> simp [Logic.eval]
 
-/-- One MUL, one ADD and one XOR. The high product is still constrained
-by the multiplier even though only the low result is consumed. -/
+/-- One MUL, one ADD and one XOR. MUL exposes only the low 64 bits. -/
 def MulAddXorRows (x y z result : UInt64) : Prop :=
-  ∃ p s, (∃ hi, Mul.ProductRows x y p hi) ∧ AddRows p z s false ∧ LogicRows .xor s y result
+  ∃ p s, Mul.LowMulRows x y p ∧ AddRows p z s false ∧ LogicRows .xor s y result
 
 theorem mulAddXorRows_iff (x y z result : UInt64) :
     MulAddXorRows x y z result ↔ result = ((x*y + z) ^^^ y) := by
-  simp only [MulAddXorRows,Mul.mul_iff,addRows_iff,logicRows_iff,
+  simp only [MulAddXorRows,Mul.lowMulRows_iff,addRows_iff,logicRows_iff,
     exists_and_left,exists_eq_left,Logic.eval,show false.toNat.toUInt64 = 0 by rfl,
     UInt64.add_zero]
 
@@ -1094,7 +1351,7 @@ theorem vm_digit_onehot_iff_bits (w : Array Bool) (c : OneHotChunkSpec) (v bitPo
     matrix, and whenever `t` carries a one-hot chunk `c`, forward execution on `smokeHints t`
     produces a witness `w` satisfying `w[0] = 0`, `w[1] = 1`, `OneHotAt w c'` for every chunk `c'`,
     and `RowSatisfied w r` over `ℤ` for every constraint row `r` (across all five row kinds),
-    while clearing the first chunk bit refutes matrix satisfaction. -/
+    while toggling the first chunk bit refutes matrix satisfaction. -/
 theorem checkTables_sound {vm : SrelBundle} (h : checkTables vm = true) :
     ∀ i (hi : i < vm.tables.size),
       let t := vm.tables[i]
@@ -1104,7 +1361,7 @@ theorem checkTables_sound {vm : SrelBundle} (h : checkTables vm = true) :
           w.size = t.numWires ∧ w[0]! = false ∧ w[1]! = true ∧
           (∀ j (hj : j < t.onehotChunks.size), OneHotAt w t.onehotChunks[j]) ∧
           (∀ j (hj : j < t.constraints.size), RowSatisfied w t.constraints[j])) ∧
-        checkForwardSatisfiesMatrix t #[] ((smokeHints t).set! (c.baseWire - 2) false) = false := by
+        checkForwardSatisfiesMatrix t #[] (flipDigit t c) = false := by
   unfold checkTables at h
   rw [Array.all_eq_true] at h
   intro i hi

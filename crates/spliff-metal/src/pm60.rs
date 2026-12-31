@@ -14,6 +14,11 @@ use spliff_verify::pcs::{PcsKey, PCS_BLOCK};
 type Spectrum = [u64; 128];
 type Image = [Spectrum; S1_RANK];
 type Proof<T> = Result<T, ProveError>;
+enum Input {
+    Columns([usize; 6]),
+    Signed16,
+    Signed8,
+}
 const _: () = assert!(PCS_BLOCK == 2048 && S1_BLOCK == 512);
 
 fn words(data: &[u64]) -> &[u32] {
@@ -58,18 +63,20 @@ impl Plan {
         d: &Job<'_>,
         data: &Buffer,
         count: usize,
-        layout: [usize; 5],
+        input: Input,
     ) -> Proof<&[Image]> {
         if count > self.limit || count == 0 {
             return Err(ProveError::Layout);
         }
         let pool = Pool::new();
         let parts = self.rings.div_ceil(128);
-        let [first, k, wr, pack, np] = layout;
-        let required = if k == 0 {
-            count * self.rings * 32
-        } else {
-            np * k * wr * 2
+        let ([first, k, wr, pack, np, offset], required, bytes) = match input {
+            Input::Columns(layout) => {
+                let [_, k, wr, _, np, _] = layout;
+                (layout, np * k * wr * 2, false)
+            }
+            Input::Signed16 => ([0; 6], count * self.rings * 32, false),
+            Input::Signed8 => ([0; 6], count * self.rings * 16, true),
         };
         if data.len() < required {
             return Err(ProveError::Layout);
@@ -85,6 +92,8 @@ impl Plan {
             np as u32,
             d.skip_zeros as u32,
             count as u32,
+            bytes as u32,
+            offset as u32,
         ]);
         let mut cmd = d.commands(&pool);
         // SAFETY: callers provide either exactly count*rings signed rows
@@ -159,22 +168,62 @@ pub(super) fn tree(
     let images = plan
         .as_mut()
         .ok_or(ProveError::Layout)?
-        .compute(d, &data, blocks, [0; 5])?
+        .compute(d, &data, blocks, Input::Signed16)?
         .to_vec();
     drop(pool);
+    Ok(images)
+}
+
+/// Read the prover's radix-four bytes in key order. A single plan holds
+/// the prepared key and bounded scratch for the entire first level.
+pub(super) fn radix4(d: &Job<'_>, key: &[Spectrum], digits: &[i8]) -> Proof<Vec<Image>> {
+    const BLOCK_BYTES: usize = PCS_BLOCK * 64;
+    if digits.is_empty() || digits.len() % 64 != 0 {
+        return Err(ProveError::Layout);
+    }
+    let _pool = Pool::new();
+    let total = digits.len().div_ceil(BLOCK_BYTES);
+    let mut plan = Plan::new(d, key, PCS_BLOCK, PCS_BLOCK, total)?;
+    let mut images = Vec::with_capacity(total);
+    for batch in digits.chunks(plan.limit * BLOCK_BYTES) {
+        let blocks = batch.len().div_ceil(BLOCK_BYTES);
+        let words = blocks * BLOCK_BYTES / 4;
+        // SAFETY: borrow only complete blocks. The synchronous dispatch
+        // reads bytes and releases its commands before the borrow ends.
+        let shared = if batch.len() == words * 4 {
+            unsafe { d.shared(batch.as_ptr().cast_mut().cast(), words) }
+        } else {
+            None
+        };
+        if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
+            eprintln!(
+                "metal pm60_input blocks={blocks} shared={} radix4=true",
+                shared.is_some()
+            );
+        }
+        let data = shared.unwrap_or_else(|| {
+            let mut buf = d.buffer(words);
+            let dst = buf.cleared(words);
+            // SAFETY: batch fits the zero-extended buffer and has byte alignment.
+            unsafe {
+                dst.as_mut_ptr()
+                    .cast::<i8>()
+                    .copy_from_nonoverlapping(batch.as_ptr(), batch.len());
+            }
+            buf
+        });
+        images.extend_from_slice(plan.compute(d, &data, blocks, Input::Signed8)?);
+    }
     Ok(images)
 }
 
 pub(super) fn columns(
     d: &Job<'_>,
     fl: &FoldedLayout,
-    w: &Buffer,
+    tables: &[Buffer],
     key: &[Ring60],
 ) -> Proof<Vec<Vec<Ring60>>> {
     let _pool = Pool::new();
-    let (wr, np, pack) = (fl.w_rings[0], fl.p_cnt[0], fl.c_pack[0]);
-    let cols = fl.c_panels(0) * fl.k;
-    let rings = wr * pack;
     let spectra: Vec<_> = key
         .par_iter()
         .map(|r| {
@@ -183,20 +232,62 @@ pub(super) fn columns(
             ntt16::forward(&r)
         })
         .collect();
-    let mut plan = Plan::new(d, &spectra, S1_BLOCK, rings, cols)?;
-    let mut out = vec![[0; 64]; cols * S1_RANK];
-    for first in (0..cols).step_by(plan.limit) {
-        let n = plan.limit.min(cols - first);
-        let images = plan.compute(d, w, n, [first, fl.k, wr, pack, np])?;
-        out.par_chunks_exact_mut(cols)
-            .enumerate()
-            .for_each(|(rank, rows)| {
-                for (dst, image) in rows[first..first + n].iter_mut().zip(images) {
-                    *dst = PcsKey::finish_frequency_dot(image[rank]);
-                }
-            });
+    let mut result = Vec::with_capacity(tables.len());
+    for (t, w) in tables.iter().enumerate() {
+        let (wr, np, pack) = (fl.w_rings[t], fl.p_cnt[t], fl.c_pack[t]);
+        let cols = fl.c_panels(t) * fl.k;
+        // A wide row uses successive blocks of the same 512-ring key.
+        // Keep the host's [block, rank, column] ordering.
+        let mut out = vec![[0; 64]; fl.sb_cnt[t] * cols * S1_RANK];
+        for (block, dst) in out.chunks_exact_mut(cols * S1_RANK).enumerate() {
+            let offset = block * S1_BLOCK;
+            let rings = S1_BLOCK.min(wr * pack - offset);
+            let mut plan = Plan::new(d, &spectra, S1_BLOCK, rings, cols)?;
+            for first in (0..cols).step_by(plan.limit) {
+                let n = plan.limit.min(cols - first);
+                let input = Input::Columns([first, fl.k, wr, pack, np, offset]);
+                let images = plan.compute(d, w, n, input)?;
+                dst.par_chunks_exact_mut(cols)
+                    .enumerate()
+                    .for_each(|(rank, rows)| {
+                        for (v, image) in rows[first..first + n].iter_mut().zip(images) {
+                            *v = PcsKey::finish_frequency_dot(image[rank]);
+                        }
+                    });
+            }
+        }
+        result.push(out);
     }
-    Ok(vec![out])
+    Ok(result)
+}
+
+#[test]
+fn radix4_bytes_match_padded_signed_blocks() {
+    use spliff_core::PrivacyMode;
+    use spliff_prover::FusedTableEngine;
+
+    let engine = crate::MetalAmxEngine::try_new().unwrap();
+    let key = PcsKey::universal().prepared_freqs();
+    let mut digits = vec![0i8; (64 * PCS_BLOCK + 3) * 64];
+    let mut padded = vec![[0i16; 64]; PCS_BLOCK];
+    for (i, x) in digits[..192].iter_mut().enumerate() {
+        *x = (i % 4) as i8 - 2;
+        padded[i / 64][i % 64] = i16::from(*x);
+    }
+    digits.copy_within(..192, 64 * PCS_BLOCK * 64);
+    let job = engine.device.job(PrivacyMode::default());
+    let expected = tree(&job, &mut None, Some(key), &padded).unwrap();
+    for mode in [
+        PrivacyMode::ZkConstantTime,
+        PrivacyMode::ZkStructuralZeroSkip,
+    ] {
+        let blocks = engine.radix4_blocks(key, &digits, mode).unwrap();
+        assert_eq!(blocks.len(), 65);
+        assert_eq!(blocks[0], expected[0]);
+        assert_eq!(blocks[64], expected[0]);
+        assert!(blocks[1..64].iter().flatten().flatten().all(|&x| x == 0));
+        assert!(engine.radix4_blocks(key, &digits[..63], mode).is_err());
+    }
 }
 
 #[test]
@@ -293,7 +384,7 @@ fn packed_columns_match_cpu_across_stripes() {
             x
         })
         .collect();
-    let got = columns(&d, &fl, &w, &coeff).unwrap();
+    let got = columns(&d, &fl, &[w], &coeff).unwrap();
     assert_eq!(got[0].len(), cols * S1_RANK);
     for col in [0, 127, 128, 255, 256, 327, 328, 383] {
         let values: Vec<_> = (0..wr * pack)

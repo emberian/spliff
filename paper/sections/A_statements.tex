@@ -1,80 +1,68 @@
 \section{Formal Statements and Lean 4.37.1 Declaration Index}\label{app:statements}
 
-Appendix A gives the formal statements used in the paper.
-\Cref{tab:lean_core,tab:lean_ext} map 93 selected declarations to the two Lean 4.37.1 libraries \code{PositiveConeGram} (9 modules, 2,811 constants) and \code{SpliffCore} (32 modules, 8,331 constants; total 11,142 audited theorem constants).
+Appendix~A gives the formal statements summarized in the body and maps $116$ selected declarations (\cref{tab:lean_core,tab:lean_ext}) to the two Lean 4.37.1 libraries \code{PositiveConeGram} (\factLeanPcgMods{} modules) and \code{SpliffCore} (\factLeanSpliffMods{} modules).
 
-\subsection{Arithmetization, Gram Folding, and Extraction}
+\subsection{Arithmetization, Gram Folding, and Projection Clearing}
 
-\paragraph{DAG equivalence and gadgets.}
-For a well-formed \code{ConeDag} with distinct inputs, the compiled Boolean affine bit constraints have an integer solution iff some input assignment makes the DAG accept (\code{compileDag_sat_iff}), and the canonical-witness theorem identifies every stored coordinate on any satisfying assignment (\code{compileDag_sound_over_Z}).
-On certified bits: $a+b-2z\in\B\iff z=a\land b$; the 5-input skip adder determines $(l_j,h_j,y_j)$ uniquely; for $n\ge 1$ and $0\le x<2^{n+1}$, weighted decomposition forces the missing top bit (\code{weighted_gate_iff}), and the 32-bit division identity holds for in-range sums (\code{weighted_sum_iff}); for bytes in $[0,255]^8$, $\exists c$ satisfying \eqref{eq:byte} with $c_0=0,c_8=\mathrm{out}$ iff $[a]+[b]=[s]+2^{64}\mathrm{out}$; if $\sum_i e_i=1$ on bits $e\in\B^N$, there is a unique $y$ with $e_y=1$, and then $\sum_i T_i e_i=T_y$; and for $T\le 2^W$ and $|\mathrm{cycles}|=T$, \eqref{eq:cycles} holds for all $r\in\E^W$ iff $\mathrm{cycles}$ permutes $[0,T)$.
+\paragraph{DAG equivalence, compressors, and ports.}
+For a well-formed \code{ConeDag} with distinct inputs, the compiled Boolean affine constraints have an integer solution iff some input assignment makes the DAG accept (\code{compileDag_sat_iff}), and the canonical-witness theorem fixes every stored coordinate on any satisfying assignment (\code{compileDag_sound_over_Z}).
+On certified bits: $a+b-2z\in\B\iff z=a\land b$; the 5-input skip adder determines $(l_j,h_j,y_j)$ uniquely; for $1\le k\le 31$ bits and $w=\lfloor\log_2 k\rfloor+1$, $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ on bits $y\in\B^w$ iff $y$ is the binary population count (\code{popcount31_zero_and_iff}, \code{popcount_forward_iff_matrix}); for $n\ge 1$ and $0\le x<2^{n+1}$, weighted decomposition forces the missing top bit (\code{weighted_gate_iff}), and the 32-bit division identity holds for in-range sums (\code{weighted_sum_iff}); for bytes in $[0,255]^8$, $\exists c\in\B^7$ satisfying \eqref{eq:byte} with $c_0=0,c_8=\mathrm{out}$ iff $[a]+[b]=[s]+2^{64}\mathrm{out}$; if $\sum_i e_i=1$ on $e\in\B^N$, there is a unique $y$ with $e_y=1$, and then $\sum_i T_i e_i=T_y$; and for $T\le 2^W$ and $|\mathrm{cycles}|=T$, \eqref{eq:cycles} holds for all $r\in\E^W$ iff $\mathrm{cycles}$ permutes $[0,T)$.
+For binary columns $u,v,z$ indexed by $a,b,c$ in $G$: $u=v\iff G_{aa}+G_{bb}=2G_{ab}$; $u\wedge v=0\iff G_{ab}=0$; $u\le v\iff G_{ab}=G_{aa}$; and $z=u\wedge v\iff G_{ca}=G_{cb}=G_{ab}=G_{cc}$.
+One $\E$ partial per column updates any fixed $\ell\in\E^M$ under scalar integer folds, whereas recovering $[X^0](X^s w)$ for $0\le s<k\le 64$ from $H\colon R_{60}\to\F_p^m$ requires $m\ge k$.
 
-\paragraph{Off-diagonal Boolean calculus and partial state.}
-For equal-length binary columns $u,v,z$ indexed by $a,b,c$ with Gram matrix $G$: $u=v\iff G_{aa}+G_{bb}=2G_{ab}$; $u\wedge v=0\iff G_{ab}=0$; $u\le v\iff G_{ab}=G_{aa}$; and $z=u\wedge v\iff G_{ca}=G_{cb}=G_{ab}=G_{cc}$.
-For any linear form $\ell\in\E^M$, $W\in\Z^{M\times K}$, and $\Alpha\in\Z^{K\times\tau}$, one partial $z_c=\ell\tp w_c\in\E$ per column updates $\ell\tp Z_{:,j}=\sum_c\Alpha_{cj}z_c$; conversely, for $k\le 64$, any map $H\colon R_{60}\to\F_p^m$ with decoder recovering $[X^0](X^s w)$ for $0\le s<k$ satisfies $m\ge k$.
-
-\paragraph{Gram bounds, clearing, and extraction.}
-\Cref{thm:gram} bounds $\Pr[\Alpha\tp\DG\Alpha=0]\le\eG$ tightly on $\bigl(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\bigr)$ when $0\in S$; for nonzero square $D\in\Z^{K\times K}$, $\Pr[\Alpha\tp D\Alpha=0]\le 2s^{-(\tau-1)}$; for nonzero rectangular $D\in\Z^{K_1\times K_2}$ and independent uniform $\Alpha,\boldsymbol\beta$, $\Pr[\Alpha\tp D\boldsymbol\beta=0]\le 2s^{-\tau}$.
-Under \eqref{eq:radii} and nonempty key list, \cref{thm:lift}, \cref{lem:fraction}, and \cref{thm:knowledge} hold with expected call bounds $K+1$ (\code{runExtractor}), $K+1$ (\code{runBcons}), and $2(K+1)$ (\code{runBuniqWald}); for $K=256,R=256,\tau=18$, the closed-world statistical sum satisfies $<2^{-128}$ (\code{closed_world_k256_r256_tau18_lt_2neg128}).
-For $B$ blocks of height $65{,}536$ with common key and projection, putting $e_B=(K+1)s^{-\tau}+\eG+BK2^{-R}$, Theorem~$3'$ gives expected extractor cost $\le K+1$ and the two-independent-attempt quadratic bound
+\paragraph{Gram bounds and structured clearing.}
+\Cref{thm:gram} bounds $\Pr[\Alpha\tp\DG\Alpha=0]\le\eG$ and is tight on the $2\times 2$ swap matrix when $0\in S$; nonzero square $D\in\Z^{K\times K}$ gives at most $2s^{-(\tau-1)}$, and nonzero rectangular $D\in\Z^{K_1\times K_2}$ under independent uniform $\Alpha,\boldsymbol\beta$ gives at most $2s^{-\tau}$.
+Under \eqref{eq:radii} and a nonempty key list, \cref{thm:lift}, \cref{lem:fraction}, and \cref{thm:knowledge} hold with expected call bounds $K+1$ (\code{runExtractor}), $K+1$ (\code{runBcons}), and $2(K+1)$ (\code{runBuniqWald}); at $K=256,R=256,\tau=18$, the closed-world statistical sum is $<2^{-128}$.
+For $B$ blocks of height $65{,}536$ with common key and projection, put $e_B=(K+1)s^{-\tau}+\eG+BK2^{-R}$; the shared-block extractor uses at most $K+1$ expected calls and two independent attempts prove Theorem~$3'$:
 \[
  [\eps-\eps_{\rm ext}-e_B-\overline{\mathrm{Adv}}_{\rm cons}]_+^2 \le \overline{\mathrm{Adv}}_{\rm uniq}.
 \]
-Two-level $\binlaw$ Kronecker clearing gives $\le 2^{-R_1}+2^{-R_2}$ under $2\dm\Bj+2n_1\bc<q$; all-$\binlaw$ tensor clearing under $\nu\Bj+M B_u<q$ gives $\le (3/4)^R$ (2-factor, $<2^{-159}$ at $R=384$) and $\le (7/8)^R$ (3-factor, $<2^{-132}$ at $R=688$, $<2^{-147}$ at $R=768$).
-For $R=256$ dense $\binlaw$ rows and fixed nonzero $w$, $\Pr[\norm{Jw}_2^2<\frac{1}{128}\norm{w}_2^2]<2^{-144}$ and $\Pr[\norm{Jw}_2^2<\norm{w}_2^2]<2^{-140}$, yielding conditional consistency radius $37\bc<1{,}016\bc<Q_{B4}/2$ for $K\in\{256,1{,}024\}$.
+Two-level $\binlaw$ Kronecker clearing gives $\le 2^{-R_1}+2^{-R_2}$ under $2\dm\Bj+2n_1\bc<q$.
+Under $\nu\Bj+n_1n_2n_3 B_u<q$ (certified up to $n_1n_2n_3\le 2^{38}$, $\nu\le 254$, $\Bj=524{,}800$, and $B_u=32{,}768$ for both $P_{60}$ and $Q_{B4}$), independent 2-factor $\binlaw^{\otimes 2}$ rows clear at $\le(3/4)^R$ ($<2^{-159}$ at $R=384$) and 3-factor $\binlaw^{\otimes 3}$ rows clear at $\le(7/8)^R$ ($<2^{-147}$ at $R=768$, giving closed-world total error below $2^{-133}$ at $K=1{,}024$ and $\tau=18$).
+Deployed rank-6 B4 ($d=256,\kappa=6,K=1{,}024,M\in\{2^{20},2^{38}\}$) satisfies $\bs,\bu<Q_{B4}$ unconditionally; under $R=256$ dense rows, $\Pr[\norm{Jw}_2^2<\norm{w}_2^2]<2^{-140}$ gives conditional consistency radius $37\bc<1{,}016\bc$.
 
-\subsection{Single-Ring Opening, Zero Knowledge, QROM, \texttt{co-SPLIFF}, and Recursion}
+\subsection{Small-Radix PCS, Zero Knowledge, QROM, and Extensions}
 
-\paragraph{Single-ring opening and PM60 tree.}
-$R_{60}\cong\E^8$; nonzero $g\in\Z^{64}$ with $\norm{g}_\infty\le 63$ or $\norm{g}_2\le 181$ ($181^8<P_{60}<182^8$) are two-sided units.
-For fixed $\delta\in\F_p^{24}\setminus\{0\}$, triples of weight vectors annihilating $\delta$ are in bijection with $\F_p^{3\times 23}$ ($P_{60}^{-3}<2^{-179}$).
-In the homogeneous PM60 tree model (with descriptor dimensions, nonempty duplicate-free alphabet $\mathcal{A}$, shared header and per-$e$ strategies, $>2m|\mathcal{A}|^{m-1}$ paths per branch, and terminal challenges $\{0,1\}$ on every block and radix-257 digit plane under $2(2^mB_{\rm row}^2+H_{\rm amt})<p$ and $4H_{\rm amt}<p$), acceptance yields either a satisfying witness $w$ or a key collision at digit bound $4(128+257\cdot 128)$ or scalar bound $4H_{\rm amt}$.
-The linked v0.3 theorem derives Booleanity of $W$, one-hot Shout, byte carries, cycle permutation, exact folded B4 quotients, relaxed opening with $\norm{(c_1-c_2)T_0}_\infty\le 64\cdot 62\cdot 2^{17}$, and unit-cleared $(x_{\rm ext},e_{\rm ext})$ satisfying all three tie equations.
+\paragraph{Single-ring algebra, hiding small-radix PCS, and public-coin models.}
+$R_{60}\cong\E^8$; nonzero $g\in\Z^{64}$ with $\norm{g}_\infty\le 63$ or $\norm{g}_2\le 181$ are two-sided units; for fixed $\delta\in\F_p^d\setminus\{0\}$, triples of weight vectors annihilating $\delta$ biject with $\F_p^{3(d-1)}$ ($P_{60}^{-3}<2^{-179}$).
+In \code{FastHidingPcs}: $P_2(x)=0\iff\ctr_{P_{60}}(x)\in\{0,1\}$ and $P_4(x)=0\iff\ctr_{P_{60}}(x)\in\{-2,-1,0,1\}$; fused linear-plus-vanishing sumcheck over $S\subset\E_4$ accepts a false linear or digit-range claim on at most $(n+1)|S|^{n-1}$ tuples ($<2^{-232}$ at $|S|=P_{60}^4,n\le 64$); degree-3/5 Libra masks ($\det M_3=12,\det M_5=34{,}560$) and the internal $q_0 X_0(X_0-1)$ pad yield exact transcript bijections; $51$ fifteen-bit (or $377$ two-bit) rings satisfy $8s'\cdot 12\cdot 60+264\le 8s'\cdot B_{\rm blind}\cdot b$ for all $1\le s'\le 8$, whereas $49$ fifteen-bit rings fail at $s'=1$ (Ex.~15); Gaussian elimination over $\F_{P_{60}}$ constructs $v\in\ker(A_{\rm inner})\setminus\{0\}$ whenever $N>768$ (Ex.~14); and bottom-up extraction across stepped rank-12 layers and the $\le 256$-ring 1-column Whiteout leaf yields exact small-digit openings or a short collision ($\beta_\infty\le 66{,}048$).
+In the separate homogeneous PM60 public-coin tree model ($e\in\{-1,0,1\}$, $>2m|\mathcal{A}|^{m-1}$ paths/branch, radix-257 terminal forks $\{0,1\}$ under $2(2^mB_{\rm row}^2+H_{\rm amt})<p$ and $4H_{\rm amt}<p$), acceptance extracts a valid cone witness or a collision at $4(128+257\cdot 128)$ or $4H_{\rm amt}$; for fixed column pairs, two/three quinary hop equations determine $(T^{(0)},T^{(1)})$ and $(D',E_0,E_2)$.
 
-\paragraph{Zero knowledge, QROM, and Sinter.}
-For \code{Fp3} sumcheck with $d>0$ and fixed challenges, Libra masking gives an exact coin bijection; in the finite box experiment with rank, valid coin space, rejection regime, and bounded shift hypotheses, \code{concrete_zk_simulator_mlwe_reduction} equates simulator gap to uniform-pad distinguishing advantage.
-Ideal 64-step mod-4 IRS has zero TV; unconditioned 64-step sub-Markov drift is at most $\eps_{\rm init}+64\eps_{\rm step}<2^{-48}$ (at $2^{-55}$).
-Both 1-column 72-ring ($\le 12$ fixed digits) and 2-column 92-ring ($\le 36$ fixed digits, 57 released rings, 212 salt rings) statistical-LHL theorems prove key-averaged TV $<2^{-128}$ under uniform output reference and support-dependent collision law.
-In the \code{Fp3} adaptive QROM game with binary outer fold, descriptor decoding, parameter fits, commitment preservation, and valid readout,
-\[
- r_{\rm full}=\max\bigl\{\eG(2B_\alpha+1,\tau),\,3/p_*^3,\,2^{-k_{\rm out}}\bigr\},
-\]
-where $p_*=2^{61}-1$. False-statement acceptance is at most $\epsilon_{\rm col}+\epsilon_{\rm bind}+2(Q+1)^2 r_{\rm full}$.
-For $2\le C\le 4^k$ under normalization, coherent/projected identities, readout identity, and subprobability bound, the finite dyadic rotation satisfies $g\ge\epsilon_{\rm CCB}/2-(k+1)/C$ in $\le 3$ expected coherent calls ($g\ge(\epsilon_{\rm CCB}-1/C)/4$ for $\epsilon_{\rm CCB}\ge(4k+3)/C$; $259/2^{128}$ at $C=2^{128},k=64$).
-\code{sinterVerifyPm60_sound} proves \code{PinnedAcceptance} for the Sinter terminal verifier.
-
-\paragraph{Collaborative proving.}
-For replicated shares, \code{Spliff.CoSpliff} proves the integer Gram and column-fold identities and decomposes quadratic sums over commutative rings. It gives a bijection of finite mask tapes for each fixed public sum. Its response norm bound assumes bounded individual shares. The Rust code uses field shares and bounds the aggregate directly (\cref{sec:extensions}).
-
-\paragraph{Recursion.}
-\code{Spliff.Recursion} states the gadgets of the reference recursion circuit at its own constants. A linear row with coefficient $\ell_1$ norm at most $2^{42}$ on folded wires of magnitude at most $127K$, $K\le 1{,}024$, that vanishes modulo $P_{60}$ vanishes over $\Z$. The centered-weight quotient check and the radix-$2^{23}$ carry chain are equivalent to the congruence and to the integer identity they encode, and the allocated quotient and carry widths suffice. The 20-bit digit rows, wrap rows and recombination row are equivalent to the fixed-key product equation at one position of one slot. The AND-gate squares, range rows and running sum enforce the coordinate and Euclidean bounds, the 23-modulus product check is exact for 60-bit operands, and the 16-point cyclic NTT computes \code{Slot8} products (16 vs.\ 64 products). For the norm-resetting fold the file proves the honest invariant $\norm{W}_\infty\le 129\cdot 2^{21}$ at $h=2^{21}$, coin $\ell_1$ norm at most 128 and inputs at most $17\cdot 2^{31}$, and a negative result: with commitment $[A\mid I]$ every target is absorbed with both target equations satisfied, and after three honest folds the decider accepts at the honest bound. Two conditional composition lemmas (induction over an assumed per-node extraction step) have no instance in the implementation.
+\paragraph{Zero knowledge, QROM, \texttt{co-SPLIFF}, co-inference, and recursion.}
+Masked sumchecks (\code{Fp3}, \code{Slot8}, \code{E4}), box-to-MLWE simulation (\code{concrete_zk_simulator_mlwe_reduction}), ideal 64-step mod-4 Whiteout IRS, Q127/Q100 sub-Markov drift ($\eps_{\rm init}+64\eps_{\rm step}+\tau_{\rm tail}$), rank-26/78-ring 1-column statistical LHL ($14{,}760\ge 14{,}184$ at $s'=1$, TV $<2^{-128}$), and zero-skip byte invariance hold under their stated coin and collision premises.
+In the adaptive QROM \code{Fp3} game ($p_*=2^{61}-1$, $r_{\rm full}=\max\{\eG(2B_\alpha+1,\tau),3/p_*^3,2^{-k_{\rm out}}\}$), false-statement acceptance is $\le\epsilon_{\rm col}+\epsilon_{\rm bind}+2(Q+1)^2 r_{\rm full}$; for $2\le C\le 4^k$, Liu's finite dyadic mixture achieves $g\ge\epsilon_{\rm CCB}/2-(k+1)/C$ in $\le 3$ expected coherent calls ($65/2^{128}$ vs.\ $(\log_4 C+2)/C=66/2^{128}$ at $C=2^{128}$, constant-factor above $259/2^{128}$).
+\code{Spliff.CoSpliff} proves local Gram shares, tape-only fold differences, 1-corruption mask bijections, exact 26-bit box and unclamped Gaussian rejection witness independence, and Tag-5 ($109+26$ rings, 13-bit salt) root and rejected-image LHL TV $<2^{-128}$.
+\code{Spliff.CoInference} proves causal $P$-epoch two-sided collapse ($\le P/255^{18}+(P-1+m)/P_{60}^4$), $O(1)$-panel buffers, speculative rollback, single PM60 weight opening, $248/256$ MoE zero-skip byte equality, and $<60$--$90$ KiB direct receipt sizes.
+\code{Spliff.Recursion} proves $\ell_1\le 2^{42}$ folded-row lifting, centered quotients, radix-$2^{23}$ carries, 20-bit fixed-key rows, zero-\textsc{and} \code{WireLink::Product} Karatsuba/6-limb products and signed limb squares, 16-point NTT \code{Slot8}, additive tree/chain error budgets, and the non-binding of decider-only norm-reset accumulation; \code{sinterVerifySplf60V2_sound} proves byte-level direct \code{SPLF60} v2 verifier soundness.
 
 \begin{table*}[p]
-\caption{Selected Lean 4.37.1 declaration index, Part I (entries 1--46 of 93). Prefix entries 1--16 with \texttt{PositiveConeGram.} and entries 17--46 with \texttt{Spliff.}}\label{tab:lean_core}
-\fontsize{7.8}{9.4}\selectfont\setlength{\tabcolsep}{3pt}
-\renewcommand{\arraystretch}{0.97}
+\caption{Selected Lean 4.37.1 declaration index, Part I (entries 1--58 of 116). Prefix entries 1--17 with \texttt{PositiveConeGram.} and entries 18--58 with \texttt{Spliff.}}\label{tab:lean_core}
+\fontsize{7.2}{8.6}\selectfont\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{0.95}
 \begin{tabularx}{\textwidth}{@{}l l Y@{}}
 \toprule
 Result & Namespace & Declaration\\\midrule
 \entry{1-row AND/XOR}{Gates}{topological_and_one_row_iff}
 \entry{5-input SkipAdd}{Gates}{five_input_skip_adder_two_row_iff}
+\entry{31-input 0-AND popcount}{Gates}{popcount31_zero_and_iff}
 \entry{DAG sat iff}{TopLevel}{compileDag_sat_iff}
-\entry{DAG canonical wit}{TopLevel}{compileDag_sound_over_Z}
+\entry{DAG canonical witness}{TopLevel}{compileDag_sound_over_Z}
 \entry{Theorem 1}{SchwartzZippel}{gram_zero_prob_theorem_2_1}
 \entry{Theorem 1 tight}{SchwartzZippel}{gram_zero_tight_offdiag_2x2}
 \entry{$\binlaw$ moments}{SecurityReduction}{honest_bin1_variance_and_fourth_moment}
 \entry{Lemma 1}{SecurityReduction}{bin1_disjoint_coset_fractional_clearing}
 \entry{Closed $K{=}256$}{TopLevel}{closed_world_k256_r256_tau18_lt_2neg128}
-\entry{Ex.\ 1 (half-int)}{Falsifiers}{tooth1_half_integer_cone_collapse_delta2}
-\entry{Ex.\ 2 (mod wrap)}{Falsifiers}{tooth2_modular_wraparound_without_projection}
-\entry{Ex.\ 3 (no V6)}{Falsifiers}{tooth3_omitting_v6_linear_tie_breaks_soundness}
-\entry{Ex.\ 4 (12289)}{Falsifiers}{tooth4_composite_rns_12289_coprimality_failure}
-\entry{Ex.\ 5 (rank-1)}{Composition}{tooth5_rank1_blinding_nullspace_leak}
-\entry{Ex.\ 6 (restart)}{SecurityReduction}{tooth6_stale_round1_restart_skew}
-\entry{Ex.\ 7 (1-sparse)}{Falsifiers}{tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta}
+\entry{Ex.~1 (half-int)}{Falsifiers}{tooth1_half_integer_cone_collapse_delta2}
+\entry{Ex.~2 (mod wrap)}{Falsifiers}{tooth2_modular_wraparound_without_projection}
+\entry{Ex.~3 (no V6)}{Falsifiers}{tooth3_omitting_v6_linear_tie_breaks_soundness}
+\entry{Ex.~4 (12289)}{Falsifiers}{tooth4_composite_rns_12289_coprimality_failure}
+\entry{Ex.~5 (rank-1)}{Composition}{tooth5_rank1_blinding_nullspace_leak}
+\entry{Ex.~6 (restart)}{SecurityReduction}{tooth6_stale_round1_restart_skew}
+\entry{Ex.~7 (1-sparse)}{Falsifiers}{tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta}
 \midrule
 \entry{SREL roundtrip}{Srel}{checkedEncode_roundtrip}
 \entry{SREL forward check}{Srel}{checkForwardSatisfiesMatrix_iff}
+\entry{RV64IM cone rows}{Srel}{rv64im_rows_iff_cone}
 \entry{Weighted gate ($n{\ge}1$)}{Circuits.Compact}{weighted_gate_iff}
 \entry{Weighted 32-bit sum}{Srel.Weighted}{weighted_sum_iff}
 \entry{Byte carries}{UnifiedProtocol}{virtual_byte_carry_add64_iff}
@@ -98,73 +86,90 @@ Result & Namespace & Declaration\\\midrule
 \entry{LS unit ($\le 63$)}{SingleRingZeroBridge}{p60_lyubashevsky_seiler}
 \entry{Coeff.\ $\ell_2$ unit}{UnifiedProtocol}{spectral_norm_unit_in_R60}
 \entry{B4 quotient lift}{UnifiedProtocol}{b4_to_pm60_nowrap_sound}
+\entry{B4 split-key lift}{UnifiedProtocol}{b4_split_to_pm60_nowrap_sound}
 \entry{Shared B4 prefold}{UnifiedProtocol}{shared_b4_cross_table_prefold_sound}
 \entry{Adjoint const term}{UnifiedProtocol}{negacyclic_adjoint_constant_term}
 \entry{3-ring projection}{UnifiedProtocol}{three_ring_constant_term_projection_sound}
 \entry{Kronecker clearing}{UnifiedProtocol}{kronecker_bin1_fractional_clearing}
 \entry{2-col hop interp.}{UnifiedProtocol}{two_column_hop_three_fork_sound}
+\entry{PM60 tree model}{SingleRingZeroBridge}{pm60_zero_bridge_succinct_composed_soundness}
+\entry{Mod-4 unit diff}{UnifiedProtocol}{mod4_lift_unit_diff}
+\entry{Linked v0.3}{UnifiedProtocol}{spliff_v03_linked_end_to_end_soundness}
+\entry{2-bit $P_4$ no-wrap}{FastHidingPcs}{vanish2Bit_centeredF60_iff}
+\entry{Fused linear+vanish}{FastHidingPcs}{fusedLinearVanish_joint_sound_count_le}
+\entry{M4R Round-0 buckets}{FastHidingPcs}{m4r_round0_bucket_identity}
+\entry{M4R 1-bit XOR bucket}{FastHidingPcs}{m4r_1bit_round0_single_xor_bucket}
+\entry{M4R 2-bit $t{=}2$ sparse}{FastHidingPcs}{m4r_2bit_round0_t2_sparsity}
+\entry{Degree-5 Libra bij.}{FastHidingPcs}{libra5_transcript_exact_bijection}
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \begin{table*}[p]
-\caption{Selected Lean 4.37.1 declaration index, Part II (entries 47--93 of 93). Prefix every namespace with \texttt{Spliff.} All 93 declarations are resolved and axiom-checked live by \texttt{paper/check\_sources.py}.}\label{tab:lean_ext}
-\fontsize{7.8}{9.4}\selectfont\setlength{\tabcolsep}{3pt}
-\renewcommand{\arraystretch}{0.97}
+\caption{Selected Lean 4.37.1 declaration index, Part II (entries 59--116 of 116). Prefix every namespace with \texttt{Spliff.} All 116 declarations are resolved and axiom-checked against the Lean 4.37.1 environment.}\label{tab:lean_ext}
+\fontsize{7.2}{8.6}\selectfont\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{0.95}
 \begin{tabularx}{\textwidth}{@{}l l Y@{}}
 \toprule
 Result & Namespace & Declaration\\\midrule
-\entry{PM60 tree model}{SingleRingZeroBridge}{pm60_zero_bridge_succinct_composed_soundness}
-\entry{Mod-4 unit diff}{UnifiedProtocol}{mod4_lift_unit_diff}
-\entry{Unified v0.3}{UnifiedProtocol}{spliff_v03_unified_composed_soundness}
-\entry{Linked v0.3}{UnifiedProtocol}{spliff_v03_linked_end_to_end_soundness}
+\entry{Zero-leak $q_0$ pad}{FastHidingPcs}{fused_vanish_zero_clear_val_bijection}
+\entry{255-slot PCS root LHL}{FastHidingPcs}{lhl_root_entropy_surplus_255_slots}
+\entry{Dual-MLWE root dim.}{FastHidingPcs}{dual_mlwe_blinding_dimension_certified}
+\entry{Rank-12 $>200$b MSIS}{FastHidingPcs}{fast_pcs_rank12_8sigma_and_msis_200bit_certified}
+\entry{1-col leaf $>130$b MSIS}{FastHidingPcs}{whiteout_1col_leaf_256_msis_130bit_certified}
+\entry{PCS bottom-up extract}{FastHidingPcs}{fast_hiding_pcs_bottom_up_extraction}
+\entry{Stepped PCS extract}{FastHidingPcs.Stepped}{bottom_up}
+\entry{Ex.~14 (PCS kernel)}{PcsSoundness}{unbounded_pcs_underdetermined_kernel_witness}
 \entry{Char.-0 cone}{DesignLaws}{cone_monotone_composition_iff}
-\entry{Ex.\ 8 (char $p$)}{DesignLaws}{tooth8_finite_char_defect_and_onehot_collapse}
+\entry{Ex.~8 (char $p$)}{DesignLaws}{tooth8_finite_char_defect_and_onehot_collapse}
 \entry{V8 vs.\ V7 bound}{DesignLaws}{v8_row_independent_headroom_vs_v7_row_ceiling}
-\entry{Ex.\ 9 ($N{=}8257$)}{DesignLaws}{tooth9_quadratic_v7_onehot_epoch_wrap}
+\entry{Ex.~9 ($N{=}8257$)}{DesignLaws}{tooth9_quadratic_v7_onehot_epoch_wrap}
 \entry{Partial-state bound}{DesignLaws}{scalar_fold_minimal_partial_state}
-\entry{Ex.\ 10 ($f_{\rm zd}$)}{DesignLaws}{tooth10_r60_zero_divisor_above_unit_horizon}
-\entry{Ex.\ 11 (sign/ring)}{DesignLaws}{tooth11_bimodal_sign_asymmetry_and_chain_ring_roots}
+\entry{Ex.~10 ($f_{\rm zd}$)}{DesignLaws}{tooth10_r60_zero_divisor_above_unit_horizon}
+\entry{Ex.~11 (sign/ring)}{DesignLaws}{tooth11_bimodal_sign_asymmetry_and_chain_ring_roots}
 \entry{Min tie count}{DesignLaws}{minimal_constant_term_ties_iff}
-\entry{Ex.\ 12 ($t{=}1$)}{DesignLaws}{tooth12_single_tie_2_pow_60_ceiling}
+\entry{Ex.~12 ($t{=}1$)}{DesignLaws}{tooth12_single_tie_2_pow_60_ceiling}
 \entry{Schedule invariance}{DesignLaws}{heterogeneous_schedule_invariance}
 \entry{Share fault exist.}{DesignLaws}{grief_repellent_fault_localization}
 \entry{Chunk chain reach.}{DesignLaws}{flat_continuation_chain_soundness}
-\entry{Ex.\ 13 (Rad.\ tens.)}{DesignLaws}{tooth13_rademacher_tensor_mod2_blindspot}
+\entry{Ex.~13 (Rad.\ tensor)}{DesignLaws}{tooth13_rademacher_tensor_mod2_blindspot}
+\entry{Zero-plane skip}{DesignLaws}{zero_plane_skip_byte_invariance}
+\entry{Ex.~15 ($s'{=}1$ LHL)}{DesignLaws}{singleton_slot_lhl_shortfall_witness}
 \entry{CLT-free $\binlaw$ tail}{ConfidenceTheorems}{bin1_256_clt_free_lower_tail}
-\entry{B4 radius margins}{ConfidenceTheorems}{b4_wald_rank_reduction_sound}
+\entry{B4 cond.\ radius}{ConfidenceTheorems}{b4_wald_rank_reduction_sound}
+\entry{B4 rank-6 strict radii}{ConfidenceTheorems}{b4_rank6_unconditioned_radii}
 \entry{All-$\binlaw$ tensor}{ConfidenceTheorems}{tensor_bin1_fractional_clearing}
-\entry{Q63 IRS TV bound}{ConfidenceTheorems}{finite_precision_irs_tv_bound}
+\entry{768-row folded clear.}{ConfidenceTheorems}{closed_world_k1024_tau18_lt_2neg133}
+\entry{Fixed-pt IRS TV}{ConfidenceTheorems}{finite_precision_irs_tv_bound}
 \entry{Framed transcript}{ConfidenceTheorems}{framed_transcript_injective}
-\entry{Model profile budget}{ConfidenceTheorems}{certified_v03_profiles_budget}
+\entry{5-tag profile budget}{ConfidenceTheorems}{certified_v03_profiles_budget}
+\entry{Deployed v0.3 params}{ConfidenceTheorems}{spliff_v03_deployed_parameters}
+\entry{Trailer row-count pin}{WholeSystemSecurity}{prefix_truncation_statement_rejected}
+\entry{Whole-prover zero-skip}{WholeSystemSecurity}{zero_skip_byte_invariance}
+\entry{Direct byte soundness}{WholeSystemSecurity.Direct}{receipt_tables_or_collision}
+\entry{Folded root soundness}{WholeSystemSecurity.Radix}{opened_root_sound}
 \entry{Libra \texttt{Fp3} bij.}{ZK}{libra_simulator_exact_bijection}
 \entry{Box MLWE reduction}{ZK}{concrete_zk_simulator_mlwe_reduction}
 \entry{Ideal mod-4 IRS}{ZK}{whiteout_mod4_irs_zero_tv_simulation}
-\entry{1-col 255-subset}{ZK}{stat_lhl_v4_all_255_slot_characters_bound}
+\entry{1-col 255-subset LHL}{ZK}{stat_lhl_v4_all_255_slot_characters_bound}
 \entry{1-col stat.\ hiding}{ZK.V4}{pm60_statistical_hiding}
 \entry{Adaptive QROM}{AdaptiveQrom}{spliff_bona_fide_adaptive_qrom_soundness}
 \entry{Finite dyadic rot.}{AdaptiveQrom}{two_sided_rotation_linear_loss_bound}
 \entry{Sparse hash gap}{AdaptiveQrom}{chen_sparse_onehot_hash_collapsing_interface}
 \entry{REP3 local Gram}{CoSpliff}{rep3_local_gram_decomposition}
+\entry{REP3 tape-only diff}{CoSpliff}{rep3_gram_difference_packet_is_tape_only}
 \entry{REP3 zero-sum mask}{CoSpliff}{rep3_zero_sum_mask_perfect_privacy}
-\entry{REP3 any-party priv.}{CoSpliff}{rep3_any_party_corruption_privacy}
 \entry{REP3 column fold}{CoSpliff}{rep3_column_fold_commutes}
 \entry{REP3 round quad.}{CoSpliff}{rep3_quadratic_round_poly_decomposition}
-\entry{Opened response}{CoSpliff}{cospliff_response_reconstruction}
-\entry{2-col 92-ring sub.}{CoSpliff}{stat_lhl_two_col_92_all_255_subsets_bound}
-\entry{2-col 92-ring LHL}{CoSpliff}{two_col_92_pm60_statistical_hiding}
-\entry{Folded row no-wrap}{Recursion}{recursion_stage_row_nowrap}
-\entry{Residue quotient}{Recursion}{residue_sound_complete}
-\entry{Radix-$2^{23}$ zero chain}{Recursion}{zero_radix23_sound_complete}
-\entry{20-bit digit matrix}{Recursion}{lattice_slot_product_check}
-\entry{Norm range and sum}{Recursion}{norm_chain_sound_complete}
-\entry{23-modulus product}{Recursion}{dot60_sound}
-\entry{16-pt NTT \texttt{Slot8}}{Recursion}{ntt16_slot8_mul_sound}
-\entry{Honest norm reset}{Recursion}{norm_reset_honest_fold_invariant}
-\entry{Reset decider does not bind}{Recursion}{norm_reset_decider_accepts_every_target}
-\entry{Tree composition (cond.)}{Recursion}{tree_conditional_extraction}
-\entry{Chain composition (cond.)}{Recursion}{chain_conditional_extraction}
-\entry{Sinter PM60 verify}{SinterVerifier}{sinterVerifyPm60_sound}
+\entry{Tag-5 box rejection}{CoSpliff}{box_rejection_exact}
+\entry{Tag-5 public view}{CoSpliff}{cospliff_public_transcript_witness_independent}
+\entry{Tag-5 root/reject LHL}{CoSpliff}{cospliff_rejected_attempt_and_root_lhl_hiding}
+\entry{Co-inf.\ 2-sided sound}{CoInference}{streaming_coinference_two_sided_collapse_sound}
+\entry{Co-inf.\ MoE zero-skip}{CoInference}{moe_selection_gated_collapse_sound}
+\entry{Direct receipt $<90$K}{CoInference}{hiding_receipt_size}
+\entry{Karatsuba product link}{Recursion}{dot60_wireLink_karatsuba_sound_complete}
+\entry{Reset decider non-bind}{Recursion}{norm_reset_decider_accepts_every_target}
+\entry{SPLF60 v2 byte verify}{SinterVerifier}{sinterVerifySplf60V2_sound}
 \bottomrule
 \end{tabularx}
 \end{table*}

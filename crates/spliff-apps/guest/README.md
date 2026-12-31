@@ -64,8 +64,8 @@ can be discarded when no later instruction observes them. The matrix
 requires a successful halt and constrains the public output bytes.
 The low height bits index the Shout cap ROM. Fixed height pins enforce
 physical order. Hotwire binds each output root and both balances to the
-next block's inputs. Single-use chains of three addends share a weighted
-sum equation when neither intermediate overflow is observed.
+next block's inputs. The static image compiler and dynamic instruction
+scheduler share the register semantics and the core SSA lowering pass.
 
 A chain shares one folded proof with recursive PCS openings. This is
 flat continuation. Extending a chain requires the witness for its prefix.
@@ -86,9 +86,54 @@ clang --target=riscv64-unknown-elf -march=rv64im -mabi=lp64 -O2 \
 cmp state_rollup.check ../state_rollup.bin
 ```
 
+## Running a new image
+
+The `chacha20` guest produces keystream blocks for a zero test key and
+nonce. The `ipv4` guest parses four fixed-size IPv4 headers, reading the
+network bytes from the image and writing checksums, payload sizes and
+addresses. Both use the general block compiler. Rebuild them with the same
+toolchain and link script as the rollup.
+
+```sh
+cd crates/spliff-apps/guest/src
+for guest in chacha20 ipv4; do
+  clang --target=riscv64-unknown-elf -march=rv64im -mabi=lp64 -O2 \
+    -ffreestanding -fno-builtin -nostdlib -Werror -Wall -Wextra \
+    -Wl,-T,link.ld -Wl,--oformat=binary -o "$guest.check" start.S "$guest.c"
+  cmp "$guest.check" "../$guest.bin"
+done
+```
+
+From the repository root, supply the image and retirement count to both
+commands. The verifier derives the key from the image.
+
+```sh
+image=crates/spliff-apps/guest/ipv4.bin
+spliff rv64im image --input "$image" --rows 65536 --engine cpu \
+  --statement ipv4.pub --out ipv4.receipt
+spliff rv64im verify-image 65536 "$image" ipv4.pub ipv4.receipt
+```
+
+To compare widths and tamper-test several programs in one run, pass
+their binary paths after the retirement count.
+
+```sh
+cargo run --release -p spliff-apps --example rv64im_width -- 65536 \
+  crates/spliff-apps/guest/chacha20.bin crates/spliff-apps/guest/ipv4.bin
+```
+
+The output gives the image, retirement count, active and K=128 padded
+bits per instruction, and each table's rows × wires. With no paths, the
+example measures the built-in guests. The equivalent library entry points
+are `rv64im::execute_image` and `rv64im::image_verifier`. Pass the expected
+binary and count to the verifier and call `verify` on the returned key.
+The general path accepts aligned, little-endian RV64IM flat images up to
+256 KiB linked at 0x10000. Pick a prefix that ends before ECALL. As with
+other relations, the resulting tables must fit the proof engine's layout.
+
 ## Width and throughput
 
-The other five guests take a retirement count through `--rows`. For
+The seven instruction-trace guests take a retirement count through `--rows`. For
 Fibonacci, each row covers up to sixteen five-instruction iterations after
 the four setup instructions. Two operands and a clock are hints. Every
 addition contributes a 64-bit sum and two carries. Hotwire links consecutive
@@ -105,15 +150,12 @@ retirement in the sense of the other guests.
 
 ### General retirement proofs
 
-The verification key fixes the image, instruction count and routing to
-instruction kernels, including the subword lane of each RAM access and
-the amount of each immediate shift. It is built from an execution, not
-from the image alone, and it reveals the operation schedule: the opcode
-of every cycle, the low three bits of every address and the order of
-memory operations. The built-in guests read no private input, so this
-reveals nothing beyond the image and the count. A guest with
-secret-dependent branches or addresses would publish them through its
-key and needs a statically scheduled relation like the rollup above.
+The verification key fixes the image, instruction count, PC of every
+retirement, decoded register dependencies and order of RAM accesses.
+The built-in guests read no private input, so the image and count
+determine this schedule. A guest with secret-dependent control flow
+would reveal its execution path through the key. Use a statically
+scheduled relation like the rollup above for such a guest.
 `rv64im::verifier(guest, n, statement, proof)` executes the guest again,
 compares the statement and the receipt's row counts with that run and
 returns the key. Otherwise use the key for the intended guest and
@@ -129,44 +171,94 @@ trailer follows them. Integers are little-endian.
 | 40–295 | x0 through x31, eight bytes each |
 | 296–327 | RAM at 0x300000 through 0x30001f |
 
-Hotwire joins successive PCs from the entry point to the public exit PC.
-A constant-address Twist counter ties the clock to physical order.
-The program ROM supplies a legal opcode tag, register indices and the
-32-bit immediate, which the kernel sign extends. Each instruction reads
-only the registers it uses before updating its destination. Register zero discards
-writes. The two 32-bit Twist lanes of each register and RAM cell accumulate
-exact differences. Final reads expose the registers and output words.
+Each `retire` row represents a straight-line block visit. The key pins
+the leader and length, plus the successor for direct transfers. The ALU
+computes every branch and indirect target. Hotwire joins consecutive PCs.
+Two constant-address Twist counters track the block ordinal and the sum
+of prior block lengths. The last prefix and length pin the exact retirement
+count, even when the trace stops partway through a loop.
 
-The ordinary RAM map covers 4 MiB and starts with the image data.
-Pointer chase uses a separate map with a 13-bit node and two word lanes.
-Its address equation reconstructs the full sparse address. Both the
-image and the output window are disjoint from that map, so the output
-words stay zero. Loads and stores require natural alignment. The interpreter
-rejects a store into the image with `write to ROM`. Each ordinary store
-kernel also proves that its address falls below or above the image,
-accounting for the fixed byte lane in the final word.
+The `alu_step` table packs frequent blocks side by side. Short consecutive
+iterations can share a row while retaining separate control checks.
+Less frequent blocks use `alu_sparse` or the public `exit` row. Register
+values are vectors of wire references. Copies across rows bind each live
+input to its last producer. All registers start at zero and writes to x0
+are discarded. The exit exposes the final PC, registers and output words.
 
-AND and OR use one product row per bit. XOR uses one binary carry per
-bit. Immediate shifts check their amounts against the ROM and rewire
-the operand. Register shifts multiply operand slices by a one-hot power
-of two derived from the low five or six count bits. Arithmetic right
-shifts extend the sign using the same power.
+The compiler keeps a bit-vector SSA graph for each scheduled path. Its
+roots are live register outputs, control decisions and inputs to memory,
+multiply, division and register-shift checks. A backward pass first bounds
+the live prefix at each block boundary, then the DAG counts uses of each bit.
+Dead high halves disappear. Shifts by immediate counts, masks, moves and
+extensions reuse bits or literals. Single-use addition trees share a weighted
+integer equation per window of up to 32 bits, plus binary carries. Parity
+trees share a population count. Register shifts multiply slices by a
+one-hot power derived from the low five or six count bits.
+
+### Memory
+
+* Each effective address and natural alignment is checked. The key reveals
+  byte lanes, address prefixes and sometimes complete addresses. A fixed
+  lane selects the exact byte interval to copy. Stores copy untouched
+  portions of the cell unchanged.
+* Within a straight-line path, a load can read SSA bits directly from a
+  same-width or wider store at the same address, including after a
+  constant base adjustment.
+  A store through a different origin invalidates the cache. A partially
+  overlapping store invalidates the affected ranges. An exact overwrite
+  may eliminate an unobserved store.
+* The image is write-protected. Fixed image loads become literals after
+  the effective address is checked. Indexed loads use a checked window
+  of the binary. Constant bits and copies of binary address digits are
+  aliases. The remaining bits are bound to Shout columns in limbs of
+  at most 32 bits. A validity column excludes padded entries. The last
+  four image bytes can share a cell with writable data. Such a cell alone
+  may require an initialization row.
+* Mutable RAM uses two 32-bit Twist lanes per cell. The ordinary map covers
+  4 MiB. A sparse pair map reconstructs addresses from a 13-bit node and
+  a word lane when the whole trace fits. On frequently reused small pages
+  and addresses outside the ordinary map, the general scheduler can instead
+  pin the full address and link each loaded bit to the last stored bit or
+  initial zero. This page choice is disjoint from the image and output.
+  Every access to a selected page uses the same representation.
 
 A full 64 × 64 → 128 product splits one operand into two 32-bit limbs
 and the other into 24, 24 and 16 bits. Six [product links](../../spliff-verify/LINKS.md)
 check the 320 partial-product bits. Four 32-bit integer equations bind
 both halves with three 3-bit carries and no overflow at bit 128.
-MUL and MULHU reuse the result port for one half and add 393 wires.
+MULHU reuses the result port for the high half and adds 393 wires.
+Low MUL drops the tile at offset 80 and narrows the tiles at offsets
+48 and 56 to 16 × 16 and 8 × 8. Five product links bind all 216 tile
+bits. Two 32-bit windows use six carry bits, for 222 auxiliary wires
+in addition to the 64-bit result when the inputs are contiguous.
 MULW needs two products and one carry. Division adds the remainder into
 the product windows and requires the high half to vanish. A nonzero
 divisor requires a strictly smaller remainder. For a zero divisor the
 quotient bit count must reach 64. Sign correction precedes word-result
 sign extension.
 
+For a loop-invariant literal, the compiler can pin its source and
+use the literal as a coefficient in the product equations.
+This applies to MUL, MULHU and DIVU with a positive 16-bit divisor.
+DIVU also checks that the remainder and an unsigned slack sum to the
+divisor minus one.
+
 Rebuild verification keys when the layout changes. The verifier must
 support product bindings and strided copies.
 
 ### Width measurements
+
+The [SSA measurements](../../../benchmarks/e2e/rv64im_ssa.md) give
+active and padded widths for the general compiler, the Fibonacci loop and
+the compiled rollup. They include results for independently rebuilt images.
+
+The earlier [compact CPU results](../../../benchmarks/e2e/rv64im_compact.md)
+report 70.65 to 96.28 committed bits per instruction across the four
+general traces at 65,536 or 131,072 retirements. The
+[raw measurements](../../../benchmarks/e2e/rv64im_compact.csv) also
+include shorter prefixes and the two specialized guests.
+
+#### Earlier layouts
 
 The following historical comparison predates the strided register and
 kernel routes and the sixteen-iteration Fibonacci layout. It counts
@@ -196,16 +288,16 @@ measured 30% less proving time on chain 50 and 38% less on chain 88.
 It includes the single-ROM byte product experiment and the original
 checked bit multiplier.
 
-On Linux run `python3 -B benchmarks/e2e/rv64im_v03.py target/release/spliff --verify-cpu 24`
-from the repository root. Omit the CPU option to use the middle of the
-allowed affinity list. The [CSV](../../../benchmarks/e2e/rv64im_v03.csv)
-uses the checked relation for all trace rows. The Fibonacci and rollup
-rows retain the earlier specialized measurements.
+#### Reproduction
+
+On Linux run `python3 -B benchmarks/e2e/rv64im_v03.py target/release/spliff --tamper`
+from the repository root. The default verification CPU is the middle of
+the allowed affinity list. Use `--verify-cpu` to choose another.
 Effective MHz includes guest preparation and proving. Peak RSS covers
 the entire proving process in KiB. Standalone verification reports the
 median of three fresh processes pinned to one CPU, both for the prepared
-key check and for the whole command. The runs use eight proving threads
-and the zero-abort terminal profile on a shared machine.
+key check and for the whole command. The driver defaults to eight proving threads
+and the zero-abort terminal profile. The CSV records the actual thread count.
 
 Use `--fold-k 1024` for the experimental CPU fold on a workload with
 at least 513 active rows in some table. It uses a separate transcript

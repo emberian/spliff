@@ -1,9 +1,10 @@
 {
   "title": "SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits",
-  "abstract": "Batch arguments for Boolean circuits must certify that wires carry bits and that executions satisfy common constraints. Over the integers, each violation of Booleanity contributes a positive amount to a sum of quadratic terms. We present SPLIFF, a lattice-based interactive argument that uses this identity to check many executions together. The prover sends the Gram matrix of the wire vectors before receiving random integer coefficients. Checking inner products between the resulting linear combinations removes the execution index from the subsequent sumcheck. With 1,024 columns, 18 combinations, coefficients uniform on the integers from -127 to 127 and 256 independent projection rows with independent entries distributed as differences of fair bits, the statistical terms in the extraction bound sum to less than 2^(-133). The extractor uses at most K+1 expected prover calls for K columns. The reduction to Module-SIS for uniqueness uses at most 2(K+1) and incurs linear loss. Lean 4.37.1 machine-checks the interactive reduction, opening lemmas, collaborative proving over replicated shares and split-accumulation recursion across 11,142 theorem constants. For one transfer, standalone verification takes a median of 0.496 ms on one M2 Max core with a prepared key.",
+  "abstract": "Batch arguments for Boolean and bounded-integer circuits must certify that wires carry bits and executions satisfy shared constraints. Over the integers, each non-Boolean entry contributes positively to a sum of quadratic terms. We present SPLIFF, a lattice-based interactive argument checking K executions together. The prover commits under a Module-SIS key, answers a projection drawn from differences of fair bits, and sends the integer Gram matrix of the wire vectors before receiving random integer coefficients; checking inner products of the folded combinations removes the execution index from sumcheck. With 1,024 columns, 18 combinations uniform on -127 to 127, and 256 dense (or 768 three-factor tensor) projection rows, statistical extraction terms sum to less than 2^(-133). The extractor uses at most K+1 expected prover calls, and the Module-SIS uniqueness reduction uses at most 2(K+1) expected calls with linear loss. Standalone openings close over a splitting cyclotomic ring via a rank-12 hiding quaternary polynomial commitment and one rejection-sampled terminal column. Lean 4.37.1 machine-checks the reductions, three-party proving, streaming matrix checks, and direct-receipt recursion. For one transfer, standalone verification takes a median of 0.496 ms on one M2 Max core with a prepared key.",
   "comments": "23 pages, two columns (8 sections, 2 appendices). Section 6 summarizes the formal results. Appendix A indexes selected declarations from the two Lean libraries. Version v0.3.0. All versions at https://doi.org/10.5281/zenodo.25770422",
-  "subject": "cs.CR",
+  "subject": "cs.CC",
   "crossListSubjects": [
+    "cs.CR",
     "cs.LO",
     "cs.PF"
   ],
@@ -50,7 +51,7 @@
     }
   ],
   "humanUnderstanding": "some",
-  "provenance": "Predominantly AI-generated work directed and co-authored by Ember Arlynx. The author guided the protocol architecture, zero-skipping and succinct outer-cascade design, hardware roofline engineering, threat-model and specification audits, and empirical validation, in collaboration with AI models used for proof mechanization, implementation, red-team auditing, and manuscript drafting. Lean 4.37.1 checks the 11,142 theorem constants across PositiveConeGram and SpliffCore against propext, Classical.choice and Quot.sound.",
+  "provenance": "Predominantly AI-generated work directed and co-authored by Ember Arlynx. The author guided the protocol architecture, zero-skipping and succinct outer-cascade design, hardware roofline engineering, threat-model and specification audits, and empirical validation, in collaboration with AI models used for proof mechanization, implementation, red-team auditing, and manuscript drafting. Lean 4.37.1 checks all theorem constants across PositiveConeGram (9 modules) and SpliffCore (41 modules) against propext, Classical.choice and Quot.sound.",
   "license": "CC BY 4.0",
   "correctnessConfirmed": true,
   "communityInterestConfirmed": true,

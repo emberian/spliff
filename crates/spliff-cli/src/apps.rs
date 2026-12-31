@@ -1,6 +1,8 @@
 //! Application entry points share one engine selection and receipt path.
 mod chain;
+mod co_inference;
 mod co_spliff;
+mod qwen4_full;
 use spliff_apps::{
     hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
@@ -41,7 +43,9 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
   hashes     sha256 | blake3 | simon128 | keccak [--fastbool]
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
-  rv64im     fibonacci | sha256 | mul_chain50 | mul_chain88 | ram_pointer_chase
+  rv64im     fibonacci | sha256 | chacha20 | ipv4 | mul_chain50 | mul_chain88 | ram_pointer_chase
+             image --input IMAGE --rows N   flat RV64IM binary linked at 0x10000
+             verify-image N IMAGE STATEMENT RECEIPT   derive the key by re-execution
              rollup-block [--input FILE] | rollup-chain [--blocks N] [--input FILE]
              One folded execution proof. Input has two u32 balances, a 32-byte
              sibling and two u32 transfers per block (little endian).
@@ -54,7 +58,27 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              text-v3 | text-v2   --input RAW_TEXT [--rows STEP_LIMIT]
              SLOT --input SOLCAP_DIR --full-trace FILE
              Prove a selected net change against the captured bank hash.
-  zkml       unsloth-q4km --input DIRECTORY [--layer 0..39] [--position N]
+  zkml       qwen4-full --input GGUF_DIRECTORY --prompt ID[,ID...] --tokens N
+             [--engine cpu|cuda] [--statement FILE --out FILE] [--tamper]
+             Generate and prove greedy Qwen4 Q20 tokens. Use --forward-only
+             for generation without a receipt or --check-trace to validate
+             the generated witness without sealing. Reports JSON timings.
+             qwen4-full --input GGUF_DIRECTORY --verify FILE --statement FILE
+             [--profile compact|zero-abort|stat-lhl] [--tamper]
+             co-infer --input GGUF_DIRECTORY --trace Q8_FILE [--out FILE]
+             [--engine cpu|metal|cpu+metal]
+             [--statement FILE] [--model-pub FILE] [--profile compact|zero-abort|stat-lhl]
+             40 Qwen4 integer MoE blocks per token. Public inputs, winners and mixed outputs.
+             co-infer --input GGUF_DIRECTORY --verify FILE --statement FILE [--tamper]
+             co-infer --fixture --tokens 1..65536 [--turns N] [--input GGUF_OR_DIRECTORY]
+             [--engine cpu|metal|cpu+metal]  (full epochs, default cpu)
+             [--profile compact|zero-abort|stat-lhl] [--tamper] [--out FILE]
+             [--statement FILE --model-pub FILE]
+             Stream the in-tree integer MoE or an authenticated GGUF submatrix demo.
+             Defaults to 64 tokens and compact. Save all three files for offline use.
+             co-infer --fixture --verify FILE --statement FILE --model-pub FILE [--profile PROFILE]
+             Check a pinned model.pub or ud-q4km.pub and a public token log.
+             unsloth-q4km --input DIRECTORY [--layer 0..39] [--position N]
              Integer GGUF projections for all eight ranks and shared expert.
              unsloth-q4km-routers --input DIRECTORY   all captured top-eight decisions
              qwen4-35b-routers --input CHECKPOINT_DIRECTORY
@@ -517,14 +541,28 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if suite == "recursion" && name == "chain" {
         return chain::run(args);
     }
-    if suite == "rv64im" && name == "verify-rollup" {
+    if suite == "zkml" && name == "co-infer" {
+        return co_inference::run(args);
+    }
+    if suite == "zkml" && name == "qwen4-full" {
+        return qwen4_full::run(args);
+    }
+    if suite == "rv64im" && matches!(name.as_str(), "verify-image" | "verify-rollup") {
         let n = args.next().ok_or(HELP)?.parse()?;
+        let image = if name == "verify-image" {
+            Some(std::fs::read(args.next().ok_or(HELP)?)?)
+        } else {
+            None
+        };
         let public = std::fs::read(args.next().ok_or(HELP)?)?;
         let proof = std::fs::read(args.next().ok_or(HELP)?)?;
         if args.next().is_some() {
             return Err(HELP.into());
         }
-        let vk = rv64im::rollup::verifier(n, &public, &proof)?;
+        let vk = match image {
+            Some(code) => rv64im::image_verifier(&code, n, &public, &proof)?,
+            None => rv64im::rollup::verifier(n, &public, &proof)?,
+        };
         return verify(&vk, &public, &proof, None, None);
     }
     let rollup = suite == "rv64im"
@@ -650,13 +688,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     {
         return Err("incompatible options".into());
     }
+    let rv_image = suite == "rv64im" && name == "image";
+    if rv_image && (input.is_none() || rows.is_none()) {
+        return Err("rv64im image requires --input IMAGE --rows N".into());
+    }
     let vm_text = suite == "solana-vm" && matches!(name.as_str(), "text-v2" | "text-v3");
     if rows.is_some() && !vm_text
         && !matches!(
             suite.as_str(),
             "hashes" | "pq" | "contract" | "rv64im" | "zkml"
         )
-        || input.is_some() && !rollup && !vm_text && !vm_capture
+        || input.is_some() && !rollup && !rv_image && !vm_text && !vm_capture
             && !matches!(suite.as_str(), "solana" | "pq" | "zkml")
         || rollup && rows.is_some()
     {
@@ -730,6 +772,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 );
             }
             run.witness
+        }
+        "rv64im" if rv_image => {
+            let code = std::fs::read(input.as_deref().ok_or(HELP)?)?;
+            rv64im::execute_image(&code, rows.ok_or(HELP)?)?
         }
         "rv64im" => rv64im::execute(&name, rows.unwrap_or(1 << 20))?,
         "solana-vm" => {
@@ -1037,6 +1083,10 @@ mod tests {
             &["rv64im", "rollup-block", "--rows", "500"],
             &["rv64im", "rollup-chain", "--fold-k", "1024", "--sample"],
             &["rv64im", "verify-rollup", "1"],
+            &["rv64im", "verify-image", "1"],
+            &["rv64im", "image", "--rows", "4"],
+            &["rv64im", "image", "--input", "image.bin"],
+            &["rv64im", "sha256", "--input", "image.bin"],
             &["demo", "--rows", "3"],
             &["recursion", "aggregate", "--slot-product", "invalid"],
             &["recursion", "aggregate", "--levels", "0"],

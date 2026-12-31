@@ -89,7 +89,7 @@ unsafe fn output<T: Copy + Default>(
     out
 }
 
-fn geometry(fl: &FoldedLayout, b4: bool) -> Proof<(usize, usize, usize)> {
+fn b4_geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
     let ([wr], [pack], [panels]) = (
         fl.w_rings.as_slice(),
         fl.c_pack.as_slice(),
@@ -98,15 +98,7 @@ fn geometry(fl: &FoldedLayout, b4: bool) -> Proof<(usize, usize, usize)> {
         return Err(ProveError::Unsupported);
     };
     let (wr, pack, panels) = (*wr, *pack, *panels);
-    if !b4 && (!(1..=512).contains(&wr) || !(1..=64).contains(&panels) || fl.k > 128) {
-        return Err(ProveError::Unsupported);
-    }
-    if !(1..=512).contains(&wr)
-        || !(1..=64).contains(&panels)
-        || pack
-            != panels
-                .next_power_of_two()
-                .min(if b4 { 32 } else { 512 / wr.next_power_of_two() })
+    if Some(pack) != spliff_verify::b4_folded::panel_pack(wr, panels)
         || !fl.k.is_power_of_two()
         || fl.k > 1024
         || fl.z_digits != 1
@@ -117,7 +109,7 @@ fn geometry(fl: &FoldedLayout, b4: bool) -> Proof<(usize, usize, usize)> {
 }
 
 pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
-    let (wr, _, np) = geometry(fl, true)?;
+    let (wr, _, np) = b4_geometry(fl)?;
     if words.len() != np * fl.k * wr {
         return Err(ProveError::Layout);
     }
@@ -131,7 +123,7 @@ pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec
 }
 
 fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
-    let (wr, pack, np) = geometry(fl, true)?;
+    let (wr, pack, np) = b4_geometry(fl)?;
     // A short stack has no contribution beyond its last physical panel.
     let blocks = wr.div_ceil(4) * if d.skip_zeros { np.min(pack) } else { pack };
     let cols = np.div_ceil(pack) * fl.k;
@@ -187,15 +179,15 @@ fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
 struct State<'a> {
     d: Job<'a>,
     fl: &'a FoldedLayout,
-    w: Buffer,
+    tables: Vec<Buffer>,
     gram: Output<u64>,
-    width: usize,
+    widths: Vec<usize>,
     pcs: Option<pm60::Plan>,
     projection_only: bool,
     b4: bool,
 }
 
-fn check_public(words: &[u32], ties: usize, statement: &[u8]) -> Proof<()> {
+fn check_public(words: &[u32], ties: usize, statement: &[u8], base: usize) -> Proof<()> {
     if ties == 0 {
         return Ok(());
     }
@@ -203,7 +195,7 @@ fn check_public(words: &[u32], ties: usize, statement: &[u8]) -> Proof<()> {
     let mut mismatch = 0;
     for (row, data) in words.chunks_exact(ties.div_ceil(32)).enumerate() {
         for (j, &word) in data.iter().enumerate() {
-            let bit = row * ties + j * 32;
+            let bit = base + row * ties + j * 32;
             let n = (ties - j * 32).min(32);
             let bytes = (bit % 8 + n).div_ceil(8);
             let mut buf = [0; 8];
@@ -226,34 +218,151 @@ pub(super) fn trace<'a>(
     statement: &[u8],
     b4: bool,
 ) -> Proof<Box<dyn ResidentFold + 'a>> {
-    let ([t], [stream]) = (s.tables.as_slice(), streams) else {
-        return Err(ProveError::Unsupported);
-    };
-    if !t.onehot_chunks.is_empty()
-        || s.has_link_protocol()
-        || !s.shout_roms.is_empty()
-        || !s.twist_memories.is_empty()
-    {
-        return Err(ProveError::Unsupported);
-    }
-    let (wr, _, np) = geometry(fl, b4)?;
+    let nt = s.tables.len();
     let k = fl.k;
-    let n = usize::try_from(stream.total_rows()).map_err(|_| ProveError::Size)?;
-    let width = t.num_wires as usize;
-    let ties = t.public_ties as usize;
-    if !(2..=32768).contains(&width)
-        || width.div_ceil(64) != wr
-        || n == 0
-        || n.div_ceil(k) != np
-        || fl.n != [n]
-        || fl.has_partial != [n % k != 0]
-        || fl.w_bits_max != (64 * wr.next_power_of_two()).ilog2() as usize
-        || fl.log_j != fl.w_bits_max + np.next_power_of_two().ilog2() as usize
-        || !t.check_schedule()
-        || statement.len() < (ties * n).div_ceil(8)
+    if nt == 0
+        || streams.len() != nt
+        || fl.n.len() != nt
+        || fl.w_rings.len() != nt
+        || fl.p_cnt.len() != nt
+        || fl.sb_cnt.len() != nt
+        || fl.has_partial.len() != nt
+        || fl.c_pack.len() != nt
     {
         return Err(ProveError::Layout);
     }
+    // The project kernel indexes 32-bit words. Fold returns one signed
+    // digit per wire. Wider PM60 responses still use the host path.
+    if !k.is_power_of_two()
+        || k > 1024
+        || fl.z_digits != 1
+        || !(6..=37).contains(&fl.log_j)
+        || !(6..=fl.log_j).contains(&fl.w_bits_max)
+        || fl.t_bits > fl.log_j
+        || fl.p_bits > fl.log_j
+        || fl.log_j != fl.t_bits + fl.p_bits + fl.w_bits_max
+        || nt > 1 << fl.t_bits
+    {
+        return Err(ProveError::Unsupported);
+    }
+    if b4 {
+        b4_geometry(fl)?;
+    } else if k > 128 {
+        return Err(ProveError::Unsupported);
+    }
+    let selectors = if s.has_link_protocol()
+        || s.tables.iter().any(|t| !t.onehot_chunks.is_empty())
+        || !s.shout_roms.is_empty()
+        || !s.twist_memories.is_empty()
+    {
+        if b4 {
+            return Err(ProveError::Unsupported);
+        }
+        let l = spliff_verify::links::fold::Layout::for_folded(s, fl.n.clone(), statement, false)
+            .ok_or(ProveError::Unsupported)?;
+        if !l.windows.is_empty() {
+            return Err(ProveError::Unsupported);
+        }
+        Some(l.chunks)
+    } else {
+        None
+    };
+    let mut tables = Vec::with_capacity(nt);
+    let mut widths = Vec::with_capacity(nt);
+    let mut gram: Option<Output<u64>> = None;
+    let mut base = 0usize;
+    let mut coordinates = 0usize;
+    for (i, (t, stream)) in s.tables.iter().zip(streams).enumerate() {
+        let n = usize::try_from(stream.total_rows()).map_err(|_| ProveError::Size)?;
+        let width = t.num_wires as usize;
+        let (wr, np) = (fl.w_rings[i], fl.p_cnt[i]);
+        if !(2..=spliff_cpu::panel::MAX_WIDTH).contains(&width)
+            || n == 0
+            || n > u32::MAX as usize
+            || n != fl.n[i]
+            || n.div_ceil(k) != np
+            || fl.has_partial[i] != (n % k != 0)
+            || width.div_ceil(64) != wr
+            || np > 1 << fl.p_bits
+            || wr * 64 > 1 << fl.w_bits_max
+            || fl.sb_cnt[i] != wr.div_ceil(spliff_prover::stage1::S1_BLOCK)
+            || (!b4
+                && fl.c_pack[i]
+                    != (512 / wr.next_power_of_two())
+                        .max(1)
+                        .min(np.next_power_of_two()))
+            || !t.check_schedule()
+        {
+            return Err(ProveError::Layout);
+        }
+        coordinates += width * np;
+        if coordinates > i32::MAX as usize || (b4 && width > spliff_verify::b4_folded::MAX_WIDTH) {
+            return Err(ProveError::Unsupported);
+        }
+        let end = base
+            .checked_add(t.public_ties as usize * n)
+            .ok_or(ProveError::Layout)?;
+        if end.div_ceil(8) > statement.len() {
+            return Err(ProveError::Layout);
+        }
+        let (w, g) = trace_table(&d, t, *stream, statement, base, n, k)?;
+        if let Some(all) = &selectors {
+            // SAFETY: trace_table waited for the command. Check the
+            // verifier's complete selectors in shared memory, including
+            // implicit Shout, Twist and Hotwire addresses.
+            let words = unsafe { w.read(w.len()) };
+            for c in &all[i] {
+                let start = c.base_wire as usize;
+                let end = start + (1 << c.log_width);
+                for (r, row) in words.chunks_exact(2 * wr).enumerate() {
+                    let mut count = 0;
+                    for j in start / 32..end.div_ceil(32) {
+                        let lo = start.saturating_sub(32 * j);
+                        let hi = (end - 32 * j).min(32);
+                        count += (row[j] & (!0u32 << lo) & (!0u32 >> (32 - hi))).count_ones();
+                    }
+                    if count != u32::from(r < n) {
+                        return Err(ProveError::InvalidRow);
+                    }
+                }
+            }
+        }
+        if let Some(total) = &mut gram {
+            for (dst, &v) in total.data.iter_mut().zip(&g.data) {
+                *dst += v;
+            }
+        } else {
+            gram = Some(g);
+        }
+        widths.push(width);
+        tables.push(w);
+        base = end;
+    }
+    Ok(Box::new(State {
+        d,
+        fl,
+        tables,
+        gram: gram.ok_or(ProveError::Layout)?,
+        widths,
+        pcs: None,
+        projection_only: false,
+        b4,
+    }))
+}
+
+fn trace_table(
+    d: &Job<'_>,
+    t: &spliff_core::TableSpec,
+    stream: &dyn TableInputStream,
+    statement: &[u8],
+    base: usize,
+    n: usize,
+    k: usize,
+) -> Proof<(Buffer, Output<u64>)> {
+    let width = t.num_wires as usize;
+    let wr = width.div_ceil(64);
+    let np = n.div_ceil(k);
+    let ties = t.public_ties as usize;
     let mut cone = Cone::new(t).map_err(|_| ProveError::Unsupported)?;
     if n % k != 0 {
         // A common permutation of the physical, active-minus-physical
@@ -269,11 +378,11 @@ pub(super) fn trace<'a>(
         return Err(ProveError::Unsupported);
     }
     let _pool = Pool::new();
-    let trace = TracePlan::new(&d, t);
+    let trace = TracePlan::new(d, t);
     let mut packed = d.buffer(size);
-    let public = fill_inputs(&mut packed, t, *stream, 0, n);
+    let public = fill_inputs(&mut packed, t, stream, 0, n);
     // check_schedule forbids overwriting public wires.
-    check_public(public, ties, statement)?;
+    check_public(public, ties, statement, base)?;
     let fused = trace.writes_cone(width, vc);
     let desc = if fused {
         d.buffer(0)
@@ -282,7 +391,7 @@ pub(super) fn trace<'a>(
     };
     let w = d.buffer(cols * stride);
     let v = d.buffer(cols * vs);
-    let planes = trace.scratch(&d, t, n);
+    let planes = trace.scratch(d, t, n);
     let bad = d.upload(&[0]);
     let mut dims = [
         width as u32,
@@ -310,7 +419,7 @@ pub(super) fn trace<'a>(
     // SAFETY: the trace emits exactly cols padded rows, the transposed
     // cone has k columns of np*vs words. Counts fit u32 by the vc bound.
     let gram = unsafe {
-        output(&d, k * (k + 1) / 2, "gram", |gram, pool| {
+        output(d, k * (k + 1) / 2, "gram", |gram, pool| {
             let mut cmd = d.commands(pool);
             trace.encode(
                 &mut cmd,
@@ -343,23 +452,10 @@ pub(super) fn trace<'a>(
     if unsafe { bad.read(1) }[0] != 0 {
         return Err(ProveError::InvalidRow);
     }
-    Ok(Box::new(State {
-        d,
-        fl,
-        w,
-        gram,
-        width,
-        pcs: None,
-        projection_only: false,
-        b4,
-    }))
+    Ok((w, gram))
 }
 
 impl ResidentFold for State<'_> {
-    fn supports_w0_tree(&self) -> bool {
-        true
-    }
-
     fn retain_w0(&mut self, source: W0Source) {
         // PM60 commits Z inside W0. Its separate Z batch is offered
         // only for caching a later projection, which we leave on CPU.
@@ -370,13 +466,13 @@ impl ResidentFold for State<'_> {
         if !self.b4 {
             return Err(ProveError::Unsupported);
         }
-        images(&self.d, self.fl, &self.w)
+        images(&self.d, self.fl, &self.tables[0])
     }
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
         if self.b4 {
             return Err(ProveError::Unsupported);
         }
-        pm60::columns(&self.d, self.fl, &self.w, key)
+        pm60::columns(&self.d, self.fl, &self.tables, key)
     }
     fn tree_batch(
         &mut self,
@@ -388,8 +484,22 @@ impl ResidentFold for State<'_> {
         }
         pm60::tree(&self.d, &mut self.pcs, key, digits)
     }
-    fn link_words(&mut self, _: usize, _: &[u32]) -> Proof<Vec<u64>> {
-        Err(ProveError::Unsupported)
+    fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {
+        let w = self.tables.get(t).ok_or(ProveError::Layout)?;
+        let wr = self.fl.w_rings[t];
+        if indices.len() > wr || indices.iter().any(|&j| j as usize >= wr) {
+            return Err(ProveError::Layout);
+        }
+        // SAFETY: the trace has completed and W is immutable through fold.
+        let words = unsafe { w.read(w.len()) };
+        let mut out = Vec::with_capacity(self.fl.k * self.fl.p_cnt[t] * indices.len());
+        for row in words.chunks_exact(2 * wr) {
+            for &j in indices {
+                let i = 2 * j as usize;
+                out.push(u64::from(row[i]) | (u64::from(row[i + 1]) << 32));
+            }
+        }
+        Ok(out)
     }
     fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u64>)> {
         let fl = self.fl;
@@ -440,27 +550,37 @@ impl ResidentFold for State<'_> {
             }
         }
         let masks = d.upload(masks.as_flattened());
-        let dims = d.upload(&[
-            fl.k as u32,
-            2 * fl.w_rings[0] as u32,
-            fl.p_cnt[0] as u32,
-            1 << (fl.w_bits_max - 5),
-            l1 as u32,
-            l2 as u32,
-            (l3 - 5) as u32,
-        ]);
-        // SAFETY: validated dimensions bound the three tensor indices.
-        let mut y = unsafe {
-            output(d, fl.k * BIN1_R, "bin1", |out, pool| {
-                let mut cmd = d.commands(pool);
-                cmd.dispatch(
-                    Kernel::standalone_project,
-                    &[&dims, &self.w, &a, &b, &masks, out],
-                    [fl.k.div_ceil(4), BIN1_R, 1],
-                );
-                cmd.commit().wait()
-            })
+        let mut y = Output {
+            data: vec![0i32; fl.k * BIN1_R],
+            needs_scrub: d.needs_scrub,
         };
+        for (t, w) in self.tables.iter().enumerate() {
+            let dims = d.upload(&[
+                fl.k as u32,
+                2 * fl.w_rings[t] as u32,
+                fl.p_cnt[t] as u32,
+                1 << (fl.w_bits_max - 5),
+                l1 as u32,
+                l2 as u32,
+                (l3 - 5) as u32,
+                (fl.j_base(t, 0) >> 5) as u32,
+            ]);
+            // SAFETY: validated dimensions bound the three tensor indices.
+            let partial: Output<i32> = unsafe {
+                output(d, fl.k * BIN1_R, "bin1", |out, pool| {
+                    let mut cmd = d.commands(pool);
+                    cmd.dispatch(
+                        Kernel::standalone_project,
+                        &[&dims, w, &a, &b, &masks, out],
+                        [fl.k.div_ceil(4), BIN1_R, 1],
+                    );
+                    cmd.commit().wait()
+                })
+            };
+            for (dst, &v) in y.data.iter_mut().zip(&partial.data) {
+                *dst += v;
+            }
+        }
         Ok((y.take(), self.gram.take()))
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {
@@ -484,31 +604,36 @@ impl ResidentFold for State<'_> {
             }
         }
         let masks = d.upload(&bits);
-        let dims = d.upload(&[
-            fl.k as u32,
-            2 * fl.w_rings[0] as u32,
-            self.width as u32,
-            d.skip_zeros as u32,
-        ]);
-        let bad = d.upload(&[0]);
-        // SAFETY: each SIMD group writes at most 32 disjoint 18-short
-        // rows. The kernel checks i32 sums before narrowing to i16.
-        let mut z = unsafe {
-            output(d, self.width * fl.p_cnt[0], "fold_int8", |out, pool| {
-                let mut cmd = d.commands(pool);
-                cmd.dispatch(
-                    Kernel::standalone_fold,
-                    &[&dims, &self.w, &masks, out, &bad],
-                    [self.width.div_ceil(32), fl.p_cnt[0], 1],
-                );
-                cmd.commit().wait()
-            })
-        };
-        // SAFETY: all writes completed before returning the shared Vec.
-        if unsafe { bad.read(1) }[0] != 0 {
-            return Err(ProveError::InvalidRow);
+        let mut folded = Vec::with_capacity(self.tables.len());
+        for (t, w) in self.tables.iter().enumerate() {
+            let width = self.widths[t];
+            let dims = d.upload(&[
+                fl.k as u32,
+                2 * fl.w_rings[t] as u32,
+                width as u32,
+                d.skip_zeros as u32,
+            ]);
+            let bad = d.upload(&[0]);
+            // SAFETY: each SIMD group writes at most 32 disjoint 18-short
+            // rows. The kernel checks i32 sums before narrowing to i16.
+            let mut z = unsafe {
+                output(d, width * fl.p_cnt[t], "fold_int8", |out, pool| {
+                    let mut cmd = d.commands(pool);
+                    cmd.dispatch(
+                        Kernel::standalone_fold,
+                        &[&dims, w, &masks, out, &bad],
+                        [width.div_ceil(32), fl.p_cnt[t], 1],
+                    );
+                    cmd.commit().wait()
+                })
+            };
+            // SAFETY: all writes completed before returning the shared Vec.
+            if unsafe { bad.read(1) }[0] != 0 {
+                return Err(ProveError::InvalidRow);
+            }
+            folded.push(z.take());
         }
-        Ok(vec![z.take()])
+        Ok(folded)
     }
 }
 
@@ -521,10 +646,10 @@ fn public_words_ignore_padding_and_cross_byte_boundaries() {
         let bit = (words[2 * (i / 37) + i % 37 / 32] >> (i % 37 % 32)) & 1;
         statement[i / 8] |= (bit as u8) << (i % 8);
     }
-    check_public(&words, 37, &statement).unwrap();
+    check_public(&words, 37, &statement, 0).unwrap();
     statement[13] ^= 1 << 6;
     assert!(matches!(
-        check_public(&words, 37, &statement),
+        check_public(&words, 37, &statement, 0),
         Err(ProveError::InvalidRow)
     ));
 }
@@ -692,4 +817,100 @@ fn standalone_shared_rounds() {
             Err(ProveError::InvalidRow)
         ));
     }
+}
+
+#[test]
+fn linked_pm60_tables_cross_key_and_public_word_boundaries() {
+    use spliff_core::{BitSliceOp::Not, OneHotChunkSpec, PrivacyMode, TableSpec, Transcript};
+    use spliff_prover::{
+        stage1::{S1_BLOCK, S1_RANK},
+        FusedTableEngine,
+    };
+    use spliff_verify::links::fold::Layout;
+
+    struct Ones(u64);
+    impl TableInputStream for Ones {
+        fn total_rows(&self) -> u64 {
+            self.0
+        }
+        fn fill_batch(&self, _: u64, n: usize, public: &mut [u32], _: &mut [u32]) {
+            public[..n].fill(1);
+        }
+    }
+    let wide = (64 * S1_BLOCK) as u32;
+    let table = |last| TableSpec {
+        name: format!("table_{last}"),
+        num_wires: last + 1,
+        public_ties: 1,
+        num_hints: 0,
+        onehot_chunks: vec![OneHotChunkSpec {
+            base_wire: 2,
+            log_width: 1,
+        }],
+        constraints: vec![],
+        forward_schedule: vec![Not { dst: 3, a: 2 }, Not { dst: last, a: 0 }],
+    };
+    let mut s = SrelBundle {
+        name: "multi".into(),
+        tables: vec![table(wide), table(64)],
+        hotwire: None,
+        shout_roms: vec![],
+        twist_memories: vec![],
+    };
+    let mut stmt = vec![255; 13];
+    stmt[12] = 1;
+    // Multiple public tables bind their row counts in the app trailer.
+    stmt.extend(b"SPLIFF-APP\x01");
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    for n in [0u64, 33, 64] {
+        stmt.extend(n.to_le_bytes());
+    }
+    let layout = Layout::for_folded(&s, vec![33, 64], &stmt, false).unwrap();
+    let fl = FoldedLayout::new(&s, &layout).unwrap();
+    let engine = crate::MetalAmxEngine::try_new().unwrap();
+    let streams: [&dyn TableInputStream; 2] = [&Ones(33), &Ones(64)];
+    let mode = PrivacyMode::default();
+    let mut state = engine
+        .resident_fold(&s, &fl, &streams, &stmt, mode)
+        .unwrap();
+    assert_eq!(state.link_words(0, &[512]).unwrap()[32..34], [1, 0]);
+    assert_eq!(state.link_words(1, &[1, 0]).unwrap()[..2], [1, 6]);
+    let mut key = vec![[0; 64]; S1_RANK * S1_BLOCK];
+    key[0][0] = 1;
+    let images = state.images(&key).unwrap();
+    assert_eq!(images[0][S1_RANK * fl.k][0], 1);
+    assert_eq!(images[0][S1_RANK * fl.k + 33][0], 0);
+    let j = TensorBin1::new(&mut Transcript::new(&[3; 32], &[4; 32]), fl.log_j).unwrap();
+    let (y, g) = state.project(&j).unwrap();
+    assert_eq!(g[0], u64::from(wide + 1) + 3);
+    for (r, &v) in y[..BIN1_R].iter().enumerate() {
+        let entry = |i| {
+            let x = (r << fl.log_j) + i;
+            i32::from(
+                j.s1[x >> (j.l2 + j.l3)]
+                    * j.s2[(r << j.l2) + (x >> j.l3) % (1 << j.l2)]
+                    * j.b3[(r << j.l3) + x % (1 << j.l3)],
+            )
+        };
+        let base = fl.j_base(1, 0) as usize;
+        assert_eq!(
+            v,
+            entry(1)
+                + entry(2)
+                + entry(wide as usize)
+                + entry(base + 1)
+                + entry(base + 2)
+                + entry(base + 64)
+        );
+    }
+    let z = state.fold(&vec![[1; FOLD_TAU]; fl.k]).unwrap();
+    assert_eq!(z[0][wide as usize], [33; FOLD_TAU]);
+    assert_eq!(z[1][64], [64; FOLD_TAU]);
+    drop(state);
+    s.tables[1].forward_schedule[0] = Not { dst: 3, a: 0 };
+    assert!(matches!(
+        engine.resident_fold(&s, &fl, &streams, &stmt, mode),
+        Err(ProveError::InvalidRow)
+    ));
 }

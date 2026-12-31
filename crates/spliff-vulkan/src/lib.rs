@@ -134,6 +134,15 @@ impl FusedTableEngine for VulkanRdnaEngine {
         "spliff-vulkan-rdna"
     }
 
+    fn radix4_blocks(
+        &self,
+        key: &[[u64; 128]],
+        digits: &[i8],
+        privacy: PrivacyMode,
+    ) -> resident::Proof<Vec<spliff_prover::stage1::BlockSpectrum>> {
+        w0::blocks(self, key, digits, privacy)
+    }
+
     fn radix4_tail(
         &self,
         input: &spliff_prover::stage1::Radix4Tail<'_>,

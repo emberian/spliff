@@ -1,9 +1,9 @@
 \section{Related Work}\label{sec:related}
 
 \begin{table*}[t]
-\caption{Published results for distinct workloads and measurement boundaries. Rows are not speedup comparisons across systems. SPLIFF rows separate standalone direct verification, standalone folded proving/verification, and replay-bound proving.}\label{tab:compare}
+\caption{Published results for distinct workloads and measurement boundaries. Rows are not speedup comparisons across systems; for same-silicon multi-thread peer runs on one 48-vCPU AMD EPYC Milan host, see \cref{tab:peers} in \cref{sec:eval}.}\label{tab:compare}
 \smalltable
-\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.25\textwidth} Y@{}}
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.26\textwidth} Y@{}}
 \toprule
 System & Measured operation & Reported result and measurement boundary\\\midrule
 FastBool~\cite{fast} & 64-bit prime Booleanity, $2^{30}$ & 80 ms on one M4 Max core with SME2, excluding commitment and opening.\\
@@ -12,23 +12,21 @@ Binary Jolt~\cite{jolt} & RV64IM-only, $\ge 4$M instrs & 5.7--24.7 M instruction
 Kestrel~\cite{kestrel} & Lattice Jolt, 14 workloads & Up to 2.65 MHz on 16-core CPU; either 78--90 KB compact proofs or 4.5--7.5 ms fast verification.\\
 Whiteout~\cite{whiteout} & Statistical ZK on Jolt/Akita & Adds 7--13 KiB and 7--10 ms 1-thread verification at $2^{20}$--$2^{24}$ cycles.\\\midrule
 \textbf{SPLIFF} & One SPL transfer, standalone direct verify & \factDirect{} B (\factCompactKiB{} KiB), \factNative{} ms native and \factWasm{} ms zero-import Wasm SIMD128 on one M2 Max core (\texttt{CompactZk}, prepared key).\\
-\textbf{SPLIFF} & 65,536 SHA-256, standalone folded (no replay) & \factStandaloneShaMS{} ms total prove, \factStandaloneShaKiB{} KiB receipt, \factStandaloneShaVerifyMS{} ms standalone verify on i9-12900 + RX 6750 XT (\texttt{cpu+vulkan}, \texttt{ZeroAbortZk}, 1 run).\\
-\textbf{SPLIFF} & 65,536 SHA-256, replay-bound proving & \factCudaFullMS{} ms on RTX 3080 (\factCudaFullKiB{} KiB, 512 panels) and \factCompactVulkanMS{} ms on i9 + RX 6750 XT (\factCompactVulkanKiB{} KiB, 171 panels), excluding independent replay.\\
+\textbf{SPLIFF} & 65,536 SHA-256, standalone B4 folded & \factRtxWideShaMS{} ms wide prove (\factRtxWideShaKiB{} KiB, \factRtxWideShaVerifyMS{} ms 1-core verify; \factRtxResBfourMS{} ms / \factRtxResBfourKiB{} KiB on 2,048-ring blocks) on RTX 3080 (\texttt{columns=5}, $K=1{,}024$, \texttt{ZeroAbortZk}).\\
+\textbf{SPLIFF} & 65,536 SHA-256, replay-bound proving & \factCudaFullMS{} ms on RTX 3080 (\factCudaFullKiB{} KiB, 512 panels) and \factCompactVulkanMS{} ms on Core i9 + RX 6750 XT (\factCompactVulkanKiB{} KiB, 171 panels), $K=128$, excluding independent replay.\\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
-Recent post-quantum arguments accelerate Boolean circuits, table linking, and lattice folding along distinct axes (\cref{tab:compare}).
-\emph{FastBool}~\cite{fast} protects the unweighted integer Booleanity test \eqref{eq:sphere} against modular wraparound by a structured projection and computes early sumcheck rounds from packed Hamming distances, while \emph{small-value sumcheck}~\cite{small} batches rounds while intermediate values stay narrow.
-SPLIFF instead commits to the packed integer Gram matrix $G=V\tp V$ across executions before folding, removing all $\lceil\log_2 K\rceil$ column variables from the Gram sumcheck and coupling off-diagonal checks to lower response width $\tau$.
+Recent post-quantum arguments address Booleanity testing, virtual-machine linking, and lattice commitments along distinct axes (\cref{tab:compare}).
+\emph{FastBool}~\cite{fast} protects the unweighted integer Booleanity test \eqref{eq:sphere} against modular wraparound by a structured projection and evaluates early sumcheck rounds from packed Hamming distances, while Dao et al.~\cite{small} accelerate small-value sumcheck rounds by prefix bucketing and Diamond and Posen's \emph{Binius}~\cite{binius} proves binary-tower multilinear polynomials without embedding overhead (extended to QROM zero knowledge and straight-line extraction by \emph{Binius64+1}~\cite{biniusplus}).
+SPLIFF instead sends the packed integer Gram matrix $G=V\tp V$ across $K$ executions before folding, removing all $\lceil\log_2 K\rceil$ column variables from the Gram sumcheck and coupling off-diagonal entries to reduce folding width $\tau$.
 
-For virtual-machine tables, \emph{Hotwire}~\cite{hotwire} links unordered tables without memory-checking fingerprints, \emph{zk8}~\cite{zk8} proves circuits of byte-valued gates, and \emph{Binary Jolt}~\cite{jolt} proves RV64IM over binary fields with Lean-checked completeness and round-by-round knowledge soundness of the RV64IM polynomial IOP against Sail.
-SPLIFF adopts Hotwire's cycle-coverage identity \eqref{eq:cycles} and Twist/Shout memory arguments~\cite{twist}, enforcing one-hotness and one-chunk ROM reads directly as linear integer ports (V8) and 64-bit addition via eight linear byte-carry equations.
+For virtual machines, \emph{Hotwire}~\cite{hotwire} links unordered tables without memory-checking fingerprints, \emph{zk8}~\cite{zk8} proves byte-gate circuits, \emph{Twist and Shout}~\cite{twist} use one-hot increments and read-only lookups, and \emph{Binary Jolt}~\cite{jolt} proves RV64IM over binary towers (contrasting transparent pairing-based \emph{Dory}~\cite{dory} openings) with Lean-checked completeness and round-by-round soundness of the RV64IM polynomial IOP against Sail.
+SPLIFF adopts Hotwire's cycle-coverage identity \eqref{eq:cycles} and Twist/Shout addressing, realizing one-hotness and one-chunk ROM reads as exact linear integer ports (V8) and 64-bit addition as eight linear byte-carry equations.
 
-Among lattice arguments, \emph{LaBRADOR}~\cite{lab} commits to witness blocks, projects their norms, and amortizes openings via constant-term inner-product projections.
-\emph{Kestrel}~\cite{kestrel} develops Kronecker-chain projections (including a Kane--Nelson construction) and lattice folding for Jolt.
-\emph{Whiteout}~\cite{whiteout} adapts iterative rejection sampling to mod-four labels (generalizing Pretzel and crediting G\"artner), \emph{SHUTTLE}~\cite{shuttle} removes secret-dependent inner rejection and adapts HAETAE-style hint recovery, and \emph{Binius64+1}~\cite{biniusplus} separates transcript uses by tags and padding for straight-line QROM extraction.
+Among lattice arguments, \emph{LaBRADOR}~\cite{lab} commits to witness blocks, projects norms, and amortizes openings via negacyclic constant terms; \emph{Kestrel}~\cite{kestrel} develops Kronecker-chain projections (including a Kane--Nelson construction), CLT-free modular concentration, and denominator reset; \emph{Whiteout}~\cite{whiteout} adapts mod-4 iterative rejection sampling (generalizing Pretzel and crediting G\"artner); and \emph{SHUTTLE}~\cite{shuttle} removes secret-dependent inner rejection with HAETAE-style hints.
 
-The integer Booleanity identity, projection-based amortization, one-hot lookups, sumcheck masking, and iterative rejection sampling are prior techniques.
-We apply them here with scalar integer folding, linear integer ports, and three-party replicated-share collaborative proving.
-Our contributions are the joint diagonal and off-diagonal Gram error bound (\cref{thm:gram}), the non-asymptotic divisibility arguments for fixed rational openings under dense, two-level, and all-$\binlaw$ tensor projections (\cref{lem:fraction}), the classical uniqueness reduction whose loss is linear in the Module-SIS collision advantage (\cref{thm:knowledge}), the \code{co-SPLIFF} zero-communication column-fold and local Gram decomposition, and the norm-invariant split-accumulation step over $R_{60}$ (\cref{sec:extensions}).
+The integer Booleanity identity, projection amortization, one-hot lookups, Libra masking, Method-of-Four-Russians bucketing, Whiteout IRS, and \code{REP3} sharing~\cite{repthree} are known techniques.
+New in this setting are the specialization of Kronecker and three-factor all-$\binlaw$ tensor projections to fixed-reference divisibility clearing, the rank-12 hiding signed radix-4 vanishing PCS closing in one Whiteout column, and bounded-memory two-sided streaming co-inference with zero-skip MoE bucketing.
+New contributions are the coupled diagonal and off-diagonal Gram error bound (\cref{thm:gram}), the classical Wald uniqueness reduction with linear Module-SIS loss (\cref{thm:knowledge}), the tape-only Gram-fold check and constant-round tag-5 masked opening in \code{co-SPLIFF}, and the constructive rank-12 PCS kernel and norm-reset non-binding theorems (\cref{sec:formal}).

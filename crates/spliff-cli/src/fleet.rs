@@ -220,6 +220,12 @@ impl Fleet {
             Engine::Shared(x) => x,
         }
     }
+    pub fn into_backend(self) -> Box<dyn FusedTableEngine> {
+        match self.engine {
+            Engine::Native(x) => x,
+            Engine::Shared(x) => Box::new(x),
+        }
+    }
     pub fn counts(&self) -> BTreeMap<&'static str, usize> {
         let mut counts = BTreeMap::new();
         if let Engine::Shared(engine) = &self.engine {

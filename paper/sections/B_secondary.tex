@@ -1,13 +1,14 @@
 \section{Parameters and Additional Measurements}\label{app:secondary}
+\suppressfloats[t]
 
-This appendix provides the byte-carry example, the live implementation profile table, candidate Stage-1 rank parameters, and sub-stage Stage-1 diagnostic measurements.
+This appendix records the byte-carry addition table, live \code{TerminalProfile} parameters, Stage-1 B4 rank and radius bounds, shared-SSA $<100$~bits/instruction RV64IM guest measurements, Stage-1 diagnostic breakdowns, and the sBPFv3 settlement check.
 
-\subsection{Byte-Carry Example and Implementation Profiles}
+\subsection{Byte-Carry Example, Terminal Profiles, and Stage-1 Radii}
 
-\Cref{tab:bytes} shows the eight-equation byte-carry addition \eqref{eq:byte} on \texttt{0x01FF} $+$ \texttt{0x0102} $=$ \texttt{0x0301}.
+\Cref{tab:bytes} traces \eqref{eq:byte} on \texttt{0x01FF} $+$ \texttt{0x0102} $=$ \texttt{0x0301} over $[0,255]$.
 
 \begin{table}[tb]
-\caption{Byte-carry addition of \texttt{0x01FF} and \texttt{0x0102} under \eqref{eq:byte}. Bytes $i=2,\dots,7$ are zero.}\label{tab:bytes}
+\caption{Byte-carry addition of \texttt{0x01FF} and \texttt{0x0102} under \eqref{eq:byte} ($a_i,b_i,s_i\in[0,255]$). Bytes $i=2,\dots,7$ are zero.}\label{tab:bytes}
 \centering\smalltable
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrl@{}}
 \toprule
@@ -18,51 +19,61 @@ $i$ & $a_i$ & $b_i$ & $c_i$ & $s_i$ & $c_{i+1}$ & Both sides\\\midrule
 \end{tabular*}
 \end{table}
 
-\Cref{tab:profiles} lists the parameters of \code{TerminalProfile} in the core codec and the verifier modules for sumcheck and terminal openings.
-Base secret ring counts are per terminal column, excluding errors and round pads: for $r>0$ direct sumcheck rounds, the prover adds $r+1$ pad rings for one column and $\lceil(r+1)/2\rceil$ per column for two (folded leaves use $r=0$).
-Rice coding uses $k=k_0+4\,\mathbf{1}_{\{\mathtt{columns}\ge 2\}}$ (including \code{columns = 3}, which has one terminal column).
-All four tags use uniform 4-bit mod-4 lifts ($|c_i|\le 31$, 32 bytes), 42-bit terminal roots (dropping 18 bits; internal PCS roots retain 32 bits), and three constant-term ties.
+\Cref{tab:profiles} lists the five \code{TerminalProfile} parameter tuples in \code{spliff-core/src/codec.rs} and \code{spliff-verify/src/terminal.rs}.
+Every v0.3.0 receipt opens a single terminal column.
+For $r>0$ direct sumcheck rounds, \code{CompactZk} and \code{ZeroAbortZk} prepend $12$ tie-mask rings and $r+1$ Libra pad rings before their Gaussian secret rings, whereas tags 3 and 4 draw $78$ centered 18-bit salt rings (incorporating the $12$ tie-mask rings) plus $r+1$ pad rings; folded leaves (\code{columns} $\in\{3,5\}$) use $r=0$ and Rice parameter $k=26$ across tags 1--4.
+Tag~4 (\code{StatisticalLhlZk72}) keeps a distinct retained wire tag and transcript byte while selecting the identical rank-26, 78-ring parameter tuple as tag~3 (\code{StatisticalLhlZk}); tag~5 (\code{CoSpliffZk}) is accepted only by \code{verify_co_spliff} on direct unlinked single tables.
 
 \begin{table}[tb]
-\caption{[Implementation] Live \texttt{SPLF60} v2 \texttt{TerminalProfile} parameters (base secret rings per terminal column; $k=k_0+4\,\mathbf{1}_{\{\mathtt{columns}\ge 2\}}$).}\label{tab:profiles}
-\centering\fontsize{7.5}{9.2}\selectfont\setlength{\tabcolsep}{2pt}
+\caption{[Implementation] Live \texttt{SPLF60} v2 \texttt{TerminalProfile} parameters (1-column terminal opening; folded \texttt{columns} $\in\{3,5\}$ use Rice $k=26$ for tags 1--4).}\label{tab:profiles}
+\centering\fontsize{7.1}{8.7}\selectfont\setlength{\tabcolsep}{1.6pt}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
 \toprule
-Profile tag & Rank & 1-col & 2-col & $k_0$ & Op cut\\\midrule
-1 \texttt{CompactZk} & 22 & 24 & 24 & 24 & 80\\
-2 \texttt{ZeroAbortZk} & 24 & 26 & 26 & 25 & 160\\
-3 \texttt{StatisticalLhlZk} & 24 & 72 & 92 & 26 & 160\\
-4 \texttt{StatisticalLhlZk72} & 24 & 72 & 92 & 26 & 160\\
+Profile tag & Rank & Secret & Bank ($r{=}0$) & $k$ (dir.) & Op cut\\\midrule
+1 \texttt{CompactZk} & 22 & 24 & 36 & 24 & 80\\
+2 \texttt{ZeroAbortZk} & 24 & 26 & 38 & 25 & 160\\
+3 \texttt{StatisticalLhlZk} & 26 & 78 & 78 & 26 & 160\\
+4 \texttt{StatisticalLhlZk72} & 26 & 78 & 78 & 26 & 160\\
+5 \texttt{CoSpliffZk} (3p) & 26 & 109 & 121 & 30 & 24\\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-The explicit \code{SPLL60} checker caps the projection norm at $256\sqrt{M}$, or $65{,}536$ at $M=65{,}536$. The smaller model bound below applies to its stated parameters only.
-
-\Cref{tab:b4rank} records the proved Stage-1 B4 conditional radius calculation ($M=65{,}536,B_\alpha=127,\Bj=9{,}216,Q_{B4}=p_1p_2$) alongside candidate ranks. The proof leaves rank selection open. The Rust implementation sets the image width with \code{B4_RANK} in \code{spliff-core/src/field.rs}.
+\Cref{tab:b4rank} lists both the deployed rank-6 Stage-1 B4 unconditioned radii (\code{b4_rank6_unconditioned_radii}, $M=2^{20},K=1{,}024,\tau=18,R=768$, $\bc=16{,}882{,}073$) and the dense-$R=256$ conditional consistency-radius calculation ($37\bc<\bu=1{,}016\bc<Q_{B4}/2$, $M=65{,}536$, $\bc=8{,}323{,}072$ at $K=256$ and $33{,}292{,}288$ at $K=1{,}024$) alongside candidate ranks (the proof leaves rank selection open).
 
 \begin{table}[tb]
-\caption{[Proved margins / Candidate ranks] Stage-1 B4 conditional consistency radius ($37\bc<\bu=1{,}016\bc<Q_{B4}/2$) and key sizes ($0.5\kappa$ MiB/block).}\label{tab:b4rank}
-\centering\fontsize{7.5}{9.2}\selectfont\setlength{\tabcolsep}{2pt}
-\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
+\caption{[Proved margins / Candidate ranks] Deployed rank-6 Stage-1 B4 unconditioned radii ($M=2^{20}$) and dense-$R=256$ conditional consistency margins ($M=65{,}536$; key size in MiB/block at $0.5\kappa$).}\label{tab:b4rank}
+\centering\fontsize{7.1}{8.7}\selectfont\setlength{\tabcolsep}{1.6pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
 \toprule
-$K$ & $\bc$ & $\bs'/\bc$ & $\bu/\bc$ & Cand.\ $\kappa$ & Key (MiB)\\\midrule
-256 & 8,323,072 & 37 & 1,016 & $7\to 4$ & $3.5\to 2.0$\\
-1,024 & 33,292,288 & 37 & 1,016 & $8\to 5$ & $4.0\to 2.5$\\
+Regime ($K$) & $\bc$ & $\bs$ or $\bs'$ & $\bu$ & $\kappa$ & Key\\\midrule
+Dep.\ ($1{,}024$) & $1.69{\times}10^7$ & $4.40{\times}10^{12}$ & $1.72{\times}10^{10}$ & $6$ & $3.0$\\
+Cond.\ ($256$) & $8.32{\times}10^6$ & $37\bc$ & $1{,}016\bc$ & $7{\to}4$ & $3.5{\to}2.0$\\
+Cond.\ ($1{,}024$) & $3.33{\times}10^7$ & $37\bc$ & $1{,}016\bc$ & $8{\to}5$ & $4.0{\to}2.5$\\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-\subsection{Stage-1 Diagnostic Kernel Breakdowns}
+\subsection{Shared-SSA RV64IM and Stage-1 Diagnostic Measurements}
 
-\Cref{tab:cuda} isolates Stage-1 device intervals on an RTX 3080 across $K\in\{128,256,1{,}024\}$ for 65,536 instances of the compact cones (SHA-256 20,272 wires, BLAKE3 15,472 wires, SIMON-128~\cite{simoncipher} 8,832 wires, Keccak-f[1600] 40,000 wires), excluding PM60 opening.
-On Ampere, BMMA evaluates triangular Gram tiles with \code{and.popc} (budgeting 476 TOPS binary against 238 TOPS dense INT8~\href{https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf\#page=14}{rated}).
-Widening $K$ from $128$ to $1{,}024$ cuts SHA-256 Stage-1 time from 97.95 ms to \factCudaStageOneMS{} ms (\factCudaStageOneRate{} M/s), with B4 commitment (33.09 ms) at roughly $5\times$ the binary Gram/projection interval (6.70 ms).
-A matched test at $K=1{,}024$ gave identical digests with B4 medians of \factTiled{} ms (tiled) versus \factImma{} ms (INT8 IMMA).
-On M2 Max, the compact 20,272-wire SHA-256 Stage-1 Metal kernel takes \factMetalStageOne{} ms.
+\Cref{tab:rv64im} reports standalone \factRvThreads{}-thread AMD EPYC Milan measurements on the shared-SSA RV64IM relations, where block-leader retirement tables, Shout constant windows, small-page writer links (recording the deterministic public access schedule in the key), paged Twist RAM, and inline product-link multiplication keep all eight guests below $100$ active committed bits per instruction (\factRvMinBitsInsn{}--\factRvMaxBitsInsn{}~b/i, rejecting all $25/25$ bit mutations per receipt).
 
 \begin{table*}[t]
-\caption{[Measured---Stage-1 diagnostic breakdown] RTX 3080 direct Stage-1 panel-reduction intervals for 65,536 compact-cone instances (ms, one run per cell; excludes PM60 opening). Device intervals, panel count, and Stage-1 rate (M instances/s) refer to $K=1{,}024$; Binary includes Gram and projection.}\label{tab:cuda}
+\caption{[Measured---Standalone RV64IM] Shared-SSA RV64IM guest receipts on \factRvThreads{} AMD EPYC Milan threads (\texttt{ZeroAbortZk}, \texttt{columns = 3}, explicit folding arity $K\in\{128,1{,}024\}$, 1 run per row; 1-core verification median of 3 calls pinned to CPU~24).}\label{tab:rv64im}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+Guest & Instructions & $K$ & Bits/insn & Prove (ms) & Prove (MHz) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
+\dataset{rv64im}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\Cref{tab:cuda} isolates Stage-1 device intervals on an RTX 3080 across explicit arities $K\in\{128,256,1{,}024\}$ for $65{,}536$ compact-cone instances of SHA-256 ($20{,}272$ wires), BLAKE3 ($15{,}472$), SIMON-128~\cite{simoncipher} ($8{,}832$), and Keccak-$f[1600]$ ($40{,}000$), excluding PM60 opening.
+Widening $K$ from $128$ to $1{,}024$ lowers SHA-256 Stage-1 time from $97.95$~ms to \factCudaStageOneMS{}~ms (\factCudaStageOneRate{}~M instances/s); matched B4 kernels at $K=1{,}024$ gave \factTiled{}~ms (tiled) versus \factImma{}~ms (INT8 IMMA), while M2 Max Metal Stage~1 takes \factMetalStageOne{}~ms.
+
+\begin{table*}[t]
+\caption{[Measured---Stage-1 diagnostic breakdown] RTX 3080 Stage-1 panel-reduction intervals for 65,536 compact-cone instances across explicit folding arities $K\in\{128,256,1{,}024\}$ (ms, 1 run/cell; excludes PM60 opening). Device intervals, panel counts, and rates (M instances/s) are at $K=1{,}024$.}\label{tab:cuda}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
 \toprule
@@ -74,12 +85,11 @@ Kernel & Wires & 128 & 256 & 1,024 & Trace & Binary & B4 & Fold & Digest & Panel
 \end{tabular*}
 \end{table*}
 
-We timed Stage~1 table reduction on three M2 Max CPU workers. \Cref{tab:apps} excludes input preparation and PM60 opening and reports times for SLH-DSA-SHA2-128s~\cite{slh}, leanXMSS (BLAKE3 16,346-wire and SHA-256 20,562-wire application tables), ML-DSA-44~\cite{fips204}, and four RV64IM guests.
-For RV64IM, the byte-carry payload \eqref{eq:byte} occupies 72 bits, while one retirement spans $2+4b+10+64+8+2t$ physical wires with $b$ program-address bits and $t$ clock bits (140 wires for Fibonacci at $b=4,t=20$; 160 retirement wires plus 90,044 RAM rows of width 228 and 4,743,624 byte-operation rows of width 74 for the SHA-256 guest, totaling 514.3 physical bits per retirement).
-For SLH-DSA-SHA2-128s, one FORS and seven XMSS segments occupy 544 compression positions each (278,528 positions for 64 signatures); leanXMSS uses 294 BLAKE3 or 296 SHA-256 positions per signature across 1,408 signatures (810 vs.\ 1,087 panels, with different table widths and row counts); ML-DSA-44 combines 12,288 Keccak round rows with 65,536 integer-reduction rows and 64 challenge comparisons.
+\Cref{tab:apps} records three-worker M2 Max CPU Stage-1 reductions ($K=128$, excluding PM60 opening) for SLH-DSA-SHA2-128s~\cite{slh}, leanXMSS, ML-DSA-44~\cite{fips204}, and the earlier per-instruction RV64IM snapshot (where SHA-256 spanned $160$ retirement wires, $90{,}044$ RAM rows of width $228$, and $4{,}743{,}624$ byte-operation rows of width $74$, totaling $514.3$~bits/retirement before the compact rewrite in \cref{tab:rv64im}).
+Separately ([Measured]), Sinter~\cite{sinter} compiles Lean \code{PM60} and \code{Slot8} multiplications to $79$ and $5{,}880$ sBPFv3 instructions, verifying a four-row SHA-256-transcript opening on-chain in \factSplice{} compute units ($66{,}521$ executed instructions plus $1{,}401$ syscall units).
 
 \begin{table*}[t]
-\caption{[Measured---Stage-1 diagnostic breakdown] M2 Max three-worker CPU table reductions (one run each; excludes input preparation and PM60 opening). A unit is one signature above the rule and one retirement below it. Bits/unit weights physical wires across all tables by row count.}\label{tab:apps}
+\caption{[Measured---Stage-1 diagnostic breakdown] M2 Max three-worker CPU Stage-1 table reductions at arity $K=128$ (1 run each; excludes input preparation and PM60 opening). Units are signatures above the rule and retirements below it.}\label{tab:apps}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
 \toprule
@@ -90,7 +100,3 @@ Workload & Units & Tables & Rows & Width & Bits/unit & Panels & ms & Units/s\\\m
 \bottomrule
 \end{tabular*}
 \end{table*}
-
-\subsection{Executable Arithmetic Settlement Check}
-
-Independently of the Rust host ([Measured]), Sinter~\cite{sinter} compiles Lean \code{PM60} and \code{Slot8} multiplications to 79 and 5,880 sBPFv3 instructions, combined with five SHA-256 calls to verify a four-row SHA-256-transcript opening in two rounds; the passing settlement transaction consumes \factSplice{} compute units (66,521 executed instructions).

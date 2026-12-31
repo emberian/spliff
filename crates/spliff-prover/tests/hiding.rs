@@ -128,6 +128,14 @@ fn folded_candidates(columns: u8, profile: TerminalProfile) {
     };
     let target = prove(SECRET);
     assert!(!target.cascade_commitments.is_empty());
+    let mut bytes = target.to_bytes();
+    for i in 0..25 {
+        let j = (bytes.len() - 1) * i / 24;
+        bytes[j] ^= 1 << (i % 8);
+        assert!(!vk.verify_hiding(&stmt, &bytes, profile), "mutation {i}");
+        bytes[j] ^= 1 << (i % 8);
+    }
+    eprintln!("columns={columns} bytes={} rejected=25/25", bytes.len());
     let messages = |p: &SpliffProof| {
         let mut cursor = E4Cursor::new(&p.sumcheck_rounds);
         let mut v: Vec<_> = (0..p.sumcheck_rounds.len() * 4)

@@ -10,18 +10,20 @@ const files = [1, 2].map(i => openSync(join(model, "UD-Q4_K_M",
   `Qwen4-35B-A3B-UD-Q4_K_M-0000${i}-of-00002.gguf`), "r"));
 let corrupt = false;
 let pages = 0;
+const address = p => typeof p === "bigint" ? Number(p) : p >>> 0;
 function page(shard, offset, ptr, n) {
-  const data = new Uint8Array(api.memory.buffer, ptr >>> 0, n);
+  const data = new Uint8Array(api.memory.buffer, address(ptr), n);
   const got = readSync(files[shard], data, 0, n, Number(offset));
   if (corrupt) data[0] ^= 1;
   ++pages;
   if (process.env.SPLIFF_QWEN_LOG && pages % 512 === 0)
-    console.error(`Read ${pages} pages, Wasm memory ${api.memory.buffer.byteLength >>> 20} MiB`);
+    console.error(`Read ${pages} pages, Wasm memory ${api.memory.buffer.byteLength / 1048576} MiB`);
   return got;
 }
 const { instance: { exports: api } } =
   await WebAssembly.instantiate(readFileSync(reader), { qwen: { page } });
-const ptr = api.input(statement.length + proof.length) >>> 0;
+assert.ok(statement.length + proof.length <= 0xffffffff);
+const ptr = address(api.input(statement.length + proof.length));
 const memory = () => new Uint8Array(api.memory.buffer, ptr, statement.length + proof.length);
 memory().set(statement);
 memory().set(proof, statement.length);

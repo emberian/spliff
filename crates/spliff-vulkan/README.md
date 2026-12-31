@@ -1,5 +1,8 @@
 # Vulkan prover
 
+See [RX 6750 XT measurements](RX6750XT.md) for the driver comparison,
+per-dispatch timings, transfer rates and pipeline resource counts.
+
 Build with `glslc` or `glslangValidator` on PATH. `GLSLC` and
 `GLSLANG_VALIDATOR` override those paths. Shader modules are generated in
 Cargo's OUT_DIR. Without a usable compiler, the crate still builds and
@@ -31,8 +34,9 @@ The device needs Vulkan 1.3, maintenance4, full compute subgroups with
 size control, shuffle and vote, integer dot products, timestamps, 16 KiB of
 workgroup storage, and cached coherent host-visible staging memory.
 The pipeline layout binds the arena and one auxiliary buffer for the
-trace or retained digits. PM60 and the PCS stripes also need shaderInt64.
-Devices without it can still render traces and execute the B4 kernels.
+trace, split key, retained digits or a range-proof shard. PM60, PCS
+stripes and the B4 quotient contraction also need shaderInt64.
+Devices without it can still render traces and compute B4 column images.
 The pipelines request full wave32. Gram can use the native subgroup
 size when a workgroup cannot run eight waves of 32.
 CPU devices such as llvmpipe are excluded.
@@ -72,7 +76,21 @@ the coefficient challenges arrive.
 
 One wave transforms a 64-coefficient ring into 128 frequencies using
 register shuffles. Each 128-bit accumulator holds 256 canonical products.
-The host checks the digit ranges with the masked radix-four sumcheck.
+The non-leaf radix-four commitments upload signed bytes directly. The
+last block is zero-padded on the device. The key stays in the arena
+while the spectrum and tree kernels process successive stripes. The
+range proof keeps the transcript, masking and first two rounds on the
+host. In structural mode, a wave32 reduction returns six evaluations
+per shard for each following challenge. The first GPU round shares a
+24 MiB lookup table for the 65,536 possible eight-digit codes. A shard
+uses at most 1,056 MiB. A large proof can use eight shards. Insufficient
+device storage permits host fallback before the first GPU challenge.
+
+For B4, the quotient pass splits the public key in the arena immediately
+after computing the images. It retains both spectra until the prover
+supplies the signed Z rows. The device returns both contractions for
+each source prime. The host still checks inverse transforms, CRT,
+exact division and digit ranges.
 
 The default `ZkStructuralZeroSkip` mode permits witness-dependent timing.
 An empty ring overwrites the entire output spectrum, including reused
@@ -84,16 +102,20 @@ with the same verifier used by the CLI. The timer covers proving only.
 
 ```sh
 SPLIFF_FOLDED_TIMINGS=1 cargo run --release -p spliff-vulkan --features spliff-apps \
-  --example standalone -- sha256 16384 sha256 65536 blake3 65536
+  --example standalone -- b4/sha256 65536 pm60/sha256 8192
 ```
 
-The timings log reports `resident=true`, `host_w_bytes=0` for these
-unlinked hashes.
+The example checks `verify_hiding` and the requested column count.
+An unprefixed hash selects the automatic route. The timings log reports
+`resident=true` and `host_w_bytes=0` for these unlinked hashes.
 
 ## Panel execution
 
-The exact weighted SHA-256 and BLAKE3 descriptors select word-oriented
-writers. A single input transpose makes the supplied public and private
+The exact weighted SHA-256 and BLAKE3 descriptors and the compact
+Keccak-f[1600] permutation select word-oriented writers. One wave owns
+a Keccak state and shuffles pairs of bits 32 positions apart. The
+linked Keccak round schedule still uses the generic writer.
+A single input transpose makes the supplied public and private
 words available to each column. The writers emit packed W directly,
 including scratch zeros and carry digits. The shared-column API can
 return W immediately. Panel reduction transposes W back to planes for
@@ -113,8 +135,8 @@ Two register shuffles per register cover the first three binary stages.
 The next five stages exchange butterfly partners. Public lists of
 intersecting one-hot chunks supply monomials with register-selected
 powers. Fully covered rings bypass the dense NTT. Bin1 uses the same
-selectors. The second kernel multiplies two ranks across 16 columns.
-Each Shoup key vector feeds 16 products and each evaluation feeds two
+selectors. The second kernel splits each 16-column tile into four
+workgroups. Each Shoup key vector feeds four products and each evaluation feeds two
 ranks. Both paths limit the NTT evaluation stripe to 64 MiB. Cache
 residency depends on the GPU and concurrent traffic.
 
@@ -153,3 +175,12 @@ For pipeline resource counts on RADV, set `RADV_DEBUG=shaderstats` and
 `MESA_SHADER_CACHE_DISABLE=true` when running a hardware check. Inspect
 register spills, scratch bytes and subgroups per SIMD together. The
 generic window uses 16 KiB of LDS and the three Gram tiles use 6 KiB.
+
+Set `SPLIFF_VULKAN_TIMINGS=1` to collect per-kernel and transfer counts,
+GPU milliseconds, bytes, submissions and untimed operations. Each command
+buffer has space for 2,048 timestamp pairs. The profiler reads them after
+the normal fence and adds barriers for attribution. Unset the variable
+when measuring throughput. The ignored `panel_bin1_768` test measures
+the whole pipeline with 768 independent masks for comparison with
+TensorBin1. It does not issue a receipt. The `arena_bandwidth` test
+measures the two PCIe directions, a device copy and a mapped CPU read.

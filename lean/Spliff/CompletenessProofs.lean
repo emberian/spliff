@@ -1544,13 +1544,10 @@ open SingleRingZeroBridge (P60)
 /-- The two independent worst-case residuals of `b4_folded::residual_bounds`.
 These use the full digit box, including noncanonical reconstructed images. -/
 theorem b4_p60_residual_margin :
-    let m := 32 * 32768
-    let p := 2130706433
-    let lo := (m * 32767 + 1024*127*(1+2048+2048^2) + 1 +
-      32768*(1+4096+4096^2)) * 16384
-    let hi := (m * (p/32768) + (1+4096+4096^2) + p/32768 + p*(1+512)) * 16384
-    lo + 557947224386944824 = P60 / 2 ∧ hi + 557434801955503928 = P60 / 2 ∧
-    (2013265921 : Nat) % 32768 = 1 ∧ p % 32768 = 1 := by decide
+    let bounds := UnifiedProtocol.b4ResidualBounds 1048576
+    bounds.1 + 557947224386944824 = P60 / 2 ∧
+    bounds.2 + 557434801955503928 = P60 / 2 ∧
+    (2013265921 : Nat) % 32768 = 1 ∧ (2130706433 : Nat) % 32768 = 1 := by decide +kernel
 
 /-- For an honest image (at most 1024 canonical residues times signed
 challenges), the original B4 congruence suffices for the prover's
@@ -1558,8 +1555,8 @@ divisibility test. All six emitted digits fit and the two checks hold
 over the integers. The high carry and quotient digits are unshifted. -/
 theorem b4_honest_aux_complete (lo hi image p : Int)
     (hp : p = 2013265921 ∨ p = 2130706433)
-    (hl : lo.natAbs ≤ 32 * 32768 * 32767 * 16384)
-    (hh : hi.natAbs ≤ 32 * 32768 * 65024 * 16384)
+    (hl : lo.natAbs ≤ 1048576 * 32767 * 16384)
+    (hh : hi.natAbs ≤ 1048576 * 65024 * 16384)
     (hc : image.natAbs ≤ 1024 * 127 * 2130706432)
     (valid : (lo + 32768*hi) % p = image % p) :
     let q₀ := (lo - image + 16384) % 32768 - 16384
@@ -1630,15 +1627,141 @@ private theorem size (bs : List (List Int)) (x : Int) (hw : ∀ ws ∈ bs, ws.le
     simp only [len, List.map_const', List.sum_replicate_nat,
       List.length_erase_of_mem (space ws x).1, (space ws x).2, hw ws (.head _)]
 
--- Integer exponential moments, clearing the denominator (257*256)^m.
-private def score (m : Nat) (x : Int) :=
-  257^((m : Int) + x).toNat * 256^((m : Int) - x).toNat
+-- At the extreme digit -2, the five increments are 4, 2, 0, -2, -4.
+private theorem draw_average (f : Int → Int) (d : Int)
+    (step : ∀ x, f (x+4) + f (x+2) + f x + f (x-2) + f (x-4) = 5 * (f x + d))
+    (n : Nat) (x : Int) :
+    ((draws (List.replicate n (-2)) x).map f).sum = 5^n * (f x + n*d) := by
+  induction n generalizing x with
+  | zero => simp [draws]
+  | succ n ih =>
+    have h := step x
+    simp only [List.replicate_succ, draws, List.map_append, List.sum_append, ih,
+      show (2 : Int)*(-2) = -4 by decide, Int.sub_neg, Int.add_neg_eq_sub, Int.pow_succ,
+      Int.natCast_succ]
+    grind
 
-private def both (m : Nat) (x : Int) := score m x + score m (-x)
-private def step := score 4 (-4) + score 4 (-2) + score 4 0 + score 4 2 + score 4 4
+private theorem erase_average (xs : List Int) (f : Int → Int) (x : Int) (hx : x ∈ xs) :
+    (xs.map f).sum = f x + ((xs.erase x).map f).sum := by
+  induction xs with
+  | nil => simp at hx
+  | cons y ys ih =>
+    by_cases e : y = x
+    · subst y; simp
+    simp only [List.mem_cons, Ne.symm e, false_or] at hx
+    have t := ih hx
+    simp only [List.erase_cons, beq_iff_eq, e, ↓reduceIte, List.map_cons, List.sum_cons]
+    omega
+
+/-- Weights of the last negacyclic coefficient for the all-minus-two input. -/
+def denseBlocks (n : Nat) : List (List Int) :=
+  List.replicate n (List.replicate 64 (-2))
+
+private theorem dense_average (f : Int → Int) (d : Int)
+    (step : ∀ x, f (x+4) + f (x+2) + f x + f (x-2) + f (x-4) = 5 * (f x + d))
+    (n : Nat) (x : Int) :
+    let D : Int := 5^64 - 1
+    D * ((sums (denseBlocks n) x).map f).sum =
+      D^n * (D * f x + n * (5^64 * 64 * d)) := by
+  intro D
+  induction n generalizing x with
+  | zero => simp [denseBlocks, sums]
+  | succ n ih =>
+    let ws := List.replicate 64 (-2 : Int)
+    let ys := (draws ws x).erase x
+    have len : (ys.length : Int) = D := by
+      rw [show ys.length = 5^64-1 by
+        rw [List.length_erase_of_mem (space ws x).1, (space ws x).2, List.length_replicate]]
+      decide +kernel
+    have one : (ys.map f).sum = D * f x + 5^64 * 64 * d := by
+      have h := draw_average f d step 64 x
+      rw [erase_average _ f x (space ws x).1] at h
+      unfold ys ws D
+      grind
+    have flat (us : List Int) :
+        D * (((us.flatMap (sums (denseBlocks n))).map f).sum) =
+          D^n * (D * (us.map f).sum + us.length * (n * (5^64 * 64 * d))) := by
+      induction us with
+      | nil => simp
+      | cons y us hy =>
+        rw [List.flatMap_cons, List.map_append, List.sum_append, Int.mul_add, ih, hy,
+          List.map_cons, List.sum_cons, List.length_cons, Int.natCast_succ]
+        grind
+    rw [show denseBlocks (n+1) = ws :: denseBlocks n from List.replicate_succ, sums, flat,
+      len, one, Int.pow_succ, Int.natCast_succ]
+    grind
+
+/-- Exact first and second moments for a valid dense extremal coordinate.
+Conditioning on a nonzero polynomial removes one zero increment per
+block, hence the factor 5^64 / (5^64 - 1) in the variance. -/
+theorem dense_quinary_moments (n : Nat) :
+    let xs := sums (denseBlocks n) 0
+    xs.sum = 0 ∧
+    (5^64 - 1) * (xs.map (fun x => x*x)).sum = (xs.length : Int) * (n * (5^64 * 64 * 8)) := by
+  intro xs
+  constructor
+  · have mean := dense_average id 0 (by intro x; simp; omega) n 0
+    simp only [List.map_id_fun, id_eq, Int.mul_zero, Int.add_zero] at mean
+    exact Int.eq_of_mul_eq_mul_left (by decide : (5^64-1 : Int) ≠ 0)
+      (mean.trans (Int.mul_zero _).symm)
+  · have len : (xs.length : Int) = (5^64 - 1 : Int)^n := by
+      unfold xs denseBlocks
+      rw [size _ _ (by
+        intro ws hw
+        rw [(List.mem_replicate.mp hw).2, List.length_replicate]), List.length_replicate,
+        Int.natCast_pow, Int.ofNat_sub (by decide), Int.natCast_pow]
+      rfl
+    rw [len]
+    simpa only [Int.mul_zero, Int.zero_add] using
+      dense_average (fun x => x*x) 8 (by intro x; grind) n 0
+
+open FastHidingPcs in
+/-- A dense coefficient rules out an eight-sigma bound even at 32768. -/
+theorem dense_quinary_eight_sigma_exceeds_encoding :
+    let xs := sums (denseBlocks MAX_BLOCKS_STEPPED) 0
+    xs.sum = 0 ∧ (xs.length : Int) * 32768^2 < 64 * (xs.map (fun x => x*x)).sum := by
+  have large (N S : Int) (hpos : 0 < N)
+      (h : (5^64 - 1)*S = N * (65536 * (5^64 * 64 * 8))) :
+      N * 32768^2 < 64 * S := by
+    apply Int.lt_of_mul_lt_mul_left (a := 5^64 - 1) _ (by decide)
+    rw [Int.mul_left_comm _ N, Int.mul_left_comm _ 64, h, Int.mul_left_comm 64]
+    exact Int.mul_lt_mul_of_pos_left (by decide +kernel) hpos
+  intro xs
+  obtain ⟨mean, second⟩ := dense_quinary_moments MAX_BLOCKS_STEPPED
+  refine ⟨mean, ?_⟩
+  have pos : 0 < xs.length := by
+    unfold xs denseBlocks
+    rw [size _ _ (by
+      intro ws hw
+      rw [(List.mem_replicate.mp hw).2, List.length_replicate])]
+    exact Nat.pow_pos (by decide)
+  exact large _ _ (Int.natCast_pos.mpr pos) second
+
+-- Clear denominators in the two exponential moments with base (d+1)/d.
+-- The optimizer changes with the block count and the tested threshold.
+private inductive Tilt where
+  | small
+  | original
+  | dense
+  | packed
+
+private def Tilt.base : Tilt → Nat
+  | .small => 64
+  | .original => 256
+  | .dense => 724
+  | .packed => 1024
+
+section
+variable (q : Tilt)
+
+private def score (m : Nat) (x : Int) :=
+  (q.base + 1)^((m : Int) + x).toNat * q.base^((m : Int) - x).toNat
+
+private def both (m : Nat) (x : Int) := score q m x + score q m (-x)
+private def step := score q 4 (-4) + score q 4 (-2) + score q 4 0 + score q 4 2 + score q 4 4
 
 private theorem shift {m : Nat} {x y : Int} (hx : x.natAbs ≤ m) (hy : y.natAbs ≤ 4) :
-    score (m + 4) (x + y) = score m x * score 4 y := by
+    score q (m + 4) (x + y) = score q m x * score q 4 y := by
   unfold score
   rw [show ((↑(m+4 : Nat) : Int) + (x+y)).toNat = ((m : Int)+x).toNat + (4+y).toNat by omega,
       show ((↑(m+4 : Nat) : Int) - (x+y)).toNat = ((m : Int)-x).toNat + (4-y).toNat by omega,
@@ -1646,18 +1769,18 @@ private theorem shift {m : Nat} {x y : Int} (hx : x.natAbs ≤ m) (hy : y.natAbs
   ac_rfl
 
 private theorem oneStep {m : Nat} {x w : Int} (hx : x.natAbs ≤ m) (hw : w.natAbs ≤ 2) :
-    both (m+4) (x-2*w) + both (m+4) (x-w) + both (m+4) x +
-      both (m+4) (x+w) + both (m+4) (x+2*w) ≤ both m x * step := by
+    both q (m+4) (x-2*w) + both q (m+4) (x-w) + both q (m+4) x +
+      both q (m+4) (x+w) + both q (m+4) (x+2*w) ≤ both q m x * step q := by
   have cap (v : Int) (hv : v.natAbs ≤ 2) :
-      score 4 (-(2*v)) + score 4 (-v) + score 4 0 + score 4 v + score 4 (2*v) ≤ step := by
+      score q 4 (-(2*v)) + score q 4 (-v) + score q 4 0 + score q 4 v + score q 4 (2*v) ≤ step q := by
     have : v = -2 ∨ v = -1 ∨ v = 0 ∨ v = 1 ∨ v = 2 := by omega
-    rcases this with rfl | rfl | rfl | rfl | rfl <;> decide
+    rcases this with rfl | rfl | rfl | rfl | rfl <;> cases q <;> decide +kernel
   have main (u v : Int) (hu : u.natAbs ≤ m) (hv : v.natAbs ≤ 2) :
-      score (m+4) (u-2*v) + score (m+4) (u-v) + score (m+4) u +
-      score (m+4) (u+v) + score (m+4) (u+2*v) ≤ score m u * step := by
-    rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg, shift hu (by omega), shift hu (by omega),
-      shift hu (by omega), shift hu (by omega),
-      show score (m+4) u = score m u * score 4 0 by simpa using shift hu (y := 0) (by decide),
+      score q (m+4) (u-2*v) + score q (m+4) (u-v) + score q (m+4) u +
+      score q (m+4) (u+v) + score q (m+4) (u+2*v) ≤ score q m u * step q := by
+    rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg, shift q hu (by omega), shift q hu (by omega),
+      shift q hu (by omega), shift q hu (by omega),
+      show score q (m+4) u = score q m u * score q 4 0 by simpa using shift q hu (y := 0) (by decide),
       ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add]
     exact Nat.mul_le_mul_left _ (cap _ hv)
   have neg := main (-x) (-w) (by omega) (by omega)
@@ -1668,12 +1791,12 @@ private theorem oneStep {m : Nat} {x w : Int} (hx : x.natAbs ≤ m) (hw : w.natA
   simp only [Int.sub_eq_add_neg, Int.neg_add, Int.neg_neg] at pos ⊢
   omega
 
-private def mass (m : Nat) (xs : List Int) := (xs.map (both m)).sum
+private def mass (m : Nat) (xs : List Int) := (xs.map (both q m)).sum
 
 private theorem drawMoment (ws : List Int) (x : Int) (m : Nat)
     (hw : ∀ w ∈ ws, Int.natAbs w ≤ 2) (hx : x.natAbs ≤ m) :
     (∀ y ∈ draws ws x, y.natAbs ≤ m + 4*ws.length) ∧
-    mass (m + 4*ws.length) (draws ws x) ≤ both m x * step^ws.length := by
+    mass q (m + 4*ws.length) (draws ws x) ≤ both q m x * step q^ws.length := by
   induction ws generalizing m x with
   | nil => simp [draws, mass, hx]
   | cons w ws ih =>
@@ -1694,7 +1817,7 @@ private theorem drawMoment (ws : List Int) (x : Int) (m : Nat)
       · exact c y h
       · exact d y h
       · exact e y h
-    · have bound := Nat.mul_le_mul_right (step^ws.length) (oneStep hx hw')
+    · have bound := Nat.mul_le_mul_right (step q^ws.length) (oneStep q hx hw')
       rw [Nat.mul_assoc, ← Nat.pow_succ'] at bound
       simp only [Nat.add_mul] at bound
       apply Nat.le_trans _ bound
@@ -1703,8 +1826,8 @@ private theorem drawMoment (ws : List Int) (x : Int) (m : Nat)
 
 private theorem massFlat {xs ys : List Int} {m n k : Nat} {f : Int → List Int}
     (sub : xs.Sublist ys)
-    (h : ∀ x ∈ ys, mass n (f x) ≤ both m x * k) :
-    mass n (xs.flatMap f) ≤ mass m ys * k := by
+    (h : ∀ x ∈ ys, mass q n (f x) ≤ both q m x * k) :
+    mass q n (xs.flatMap f) ≤ mass q m ys * k := by
   induction sub with
   | slnil => simp [mass]
   | cons x _ ih =>
@@ -1718,91 +1841,100 @@ private theorem massFlat {xs ys : List Int} {m n k : Nat} {f : Int → List Int}
 
 private theorem foldMoment (bs : List (List Int)) (x : Int) (m : Nat)
     (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2) (hx : x.natAbs ≤ m) :
-    mass (m + 256*bs.length) (sums bs x) ≤ both m x * (step^64)^bs.length := by
+    mass q (m + 256*bs.length) (sums bs x) ≤ both q m x * (step q^64)^bs.length := by
   induction bs generalizing x m with
   | nil => simp [mass, sums]
   | cons ws bs ih =>
     obtain ⟨len, small⟩ := hw ws (.head _)
-    obtain ⟨rng, moment⟩ := drawMoment ws x m small hx
+    obtain ⟨rng, moment⟩ := drawMoment q ws x m small hx
     rw [len] at rng moment
     rw [sums, List.length_cons, Nat.mul_succ, Nat.add_comm (256 * bs.length), ← Nat.add_assoc,
       Nat.pow_succ', ← Nat.mul_assoc]
     exact Nat.le_trans
-      (massFlat List.erase_sublist (fun y hy => ih y (m+256) (fun a ha => hw a (.tail _ ha)) (rng y hy)))
+      (massFlat q List.erase_sublist (fun y hy => ih y (m+256) (fun a ha => hw a (.tail _ ha)) (rng y hy)))
       (Nat.mul_le_mul_right _ moment)
 
 private theorem large {m b : Nat} {x : Int} (h : (b : Int) ≤ x) :
-    (257*256)^m * 257^b ≤ score m x * 256^b := by
+    ((q.base + 1)*q.base)^m * (q.base + 1)^b ≤ score q m x * q.base^b := by
   unfold score
   rw [Nat.mul_pow, Nat.mul_right_comm, ← Nat.pow_add,
       show ((m : Int)+x).toNat = m+b+(x.toNat-b) by omega, Nat.pow_add _ (m+b),
       Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add]
   apply Nat.mul_le_mul_left
   calc
-    256^m ≤ 256^((x.toNat-b) + (((m : Int)-x).toNat+b)) := Nat.pow_le_pow_right (by decide) (by omega)
+    q.base^m ≤ q.base^((x.toNat-b) + (((m : Int)-x).toNat+b)) := Nat.pow_le_pow_right (by cases q <;> decide) (by omega)
     _ ≤ _ := by
       rw [Nat.pow_add]
-      exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (by decide) _)
+      exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (Nat.le_succ _) _)
 
 private theorem markov (xs : List Int) (m b : Nat) :
-    xs.countP (fun x => decide (b ≤ x.natAbs)) * ((257*256)^m * 257^b) ≤
-      mass m xs * 256^b := by
+    xs.countP (fun x => decide (b ≤ x.natAbs)) * (((q.base + 1)*q.base)^m * (q.base + 1)^b) ≤
+      mass q m xs * q.base^b := by
   induction xs with
   | nil => simp [mass]
   | cons x xs ih =>
-    simp only [List.countP_cons, mass, List.map_cons, List.sum_cons, Nat.add_mul]
-    rw [Nat.add_comm]
+    simp only [List.countP_cons, mass, List.map_cons, List.sum_cons]
+    rw [Nat.add_mul, Nat.add_mul (both q m x), Nat.add_comm]
     apply Nat.add_le_add _ ih
     split
     · next h =>
-      rw [Nat.one_mul, both, Nat.add_mul]
+      rw [Nat.one_mul, both, Nat.add_mul (score q m x)]
       have := of_decide_eq_true h
       rcases show (b : Int) ≤ x ∨ (b : Int) ≤ -x by omega with pos | neg
-      · exact Nat.le_trans (large pos) (Nat.le_add_right ..)
-      · exact Nat.le_trans (large neg) (Nat.le_add_left ..)
+      · exact Nat.le_trans (large q pos) (Nat.le_add_right ..)
+      · exact Nat.le_trans (large q neg) (Nat.le_add_left ..)
     · simp
 
--- The factor (5^64 - 1) accounts for conditioning each block on being nonzero.
--- Check the ratio for one block, then raise the small rational bound to 8192.
-set_option exponentiation.threshold 20000 in
-private theorem momentRatio (n : Nat) (hn : n ≤ 8192) :
-    (step^64)^n * (2^45 * 256^16384) ≤
-      ((5^64-1) * (257*256)^256)^n * 257^16384 := by
-  have one : step^64 * 100000 ≤ ((5^64-1) * (257*256)^256) * 100392 := by decide +kernel
-  have cap : 100392^8192 * (2^45 * 256^16384) ≤ 100000^8192 * 257^16384 := by decide +kernel
-  have ratio : 100392^n * (2^45 * 256^16384) ≤ 100000^n * 257^16384 := by
-    apply Nat.le_of_mul_le_mul_left (c := 100000^(8192-n)) _ (Nat.pow_pos (by decide))
-    rw [← Nat.mul_assoc, ← Nat.mul_assoc _ (100000^n), ← Nat.pow_add, Nat.sub_add_cancel hn]
+-- Bound the conditioned ratio once per polynomial. The numerator of
+-- the MGF includes the erased string, so this rounds outwards.
+private theorem momentRatio {n limit b bits u : Nat} (hn : n ≤ limit) (hu : 1000000 ≤ u)
+    (one : (step q)^64 * 1000000 ≤ ((5^64-1) * ((q.base+1)*q.base)^256) * u)
+    (cap : u^limit * (2^(bits+1) * q.base^b) ≤ 1000000^limit * (q.base+1)^b) :
+    ((step q)^64)^n * (2^(bits+1) * q.base^b) ≤
+      ((5^64-1) * ((q.base+1)*q.base)^256)^n * (q.base+1)^b := by
+  have ratio : u^n * (2^(bits+1) * q.base^b) ≤ 1000000^n * (q.base+1)^b := by
+    apply Nat.le_of_mul_le_mul_left (c := 1000000^(limit-n)) _ (Nat.pow_pos (by decide))
+    rw [← Nat.mul_assoc, ← Nat.mul_assoc _ (1000000^n), ← Nat.pow_add, Nat.sub_add_cancel hn]
     apply Nat.le_trans _ cap
     apply Nat.mul_le_mul_right
     conv => rhs; rw [← Nat.sub_add_cancel hn, Nat.pow_add]
-    exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (by decide) _)
+    exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_left hu _)
   have power := Nat.pow_le_pow_left one n
   rw [Nat.mul_pow, Nat.mul_pow] at power
-  apply Nat.le_of_mul_le_mul_left (c := 100000^n) _ (Nat.pow_pos (by decide))
-  rw [← Nat.mul_assoc, Nat.mul_comm (100000^n), Nat.mul_left_comm (100000^n)]
+  apply Nat.le_of_mul_le_mul_left (c := 1000000^n) _ (Nat.pow_pos (by decide))
+  rw [← Nat.mul_assoc, Nat.mul_comm (1000000^n), Nat.mul_left_comm (1000000^n)]
   exact Nat.le_trans (Nat.mul_le_mul_right _ power)
     (by rw [Nat.mul_assoc]; exact Nat.mul_le_mul_left _ ratio)
+
+private theorem chernoff (bs : List (List Int)) {limit b bits : Nat} (u : Nat)
+    (hn : bs.length ≤ limit)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2)
+    (hu : 1000000 ≤ u)
+    (one : (step q)^64 * 1000000 ≤ ((5^64-1) * ((q.base+1)*q.base)^256) * u)
+    (cap : u^limit * (2^(bits+1) * q.base^b) ≤ 1000000^limit * (q.base+1)^b) :
+    (sums bs 0).countP (fun x => decide (b ≤ x.natAbs)) * 2^bits ≤ (sums bs 0).length := by
+  have moment := foldMoment q bs 0 0 hw (Nat.le_refl 0)
+  rw [Nat.zero_add, show both q 0 0 = 2 by simp [both, score]] at moment
+  have cost := Nat.le_trans (markov q _ _ b) (Nat.mul_le_mul_right _ moment)
+  have rate := momentRatio q hn hu one cap
+  rw [Nat.mul_pow (5^64-1), ← Nat.pow_mul ((q.base+1)*q.base)] at rate
+  rw [size bs 0 (fun ws h => (hw ws h).1)]
+  apply Nat.le_of_mul_le_mul_right (c := ((q.base+1)*q.base)^(256*bs.length) * (q.base+1)^b) _
+    (Nat.mul_pos (Nat.pow_pos (by cases q <;> decide)) (Nat.pow_pos (Nat.succ_pos _)))
+  rw [Nat.mul_right_comm]
+  apply Nat.le_trans (Nat.mul_le_mul_right _ cost)
+  rw [← Nat.mul_assoc ((5^64-1)^bs.length)]
+  apply Nat.le_trans _ rate
+  rw [show 2^(bits+1) = 2 * 2^bits from Nat.pow_succ']
+  exact Nat.le_of_eq (by ac_rfl)
+
+end
 
 set_option exponentiation.threshold 20000 in
 private theorem tail (bs : List (List Int)) (hn : bs.length ≤ 8192)
     (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2) :
     (sums bs 0).countP (fun x => decide (16384 ≤ x.natAbs)) * 2^44 ≤ (sums bs 0).length := by
-  have moment := foldMoment bs 0 0 hw (Nat.le_refl 0)
-  rw [Nat.zero_add, show both 0 0 = 2 by decide] at moment
-  have cost := Nat.le_trans (markov _ _ 16384) (Nat.mul_le_mul_right _ moment)
-  have rate := momentRatio _ hn
-  rw [Nat.mul_pow (5^64-1), ← Nat.pow_mul (257*256)] at rate
-  rw [size bs 0 (fun ws h => (hw ws h).1)]
-  apply Nat.le_of_mul_le_mul_right (c := (257*256)^(256*bs.length) * 257^16384) _
-    (Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (by decide)))
-  rw [Nat.mul_right_comm]
-  apply Nat.le_trans (Nat.mul_le_mul_right _ cost)
-  rw [← Nat.mul_assoc ((5^64-1)^bs.length)]
-  apply Nat.le_trans _ rate
-  have rearrange (a b : Nat) : 2 * a * b * 2^44 = a * (2^45 * b) := by
-    rw [show 2^45 = 2 * 2^44 by decide]; ac_rfl
-  exact Nat.le_of_eq (rearrange _ _)
+  apply chernoff .original bs 1003899 hn hw <;> decide +kernel
 
 private def twice (x : Int) := 2*x
 
@@ -1828,6 +1960,96 @@ private theorem doubled (bs : List (List Int)) (x : Int) :
     simp only [List.map_cons, sums, scale, erase, List.flatMap_map, List.map_flatMap, ih]
 
 open FastHidingPcs
+
+set_option exponentiation.threshold 65536 in
+/-- Per-coordinate tails for independent, nonzero quinary polynomials.
+The dense eight-sigma threshold exceeds the signed encoding range.
+The second estimate counts both endpoints of the encoding box as
+failures, so it also bounds rejection by the signed conversion. -/
+theorem fast_pcs_65536_blocks_8sigma_and_msis_certified (bs : List (List Int))
+    (hn : bs.length ≤ MAX_BLOCKS_STEPPED)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ DigitMode.twoBit.dMax) :
+    quinaryEightSigmaSq bs.length ≤ 46341^2 ∧
+    (sums bs 0).countP (fun x => decide (46341 ≤ x.natAbs)) * 2^45 ≤ (sums bs 0).length ∧
+    (sums bs 0).countP (fun x => decide (DigitMode.twoBit.foldBound ≤ x.natAbs)) * 2^22 ≤
+      (sums bs 0).length ∧
+    PCS_RANK_FAST = 12 ∧ 2 * DigitMode.twoBit.foldBound + 256 * DigitMode.twoBit.dMax = 66048 ∧
+    2 * 66048 < P60 ∧ R_BLK_STEPPED * 64 * 66048^2 < 2^52 := by
+  obtain ⟨_, _, _, upper, _, _, _, norm⟩ := stepped_fold_margins
+  refine ⟨Nat.le_trans (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 64
+    (Nat.mul_le_mul_left 128 hn))) upper, ?_, ?_, norm⟩
+  · apply chernoff .dense bs 1000488 hn hw <;> decide +kernel
+  · apply chernoff .packed bs 1000244 hn hw <;> decide +kernel
+
+set_option exponentiation.threshold 4096 in
+/-- The 4096 threshold applies to folds with at most 512 dense blocks. -/
+theorem quinary_4096_leaf_margin (bs : List (List Int)) (hn : bs.length ≤ 512)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ DigitMode.twoBit.dMax) :
+    quinaryEightSigmaSq bs.length ≤ 4096^2 ∧ 8 * 4096 = DigitMode.twoBit.foldBound ∧
+    4096 ≤ 16384 ∧
+    (sums bs 0).countP (fun x => decide (4096 ≤ x.natAbs)) * 2^45 ≤ (sums bs 0).length := by
+  refine ⟨Nat.le_trans (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 64
+    (Nat.mul_le_mul_left 128 hn))) (by decide), rfl, by decide, ?_⟩
+  apply chernoff .small bs 1063457 hn hw <;> decide +kernel
+
+def activeBlock (ws : List Int) : Bool := ws.any (· != 0)
+
+private theorem inactive_draws {ws : List Int} (h : activeBlock ws = false) (x : Int) :
+    ∀ y ∈ draws ws x, y = x := by
+  induction ws with
+  | nil => simp [draws]
+  | cons w ws ih =>
+    simp only [activeBlock, List.any_cons, Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h
+    have sub := ih h.2
+    simp only [draws, h.1, Int.mul_zero, Int.sub_zero, Int.add_zero, List.mem_append,
+      or_self]
+    exact sub
+
+-- Erasing an inactive block divides the count of every event by
+-- exactly the same factor, even after excluding the zero challenge.
+private theorem active_counts (bs : List (List Int)) :
+    ∃ scale : Nat, ∀ x test,
+      (sums bs x).countP test = (sums (bs.filter activeBlock) x).countP test * scale := by
+  induction bs with
+  | nil => exact ⟨1, fun _ _ => (Nat.mul_one _).symm⟩
+  | cons ws bs ih =>
+    obtain ⟨scale, eq⟩ := ih
+    cases h : activeBlock ws with
+    | true =>
+      refine ⟨scale, fun x test => ?_⟩
+      rw [List.filter_cons_of_pos h, sums, sums]
+      generalize (draws ws x).erase x = ys
+      induction ys with
+      | nil => simp
+      | cons y ys ih =>
+        rw [List.flatMap_cons, List.flatMap_cons, List.countP_append, List.countP_append,
+          Nat.add_mul, eq, ih]
+    | false =>
+      refine ⟨scale * (5^ws.length - 1), fun x test => ?_⟩
+      simp only [List.filter_cons, h, Bool.false_eq_true, ↓reduceIte, sums]
+      have mult (ys : List Int) (same : ∀ y ∈ ys, y = x) :
+          (ys.flatMap (sums bs)).countP test = (sums bs x).countP test * ys.length := by
+        induction ys with
+        | nil => simp
+        | cons y ys ih =>
+          rw [List.flatMap_cons, List.countP_append, same y (.head _),
+            ih (fun z hz => same z (.tail _ hz)), List.length_cons, Nat.mul_succ, Nat.add_comm]
+      rw [mult _ (fun y hy => inactive_draws h x y (List.mem_of_mem_erase hy)),
+        List.length_erase_of_mem (space ws x).1, (space ws x).2, eq, Nat.mul_assoc]
+
+/-- The 4096 estimate also holds in a padded 65536-block layout when at
+most 512 blocks contribute to the particular coefficient being tested. -/
+theorem sparse_quinary_4096 (bs : List (List Int))
+    (hn : (bs.filter activeBlock).length ≤ 512)
+    (hw : ∀ ws ∈ bs, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ DigitMode.twoBit.dMax) :
+    (sums bs 0).countP (fun x => decide (4096 ≤ x.natAbs)) * 2^45 ≤ (sums bs 0).length := by
+  obtain ⟨scale, eq⟩ := active_counts bs
+  have len := eq 0 (fun _ => true)
+  simp only [List.countP_eq_length.mpr (fun _ _ => rfl)] at len
+  have small := (quinary_4096_leaf_margin _ hn
+    (fun ws hs => hw ws (List.mem_filter.mp hs).1)).2.2.2
+  rw [eq, len, Nat.mul_right_comm]
+  exact Nat.mul_le_mul_right scale small
 
 /-- Nominal eight-sigma threshold for the full 8192-block layer. The signed
 recomposition capacity may be larger than the honest folding threshold. -/
@@ -1900,6 +2122,37 @@ theorem layer_failure_bound {Ω : Type} (coins : List Ω) (mode : DigitMode) (n 
   rw [Nat.mul_assoc, Nat.mul_comm coins.length]
   exact Nat.le_trans all (Nat.mul_le_mul_right coins.length hn)
 
+set_option exponentiation.threshold 32768 in
+/-- Signed narrowing in the stepped implementation. Up to 16384 blocks
+cover all inputs through 2^27 digit rings. The per-coordinate estimate
+uses the actual i16 cutoff, counting even -32768 as a failure. The union
+over 8192 rings needs no independence between output coordinates. -/
+theorem stepped_narrowing_bound {Ω : Type} (coins : List Ω) (n : Nat)
+    (hn : n ≤ R_BLK_STEPPED * 64) (weights : Nat → List (List Int)) (value : Nat → Ω → Int)
+    (blocks : ∀ i, i < n → (weights i).length ≤ 16384)
+    (digits : ∀ i, i < n → ∀ ws ∈ weights i, ws.length = 64 ∧ ∀ w ∈ ws, Int.natAbs w ≤ 2)
+    (law : ∀ i, i < n → ∀ test : Int → Bool,
+      coins.countP (fun ω => test (value i ω)) * (sums (weights i) 0).length =
+        (sums (weights i) 0).countP test * coins.length) :
+    coins.countP (fun ω => (List.range n).any fun i =>
+      decide (32768 ≤ (value i ω).natAbs)) * 2^72 ≤ coins.length := by
+  let bad (i : Nat) (ω : Ω) := decide (32768 ≤ (value i ω).natAbs)
+  have single (i : Nat) (hi : i < n) : coins.countP (bad i) * 2^91 ≤ coins.length := by
+    have pos : 0 < (sums (weights i) 0).length := by
+      rw [size _ _ (fun ws h => (digits i hi ws h).1)]
+      exact Nat.pow_pos (by decide)
+    apply Nat.le_of_mul_le_mul_right _ pos
+    unfold bad
+    rw [Nat.mul_right_comm, law i hi (fun x => decide (32768 ≤ x.natAbs)),
+      Nat.mul_right_comm, Nat.mul_comm coins.length]
+    apply Nat.mul_le_mul_right
+    apply chernoff .original _ 1003899 (blocks i hi) (digits i hi) <;> decide +kernel
+  have all := count_union coins bad n _ single
+  change n ≤ 524288 at hn
+  apply Nat.le_of_mul_le_mul_right (c := 524288) _ (by decide)
+  rw [Nat.mul_assoc, Nat.mul_comm coins.length]
+  exact Nat.le_trans all (Nat.mul_le_mul_right coins.length hn)
+
 /-- Combine d layers with the terminal retry loop. Each layer may use
 `layer_failure_bound` with its own digit mode and coordinate count.
 All probabilities refer to the same finite executions. The loss for the
@@ -1937,3 +2190,7 @@ theorem honest_layer_terminal_bound {Ω : Type} (r : V03.Receipt) (width : Nat) 
 end QuinaryFold
 
 end Spliff.CompletenessProofs
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms
+  Spliff.CompletenessProofs.QuinaryFold.stepped_narrowing_bound

@@ -95,6 +95,8 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>()
     );
     let privacy = PrivacyMode::default();
+    assert_eq!(privacy, PrivacyMode::ZkStructuralZeroSkip);
+    eprintln!("relation_digest={}", blake3::hash(&relation));
     let profile = TerminalProfile::ZeroAbortZk;
     let start = Instant::now();
     let proof = match scheme.as_str() {
@@ -118,12 +120,25 @@ fn main() -> Result<()> {
     assert!(!receipt.needs_replay());
     assert_eq!(receipt.profile, profile);
     assert_eq!(receipt.columns, if scheme == "b4" { 5 } else { 3 });
+    assert!(vk.masks_transcript(&proof));
     let verify = Instant::now();
     assert!(vk.verify_hiding(statement, &proof, profile));
     eprintln!(
         "verify_hiding=ok verify_ms={:.3} privacy={privacy:?}",
         verify.elapsed().as_secs_f64() * 1000.
     );
+    assert!(vk.verify(statement, &proof));
+    let mut damaged = proof.clone();
+    for i in 0..25 {
+        let offset = i * (proof.len() - 1) / 24;
+        damaged[offset] ^= 1 << (i % 8);
+        assert!(
+            !vk.verify(statement, &damaged),
+            "accepted bit flip at {offset}"
+        );
+        damaged[offset] = proof[offset];
+    }
+    eprintln!("tamper_rejected=25/25");
     let path = Path::new(dir);
     fs::create_dir_all(path)?;
     fs::write(path.join("relation.srel"), relation)?;

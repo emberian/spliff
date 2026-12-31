@@ -11,7 +11,7 @@ the core library, so run its own Lake package after the core emitters.
 namespace Spliff.Srel
 set_option autoImplicit false
 
-/-- The six-link multiplier and the ripple-based descriptor accept
+/-- The five-link multiplier and the ripple-based descriptor accept
 exactly the same results for the MUL, ADD, XOR basic block. -/
 theorem rv64im_rows_iff_cone (x y z result : UInt64) :
     Vm.MulAddXorRows x y z result ↔ Circuits.RvAccepts x y z result :=
@@ -579,7 +579,8 @@ structure Example where
 private def Example.mutate (e : Example) (t : TableSpec) : Example :=
   if !e.pub.isEmpty then {e with pub := e.pub.set! 0 (!e.pub[0]!)}
   else
-    let i := (t.onehotChunks[0]?.map (·.baseWire - 2)).getD 0
+    -- Computed wires may separate the selector from earlier hints.
+    let i := (t.onehotChunks[0]?.map (Vm.digitHint t)).getD 0
     {e with hints := e.hints.set! i (!e.hints[i]!)}
 
 private def Example.test (t : TableSpec) (e : Example) : Bool :=
@@ -643,25 +644,12 @@ private def hashPlan (name : String) (t : TableSpec) (model : (Nat → Bool) →
   let mk := fun input digest => Example.mk (bits 256 (unpack digest 32)) (bits 768 input)
   ⟨{name, tables := #[t]}, fun _ => mk kat answer :: extra.map fun x => mk x (model x)⟩
 
-/-- Local ISA examples use the specialized shift amount or memory lane.
-    The exit row supplies the pinned digest and a zero return register. -/
+/-- Exercise the packed ALU row and the public exit independently. -/
 private def vmExample (t : TableSpec) : Example := Id.run do
-  if !t.onehotChunks.isEmpty then return ⟨#[], Vm.smokeHints t⟩
   if t.name == "exit" then
     let digest := #[0x241a51831a2ec40f,0x57af8dc2efbf8dab,0x8e249ad33d2032e6,0xd98250da66a4d7d9]
     return ⟨bits 256 (unpack digest 64) ++ bits 2368 (· == 16), bits 9 (fun _ => false)⟩
-  for (op,offset) in Vm.kernelKeys do
-    if t.name == Vm.kernelName op offset then
-      let x := if op == 0x67 then 65536 else if Vm.immediateShift op then 0 else offset
-      let z := if op == 0x67 then 65540 else if op == 0x17 then 65536 else 0
-      let h := bits t.numHints fun i =>
-        if i < 12 then op.testBit i
-        else if i < 44 && Vm.immediateShift op then offset.testBit (i-12)
-        else if 50 ≤ i && i < 114 then x.testBit (i-50)
-        else if 184 ≤ i && i < 248 then z.testBit (i-184)
-        else i == 257 && op != 0x67
-      return ⟨#[], h⟩
-  return ⟨#[], #[]⟩
+  return ⟨#[], Vm.smokeHints t⟩
 
 private def keccakCases (t : TableSpec) (hw : HotwireLinkSpec) (out : Array Wire) : Except String (List Example) := do
   let some link := hw.regions[0]? | throw "missing Keccak region"

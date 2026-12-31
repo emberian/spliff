@@ -8,7 +8,7 @@ use crate::{
 };
 use spliff_core::{PrivacyMode, E4};
 use spliff_prover::{
-    stage1::{W0Contraction, W0Projection, W0Source, S1_RANK},
+    stage1::{BlockSpectrum, W0Contraction, W0Projection, W0Source, S1_RANK},
     ProveError::{Layout, Unsupported},
 };
 
@@ -24,6 +24,77 @@ const SPECTRUM: u32 = INPUT + (STRIPE * 32) as u32;
 const TILE: u32 = 16;
 const OUT: u32 = SPECTRUM + TILE * BLOCK as u32 * 256;
 const _: () = assert!(OUT + 64 * S1_RANK as u32 * 256 <= device::ARENA_WORDS);
+
+/// Commit the signed bytes of each non-leaf radix-four level directly.
+/// The prepared key stays in the arena across stripes. Zero-extend only
+/// the partial block at the end, never a logical zero's biased encoding.
+pub fn blocks(
+    engine: &VulkanRdnaEngine,
+    key: &[[u64; 128]],
+    digits: &[i8],
+    privacy: PrivacyMode,
+) -> Proof<Vec<BlockSpectrum>> {
+    if key.len() != KEY || !digits.len().is_multiple_of(64) {
+        return Err(Layout);
+    }
+    let mut gpu = Lease::new(&engine.gpu, privacy).map_err(failure)?;
+    if !gpu.int64 {
+        return Err(Unsupported);
+    }
+    let mut result = Vec::with_capacity(digits.len().div_ceil(BLOCK * 64));
+    for (i, chunk) in digits.chunks(STRIPE * 64).enumerate() {
+        let start = if i == 0 {
+            gpu.upload_u64(key.as_flattened());
+            0
+        } else {
+            INPUT
+        };
+        let end = INPUT + (chunk.len() / 4) as u32;
+        let count = chunk.len().div_ceil(BLOCK * 64) as u32;
+        let padded = INPUT + count * BLOCK as u32 * 16;
+        gpu.upload_bytes(INPUT, chunk);
+        gpu.begin(start..end, end..padded).map_err(failure)?;
+        gpu.stamp(1);
+        let range = products(&gpu, count, 8)?;
+        result.extend(spectra(gpu.read(range)));
+    }
+    Ok(result)
+}
+
+fn products(gpu: &Lease<'_>, blocks: u32, bits: u32) -> Proof<std::ops::Range<u32>> {
+    let mode = gpu.zero_skip();
+    for first in (0..blocks).step_by(TILE as usize) {
+        let count = (blocks - first).min(TILE);
+        let src = INPUT + first * BLOCK as u32 * 2 * bits;
+        let dst = OUT + first * S1_RANK as u32 * 256;
+        if first != 0 {
+            gpu.barrier();
+        }
+        // Each workgroup transforms four rings in independent waves.
+        gpu.dispatch(
+            device::SPECTRUM,
+            &[src, bits, SPECTRUM, 0, mode],
+            BLOCK as u32 / 4,
+            count,
+        );
+        gpu.barrier();
+        gpu.dispatch(
+            device::TREE_DOT,
+            &[SPECTRUM, dst, S1_RANK as u32, mode],
+            count,
+            S1_RANK as u32,
+        );
+    }
+    let range = OUT..OUT + blocks * S1_RANK as u32 * 256;
+    gpu.finish(range.clone()).map_err(failure)?;
+    Ok(range)
+}
+
+fn spectra(words: &[u32]) -> impl Iterator<Item = BlockSpectrum> + '_ {
+    words
+        .chunks_exact(S1_RANK * 256)
+        .map(|v| std::array::from_fn(|r| std::array::from_fn(|i| decode(&v[256 * r + 2 * i..]))))
+}
 
 struct Source<'a> {
     storage: Storage<'a>,
@@ -111,32 +182,7 @@ impl<'a> Cache<'a> {
             }
             gpu.store(&d.storage, (d.written * 32) as u32, INPUT..end);
         }
-        let mode = gpu.zero_skip();
-        let blocks = (n / BLOCK) as u32;
-        for first in (0..blocks).step_by(TILE as usize) {
-            let count = (blocks - first).min(TILE);
-            let src = INPUT + first * BLOCK as u32 * 32;
-            let dst = OUT + first * S1_RANK as u32 * 256;
-            if first != 0 {
-                gpu.barrier();
-            }
-            // Each workgroup transforms four rings in independent waves.
-            gpu.dispatch(
-                device::SPECTRUM,
-                &[src, 0, SPECTRUM, 0, mode],
-                BLOCK as u32 / 4,
-                count,
-            );
-            gpu.barrier();
-            gpu.dispatch(
-                device::TREE_DOT,
-                &[SPECTRUM, dst, S1_RANK as u32, mode],
-                count,
-                S1_RANK as u32,
-            );
-        }
-        let range = OUT..OUT + blocks * S1_RANK as u32 * 256;
-        gpu.finish(range.clone()).map_err(failure)?;
+        let range = products(gpu, (n / BLOCK) as u32, 16)?;
         self.initialized = true;
         if let Some((index, len)) = self.next {
             let d = self.sources[index].as_mut().ok_or(Layout)?;
@@ -145,14 +191,9 @@ impl<'a> Cache<'a> {
                 self.next = None;
             }
         }
-        Ok(gpu
-            .read(range)
-            .chunks_exact(S1_RANK * 256)
-            .map(|v| {
-                std::array::from_fn(|r| std::array::from_fn(|i| decode(&v[256 * r + 2 * i..])))
-            })
-            .collect())
+        Ok(spectra(gpu.read(range)).collect())
     }
+
     pub fn detach(
         &mut self,
         engine: &'a VulkanRdnaEngine,
@@ -235,7 +276,8 @@ impl W0Contraction for Pending<'_> {
             Ok(result)
         })();
         gpu.bind_aux(None);
-        gpu.release_all(self.cache.take_storages()).map_err(failure)?;
+        gpu.release_all(self.cache.take_storages())
+            .map_err(failure)?;
         result
     }
 }

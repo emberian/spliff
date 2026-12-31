@@ -31,10 +31,10 @@ inline ulong pm_step(ulong x, uint n, uint lane, ulong root) {
 }
 
 struct PmShape {
-    uint rings, pitch, parts, first, k, wr, pack, panels, skip, count;
+    uint rings, pitch, parts, first, k, wr, pack, panels, skip, count, bytes, ringOffset;
 };
 
-// The input is either contiguous signed short digits or the same resident
+// The input is either contiguous signed byte/short digits or the same resident
 // packed binary W used by Gram and Bin1. Pad absent panels with zero.
 kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* words [[buffer(1)]],
         constant ulong* roots [[buffer(2)]],device ulong* out [[buffer(3)]],
@@ -42,13 +42,20 @@ kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* w
     uint i=pos.y*s.rings+pos.x;
     ulong a,b;
     if (s.k) {
-        uint col=s.first+pos.y, p=(col/s.k)*s.pack+pos.x/s.wr;
-        uint off=2*((p*s.k+col%s.k)*s.wr+pos.x%s.wr);
+        uint ring=s.ringOffset+pos.x;
+        uint col=s.first+pos.y, p=(col/s.k)*s.pack+ring/s.wr;
+        uint off=2*((p*s.k+col%s.k)*s.wr+ring%s.wr);
         a=p<s.panels ? (words[off]>>lane)&1:0;
         b=p<s.panels ? (words[off+1]>>lane)&1:0;
     } else {
-        device const short* digits=reinterpret_cast<device const short*>(words)+64*i;
-        int x=digits[lane], y=digits[lane+32];
+        int x, y;
+        if(s.bytes) {
+            device const char* digits=reinterpret_cast<device const char*>(words)+64*i;
+            x=digits[lane]; y=digits[lane+32];
+        } else {
+            device const short* digits=reinterpret_cast<device const short*>(words)+64*i;
+            x=digits[lane]; y=digits[lane+32];
+        }
         a=ulong(x)+(x<0 ? PM:0ul);
         b=ulong(y)+(y<0 ? PM:0ul);
     }

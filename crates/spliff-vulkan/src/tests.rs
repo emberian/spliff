@@ -405,13 +405,23 @@ fn verified_receipt() {
 #[test]
 #[ignore = "requires Vulkan 1.3 and emitted srel bundles"]
 fn emitted_schedules() {
-    struct Single(bool);
+    struct Single(&'static str);
     impl TableInputStream for Single {
         fn total_rows(&self) -> u64 {
             1
         }
         fn fill_batch(&self, _: u64, _: usize, public: &mut [u32], hints: &mut [u32]) {
-            if self.0 {
+            if self.0 == "simon128" {
+                // The compact schedule uses the public output in affine
+                // rows. Supply the emitted relation's known-answer pair.
+                let input = [0x6373656420737265u64, 0x6c6c657661727420];
+                public.copy_from_slice(&[0x1e54fe3f, 0x49681b1e, 0xf84e0bbc, 0x65aa832a]);
+                for (i, bit) in hints.iter_mut().enumerate() {
+                    *bit = (input[i / 64] >> (i % 64)) as u32 & 1;
+                }
+                return;
+            }
+            if self.0 == "keccak" {
                 // keccakProgram: round 0 on the zero state has iota=1.
                 // Its cycle pointer has radix-4, radix-4 and radix-2 digits.
                 assert_eq!(hints.len(), 1634);
@@ -439,7 +449,7 @@ fn emitted_schedules() {
             e.prove_table_fused(
                 0,
                 spec,
-                &Single(name == "keccak"),
+                &Single(name),
                 &b.vk_digest(),
                 PrivacyMode::ZkConstantTime,
             )
@@ -692,18 +702,18 @@ fn weighted_and_rv_parity() {
 #[test]
 fn compiled_pinned_hashes() {
     use spliff_apps::hashes::{batch, Hash};
-    let mut selected = Vec::new();
-    for hash in [Hash::Sha256, Hash::Blake3, Hash::Keccak] {
+    for (hash, kernel) in [
+        (Hash::Sha256, device::TRACE_SHA256),
+        (Hash::Blake3, device::TRACE_BLAKE3),
+        (Hash::Keccak, device::TRACE_KECCAK),
+    ] {
         let mut b = batch(hash, 1, false).unwrap().srel;
         let t = &mut b.tables[0];
-        selected.push(trace::compiled(t));
+        // SPLIFF_SREL_DIR can explicitly select a linked round schedule.
+        assert_eq!(trace::compiled(t), b.hotwire.is_none().then_some(kernel));
         t.forward_schedule.pop();
         assert!(trace::compiled(t).is_none());
     }
-    assert_eq!(
-        selected,
-        [Some(device::TRACE_SHA256), Some(device::TRACE_BLAKE3), Some(device::TRACE_KECCAK)]
-    );
 }
 
 #[cfg(feature = "spliff-apps")]
@@ -713,7 +723,8 @@ fn compact_keccak_partial_panel() {
     use spliff_apps::hashes::{batch, Hash};
     let w = batch(Hash::Keccak, 165, false).unwrap();
     let t = &w.srel.tables[0];
-    assert_eq!(trace::compiled(t), Some(device::TRACE_KECCAK));
+    let full = w.srel.hotwire.is_none();
+    assert_eq!(trace::compiled(t), full.then_some(device::TRACE_KECCAK));
     let input = w.streams()[0];
     let gpu = VulkanRdnaEngine::try_new().unwrap();
     let cpu = spliff_cpu::CpuEngine::scalar();
@@ -722,14 +733,15 @@ fn compact_keccak_partial_panel() {
         e.trace_table(t, input, mode, &mut |_, _, words| {
             out.extend_from_slice(words);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         out
     };
     let expected = trace(&cpu, PrivacyMode::ZkConstantTime);
     for mode in [PrivacyMode::default(), PrivacyMode::ZkConstantTime] {
         let actual = trace(&gpu, mode);
         assert_eq!(actual.len(), expected.len());
-        assert_eq!(actual.iter().zip(&expected).position(|(a,b)| a != b), None);
+        assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
     }
 }
 

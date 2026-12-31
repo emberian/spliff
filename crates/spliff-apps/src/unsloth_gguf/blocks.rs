@@ -4,6 +4,10 @@
 //! enters a port.
 use super::{Kind, Result};
 
+pub(crate) const IQ4_CODES: [i16; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 fn half(b: &[u8]) -> f32 {
     let bits = u16::from_le_bytes([b[0], b[1]]);
     let exp = (bits >> 10) & 31;
@@ -77,7 +81,7 @@ pub(super) struct Block {
     dmin: f32,
 }
 
-pub(super) struct Fields {
+pub(crate) struct Fields {
     /// Unsigned quantized values (`q` for Q4/Q5, `q+32` for Q6, `LUT+128` for IQ4_XS, `byte+128` for Q8).
     pub q: [u8; 256],
     /// Unsigned group scales (`scale` for Q4/Q5, `scale+32` for IQ4_XS, `scale+128` for Q6).
@@ -176,9 +180,6 @@ impl Fields {
                 }
             }
             Iq4Xs => {
-                const LUT: [i16; 16] = [
-                    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-                ];
                 let high = u16::from_le_bytes([b[2], b[3]]);
                 for j in 0..8 {
                     let low = (b[4 + j / 2] >> (4 * (j % 2))) & 15;
@@ -186,7 +187,7 @@ impl Fields {
                     scales[j] = s_raw;
                     for i in 0..32 {
                         let code = (b[8 + j * 16 + i % 16] >> (4 * (i / 16))) & 15;
-                        let lut = LUT[code as usize];
+                        let lut = IQ4_CODES[code as usize];
                         q[j * 32 + i] = (lut + 128) as u8;
                     }
                 }
@@ -203,6 +204,14 @@ impl Fields {
 }
 
 impl Block {
+    pub(super) fn integer(&self, index: usize) -> i16 {
+        self.w[index]
+    }
+
+    pub(super) fn coefficient(&self, i: usize) -> f32 {
+        self.d * f32::from(self.w[i]) - self.dmin * f32::from(self.min[i / 32])
+    }
+
     /// Scalar audit path. Projection witnesses use the unsigned fields directly.
     pub fn decode(kind: Kind, b: &[u8]) -> Self {
         let Fields { q, scales, min } = Fields::decode(kind, b);

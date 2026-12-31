@@ -1,6 +1,7 @@
 //! Domain witnesses for the shared SPLIFF relation engine.
 //! Keep proof dispatch, device selection and receipt handling in the CLI.
 #![forbid(unsafe_code)]
+#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 
 use spliff_core::{srel::SparseRow, BitSliceOp, OneHotChunkSpec, SrelBundle, TableSpec};
 use spliff_prover::TableInputStream;
@@ -9,9 +10,11 @@ mod popcount;
 pub use popcount::Builder;
 use planes::{Packed, Planes};
 
+pub mod co_inference;
 pub mod co_spliff;
 pub mod hashes;
 pub mod pq_sigs;
+pub mod qwen4_full;
 pub mod recursion;
 pub mod rv64im;
 pub mod solana_slot;

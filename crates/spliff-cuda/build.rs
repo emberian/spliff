@@ -19,8 +19,13 @@ fn kernel_source_hash() -> u128 {
         "src/limits.rs",
         "kernels/ampere.cu",
         "kernels/compact.cuh",
+        "kernels/srel.cuh",
+        "kernels/dense.cuh",
+        "kernels/moe.cuh",
+        "kernels/qwen4.cuh",
         "kernels/quotient.cuh",
         "kernels/radix4.cuh",
+        "kernels/digits.cuh",
     ] {
         println!("cargo:rerun-if-changed={path}");
         feed(path.as_bytes());
@@ -56,7 +61,7 @@ fn main() {
             .arg(format!("-DSPLIFF_MAX_WIDTH={}", limits::MAX_WIDTH))
             .arg(format!("-DSPLIFF_KEY_BITS={}", limits::KEY_BITS))
             .arg(format!("-DSPLIFF_PTX_ABI_SYMBOL={abi_symbol}"))
-            .args(["--ptx", "-O3", "-arch=sm_86", "kernels/ampere.cu", "-o"])
+            .args(["--ptx", "-O3", "-arch=sm_80", "kernels/ampere.cu", "-o"])
             .arg(&output)
             .status()
         {

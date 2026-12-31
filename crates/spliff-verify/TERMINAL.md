@@ -43,6 +43,26 @@ k = 26 for all four profiles. Regenerate receipts made with
 the old key dimensions. The decoder rejects column tags 2, 4 and 6.
 The v2 magic is `SPLF60\x02\x00`. The decoder rejects v1 receipts.
 
+### Standalone folded response
+
+The last column holds 1,024 folded digit rings, 24 partial-mask rings, 64
+packed blind rings, 28 range-mask rings and 12 low remainders. Both the
+prover and verifier select the wider terminal key lazily. The rank-sized
+error block contributes to the checked norm and is reconstructed from
+the hint. Every other ring contributes 64 Rice codes of at least 27 bits
+each. These lower bounds omit the lift, hints and variable unary tails.
+
+| Profile | Encoded rings | Coordinates including error | Minimum Rice bytes |
+| --- | ---: | ---: | ---: |
+| CompactZk | 1,188 | 77,440 | 256,608 |
+| ZeroAbortZk | 1,190 | 77,696 | 257,040 |
+| Both statistical tags | 1,230 | 80,384 | 265,680 |
+
+All three dimensions exceed 65,536 coordinates, so the sampler uses
+its i128 rotation dot products. The operator checks and secret admission
+tests below still apply. The folded prover can reject an opening that
+exceeds the admission budget.
+
 ### Three-party tag
 
 `CoSpliffZk` (tag 5) is produced only by the three-party prover in

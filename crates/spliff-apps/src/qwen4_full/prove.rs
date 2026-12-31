@@ -10,10 +10,19 @@ use spliff_core::{
 use spliff_prover::FusedTableEngine;
 use zeroize::Zeroizing;
 
+const STATEMENT_LIMIT: usize = 1024;
+const MAX_IDS: usize = (STATEMENT_LIMIT - 1 - 32 - 8) / 4;
+
 pub fn statement(root: [u8; 32], prompt: &[u32], generated: &[u32]) -> Result<Vec<u8>> {
+    let ids = prompt.len().saturating_add(generated.len());
+    if ids > MAX_IDS {
+        return Err(format!(
+            "Qwen4 statement needs {} bytes for {ids} IDs, limit is {MAX_IDS} prompt and output IDs combined",
+            ids.saturating_mul(4).saturating_add(40)
+        ).into());
+    }
     if prompt.is_empty()
         || generated.is_empty()
-        || prompt.len().saturating_add(generated.len()) > 245
         || prompt
             .iter()
             .chain(generated)
@@ -42,7 +51,7 @@ fn size(data: &mut &[u8]) -> Option<usize> {
 
 pub fn tokens(root: [u8; 32], stmt: &[u8]) -> Option<(Vec<u32>, Vec<u32>)> {
     let mut data = stmt;
-    if stmt.len() >= 1024 || take(&mut data, 32)? != root {
+    if stmt.len() >= STATEMENT_LIMIT || take(&mut data, 32)? != root {
         return None;
     }
     let mut read = || {

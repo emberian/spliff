@@ -53,7 +53,10 @@ pub const TERMINAL_DATA_RINGS: usize = larger(
         pcs::PCS_LEAF_MAX + pcs::PCS_ULO_RINGS,
         pcs::SHORT_WIDTH + pcs::PCS_ULO_RINGS,
     ),
-    hop::MULTI / PM60_D,
+    larger(
+        hop::MULTI / PM60_D,
+        pcs::layers::LEAF_WIDTH + pcs::layers::LEAF_LOW_RINGS,
+    ),
 );
 
 pub struct VerifierKey {
@@ -66,9 +69,9 @@ pub struct VerifierKey {
     #[cfg(not(feature = "std"))]
     leaf_freqs: LazyKey<alloc::vec::Vec<spliff_core::field::ntt16::Spectrum>>,
     #[cfg(feature = "std")]
-    pub(crate) b4_coefficients: std::sync::RwLock<std::sync::Arc<alloc::vec::Vec<spliff_core::B4Ring>>>,
+    pub(crate) b4_coefficients: std::sync::RwLock<std::sync::Arc<b4_folded::SplitKey>>,
     #[cfg(not(feature = "std"))]
-    pub(crate) b4_coefficients: core::cell::RefCell<alloc::vec::Vec<spliff_core::B4Ring>>,
+    pub(crate) b4_coefficients: core::cell::RefCell<b4_folded::SplitKey>,
     binding: Option<cascade::FoldBinding>,
 }
 
@@ -131,13 +134,14 @@ impl VerifierKey {
             .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
     }
 
-    /// Prepare the PCS key. Every standalone leaf fits the eager terminal key.
+    /// Prepare the wide PCS slots, leaf spectra and terminal matrix for standalone receipts.
     pub fn warm_folded(&self) {
-        const _: () = assert!(
-            pcs::layers::LEAF_WIDTH + pcs::layers::LEAF_LOW_RINGS
-                + sumcheck::bank_width(TerminalProfile::StatisticalLhlZk, 0, false)
-                <= DIRECT_TERMINAL_COLS
-        );
+        const WIDTH: usize = pcs::layers::LEAF_WIDTH
+            + pcs::layers::LEAF_LOW_RINGS
+            + sumcheck::bank_width(TerminalProfile::StatisticalLhlZk, 0, false);
+        const _: () = assert!(WIDTH <= TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK);
+        let _ = self.pcs_key().slots_for_width(pcs::layers::MAX_WIDTH);
+        let _ = self.terminal_key_for_width(WIDTH);
         let _ = self.leaf_spectra();
     }
 
@@ -344,9 +348,10 @@ impl VerifierKey {
         tr: &mut spliff_core::Transcript,
     ) -> Option<(sumcheck::Rows, sumcheck::Targets)> {
         // Direct openings have no stage-one commitment or panel packing.
-        if p.tables.iter().any(|t| {
-            t.num_panels != 1 || t.pack_rows != 1 || t.stage1_digest != [0; 32]
-        }) {
+        if p.tables
+            .iter()
+            .any(|t| t.num_panels != 1 || t.pack_rows != 1 || t.stage1_digest != [0; 32])
+        {
             return None;
         }
         if !links::required(&self.srel) {

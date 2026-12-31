@@ -214,13 +214,15 @@ fn resident_partial_columns() {
         Err(ProveError::InvalidRow)
     ));
     s.tables[0].constraints.pop();
-    s.tables[0]
-        .constraints
-        .push(SparseRow::affine_bit(vec![(2, -128)]));
-    assert!(matches!(
-        engine.resident_b4_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE),
-        Err(ProveError::InvalidRow)
-    ));
+    // A sum of -255 would alias one in the eight-plane path.
+    for terms in [vec![(2, -128)], vec![(2, -128), (2, -127)]] {
+        s.tables[0].constraints.push(SparseRow::affine_bit(terms));
+        assert!(matches!(
+            engine.resident_b4_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE),
+            Err(ProveError::InvalidRow)
+        ));
+        s.tables[0].constraints.pop();
+    }
 }
 
 #[test]
@@ -366,6 +368,42 @@ fn elem(i: usize) -> E4 {
 
 #[test]
 #[ignore = "requires Vulkan hardware"]
+fn signed_byte_commitments() {
+    use spliff_verify::pcs::{PcsKey, PCS_BLOCK};
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let key = PcsKey::universal();
+    // Reuse a full stripe, then overwrite the first tile with a mostly
+    // zero block. The final seven rings exercise device padding.
+    let mut bytes = vec![0i8; (64 * PCS_BLOCK + 7) * 64];
+    for (i, d) in bytes.iter_mut().enumerate() {
+        *d = ((i * 31 + i / 64) % 4) as i8 - 2;
+    }
+    bytes[64 * PCS_BLOCK * 64..].fill(0);
+    *bytes.last_mut().unwrap() = -1;
+    for mode in [MODE, PrivacyMode::ZkStructuralZeroSkip] {
+        let got = engine
+            .radix4_blocks(key.prepared_freqs(), &bytes, mode)
+            .unwrap();
+        assert_eq!(got.len(), 65);
+        for block in [0, 15, 16, 63, 64] {
+            let mut slots = vec![[0; 64]; PCS_BLOCK];
+            for (row, input) in slots
+                .iter_mut()
+                .zip(bytes[block * PCS_BLOCK * 64..].chunks_exact(64))
+            {
+                *row = std::array::from_fn(|i| signed60(input[i].into()));
+                spliff_core::field::transform_ring60(row, false);
+            }
+            assert_eq!(
+                got[block].map(PcsKey::finish_frequency_dot),
+                key.commit_block_coeff_dense(&slots)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
 fn signed_pcs_stripes_and_detached_w0() {
     for mode in [MODE, PrivacyMode::ZkStructuralZeroSkip] {
         check_pcs_stripes(mode);
@@ -434,5 +472,38 @@ fn check_pcs_stripes(mode: PrivacyMode) {
             });
             assert_eq!(*v, expected, "ring {i}");
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn resident_checks_selectors_with_and_without_partial_panels() {
+    use spliff_core::OneHotChunkSpec;
+
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    for n in [256, 257] {
+        let (mut s, stmt) = instance(n);
+        let t = &mut s.tables[0];
+        t.constraints.clear();
+        t.forward_schedule.push(Not { dst: 5, a: 4 });
+        t.onehot_chunks.push(OneHotChunkSpec {
+            base_wire: 4,
+            log_width: 1,
+        });
+        let l = Layout::for_folded(&s, vec![n], &stmt, false).unwrap();
+        let fl = FoldedLayout::new(&s, &l).unwrap();
+        drop(
+            engine
+                .resident_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE)
+                .unwrap(),
+        );
+        // Duplicate both bits instead of complementing the first one.
+        s.tables[0]
+            .forward_schedule
+            .push(Xor { dst: 5, a: 4, b: 0 });
+        assert!(matches!(
+            engine.resident_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE),
+            Err(ProveError::InvalidRow)
+        ));
     }
 }

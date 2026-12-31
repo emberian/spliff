@@ -74,7 +74,7 @@ def betaInfExtracted : DeployedKeyId → Nat
 The direct terminal budgets allow 256 rings before the secret bank.
 Folded leaves use the separate width and Rice parameters in `Radix.foldedTerminalSq`. -/
 def betaExtractedSq : DeployedKeyId → Nat
-  | .pcsUniversal12  => FastHidingPcs.R_BLK_FAST * 64 * (betaInfExtracted .pcsUniversal12) ^ 2
+  | .pcsUniversal12  => FastHidingPcs.R_BLK_STEPPED * 64 * (betaInfExtracted .pcsUniversal12) ^ 2
   | .termCompact22   => (8 * 80) * (8 * 80) * (2 * (256 + 24 + 22) * 64 * 2 ^ (2 * 24))
   | .termZeroAbort24 => (8 * 160) * (8 * 160) * (2 * (256 + 26 + 24) * 64 * 2 ^ (2 * 25))
   | .termStatLhl26   => (8 * 160) * (8 * 160) * (2 * (256 + 78 + 26) * 64 * 2 ^ (2 * 26))
@@ -1264,9 +1264,9 @@ def stageOne (columns : Nat) (wide : Bool) (tag : Nat) (vk stmt : ByteArray)
   guard (!tables.isEmpty && uc.size == FastHidingPcs.PCS_RANK_FAST * 64)
   guard (uc.all fun v => v.toNat < 2^32)
   let domain ← match columns, wide with
-    | 3, false => some "folded/hiding/v4"
-    | 3, true => some "folded/hiding/v4/k1024"
-    | 5, false => some "folded/b4/hiding/v2"
+    | 3, false => some "folded/hiding/v6"
+    | 3, true => some "folded/hiding/v6/k1024"
+    | 5, false => some "folded/b4/hiding/v4"
     | _, _ => none
   let tr := (TranscriptV2.new beginDomain vk).absorbBytes domain.toUTF8
     (ByteArray.mk #[tag.toUInt8, columns.toUInt8])
@@ -1398,19 +1398,20 @@ structure WholeSystemMsisCollision (id : DeployedKeyId) (key : Key) (n : Nat) wh
 
 /-- Binding of two short openings on a fixed key. The dimension
 and coefficient budgets are supplied by the calling branch. -/
-theorem opening_consistency {id : DeployedKeyId} {key : Key} {n b : Nat} {x y : Vec}
+theorem opening_consistency_difference {id : DeployedKeyId} {key : Key} {n b : Nat} {x y : Vec}
     (modulus : key.q = keyModulus id) (dim : key.rows = keyDim id)
     (inf : 2*b ≤ betaInfExtracted id) (sqBound : n*(2*b)*(2*b) ≤ betaExtractedSq id)
     (hx : Small n b x) (hy : Small n b y)
     (eq : ∀ r, r < key.rows → key.apply n x r = key.apply n y r) :
-    (∀ i, i < n → x i = y i) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
+    (∀ i, i < n → x i = y i) ∨
+    ∃ c : WholeSystemMsisCollision id key n, c.vector = fun i => x i - y i := by
   have safe : 2*b < key.q := by
     have := (deployed_keys_no_wrap id).1
     rw [modulus]
     omega
   rcases opening_unique_or_msis safe hx hy eq with same | col
   · exact .inl same
-  · refine .inr ⟨⟨modulus,dim,_,col.1,col.2.1,?_,?_⟩⟩
+  · refine .inr ⟨⟨modulus,dim,_,col.1,col.2.1,?_,?_⟩, rfl⟩
     · intro i hi
       have := hx i hi
       have := hy i hi
@@ -1418,6 +1419,15 @@ theorem opening_consistency {id : DeployedKeyId} {key : Key} {n b : Nat} {x y : 
       omega
     · apply Int.le_trans col.2.2
       exact_mod_cast sqBound
+
+theorem opening_consistency {id : DeployedKeyId} {key : Key} {n b : Nat} {x y : Vec}
+    (modulus : key.q = keyModulus id) (dim : key.rows = keyDim id)
+    (inf : 2*b ≤ betaInfExtracted id) (sqBound : n*(2*b)*(2*b) ≤ betaExtractedSq id)
+    (hx : Small n b x) (hy : Small n b y)
+    (eq : ∀ r, r < key.rows → key.apply n x r = key.apply n y r) :
+    (∀ i, i < n → x i = y i) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
+  exact (opening_consistency_difference modulus dim inf sqBound hx hy eq).imp_right
+    fun ⟨c,_⟩ => ⟨c⟩
 
 namespace Folded
 
@@ -1508,13 +1518,19 @@ private theorem mix_mod {K : Nat} (x y α : Fin K → Int) (q : Int)
     rw [finSum, finSum, Int.add_emod, Int.add_emod _ (y _ * _), s,
       Int.mul_emod, Int.mul_emod (y _), h]
 
-theorem fold_consistency {α : Fin K → Int} {z : Vec} (h : FoldCheck id key n b o α z) :
-    (∀ i, i < n → z i = mix o.Z α i) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
+/-- Identify the short kernel vector from this particular response. -/
+theorem fold_consistency_difference {α : Fin K → Int} {z : Vec} (h : FoldCheck id key n b o α z) :
+    (∀ i, i < n → z i = mix o.Z α i) ∨
+    ∃ c : WholeSystemMsisCollision id key n, c.vector = fun i => z i - mix o.Z α i := by
   have eq (r) (hr : r < key.rows) : key.apply n z r = key.apply n (mix o.Z α) r := by
     rw [Key.apply, Key.apply, h.modulus, checked_row_eq (h.response r hr), mix_ip]
     exact (mix_mod (fun a => ip n (key.A r) (o.Z a)) (fun a => o.C a r)
       α _ (fun a => checked_row_eq (h.selector a r hr))).symm
-  exact opening_consistency h.modulus h.dimension h.infBudget h.sqBudget h.shortZ h.shortMix eq
+  exact opening_consistency_difference h.modulus h.dimension h.infBudget h.sqBudget h.shortZ h.shortMix eq
+
+theorem fold_consistency {α : Fin K → Int} {z : Vec} (h : FoldCheck id key n b o α z) :
+    (∀ i, i < n → z i = mix o.Z α i) ∨ Nonempty (WholeSystemMsisCollision id key n) := by
+  exact (fold_consistency_difference h).imp_right fun ⟨c,_⟩ => ⟨c⟩
 
 theorem opened_folds_sound {α : Fin K → Int} {z : Vec}
     (basis : BasisChecks panels j o) (extra : FoldCheck id key n b o α z) :
@@ -1567,14 +1583,14 @@ theorem narrow_range (d : Nat → Int) (digits : ∀ i, i < 8 → IsDigit2Int (d
 
 /-- Consecutive groups of eight coefficients within a ring encode one
 logical coordinate, with the plane as the least significant index. -/
-abbrev Blocks (m : Nat) := Fin m → Fin 2048 → Fin 64 → Int
-abbrev Matrix := Fin 12 → Fin 2048 → R60
+abbrev Blocks (m : Nat) := Fin m → Fin R_BLK_STEPPED → Fin 64 → Int
+abbrev Matrix := Fin 12 → Fin R_BLK_STEPPED → R60
 abbrev Roots (m : Nat) := Fin m → Fin 12 → R60
 
-def planes {m : Nat} (w : Blocks m) (j : Fin m) (i : Fin 2048) (k : Fin 8) (p : Nat) :=
+def planes {m : Nat} (w : Blocks m) (j : Fin m) (i : Fin R_BLK_STEPPED) (k : Fin 8) (p : Nat) :=
   w j i ⟨8*k.val + p%8, by omega⟩
 
-def narrow {m : Nat} (w : Blocks m) (j : Fin m) (i : Fin 2048) (k : Fin 8) :=
+def narrow {m : Nat} (w : Blocks m) (j : Fin m) (i : Fin R_BLK_STEPPED) (k : Fin 8) :=
   value true (planes w j i k)
 
 def Ranged {m : Nat} (w : Blocks m) :=
@@ -1593,41 +1609,110 @@ variable {m tag width data B depth : Nat} {A : Matrix}
 
 abbrev Chain (m tag width data B depth : Nat) (A : Matrix)
     (term : Fin (profileRank tag) → Fin width → R60) (root : Fin (profileRank tag) → R60) :=
-  FastPcsChain .twoBit 12 m 2048 (profileRank tag) width data B A term root depth
+  FastPcsChain .twoBit 12 m R_BLK_STEPPED (profileRank tag) width data B A term root depth
 
 def leafBudget (B : Nat) := 2 * (2 * (B+B) + 256 * 256 * B)
 
 abbrev Collision (A : Matrix) (tag width B : Nat)
     (term : Fin (profileRank tag) → Fin width → R60) :=
-  FastPcsMsisCollision 12 2048 (profileRank tag) width A term
+  FastPcsMsisCollision 12 R_BLK_STEPPED (profileRank tag) width A term
     (betaInfExtracted .pcsUniversal12) (leafBudget B)
 
-/-- Both folded schedules use Rice k = 26. The 256 rings include the
-244 leaf columns and twelve low root remainders, followed by the bank. -/
+/-- Both folded schedules use Rice k = 26. The 1152 rings include the
+1140 leaf positions and twelve low root remainders, followed by the bank. -/
 def foldedTerminalSq (tag : Nat) :=
   (8 * profileMaxOp tag)^2 *
-    (2 * (LEAF_MAX_RINGS_FAST + bankWidth tag 0 + profileRank tag) * 64 * 2^(2 * 26))
+    (2 * (LEAF_RINGS_STEPPED + bankWidth tag 0 + profileRank tag) * 64 * 2^(2 * 26))
 
 theorem folded_terminal_parameters (tag : Nat) (lo : 1 ≤ tag) (hi : tag ≤ 4) :
     receiptRiceK tag 3 = 26 ∧ receiptRiceK tag 5 = 26 ∧
-    LEAF_MAX_RINGS_FAST + bankWidth tag 0 =
-      (if tag == 1 then 292 else if tag == 2 then 294 else 334) ∧
+    LEAF_RINGS_STEPPED + bankWidth tag 0 =
+      (if tag == 1 then 1188 else if tag == 2 then 1190 else 1230) ∧
     4 * foldedTerminalSq tag < P60^2 := by
   have : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases this with rfl | rfl | rfl | rfl <;> decide +kernel
 
+/-- The Rice decoder checks the minimum bit count before allocating
+the response. Even the shortest accepted folded response exceeds 90 KiB
+without charging for the lift, hints or any preceding messages. -/
+theorem folded_response_floor {bytes : ByteArray} {columns maxAbs maxNorm norm : Nat}
+    {z : Array Int} (lo : 1 ≤ tag) (hi : tag ≤ 4) (family : columns = 3 ∨ columns = 5)
+    (ok : riceUnpackV2 bytes ((LEAF_RINGS_STEPPED + bankWidth tag 0) * 64)
+      (receiptRiceK tag columns) maxAbs maxNorm = some (z, norm)) :
+    256608 ≤ bytes.size ∧ 90 * 1024 < bytes.size := by
+  obtain ⟨pm, b4, widthEq, _⟩ := folded_terminal_parameters tag lo hi
+  have rice : receiptRiceK tag columns = 26 := by
+    rcases family with rfl | rfl
+    · exact pm
+    · exact b4
+  rw [rice] at ok
+  unfold riceUnpackV2 at ok
+  split at ok
+  · cases ok
+  · rename_i valid
+    have lower : (LEAF_RINGS_STEPPED + bankWidth tag 0) * 64 * (26 + 1) ≤ 8 * bytes.size := by
+      apply Nat.le_of_not_gt
+      intro tooShort
+      exact valid (by simp only [Bool.or_eq_true, decide_eq_true_eq, tooShort, or_true])
+    rw [widthEq] at lower
+    split at lower <;> first | omega | (split at lower <;> omega)
+
 /-- Width includes the full non-identity part of the folded terminal. -/
 theorem collision_budgets (lo : 1 ≤ tag) (hi : tag ≤ 4)
-    (widthOk : width ≤ LEAF_MAX_RINGS_FAST + bankWidth tag 0)
+    (widthOk : width ≤ LEAF_RINGS_STEPPED + bankWidth tag 0)
     (bOk : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * 26)) :
     leafBudget B ≤ foldedTerminalSq tag ∧
-    2048 * (64 * (66048 * 66048)) = betaExtractedSq .pcsUniversal12 := by
+    R_BLK_STEPPED * (64 * (66048 * 66048)) = betaExtractedSq .pcsUniversal12 := by
   refine ⟨?_,by decide +kernel⟩
   have casesTag : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases casesTag with rfl | rfl | rfl | rfl <;>
-    simp [leafBudget, foldedTerminalSq, profileRank, profileMaxOp, LEAF_MAX_RINGS_FAST,
+    simp [leafBudget, foldedTerminalSq, profileRank, profileMaxOp, LEAF_RINGS_STEPPED,
       bankWidth, profileSecretRings]
       at widthOk bOk ⊢ <;> omega
+
+def directOpeningSq (tag width : Nat) :=
+  2 * (width + profileRank tag) * 64 * 2^(2 * profileRiceK tag)
+
+/-- A direct competitor uses the direct width allowance, zero-extended
+under the common key. Full-width folded competitors use foldedTerminalSq. -/
+def directPrefix (tag width : Nat) := min width (256 + bankWidth tag 0)
+
+theorem stepped_terminal_budget (lo : 1 ≤ tag) (hi : tag ≤ 4)
+    (widthOk : width ≤ LEAF_RINGS_STEPPED + bankWidth tag 0)
+    (bOk : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * 26)) :
+    2 * (2 * (B + B) + 256 * 256 * directOpeningSq tag (directPrefix tag width)) ≤
+      betaExtractedSq (terminalKey tag) := by
+  rw [(terminal_profile_parameters tag lo hi).2.2]
+  have casesTag : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
+  rcases casesTag with rfl | rfl | rfl | rfl <;>
+    simp [directOpeningSq, directPrefix, profileRank, profileMaxOp, profileRiceK, LEAF_RINGS_STEPPED,
+      bankWidth, profileSecretRings] at widthOk bOk ⊢ <;> omega
+
+/-- Every node opens its own commitments. A different valid opening at
+any recursive node gives a collision on the same 8192-column key.
+At the signed terminal we give both the direct and folded budgets,
+with the corresponding bounds on the competing opening. -/
+theorem stepped_rblk_to_1col_whiteout_leaf_extract {n : Nat} {d : Stepped.Planes n}
+    (chain : Stepped.Chain A term B R_BLK_STEPPED depth n d)
+    (lo : 1 ≤ tag) (hi : tag ≤ 4)
+    (widthOk : width ≤ LEAF_RINGS_STEPPED + bankWidth tag 0)
+    (bOk : B ≤ 2 * (width + profileRank tag) * 64 * 2^(2 * 26)) :
+    Stepped.Valid d ∧
+    chain.Extracted (directOpeningSq tag (directPrefix tag width)) (betaExtractedSq (terminalKey tag)) ∧
+    chain.Extracted B (foldedTerminalSq tag) ∧
+    keyRank (terminalKey tag) = profileRank tag ∧ keyModulus (terminalKey tag) = P60 ∧
+    betaInfExtracted .pcsUniversal12 = 66048 ∧
+    R_BLK_STEPPED * (64 * (66048 * 66048)) = betaExtractedSq .pcsUniversal12 ∧
+    4 * betaExtractedSq .pcsUniversal12 < P60^2 ∧
+    4 * betaExtractedSq (terminalKey tag) < P60^2 ∧ 4 * foldedTerminalSq tag < P60^2 := by
+  obtain ⟨folded, sq⟩ := collision_budgets lo hi widthOk bOk
+  obtain ⟨rank, modulus, _⟩ := terminal_profile_parameters tag lo hi
+  obtain ⟨digits, direct⟩ := Stepped.bottom_up chain (stepped_terminal_budget lo hi widthOk bOk)
+  have termSmall := (deployed_keys_no_wrap (terminalKey tag)).2
+  rw [modulus] at termSmall
+  exact ⟨digits, direct, (Stepped.bottom_up chain (alt := B) folded).2, rank, modulus,
+    rfl, sq, (deployed_keys_no_wrap .pcsUniversal12).2, termSmall,
+    (folded_terminal_parameters tag lo hi).2.2.2⟩
 
 /-- Align any number of separately opened views with the extracted root.
 A disagreement retains the actual universal matrix and terminal matrix. -/
@@ -1649,8 +1734,8 @@ theorem extract_root (chain : Chain m tag width data B depth A term root)
 /-- Logical coefficient in layers.rs. A ring takes 512 consecutive
 small digits, with the plane index varying fastest. -/
 def logical (w : Blocks m) (ring k : Nat) : Int :=
-  if h : ring / 256 < m then
-    narrow w ⟨ring/256,h⟩ ⟨8*(ring%256) + k%64/8, by omega⟩ ⟨k%8,by omega⟩
+  if h : ring / 1024 < m then
+    narrow w ⟨ring/1024,h⟩ ⟨8*(ring%1024) + k%64/8, by unfold R_BLK_STEPPED; omega⟩ ⟨k%8,by omega⟩
   else 0
 
 /-- The layout supplies the aligned offsets for one stage-one key block
@@ -2124,3 +2209,7 @@ theorem receipt_tables_or_collision {key rhs : Words}
 end Direct
 
 end Spliff.WholeSystemSecurity
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms
+  Spliff.WholeSystemSecurity.Radix.folded_response_floor

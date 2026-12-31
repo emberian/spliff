@@ -219,11 +219,6 @@ pub trait ResidentFold {
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>, ProveError> {
         Err(ProveError::Unsupported)
     }
-    /// Opt in to a separate sequence of tree batches for the radix-four
-    /// digits of W0, after the C and Z sources have been processed.
-    fn supports_w0_tree(&self) -> bool {
-        false
-    }
     /// Select the source of the next sequence of tree batches. A device
     /// may retain these digits until the coefficient challenges are known.
     fn retain_w0(&mut self, _source: W0Source) {}
@@ -243,6 +238,9 @@ pub trait ResidentFold {
     fn fold(&mut self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
 }
 
+/// Twelve frequency-domain commitment products for one logical block or device stripe.
+pub type BlockSpectrum = [[u64; 128]; S1_RANK];
+
 /// Unpadded signed digits and factored weights after two radix-four rounds.
 /// Each coefficient has eight consecutive digits. An absent coefficient
 /// has eight zero digits. The table contains the two bound bits and shift.
@@ -261,3 +259,69 @@ pub struct Radix4Tail<'a> {
 /// and the three fixed polynomial factors for the remaining rounds.
 pub type Radix4Bind<'a> =
     dyn FnMut([spliff_core::E4; 6]) -> Option<[spliff_core::E4; 4]> + 'a;
+
+/// A logical layer, including its pads. Engines can decline without
+/// invoking the reader or allocating an expanded host digit array.
+#[derive(Clone, Copy)]
+pub struct DigitSource<'a> {
+    pub rings: usize,
+    pub narrow: bool,
+    pub read: &'a (dyn Fn(usize) -> [i32; 64] + Sync),
+}
+
+impl DigitSource<'_> {
+    pub fn coefficients(&self) -> Result<Zeroizing<Vec<[i16; 64]>>, ProveError> {
+        use rayon::prelude::*;
+        let mut rows = Zeroizing::new(vec![[0i16; 64]; self.rings]);
+        let bias = if self.narrow { 16384 } else { 32768 };
+        rows.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
+            let row = (self.read)(i);
+            if row.iter().any(|x| !(-bias..bias).contains(x)) {
+                return Err(ProveError::InvalidRow);
+            }
+            *dst = row.map(|v| v as i16);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+}
+
+/// Proof-local copy of one non-leaf's signed digits, in block order.
+/// The handle belongs to the engine which accepted the upload, including
+/// when that engine was selected through a composite. No host pointer cache.
+pub trait DigitsHandle {
+    /// Recover signed digits only if the device declines a later pass.
+    fn download(&self, out: &mut [i8]) -> Result<(), ProveError>;
+    /// One product per logical block. The row stride is key.len() / S1_RANK,
+    /// which may exceed the block width passed to resident_digits.
+    fn blocks(&self, key: &[[u64; 128]]) -> Result<Vec<BlockSpectrum>, ProveError>;
+    fn partials(
+        &self,
+        weights: &[spliff_core::E4],
+    ) -> Result<Vec<[spliff_core::E4; 64]>, ProveError>;
+    fn fold(&self, coins: &[[i8; 64]], out: &mut [[i64; 64]]) -> Result<(), ProveError>;
+
+    /// Reserve the whole reduction before the host mutates the transcript.
+    fn range(&self, weights: Radix4Weights<'_>) -> Result<Box<dyn DigitRange + '_>, ProveError>;
+}
+
+pub struct Radix4Weights<'a> {
+    pub linear: &'a spliff_verify::pcs::layers::Linear<'a>,
+    pub high: &'a [spliff_core::E4],
+    pub low: &'a [spliff_core::E4],
+    pub tau_hi: &'a [spliff_core::E4],
+    pub tau_lo: &'a [spliff_core::E4],
+}
+
+pub trait DigitRange {
+    /// Two 256-entry histograms in low, high order. Each entry holds
+    /// the sum of linear and equality weights for one four-digit code.
+    fn quads(&self) -> &[[spliff_core::E4; 2]];
+    /// Consume the prepared weights once. Each bind mutates the remaining low factors.
+    fn tail(
+        self: Box<Self>,
+        table: &[spliff_core::E4; 256],
+        factors: &[[spliff_core::E4; 3]; 6],
+        bind: &mut Radix4Bind<'_>,
+    ) -> Result<spliff_core::E4, ProveError>;
+}

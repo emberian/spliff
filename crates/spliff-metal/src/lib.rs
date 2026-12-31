@@ -76,6 +76,16 @@ impl Default for MetalAmxEngine {
 }
 
 impl FusedTableEngine for MetalAmxEngine {
+    #[cfg(target_os = "macos")]
+    fn radix4_blocks(
+        &self,
+        key: &[[u64; 128]],
+        digits: &[i8],
+        privacy: PrivacyMode,
+    ) -> Result<Vec<spliff_prover::stage1::BlockSpectrum>, spliff_prover::ProveError> {
+        pm60::radix4(&self.device.job(privacy), key, digits)
+    }
+
     fn accelerated_b4(&self) -> bool {
         cfg!(target_os = "macos")
     }

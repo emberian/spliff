@@ -276,34 +276,28 @@ impl E4 {
 
     #[inline(always)]
     pub fn square(self) -> Self {
-        self.mul(self)
+        // In F[X]/(X^4-ZETA16) only c and d need twisted copies.
+        // The largest numerator is < 7P² including the lazy twists.
+        const Z: Twiddle60 = Twiddle60::new(ZETA16);
+        let [a, b, c, d] = self.0;
+        let (zc, zd) = (Z.mul_lazy(c), Z.mul_lazy(d));
+        Self([
+            red128_p60(wide_mul(a, a) + wide_mul(b + b, zd) + wide_mul(c, zc)),
+            red128_p60((wide_mul(a, b) + wide_mul(c, zd)) << 1),
+            red128_p60(wide_mul(a + a, c) + wide_mul(b, b) + wide_mul(d, zd)),
+            red128_p60((wide_mul(a, d) + wide_mul(b, c)) << 1),
+        ])
     }
 
     /// Sum products of canonical E4 values, sharing the Karatsuba
     /// interpolation and modular reductions across each batch.
     #[inline]
     pub fn sum_products(pairs: impl Iterator<Item = (Self, Self)>) -> Self {
-        let mut sum = Self::ZERO;
-        let mut leaves = [W(0u128); 9];
-        let mut n = 0;
+        let mut sum = E4Products::default();
         for (a, b) in pairs {
-            for (dst, v) in leaves.iter_mut().zip(a.products(b)) {
-                *dst += v;
-            }
-            n += 1;
-            // Interpolation is linear modulo 2^128. A recovered coefficient
-            // has at most 4 * 64 products < 2^120. Only the middle one
-            // reaches that count and it has no twist term to add.
-            if n == 64 {
-                sum = sum.add_products(leaves);
-                leaves = [W(0); 9];
-                n = 0;
-            }
+            sum.push(a, b);
         }
-        if n != 0 {
-            sum = sum.add_products(leaves);
-        }
-        sum
+        sum.finish()
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -342,6 +336,41 @@ impl E4 {
                 + wide_mul(self.0[2], rhs.0[2])
                 + wide_mul(self.0[3], rhs.0[3]),
         )
+    }
+}
+
+/// A streaming dot product for interleaved sums of canonical E4 products.
+#[derive(Default)]
+pub struct E4Products {
+    sum: E4,
+    leaves: [W<u128>; 9],
+    count: u8,
+}
+
+impl E4Products {
+    #[inline(always)]
+    pub fn push(&mut self, a: E4, b: E4) {
+        for (dst, v) in self.leaves.iter_mut().zip(a.products(b)) {
+            *dst += v;
+        }
+        self.count += 1;
+        // Interpolation is linear modulo 2^128. A recovered coefficient
+        // has at most 4 * 64 products < 2^120. Only the middle one
+        // reaches that count and it has no twist term to add.
+        if self.count == 64 {
+            self.sum = self.sum.add_products(self.leaves);
+            self.leaves = [W(0); 9];
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> E4 {
+        if self.count == 0 {
+            self.sum
+        } else {
+            self.sum.add_products(self.leaves)
+        }
     }
 }
 
@@ -885,6 +914,27 @@ pub fn lt_prefix_mle(total_rows: u64, r: &[Slot8]) -> Slot8 {
 #[cfg(test)]
 mod field_tests {
     use super::*;
+
+    #[test]
+    fn e4_squares_and_streaming_products() {
+        let mut tr = crate::Transcript::cascade();
+        for n in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let mut sum = E4Products::default();
+            let mut reference = E4::ZERO;
+            for i in 0..n {
+                let x = if i < 64 {
+                    E4([P60 - 1; 4])
+                } else {
+                    tr.draw_e4(b"x")
+                };
+                let y = if i < 64 { x } else { tr.draw_e4(b"y") };
+                assert_eq!(x.square(), x.mul(x));
+                sum.push(x, y);
+                reference = reference.add(x.mul(y));
+            }
+            assert_eq!(sum.finish(), reference);
+        }
+    }
 
     #[test]
     fn inverse_and_slot_order() {

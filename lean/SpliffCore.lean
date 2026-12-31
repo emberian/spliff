@@ -25,6 +25,8 @@ import Spliff.SinterVerifier
 import Spliff.FastHidingPcs
 import Spliff.PcsSoundness
 import Spliff.WholeSystemSecurity
+import Spliff.CoInference
+import Spliff.FullTransformer
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
@@ -391,6 +393,10 @@ open Lean Elab Command
   Spliff.UnifiedProtocol.z_onehot_linear_iff
   Spliff.UnifiedProtocol.virtual_byte_carry_add64_iff
   Spliff.UnifiedProtocol.b4_to_pm60_nowrap_sound
+  Spliff.UnifiedProtocol.b4_keccak_131072_wire_residual_nowrap
+  Spliff.UnifiedProtocol.b4_panel_pack_cap
+  Spliff.UnifiedProtocol.b4_keccak_packed_layout
+  Spliff.UnifiedProtocol.b4_split_to_pm60_nowrap_sound
   Spliff.UnifiedProtocol.i32_split4_bijection
   Spliff.UnifiedProtocol.shared_b4_cross_table_prefold_sound
   Spliff.UnifiedProtocol.bliss_bimodal_unit_diff_sound
@@ -527,6 +533,11 @@ open Lean Elab Command
   Spliff.CompletenessProofs.b4_p60_residual_margin
   Spliff.CompletenessProofs.b4_honest_aux_complete
   Spliff.CompletenessProofs.QuinaryFold.quinary_eight_sigma
+  Spliff.CompletenessProofs.QuinaryFold.dense_quinary_moments
+  Spliff.CompletenessProofs.QuinaryFold.dense_quinary_eight_sigma_exceeds_encoding
+  Spliff.CompletenessProofs.QuinaryFold.fast_pcs_65536_blocks_8sigma_and_msis_certified
+  Spliff.CompletenessProofs.QuinaryFold.quinary_4096_leaf_margin
+  Spliff.CompletenessProofs.QuinaryFold.sparse_quinary_4096
   Spliff.CompletenessProofs.QuinaryFold.layer_failure_bound
   Spliff.CompletenessProofs.QuinaryFold.honest_layer_terminal_bound
   Spliff.CoSpliff.rep3_local_gram_decomposition
@@ -726,6 +737,15 @@ open Lean Elab Command
   Spliff.FastHidingPcs.lhl_root_entropy_surplus_255_slots
   Spliff.FastHidingPcs.dual_mlwe_blinding_dimension_certified
   Spliff.FastHidingPcs.fast_pcs_rank12_8sigma_and_msis_200bit_certified
+  Spliff.FastHidingPcs.stepped_fold_margins
+  Spliff.FastHidingPcs.stepped_stat_lhl_layout
+  Spliff.FastHidingPcs.whiteout_response_extract
+  Spliff.FastHidingPcs.layer_fork_extract
+  Spliff.FastHidingPcs.Stepped.schedule_bounds
+  Spliff.FastHidingPcs.Stepped.column_layout
+  Spliff.FastHidingPcs.Stepped.prefix_collision
+  Spliff.FastHidingPcs.Stepped.Leaf.planes_exact
+  Spliff.FastHidingPcs.Stepped.bottom_up
   Spliff.FastHidingPcs.whiteout_1col_leaf_256_msis_130bit_certified
   Spliff.FastHidingPcs.whiteout_1col_leaf_extract
   Spliff.FastHidingPcs.recursive_layer_step_extract
@@ -766,6 +786,8 @@ open Lean Elab Command
   Spliff.WholeSystemSecurity.Radix.narrow_range
   Spliff.WholeSystemSecurity.Radix.folded_terminal_parameters
   Spliff.WholeSystemSecurity.Radix.collision_budgets
+  Spliff.WholeSystemSecurity.Radix.stepped_terminal_budget
+  Spliff.WholeSystemSecurity.Radix.stepped_rblk_to_1col_whiteout_leaf_extract
   Spliff.WholeSystemSecurity.Radix.extract_root
   Spliff.WholeSystemSecurity.Radix.joinB4_residues
   Spliff.WholeSystemSecurity.Radix.opened_root_sound
@@ -776,6 +798,89 @@ open Lean Elab Command
   Spliff.WholeSystemSecurity.whole_system_honest_prover_inhabited
   Spliff.WholeSystemSecurity.Direct.receipt_binding
   Spliff.WholeSystemSecurity.Direct.receipt_tables_or_collision
+  Spliff.CoInference.epoch_fold_identity
+  Spliff.CoInference.signed_challenge_support
+  Spliff.CoInference.epoch_fold_preserves_nonzero_cheat
+  Spliff.CoInference.full_field_draw
+  Spliff.CoInference.two_sided_collapse_identity
+  Spliff.CoInference.honest_folds_accept
+  Spliff.CoInference.streaming_coinference_two_sided_collapse_sound
+  Spliff.CoInference.fixed_session_acceptance
+  Spliff.CoInference.million_token_error
+  Spliff.CoInference.b4_column_commit_append_and_rollback
+  Spliff.CoInference.bounded_witness_buffer
+  Spliff.CoInference.replay_star_eq
+  Spliff.CoInference.streaming_log_eq
+  Spliff.CoInference.nowrap_of_bounds
+  Spliff.CoInference.pm60_single_weight_opening
+  Spliff.CoInference.pm60_session_sound
+  Spliff.CoInference.route_top_k
+  Spliff.CoInference.moe_eight_of_256
+  Spliff.CoInference.deselected_column
+  Spliff.CoInference.gated_fold_eq
+  Spliff.CoInference.moe_zero_skip_bytes
+  Spliff.CoInference.hiding_receipt_size
+  Spliff.CoInference.moe_selection_gated_collapse_sound
+  Spliff.CoInference.fold_selected_basis
+  Spliff.CoInference.single_hiding_close
+  Spliff.FullTransformer.rmsnorm_positive_cone_bracket_iff
+  Spliff.FullTransformer.rmsnorm_bracket_unique
+  Spliff.FullTransformer.inverseScale_spec
+  Spliff.FullTransformer.rmsnorm_scaled_channel_quotient_iff
+  Spliff.FullTransformer.roundDiv_from_remainder
+  Spliff.FullTransformer.roundShift_from_remainder
+  Spliff.FullTransformer.vocab_argmax_tiebreak_iff
+  Spliff.FullTransformer.vocab_i32_tiebreak_iff
+  Spliff.FullTransformer.greedy_wins
+  Spliff.FullTransformer.winner_unique
+  Spliff.FullTransformer.vocab_argmax_exists_unique
+  Spliff.FullTransformer.vocab_v8_folded_headroom
+  Spliff.FullTransformer.causal_softmax_quotient_iff
+  Spliff.FullTransformer.causal_softmax_quotient_unique
+  Spliff.FullTransformer.causal_softmax_headroom
+  Spliff.FullTransformer.causal_softmax_mod_iff
+  Spliff.FullTransformer.gdn_recurrent_kernel_unfold_eq
+  Spliff.FullTransformer.gdn_zero_init_kernel_eq
+  Spliff.FullTransformer.projection_of_column
+  Spliff.FullTransformer.signed_projection_product_exact
+  Spliff.FullTransformer.q20_norm_from_slacks
+  Spliff.FullTransformer.runs_sound
+  Spliff.FullTransformer.boolean_of_gram
+  Spliff.FullTransformer.linear_margins_sound
+  Spliff.FullTransformer.hidden_trajectory_exact
+  Spliff.FullTransformer.hidden_binding_or_msis
+  Spliff.FullTransformer.hidden_mle_sound
+  Spliff.FullTransformer.full_transformer_reduction
+  Spliff.FullTransformer.full_transformer_error_budget
+  Spliff.FullTransformer.full_transformer_hidden_chain_sound
+  Spliff.FullTransformer.q20_projection_nowrap
+  Spliff.FullTransformer.qwen4_integer_graph_sound
+  Spliff.WholeSystemSecurity.opening_consistency_difference
+  Spliff.WholeSystemSecurity.Folded.fold_consistency_difference
+  Spliff.FullTransformer.roundRem_away
+  Spliff.FullTransformer.QuotientRow.exact_iff
+  Spliff.FullTransformer.quotient_witness
+  Spliff.FullTransformer.QuotientRow.magnitude
+  Spliff.FullTransformer.quotient_substitution_exact
+  Spliff.FullTransformer.quotient_substituted_complete
+  Spliff.FullTransformer.dot_headroom
+  Spliff.FullTransformer.quotient_substituted_two_sided_matvec_sound
+  Spliff.FullTransformer.signed_port_conversion
+  Spliff.FullTransformer.signed_port_exact
+  Spliff.FullTransformer.signed_projection_sound
+  Spliff.FullTransformer.DownLayer.residual_identity
+  Spliff.FullTransformer.DownLayer.complete
+  Spliff.FullTransformer.DownLayer.i32_headroom
+  Spliff.FullTransformer.DownLayer.folded_headroom
+  Spliff.FullTransformer.DownLayer.token_fold_count
+  Spliff.FullTransformer.DownLayer.token_fold_probability
+  Spliff.FullTransformer.DownLayer.shared_row_count
+  Spliff.FullTransformer.DownLayer.shared_row_probability
+  Spliff.FullTransformer.DownLayer.mixture_bound
+  Spliff.FullTransformer.DownLayer.TokenPack.binding
+  Spliff.FullTransformer.DownLayer.binding_or_msis
+  Spliff.FullTransformer.DownLayer.bound_opened
+  Spliff.FullTransformer.token_synced_shared_rdown_mixture_sound
 
 run_cmd do
   let env ← getEnv

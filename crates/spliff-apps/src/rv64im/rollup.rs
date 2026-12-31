@@ -196,15 +196,15 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     }
     let mut srel = relation(image, n)?;
     let t = srel.tables.pop().unwrap();
-    let caps = srel.shout_roms[0].value_cols[0].clone();
+    let caps = &srel.shout_roms[0].value_cols[0];
     let mut witness = Witness::new(&srel.name, &[]);
-    witness.srel = srel;
-    let stream = stream::Tiles::<7, _>::new(n, &t, move |i, out| {
+    let stream = stream::Slabs::new(n, &t, |i, out| {
         for word in private[i] {
             out.put(word.into(), 32);
         }
         out.put(caps[i % 4] as u64, CAP_BITS as usize);
     });
+    witness.srel = srel;
     witness.with_outputs(t, stream, Some(public), 1);
     witness.statement.truncate(n * PUBLIC_BYTES);
     Ok(Execution {

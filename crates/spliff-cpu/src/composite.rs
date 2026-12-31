@@ -575,6 +575,24 @@ impl FusedTableEngine for CompositeEngine {
         "spliff-composite"
     }
 
+    fn resident_digits(
+        &self,
+        digits: spliff_prover::stage1::DigitSource<'_>,
+        width: usize,
+        privacy: PrivacyMode,
+    ) -> std::result::Result<Box<dyn spliff_prover::stage1::DigitsHandle + '_>, ProveError> {
+        self.try_shared(|engine| engine.resident_digits(digits, width, privacy))
+    }
+
+    fn radix4_blocks(
+        &self,
+        key: &[[u64; 128]],
+        digits: &[i8],
+        privacy: PrivacyMode,
+    ) -> Result<Vec<spliff_prover::stage1::BlockSpectrum>, ProveError> {
+        self.try_shared(|engine| engine.radix4_blocks(key, digits, privacy))
+    }
+
     fn radix4_tail(
         &self,
         input: &spliff_prover::stage1::Radix4Tail<'_>,

@@ -4,6 +4,10 @@
 use spliff_apps::{hashes, pq_sigs, rv64im, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_prover::{folded, prove_b4_standalone_with_engine};
+use spliff_verify::pcs::{
+    layers::{Layer, Shape, COLUMN, LEAF_LOW_RINGS, LEAF_WIDTH},
+    PCS_RANK,
+};
 use spliff_verify::{b4_folded, folded::FoldedLayout, links::fold::Layout, profile, VerifierKey};
 use std::{env, fs, path::Path, time::Instant};
 
@@ -37,12 +41,31 @@ fn verify(dir: &Path) -> Result<()> {
     samples.sort_by_key(|s| s.0);
     let (median, stages) = &samples[samples.len() / 2];
     println!("verify_ms={:.3}{stages}", median.as_secs_f64() * 1e3);
-    for i in 0..3 {
-        let j = (proof.len() - 1) * i / 2;
-        proof[j] ^= 1;
+    for i in 0..25 {
+        let j = (proof.len() - 1) * i / 24;
+        proof[j] ^= 1 << (i % 8);
         assert!(!vk.verify_hiding(&stmt, &proof, tag));
-        proof[j] ^= 1;
+        proof[j] ^= 1 << (i % 8);
     }
+    let opening = vk
+        .verify_folded_opening(&stmt, &proof, tag)
+        .ok_or("opening")?;
+    let n = (LEAF_WIDTH
+        + LEAF_LOW_RINGS
+        + spliff_verify::sumcheck::bank_width(tag, 0, false)
+        + tag.rank())
+        * 64;
+    assert_eq!(opening.response.len(), n);
+    assert_eq!(
+        opening.bound_sq,
+        (2 * n as u128) << (2 * tag.rice(SpliffProof::from_bytes(&proof).ok_or("proof")?.columns))
+    );
+    assert!(opening.norm_sq <= opening.bound_sq);
+    println!(
+        "response_coords={n} norm_sq={} bound_sq={}",
+        opening.norm_sq, opening.bound_sq
+    );
+    println!("verify_hiding=true rejected=25/25");
     Ok(())
 }
 
@@ -54,7 +77,7 @@ fn main() -> Result<()> {
         }
     }
     let [job, count, mode, tag, dir] = args.as_slice() else {
-        return Err("usage: folded_profile (sha256|keccak|rv64im|ml-dsa-44) COUNT (pm60|b4|wide) (1|2|3|layout) DIR | verify DIR".into());
+        return Err("usage: folded_profile (sha256|keccak|rv64im|ml-dsa-44) COUNT (pm60|b4|wide) (1|2|3|4|layout) DIR | verify DIR".into());
     };
     let n = count.parse()?;
     let w = match job.as_str() {
@@ -95,7 +118,37 @@ fn main() -> Result<()> {
         fl.link_pads,
         fl.terminal_rings()
     );
+    let mut shape = Shape::new(fl.w0_total, true).ok_or("W0 exceeds PCS capacity")?;
+    let mut reductions = 0;
+    while !shape.leaf() {
+        let lay = Layer::new(shape).ok_or("non-shrinking PCS layer")?;
+        if tag == "layout" {
+            println!(
+                "digits={} block={} blocks={} stride={} next={}",
+                shape.size, lay.r_blk, lay.m, lay.mp, lay.next.size
+            );
+        }
+        reductions += 1;
+        shape = lay.next;
+    }
+    let columns = shape.size.div_ceil(COLUMN);
+    let images = shape.roots() * 64 * 4;
+    let partials = columns * 64 * 30;
+    let roots = reductions * 2 * PCS_RANK * 64 * 4;
+    println!("leaf_digits={} columns={columns} reductions={reductions} leaf_image_bytes={images} partial_bytes={partials} layer_root_bytes={roots}", shape.size);
+    let response_floor = |p: TerminalProfile| {
+        let width = LEAF_WIDTH + LEAF_LOW_RINGS + spliff_verify::sumcheck::bank_width(p, 0, false);
+        width * 64 * (p.rice(if b4.is_some() { 5 } else { 3 }) as usize + 1) / 8
+    };
     if tag == "layout" {
+        for p in [
+            TerminalProfile::CompactZk,
+            TerminalProfile::ZeroAbortZk,
+            TerminalProfile::StatisticalLhlZk,
+            TerminalProfile::StatisticalLhlZk72,
+        ] {
+            println!("profile={p:?} rice_min_bytes={}", response_floor(p));
+        }
         return Ok(());
     }
     let profile = TerminalProfile::from_tag(tag.parse()?).ok_or("profile")?;
@@ -132,9 +185,24 @@ fn main() -> Result<()> {
         times()
     );
     let p = SpliffProof::from_bytes(&proof).ok_or("proof")?;
+    println!(
+        "columns={} roots={} rounds={} response_bytes={} proof_kib={:.2}",
+        p.columns,
+        p.cascade_commitments.len(),
+        p.sumcheck_rounds.len(),
+        p.rice_response.len(),
+        proof.len() as f64 / 1024.0
+    );
     assert_eq!(p.columns, if mode == "b4" { 5 } else { 3 });
     assert_eq!(p.profile, profile);
     assert!(!p.needs_replay());
+    assert!(p.rice_response.len() >= response_floor(profile));
+    let sumchecks = p.sumcheck_rounds.len() * 120 - partials;
+    let other = proof.len() - images - partials - roots - sumchecks - p.rice_response.len();
+    println!(
+        "rice_min_bytes={} sumcheck_bytes_excluding_partials={sumchecks} other_bytes={other}",
+        response_floor(profile)
+    );
     fs::create_dir_all(dir)?;
     let dir = Path::new(dir);
     fs::write(dir.join("relation.srel"), bytes)?;

@@ -164,6 +164,13 @@ mod profile;
 #[path = "resident.rs"]
 pub(crate) mod resident;
 
+#[cfg(feature = "spliff-apps")]
+#[path = "moe.rs"]
+pub(crate) mod moe;
+
+#[path = "qwen4.rs"]
+pub(crate) mod qwen4;
+
 impl Session {
     pub fn new() -> Result<Self> {
         let mut d = Driver::new()?;
@@ -215,7 +222,7 @@ impl Session {
                 } else {
                     KEY_WORDS
                 }) * 4
-                    * (KEY_BITS / CAP + 1),
+                    * (KEY_BITS / KEY_TILE_BITS + 1),
             )?,
             imma,
             key_blocks: 0,
@@ -352,7 +359,7 @@ impl Session {
 
     pub fn load_key(&mut self, key: &[B4Ring]) -> Result<()> {
         let _ctx = self.d.bind()?;
-        if key.len() != B4_RANK * 256 || self.key_blocks >= KEY_BITS / CAP {
+        if key.len() != B4_RANK * 256 || self.key_blocks >= KEY_BITS / KEY_TILE_BITS {
             return Err("expected a full B4 block key".into());
         }
         let imma = self.imma.is_some();
@@ -424,12 +431,14 @@ impl Session {
         Ok(())
     }
 
-    fn stage_u64s<const N: usize>(&mut self, base: DevicePtr, parts: [&[u64]; N]) -> Result<()> {
+    fn as_words(words: &[u64]) -> &[u32] {
         // SAFETY: the driver requires a little-endian host. u64 has
         // sufficient alignment for u32 and contains no padding.
-        let raw = parts.map(|words| unsafe {
-            std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2)
-        });
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 2) }
+    }
+
+    fn stage_u64s<const N: usize>(&mut self, base: DevicePtr, parts: [&[u64]; N]) -> Result<()> {
+        let raw = parts.map(Self::as_words);
         self.stage_parts(base, raw)?;
         self.times.upload_bytes += parts.iter().map(|s| 8 * s.len() as u64).sum::<u64>();
         Ok(())
@@ -508,7 +517,7 @@ impl Session {
     }
 
     fn ensure_key(&mut self, bits: usize) -> Result<()> {
-        let blocks = bits.div_ceil(CAP);
+        let blocks = bits.div_ceil(KEY_TILE_BITS);
         if blocks > self.key_blocks {
             let key_words = if self.imma.is_some() {
                 IMMA_KEY_WORDS
@@ -573,7 +582,28 @@ impl Session {
         let q = &mut self.queues[id];
         q.reclaim(&self.d, &mut self.times)?;
         let stride = rows.div_ceil(32);
+        let mut packed_stride = 0;
         let count = match source {
+            Source::Table(spec, stream) if stream.packed_words().is_some() => {
+                let data = stream.packed_words().ok_or("missing packed rows")?;
+                let pitch = resident::dense::packed_stride(spec)
+                    .filter(|_| p.compiled.is_none())
+                    .ok_or("packed rows require a contiguous hint schedule")?;
+                if usize::try_from(stream.total_rows()).ok().and_then(|n| n.checked_mul(pitch)) != Some(data.len()) {
+                    return Err("invalid packed row storage".into());
+                }
+                let off = start as usize * pitch;
+                let n = rows as usize * pitch;
+                if n > INPUT_WORDS / 2 {
+                    return Err("packed rows exceed staging page".into());
+                }
+                // SAFETY: the source has n complete rows and reclaim has
+                // settled all previous readers of this pinned page.
+                let words = Self::as_words(&data[off..off+n]);
+                unsafe { q.host.copy_from_nonoverlapping(words.as_ptr(), words.len()) };
+                packed_stride = (pitch * 2) as u32;
+                words.len()
+            }
             Source::Table(spec, stream) => {
                 let public = spec.public_ties;
                 let nh = (stride * spec.num_hints) as usize;
@@ -654,6 +684,33 @@ impl Session {
                 kind,
                 check
             );
+        } else if let Some(schedule) = p.compiled {
+            match schedule {
+                Schedule::KeccakRound | Schedule::Hash(crate::CompactHash::Keccak) => {
+                    let kernel = self.d.function(c"srel_keccak")?;
+                    let linked = u32::from(schedule == Schedule::KeccakRound);
+                    let descriptors =
+                        self.program + 4 * (p.data.len() as u64 - 3 * u64::from(p.checks));
+                    launch!(self,@kernel,[columns/32,1,1],320,input,self.ring,v,rows,stride,
+                        p.words,p.vwords,linked,self.invalid,descriptors,p.checks);
+                    launch!(
+                        self,
+                        pack,
+                        [tiles.div_ceil(32), 1, 1],
+                        1024,
+                        self.ring,
+                        tiles,
+                        0u64,
+                        p.words
+                    );
+                }
+                Schedule::Hash(hash) => {
+                    let kernel = self.d.function(c"srel_words")?;
+                    let kind = hash as u32;
+                    launch!(self,@kernel,[columns/32,1,1],32,input,self.ring,v,rows,stride,
+                        p.words,p.vwords,kind,self.invalid);
+                }
+            }
         } else {
             launch!(
                 self,
@@ -676,7 +733,8 @@ impl Session {
                 stride,
                 self.invalid,
                 self.program + 4 * (p.data.len() as u64 - 3 * u64::from(p.checks)),
-                p.checks
+                p.checks,
+                packed_stride
             );
             // The projection buffer is idle during a host trace and can
             // hold the entire arena in the sink's column-major layout.
@@ -1054,7 +1112,7 @@ impl Session {
         }
         let imma = self.imma.is_some();
         let key_words = if imma { IMMA_KEY_WORDS } else { KEY_WORDS };
-        let tile_slot = KEY_BITS / CAP;
+        let tile_slot = KEY_BITS / KEY_TILE_BITS;
         let (slot, upload_key, cache_block) = if tile_index < self.key_blocks {
             (tile_index, false, false)
         } else if tile_index == self.key_blocks
@@ -1134,6 +1192,26 @@ impl Session {
         dst: DevicePtr,
         chain: u32,
     ) -> Result<()> {
+        let src = self.hash_children(self.serialized, words)?;
+        launch!(
+            self,
+            challenge,
+            [1, 1, 1],
+            32,
+            self.seed,
+            src,
+            self.alpha,
+            planes,
+            cols,
+            stride,
+            dst,
+            chain
+        );
+        Ok(())
+    }
+
+    fn hash_children(&self, input: DevicePtr, words: u32) -> Result<DevicePtr> {
+        assert!(words > 256 && words as usize <= TREE * 256);
         let n = words.div_ceil(256);
         launch!(
             self,
@@ -1141,7 +1219,7 @@ impl Session {
             [n.div_ceil(32), 1, 1],
             32,
             self.seed,
-            self.serialized,
+            input,
             self.tile,
             words
         );
@@ -1164,21 +1242,7 @@ impl Session {
             n = if blocks == 1 { 2 } else { next };
             src = target;
         }
-        launch!(
-            self,
-            challenge,
-            [1, 1, 1],
-            32,
-            self.seed,
-            src,
-            self.alpha,
-            planes,
-            cols,
-            stride,
-            dst,
-            chain
-        );
-        Ok(())
+        Ok(src)
     }
 
     pub fn reset_range(&mut self, p: &Plan, batch: usize) -> Result<()> {

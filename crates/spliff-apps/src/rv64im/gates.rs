@@ -145,7 +145,7 @@ pub(super) fn arithmetic(
     output: Option<Word>,
     word: bool,
 ) -> (Word, u32) {
-    let scratch = t.num_hints + 2;
+    let scratch = 2 + t.public_ties;
     let mut z = output.unwrap_or([0; 64]);
     for start in (0..if word { 32 } else { 64 }).step_by(32) {
         let base = t.num_wires;

@@ -2892,13 +2892,17 @@ theorem dual_mlwe_blinding_dimension_certified :
 
 /-- The inner PCS commitment contains 12 PM60 rings, or 768 field elements. -/
 def PCS_RANK_FAST : Nat := 12
-/-- Maximum block count per recursive layer (`8,192` blocks). -/
+/-- Block limit of the original fixed-width schedule. -/
 def MAX_BLOCKS_FAST : Nat := 8192
-/-- Maximum block width in rings (`2,048` rings = `131,072` coords). -/
+/-- The stepped schedule sizes the root independently of the leaf. -/
+def MAX_BLOCKS_STEPPED : Nat := 65536
+/-- Column count of the expanded matrix used by the stepped schedule. -/
+def R_BLK_STEPPED : Nat := 8192
+/-- Folded data, partials, blinds, pads and low remainders, before the terminal bank. -/
+def LEAF_RINGS_STEPPED : Nat := 1024 + 24 + 64 + 28 + 12
+/-- Stripe width and block width of the original fixed-width schedule. -/
 def R_BLK_FAST : Nat := 2048
-/-- Each folded leaf column has 256 rings including 12 low remainders.
-The layer switches to leaf processing at 131072 digit rings, in groups
-of 64 data rings per column. -/
+/-- Original fixed-width leaf limit, including 12 low remainders. -/
 def LEAF_MAX_RINGS_FAST : Nat := 256
 
 /-- The final column images use a 32-bit low word and a 20-bit high word.
@@ -2916,9 +2920,9 @@ theorem leaf_image_limits :
     decodeLeafWord (2^32 - 1) (2^20 - 1) = none ∧
     decodeLeafWord (2^32) 0 = none ∧ decodeLeafWord 0 (2^20) = none := by decide
 
-/-- Prover sampling budget in two-bit rings. Tree layouts reserve the
-larger bank in either case. The leaf packs up to three digits per ring
-between its 64 data and 24 partial rings and its final 30 mask rings. -/
+/-- Prover sampling budget in two-bit rings. The original fixed-width
+leaf packs up to three digits per ring. The stepped tree uses logical
+rings and a separate packed leaf bank. -/
 def rootBlindRings (statistical : Bool) : Nat :=
   if statistical then (8 * PCS_RANK_FAST * 60 + 264 + 15) / 16 else 64
 
@@ -2934,7 +2938,11 @@ wide reduction, then sums at most eight reduced chunks in a word. -/
 theorem frequency_dot_bounds :
     256 * (P60 - 1) ^ 2 < 2^128 ∧ 512 = 2 * 256 ∧
     R_BLK_FAST = 8 * 256 ∧ 8 * (P60 - 1) < 2^64 ∧
-    LEAF_MAX_RINGS_FAST - PCS_RANK_FAST = 244 ∧ 131072 / 64 = R_BLK_FAST := by decide
+    R_BLK_STEPPED = 4 * R_BLK_FAST ∧
+    256 * (P60 - 1)^2 + 2 * P60 < 2^128 ∧
+    R_BLK_STEPPED * 2 * 2^30 = 2^44 ∧ 2^44 < 2^63 ∧
+    R_BLK_STEPPED * 2 * 32767 < 2^31 ∧
+    LEAF_RINGS_STEPPED - PCS_RANK_FAST = 1140 := by decide
 
 /-- `8σ` quinary fold bound up to `8,192` blocks for `1`-bit digits (`8 * √(128 * 8192) * 1 = 2^{13}`). -/
 def FOLD_BOUND_1BIT : Nat := 8192
@@ -3084,6 +3092,35 @@ def DigitMode.foldBound : DigitMode → Nat
   | .oneBit => FOLD_BOUND_1BIT
   | .twoBit => 32768
 
+/-- Nominal squared eight-sigma threshold for a single coefficient.
+Each block contributes 64 signed products of variance at most 2 · 2²
+before conditioning on a nonzero polynomial. -/
+def quinaryEightSigmaSq (blocks : Nat) : Nat :=
+  64 * (128 * blocks) * DigitMode.twoBit.dMax^2
+
+/-- The dense root and the small final fold have different thresholds.
+Extraction uses the entire range of the checked eight-plane encoding. -/
+theorem stepped_fold_margins :
+    MAX_BLOCKS_STEPPED = 2^16 ∧ MAX_BLOCKS_STEPPED * R_BLK_STEPPED / 8 = 67108864 ∧
+    46340^2 < quinaryEightSigmaSq MAX_BLOCKS_STEPPED ∧
+    quinaryEightSigmaSq MAX_BLOCKS_STEPPED ≤ 46341^2 ∧
+    DigitMode.twoBit.foldBound^2 < quinaryEightSigmaSq MAX_BLOCKS_STEPPED ∧
+    quinaryEightSigmaSq 512 = 4096^2 ∧ 8 * 4096 = DigitMode.twoBit.foldBound ∧
+    PCS_RANK_FAST = 12 ∧
+    2 * DigitMode.twoBit.foldBound + 256 * DigitMode.twoBit.dMax = 66048 ∧
+    2 * 66048 < P60 ∧ R_BLK_STEPPED * 64 * 66048^2 < 2^52 := by
+  decide +kernel
+
+/-- The 15-bit source supplies the entropy. Eight encoded rings per
+logical ring specify storage, including the constrained high plane. -/
+theorem stepped_stat_lhl_layout :
+    (8 * PCS_RANK_FAST * 60 + 264 + 119) / 120 = 51 ∧
+    51 * 8 = 408 ∧ rootBlindRings true = 377 ∧ rootBlindRings true ≤ 51 * 8 ∧
+    ∀ s : Fin 8, (s.val + 1) * 8 * PCS_RANK_FAST * 60 + 264 ≤
+      (s.val + 1) * 8 * 51 * 15 := by
+  refine ⟨by decide, rfl, rfl, by decide, fun s => ?_⟩
+  exact (lhl_root_entropy_surplus_255_slots s).2.2.2.1
+
 def DigitMode.vanishPoly : DigitMode → (E4 → E4)
   | .oneBit => vanish1Bit
   | .twoBit => vanish2Bit
@@ -3132,11 +3169,10 @@ inductive FastPcsMsisCollision (pcsRank rBlk termRank termWidth : Nat)
   | inner (layer : Nat) (col : InnerMsisCollision pcsRank rBlk A_inner bInfInner)
   | leaf (col : LeafWhiteoutMsisCollision termRank termWidth A_term bSqLeaf)
 
-/-- Two accepting Mod-4 Whiteout openings on the direct 1-column `≤ 256`-ring terminal leaf. -/
-structure WhiteoutLeafFork (mode : DigitMode) (termRank termWidth dataRings : Nat)
+/-- Two accepting Mod-4 Whiteout openings. Each schedule supplies its own data cap. -/
+structure WhiteoutResponses (termRank termWidth dataRings : Nat)
     (A_term : Fin termRank → Fin termWidth → R60) (T_term : Fin termRank → R60) (B_term : Nat) where
   dataLeWidth : dataRings ≤ termWidth
-  dataLeMax : dataRings ≤ LEAF_MAX_RINGS_FAST
   c1 : Fin 64 → Int
   c2 : Fin 64 → Int
   cNeq : ∃ k : Fin 64, c1 k - c2 k ≠ 0
@@ -3153,6 +3189,33 @@ structure WhiteoutLeafFork (mode : DigitMode) (termRank termWidth dataRings : Na
   eq2 : ∀ r : Fin termRank,
     (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (z1_2 c)) k + intToRq P60 64 (z2_2 r) k) =
       mulRq P60 64 (intToRq P60 64 c2) (T_term r)
+
+namespace WhiteoutResponses
+
+variable {rank width data B : Nat} {A : Fin rank → Fin width → R60} {T : Fin rank → R60}
+  (fork : WhiteoutResponses rank width data A T B)
+
+def inverse : R60 :=
+  invRq P60 3 ZETA16 (intToRq P60 64 (fun k => fork.c1 k - fork.c2 k))
+
+def witness (i : Fin width) : R60 :=
+  mulRq P60 64 fork.inverse (fun k =>
+    intToRq P60 64 (fork.z1_1 i) k - intToRq P60 64 (fork.z1_2 i) k)
+
+def error (i : Fin rank) : R60 :=
+  mulRq P60 64 fork.inverse (fun k =>
+    intToRq P60 64 (fork.z2_1 i) k - intToRq P60 64 (fork.z2_2 i) k)
+
+def signed (i : Fin data) (k : Fin 64) : Int :=
+  centeredF60 (fork.witness (i.castLE fork.dataLeWidth) k)
+
+end WhiteoutResponses
+
+/-- The original leaf checks a vanishing polynomial on each data digit. -/
+structure WhiteoutLeafFork (mode : DigitMode) (termRank termWidth dataRings : Nat)
+    (A_term : Fin termRank → Fin termWidth → R60) (T_term : Fin termRank → R60) (B_term : Nat)
+    extends WhiteoutResponses termRank termWidth dataRings A_term T_term B_term where
+  dataLeMax : dataRings ≤ LEAF_MAX_RINGS_FAST
   -- Vanishing polynomial enforced on the extracted data rings `xExt` (via terminal sumcheck + ties)
   vanishOk : ∀ (i : Fin dataRings) (k : Fin 64),
     let fDiff := intToRq P60 64 (fun j => c1 j - c2 j)
@@ -3338,37 +3401,18 @@ private theorem vecSq64_mulPoly64Int_le {n : Nat} (δ : Fin 64 → Int) (hδ : �
       exact Nat.add_le_add (hring (x i)) ih
   exact haux (List.finRange n)
 
-/-- **Direct 1-Column `≤ 256`-Ring Whiteout Terminal Leaf Extraction (`whiteout_1col_leaf_extract`)**:
-Starting from two accepting Mod-4 Whiteout openings `(c_1, z_{1,1}, z_{2,1})` and
-`(c_2, z_{1,2}, z_{2,2})` (`c_1 ≠ c_2`, `‖c_1 - c_2‖_∞ ≤ 4`) plus the terminal vanishing check
-on the `dataRings ≤ 256` data rings:
-1. Extracts `xExt = (c_1 - c_2)^{-1} (z_{1,1} - z_{1,2})` and `eExt = (c_1 - c_2)^{-1} (z_{2,1} - z_{2,2})`
-   opening `T_term` (`A_term · xExt + eExt = T_term` in `R_60^{termRank}`),
-2. Extracts the exact small-digit integer witness `W_L : Fin dataRings → Fin 64 → Int` whose EVERY
-   coordinate satisfies `mode.ValidDigitInt (W_L i k)` (`{0, 1}` or `{-2, -1, 0, 1}`) with ZERO
-   prior `Short` assumption and `intToRq (W_L i) = xExt i`,
-3. Any competing bounded opening `(x', e') ≠ (xExt, eExt)` with `l2Sq x' e' ≤ B_alt` yields an
-   explicit `LeafWhiteoutMsisCollision` with `l2Sq v1 v2 ≤ 2 * (4 * B_term + (64 * 4)^2 * B_alt)`! -/
-theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRings B_term : Nat}
+/-- The opening equation and the bound for a competing opening use
+only the two response equations, independently of the data encoding. -/
+theorem whiteout_response_extract {termRank termWidth dataRings B_term : Nat}
     {A_term : Fin termRank → Fin termWidth → R60} {T_term : Fin termRank → R60}
-    (fork : WhiteoutLeafFork mode termRank termWidth dataRings A_term T_term B_term) :
-    let δInt : Fin 64 → Int := fun k => fork.c1 k - fork.c2 k
-    let fDiff : R60 := intToRq P60 64 δInt
-    let uInv : R60 := invRq P60 3 ZETA16 fDiff
-    let xExt : Fin termWidth → R60 := fun c =>
-      mulRq P60 64 uInv (fun k => intToRq P60 64 (fork.z1_1 c) k - intToRq P60 64 (fork.z1_2 c) k)
-    let eExt : Fin termRank → R60 := fun r =>
-      mulRq P60 64 uInv (fun k => intToRq P60 64 (fork.z2_1 r) k - intToRq P60 64 (fork.z2_2 r) k)
-    let W_L : Fin dataRings → Fin 64 → Int := fun i k =>
-      centeredF60 (xExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt fork.dataLeWidth⟩ k)
-    -- (1) Exact ring opening `A_term · xExt + eExt = T_term`
+    (fork : WhiteoutResponses termRank termWidth dataRings A_term T_term B_term) :
+    let xExt := fork.witness
+    let eExt := fork.error
+    let W_L := fork.signed
+    -- Exact ring opening and agreement with its signed data prefix.
     (∀ r : Fin termRank, (fun k => dotR60 (A_term r) xExt k + eExt r k) = T_term r) ∧
-    -- (2) Extracted `W_L` has every digit strictly in `{0, 1}` / `{-2, -1, 0, 1}` and matches `xExt`
-    (∀ (i : Fin dataRings) (k : Fin 64), mode.ValidDigitInt (W_L i k)) ∧
     (∀ i : Fin dataRings,
       intToRq P60 64 (W_L i) = xExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt fork.dataLeWidth⟩) ∧
-    -- (3) Any competing opening `(x', e')` with `(intToRq x', intToRq e') ≠ (xExt, eExt)` yields
-    --     an explicit short `[A_term | I]` Module-SIS collision!
     (∀ (x' : Fin termWidth → Fin 64 → Int) (e' : Fin termRank → Fin 64 → Int) (B_alt : Nat),
       l2Sq x' e' ≤ B_alt →
       (∀ r : Fin termRank,
@@ -3378,7 +3422,8 @@ theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRi
        (∃ r : Fin termRank, intToRq P60 64 (e' r) ≠ eExt r)) →
       Nonempty (LeafWhiteoutMsisCollision termRank termWidth A_term
         (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)))) := by
-  dsimp only
+  dsimp only [WhiteoutResponses.signed, WhiteoutResponses.witness, WhiteoutResponses.error,
+    WhiteoutResponses.inverse]
   let δInt : Fin 64 → Int := fun k => fork.c1 k - fork.c2 k
   let fDiff : R60 := intToRq P60 64 δInt
   let uInv : R60 := invRq P60 3 ZETA16 fDiff
@@ -3398,13 +3443,11 @@ theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRi
       rw [hf, uprot% mulRq_sub_left]
     rw [hsub, ← h1, ← h2]
     funext k; grind only
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_⟩
   · intro r
     have hscaled := congrArg (mulRq P60 64 uInv) (hDiffEq r)
     rw [uprot% mulRq_add_right, ← uprot% dotR60_scale, ← uprot% mulRq_assoc, hMulL, uprot% mulRq_one_left] at hscaled
     exact hscaled
-  · intro i k
-    exact (mode.vanish_centeredF60_iff _).mp (fork.vanishOk i k)
   · intro i
     exact intToRq_centeredF60_id _
   · intro x' e' B_alt hBalt hOpen' hNeq
@@ -3511,6 +3554,43 @@ theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRi
       omega
     exact ⟨⟨v1, v2, hNz, hL2, hKer⟩⟩
 
+/-- **Direct 1-Column `≤ 256`-Ring Whiteout Terminal Leaf Extraction (`whiteout_1col_leaf_extract`)**:
+Starting from two accepting Mod-4 Whiteout openings `(c_1, z_{1,1}, z_{2,1})` and
+`(c_2, z_{1,2}, z_{2,2})` (`c_1 ≠ c_2`, `‖c_1 - c_2‖_∞ ≤ 4`) plus the terminal vanishing check
+on the `dataRings ≤ 256` data rings:
+1. Extracts `xExt = (c_1 - c_2)^{-1} (z_{1,1} - z_{1,2})` and `eExt = (c_1 - c_2)^{-1} (z_{2,1} - z_{2,2})`
+   opening `T_term` (`A_term · xExt + eExt = T_term` in `R_60^{termRank}`),
+2. Extracts the exact small-digit integer witness `W_L : Fin dataRings → Fin 64 → Int` whose EVERY
+   coordinate satisfies `mode.ValidDigitInt (W_L i k)` (`{0, 1}` or `{-2, -1, 0, 1}`) with ZERO
+   prior `Short` assumption and `intToRq (W_L i) = xExt i`,
+3. Any competing bounded opening `(x', e') ≠ (xExt, eExt)` with `l2Sq x' e' ≤ B_alt` yields an
+   explicit `LeafWhiteoutMsisCollision` with `l2Sq v1 v2 ≤ 2 * (4 * B_term + (64 * 4)^2 * B_alt)`! -/
+theorem whiteout_1col_leaf_extract {mode : DigitMode} {termRank termWidth dataRings B_term : Nat}
+    {A_term : Fin termRank → Fin termWidth → R60} {T_term : Fin termRank → R60}
+    (fork : WhiteoutLeafFork mode termRank termWidth dataRings A_term T_term B_term) :
+    let xExt := fork.witness
+    let eExt := fork.error
+    let W_L := fork.signed
+    -- (1) Exact ring opening `A_term · xExt + eExt = T_term`
+    (∀ r : Fin termRank, (fun k => dotR60 (A_term r) xExt k + eExt r k) = T_term r) ∧
+    -- (2) Extracted `W_L` has every digit strictly in `{0, 1}` / `{-2, -1, 0, 1}` and matches `xExt`
+    (∀ (i : Fin dataRings) (k : Fin 64), mode.ValidDigitInt (W_L i k)) ∧
+    (∀ i : Fin dataRings,
+      intToRq P60 64 (W_L i) = xExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt fork.dataLeWidth⟩) ∧
+    -- (3) Any competing opening `(x', e')` with `(intToRq x', intToRq e') ≠ (xExt, eExt)` yields
+    --     an explicit short `[A_term | I]` Module-SIS collision!
+    (∀ (x' : Fin termWidth → Fin 64 → Int) (e' : Fin termRank → Fin 64 → Int) (B_alt : Nat),
+      l2Sq x' e' ≤ B_alt →
+      (∀ r : Fin termRank,
+        (fun k => dotR60 (A_term r) (fun c => intToRq P60 64 (x' c)) k + intToRq P60 64 (e' r) k) =
+          T_term r) →
+      ((∃ c : Fin termWidth, intToRq P60 64 (x' c) ≠ xExt c) ∨
+       (∃ r : Fin termRank, intToRq P60 64 (e' r) ≠ eExt r)) →
+      Nonempty (LeafWhiteoutMsisCollision termRank termWidth A_term
+        (2 * (2 * (B_term + B_term) + (64 * 4) * (64 * 4) * B_alt)))) := by
+  obtain ⟨opened, agrees, binding⟩ := whiteout_response_extract fork.toWhiteoutResponses
+  exact ⟨opened, fun i k => (mode.vanish_centeredF60_iff _).mp (fork.vanishOk i k), agrees, binding⟩
+
 /-- Number of small-digit planes encoding a folded coefficient (`14` for 1-bit, `8` for 2-bit). -/
 def DigitMode.foldPlanes : DigitMode → Nat
   | .oneBit => 14
@@ -3535,7 +3615,7 @@ theorem DigitMode.recomposeFold_bound (mode : DigitMode) (digits : Nat → Int)
 with 2-fork rewinding on each block `j`'s quinary fold challenge `c_j ≠ c'_j` (`‖c_j - c'_j‖_∞ ≤ 4`)
 and folded witnesses `wFork1 j`, `wFork2 j` recomposed from layer `h + 1`'s small-digit planes
 (`foldPlanes = 14` for 1-bit, `8` for 2-bit — **zero `Short` / `wBound` field assumed**!). -/
-structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
+structure LayerFork (mode : DigitMode) (pcsRank m rBlk : Nat)
     (A_inner : Fin pcsRank → Fin rBlk → R60) where
   T : Fin m → Fin pcsRank → R60
   -- Per-block 2-fork quinary challenges differing ONLY at block `j`
@@ -3546,11 +3626,6 @@ structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
   -- Raw digit planes extracted from layer `h + 1` on both forks for each block `j`
   wDigits1 : Fin m → Fin rBlk → Fin 64 → Nat → Int
   wDigits2 : Fin m → Fin rBlk → Fin 64 → Nat → Int
-  -- Layer `h + 1`'s vanishing check guarantees every digit plane lies in `{0, 1}` / `{-2, -1, 0, 1}`
-  wDigitsValid1 : ∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64) (p : Nat),
-    p < mode.foldPlanes → mode.ValidDigitInt (wDigits1 j i k p)
-  wDigitsValid2 : ∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64) (p : Nat),
-    p < mode.foldPlanes → mode.ValidDigitInt (wDigits2 j i k p)
   -- Subtracted commit equation on the `j`-th fork: `A_inner · (wFork1 j - wFork2 j) = Δc_j · T_j`
   forkCommitEq : ∀ (j : Fin m) (r : Fin pcsRank),
     let w1 (i : Fin rBlk) (k : Fin 64) := mode.recomposeFold (wDigits1 j i k)
@@ -3566,24 +3641,37 @@ structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
     let x_ji := mulRq P60 64 uInv (fun t => intToRq P60 64 w1 t - intToRq P60 64 w2 t)
     mode.vanishPoly (embedF4 (x_ji k)) = 0
 
-/-- **Single-Hop Recursive Layer Extraction (`recursive_layer_step_extract`)**:
-Derives `|w_h| ≤ mode.foldBound` bottom-up from layer `h + 1`'s vanishing-checked digits via
-`DigitMode.recomposeFold_bound` (zero `wBound` precondition!), extracts `W_h` strictly in
-`{0, 1}` / `{-2, -1, 0, 1}` opening `T_j`, and proves uniqueness up to an explicit
-`InnerMsisCollision` with `‖v‖_∞ ≤ 2 * mode.foldBound + 256 * mode.dMax` (`≤ 33,280`,
-`BKZ ≥ 974`, **`> 258`-bit quantum MSIS** at `PCS_RANK = 12`!)! -/
-theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
+/-- The field witness at a fork, before any claim about its digit range. -/
+def LayerFork.witness {mode : DigitMode} {pcsRank m rBlk : Nat}
+    {A : Fin pcsRank → Fin rBlk → R60} (step : LayerFork mode pcsRank m rBlk A)
+    (j : Fin m) (i : Fin rBlk) (k : Fin 64) : Int :=
+  let δ := intToRq P60 64 (fun t => step.cFork1 j t - step.cFork2 j t)
+  let w₁ t := mode.recomposeFold (step.wDigits1 j i t)
+  let w₂ t := mode.recomposeFold (step.wDigits2 j i t)
+  centeredF60 (mulRq P60 64 (invRq P60 3 ZETA16 δ)
+    (fun t => intToRq P60 64 w₁ t - intToRq P60 64 w₂ t) k)
+
+structure RecursiveLayerStep (mode : DigitMode) (pcsRank m rBlk : Nat)
+    (A_inner : Fin pcsRank → Fin rBlk → R60) extends LayerFork mode pcsRank m rBlk A_inner where
+  -- Layer `h + 1`'s vanishing check guarantees every digit plane lies in `{0, 1}` / `{-2, -1, 0, 1}`
+  wDigitsValid1 : ∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64) (p : Nat),
+    p < mode.foldPlanes → mode.ValidDigitInt (wDigits1 j i k p)
+  wDigitsValid2 : ∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64) (p : Nat),
+    p < mode.foldPlanes → mode.ValidDigitInt (wDigits2 j i k p)
+
+/-- Deterministic opening at one layer, used to index the next set of planes. -/
+theorem layer_fork_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
     {A_inner : Fin pcsRank → Fin rBlk → R60}
     (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) :
-    ∃ W_h : Fin m → Fin rBlk → Fin 64 → Int,
-      (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (W_h j i k)) ∧
-      (∀ (j : Fin m) (r : Fin pcsRank),
-        dotR60 (A_inner r) (fun i => intToRq P60 64 (W_h j i)) = step.T j r) ∧
-      (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
-        (∀ i k, mode.ValidDigitInt (W_alt i k)) →
-        (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
-        (∃ i k, W_alt i k ≠ W_h j i k) →
-        Nonempty (InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax))) := by
+    let W_h := step.witness
+    (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (W_h j i k)) ∧
+    (∀ (j : Fin m) (r : Fin pcsRank),
+      dotR60 (A_inner r) (fun i => intToRq P60 64 (W_h j i)) = step.T j r) ∧
+    (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
+      (∀ i k, mode.ValidDigitInt (W_alt i k)) →
+      (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
+      (∃ i k, W_alt i k ≠ W_h j i k) →
+      Nonempty (InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax))) := by
   let wFork1 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : Int := mode.recomposeFold (step.wDigits1 j i k)
   let wFork2 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : Int := mode.recomposeFold (step.wDigits2 j i k)
   have hBound1 (j : Fin m) (i : Fin rBlk) (k : Fin 64) : (wFork1 j i k).natAbs ≤ mode.foldBound :=
@@ -3595,7 +3683,7 @@ theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
     let uInv := invRq P60 3 ZETA16 fDiff
     mulRq P60 64 uInv (fun t => intToRq P60 64 (wFork1 j i) t - intToRq P60 64 (wFork2 j i) t)
   let W_h : Fin m → Fin rBlk → Fin 64 → Int := fun j i k => centeredF60 (xExt j i k)
-  refine ⟨W_h, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_⟩
   · intro j i k
     exact (mode.vanish_centeredF60_iff _).mp (step.vanishOk j i k)
   · intro j r
@@ -3605,7 +3693,7 @@ theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
     have hUnit := p60_lyubashevsky_seiler 3 δInt (step.cForkNeq j)
       (fun k => Nat.le_trans (step.cForkBound j k) (by decide))
     have hMulL : mulRq P60 64 uInv fDiff = oneRq P60 64 := hUnit.2.2
-    have hW : (fun i => intToRq P60 64 (W_h j i)) = xExt j :=
+    have hW : (fun i => intToRq P60 64 (step.witness j i)) = xExt j :=
       funext fun i => intToRq_centeredF60_id (xExt j i)
     rw [hW]
     have hsc := congrArg (mulRq P60 64 uInv) (step.forkCommitEq j r)
@@ -3673,6 +3761,25 @@ theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
       exact hne0 hW_eq
     exact ⟨⟨v, hNz, hInf, hSq, hKer⟩⟩
 
+/-- **Single-Hop Recursive Layer Extraction (`recursive_layer_step_extract`)**:
+Derives `|w_h| ≤ mode.foldBound` bottom-up from layer `h + 1`'s vanishing-checked digits via
+`DigitMode.recomposeFold_bound` (zero `wBound` precondition!), extracts `W_h` strictly in
+`{0, 1}` / `{-2, -1, 0, 1}` opening `T_j`, and proves uniqueness up to an explicit
+`InnerMsisCollision` with `‖v‖_∞ ≤ 2 * mode.foldBound + 256 * mode.dMax` (`≤ 66,048` for the two-bit mode). -/
+theorem recursive_layer_step_extract {mode : DigitMode} {pcsRank m rBlk : Nat}
+    {A_inner : Fin pcsRank → Fin rBlk → R60}
+    (step : RecursiveLayerStep mode pcsRank m rBlk A_inner) :
+    ∃ W_h : Fin m → Fin rBlk → Fin 64 → Int,
+      (∀ (j : Fin m) (i : Fin rBlk) (k : Fin 64), mode.ValidDigitInt (W_h j i k)) ∧
+      (∀ (j : Fin m) (r : Fin pcsRank),
+        dotR60 (A_inner r) (fun i => intToRq P60 64 (W_h j i)) = step.T j r) ∧
+      (∀ (j : Fin m) (W_alt : Fin rBlk → Fin 64 → Int),
+        (∀ i k, mode.ValidDigitInt (W_alt i k)) →
+        (∀ r : Fin pcsRank, dotR60 (A_inner r) (fun i => intToRq P60 64 (W_alt i)) = step.T j r) →
+        (∃ i k, W_alt i k ≠ W_h j i k) →
+        Nonempty (InnerMsisCollision pcsRank rBlk A_inner (2 * mode.foldBound + 256 * mode.dMax))) :=
+  ⟨step.witness, layer_fork_extract step⟩
+
 /-- The recursive hiding PCS chain runs from layer 0 to a single
 Whiteout terminal column of at most 256 rings at layer L. -/
 inductive FastPcsChain (mode : DigitMode) (pcsRank m rBlk termRank termWidth dataRings B_term : Nat)
@@ -3707,8 +3814,7 @@ extracting:
 - For `L = depth + 1` (recursive chain): exact small-digit top witness `W_0 : Fin m → Fin rBlk → Fin 64 → Int`
   (`{0, 1}` or `{-2, -1, 0, 1}`) opening every block `step.T j` AND certifying all intermediate
   layers `1 .. L` all the way to the Whiteout leaf, unique at EVERY layer up to
-  `InnerMsisCollision` (`‖v‖_∞ ≤ 2 · mode.foldBound + 256 · mode.dMax ≤ 33,280`,
-  `BKZ ≥ 974`, **`> 258`-bit quantum MSIS** at `PCS_RANK = 12`!)! -/
+  `InnerMsisCollision` (`‖v‖_∞ ≤ 2 · mode.foldBound + 256 · mode.dMax ≤ 66,048` for the two-bit mode). -/
 theorem fast_hiding_pcs_bottom_up_extraction
     {mode : DigitMode} {pcsRank m rBlk termRank termWidth dataRings B_term : Nat}
     {A_inner : Fin pcsRank → Fin rBlk → R60}
@@ -3748,6 +3854,228 @@ theorem fast_hiding_pcs_bottom_up_extraction
     refine ⟨W_0, hValid, hOpen, fun j W_alt hAV hAO hAN => ?_⟩
     obtain ⟨col⟩ := hUniq j W_alt hAV hAO hAN
     exact ⟨.inner 0 col⟩
+
+/-! ## Stepped radix-four openings -/
+
+namespace Stepped
+
+/-- Recursive widths balance the folded vector against 64 logical
+rings per block. The last fold also uses a 1024-ring prefix. -/
+def scheduledWidth (size : Nat) :=
+  if size ≤ 32768 then 1024 else if size ≤ 131072 then 2048
+  else if size ≤ 524288 then 4096 else R_BLK_STEPPED
+
+theorem schedule_bounds {size next : Nat} (shrinks : next ≤ size)
+    (fits : size ≤ MAX_BLOCKS_STEPPED * R_BLK_STEPPED) :
+    scheduledWidth next ≤ scheduledWidth size ∧ scheduledWidth size ≤ R_BLK_STEPPED ∧
+    (size + scheduledWidth size - 1) / scheduledWidth size ≤ MAX_BLOCKS_STEPPED := by
+  unfold scheduledWidth R_BLK_STEPPED MAX_BLOCKS_STEPPED at *
+  repeat' split
+  all_goals omega
+
+/-- The packed blind bank occupies 64 positions. The i32 accumulation
+check includes partials, packed blinds and the separate mask. Only the
+two-bit data positions use the small quinary tail estimate. -/
+theorem column_layout :
+    let columns := (24 * 1024 + 1023) / 1024
+    let masks := (5 * (7 + (24 * 1024 : Nat).nextPowerOfTwo.log2) + 3) / 4
+    let blind := LEAF_RINGS_STEPPED - PCS_RANK_FAST - 1024 - 24 - masks
+    columns = 24 ∧ columns ≤ 512 ∧ masks = 28 ∧ blind = 64 ∧
+    (rootBlindRings true + blind - 1) / blind = 6 ∧
+    columns * 64 * 2 * 2 = 6144 ∧
+    columns * 64 * 2 * 2048 + 16384 < 2^31 ∧
+    128 * 48 + 51 + 45 ≤ R_BLK_STEPPED := by decide +kernel
+
+/-- Even before pads, low digits and higher tree levels, the parent
+contributes its entire folded block and 64 logical rings per live image.
+These two terms already preclude a ten-column recursive landing. -/
+theorem next_size_floor {size stride next : Nat}
+    (recursive : 24 * 1024 < size)
+    (live : size ≤ stride * scheduledWidth size)
+    (planes : 8 * (scheduledWidth size + (48 + 16) * stride) ≤ next) :
+    20992 ≤ next ∧ 21 ≤ (next + 1023) / 1024 := by
+  revert live planes
+  unfold scheduledWidth R_BLK_STEPPED
+  repeat' split
+  all_goals intro live planes; omega
+
+abbrev Matrix := Fin PCS_RANK_FAST → Fin R_BLK_STEPPED → R60
+
+def keyPrefix (A : Matrix) {r : Nat} (h : r ≤ R_BLK_STEPPED) :=
+  fun row (i : Fin r) => A row (i.castLE h)
+
+private def extend {r n : Nat} (v : Fin r → Fin 64 → Int) (i : Fin n) : Fin 64 → Int :=
+  if h : i.val < r then v ⟨i.val, h⟩ else fun _ => 0
+
+private theorem dot_extend {r n : Nat} (h : r ≤ n) (a : Fin n → R60)
+    (v : Fin r → Fin 64 → Int) :
+    dotR60 a (fun i => intToRq P60 64 (extend v i)) =
+      dotR60 (fun i => a (i.castLE h)) (fun i => intToRq P60 64 (v i)) := by
+  induction h with
+  | refl =>
+    have eq : (extend v : Fin r → Fin 64 → Int) = v := by
+      funext i
+      exact dite_eq_left i.isLt
+    rw [eq]
+    rfl
+  | @step n hn ih =>
+    have last : intToRq P60 64 (extend v (Fin.last n)) = zeroRq P60 64 := by
+      simp only [extend, Fin.val_last, Nat.not_lt.mpr hn, ↓reduceDIte]
+      funext k
+      change paper% intToFq P60 0 = 0
+      rfl
+    funext k
+    unfold dotR60
+    rw [List.finRange_succ_last, List.foldr_append, List.foldr_map, List.foldr_cons,
+      List.foldr_nil]
+    simp only [last, uprot% mulRq_zero_right, Semiring.add_zero]
+    exact congrFun (ih (fun i => a i.castSucc)) k
+
+/-- Padding a prefix collision with literal zero rings gives a collision
+on the original universal matrix, including its full kernel equation. -/
+theorem prefix_collision {A : Matrix} {r b : Nat} (h : r ≤ R_BLK_STEPPED)
+    (c : InnerMsisCollision PCS_RANK_FAST r (keyPrefix A h) b) :
+    Nonempty (InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A b) := by
+  let v : Fin R_BLK_STEPPED → Fin 64 → Int := extend c.v
+  have small (i : Fin R_BLK_STEPPED) (k : Fin 64) : (v i k).natAbs ≤ b := by
+    unfold v extend
+    split
+    · exact c.infBound _ _
+    · exact Nat.zero_le _
+  refine ⟨⟨v, ?_, small, uprot% vecSq64_bound_const v b small, ?_⟩⟩
+  · obtain ⟨i, k, ne⟩ := c.nonzero
+    refine ⟨i.castLE h, k, ?_⟩
+    simp only [v, extend, Fin.val_castLE, i.isLt, ↓reduceDIte]
+    exact ne
+  · intro row
+    exact (dot_extend h (A row) c.v).trans (c.kernel row)
+
+abbrev Planes (n : Nat) := Fin n → Fin 64 → Nat → Int
+
+def Valid {n : Nat} (d : Planes n) : Prop :=
+  ∀ i k p, p < 8 → IsDigit2Int (d i k p)
+
+/-- `n` logical rings at the parent's fold offset. Widths can follow
+8192, 4096, 2048, 1024 or any other nonincreasing sequence of key prefixes. -/
+structure Shape (cap n : Nat) where
+  m : Nat
+  r : Nat
+  offset : Nat
+  blocks : 0 < m ∧ m ≤ MAX_BLOCKS_STEPPED
+  positive : 0 < r
+  step : r ≤ cap
+  width : r ≤ R_BLK_STEPPED
+  fits : 8 * (offset + n) ≤ m * r
+
+variable {cap n rank width B depth : Nat} {A : Matrix} {term : Fin rank → Fin width → R60}
+
+abbrev Fork (A : Matrix) (s : Shape cap n) :=
+  LayerFork .twoBit PCS_RANK_FAST s.m s.r (keyPrefix A s.width)
+
+/-- Read eight consecutive planes per logical coefficient, crossing
+block boundaries at the current width. -/
+def readPlanes (s : Shape cap n) (f : Fork A s) : Planes n :=
+  fun i k p =>
+    let t := 8 * (s.offset + i.val) + k.val / 8
+    have lt : t < s.m * s.r := by have := s.fits; unfold t; omega
+    f.witness ⟨t / s.r, (Nat.div_lt_iff_lt_mul s.positive).mpr lt⟩
+      ⟨t % s.r, Nat.mod_lt _ s.positive⟩ ⟨8 * (k.val % 8) + p % 8, by omega⟩
+
+/-- One signed column, with twelve positions reserved for low remainders.
+The signed bound below is a hypothesis on the extracted data positions.
+It does not follow from the response norm or constrain the auxiliary masks. -/
+structure Leaf (term : Fin rank → Fin width → R60) (B n : Nat) where
+  data : Nat
+  offset : Nat
+  fits : offset + n ≤ data
+  capacity : data + PCS_RANK_FAST ≤ LEAF_RINGS_STEPPED
+  root : Fin rank → R60
+  fork : WhiteoutResponses rank width data term root B
+  checked : ∀ i k, (fork.signed i k).natAbs ≤ 16384
+
+def Leaf.planes (l : Leaf term B n) : Planes n :=
+  fun i k => layerDigit false (l.fork.signed ⟨l.offset + i.val, by have := l.fits; omega⟩ k)
+
+theorem Leaf.planes_exact (l : Leaf term B n) (i : Fin n) (k : Fin 64) :
+    (∀ p, p < 8 → IsDigit2Int (l.planes i k p)) ∧
+    DigitMode.twoBit.recomposeFold (l.planes i k) =
+      l.fork.signed ⟨l.offset + i.val, by have := l.fits; omega⟩ k := by
+  let j : Fin l.data := ⟨l.offset + i.val, by have := l.fits; omega⟩
+  have h := l.checked j k
+  obtain ⟨hd, _, eq⟩ := layer_digits_exact false (l.fork.signed j k) (by simp; omega)
+  have shift (d : Nat → Int) :
+      DigitMode.twoBit.recomposeFold d = recomposeCentered2Bit 8 d + 10922 := by
+    simp [DigitMode.recomposeFold, recomposeSigned2Bit, recomposeUnsigned2Bit,
+      recomposeCentered2Bit, sumR]
+    omega
+  exact ⟨hd, (shift _).trans eq⟩
+
+/-- Each fork has two descendant openings for each challenged block.
+The indices tie the actual descendant planes to the two parent equations.
+Only the leaf takes a range check as input. -/
+inductive Chain (A : Matrix) (term : Fin rank → Fin width → R60) (B : Nat) :
+    Nat → Nat → (n : Nat) → Planes n → Type where
+  | leaf {cap n : Nat} (l : Leaf term B n) : Chain A term B cap 0 n l.planes
+  | layer {cap depth n : Nat} (s : Shape cap n) (f : Fork A s)
+      (left : ∀ j, Chain A term B s.r depth s.r (f.wDigits1 j))
+      (right : ∀ j, Chain A term B s.r depth s.r (f.wDigits2 j)) :
+      Chain A term B cap (depth + 1) n (readPlanes s f)
+
+def Leaf.Opened (l : Leaf term B n) (alt budget : Nat) : Prop :=
+  let f := l.fork
+  l.data ≤ 1140 ∧ l.data + PCS_RANK_FAST ≤ LEAF_RINGS_STEPPED ∧
+  (∀ i k, (f.signed i k).natAbs ≤ 16384) ∧
+  (∀ i, intToRq P60 64 (f.signed i) = f.witness (i.castLE f.dataLeWidth)) ∧
+  (∀ r, (fun k => dotR60 (term r) f.witness k + f.error r k) = l.root r) ∧
+  (∀ (x : Fin width → Fin 64 → Int) (e : Fin rank → Fin 64 → Int),
+    l2Sq x e ≤ alt →
+    (∀ r, (fun k => dotR60 (term r) (fun i => intToRq P60 64 (x i)) k +
+        intToRq P60 64 (e r) k) = l.root r) →
+    ((∃ i, intToRq P60 64 (x i) ≠ f.witness i) ∨
+     (∃ r, intToRq P60 64 (e r) ≠ f.error r)) →
+    Nonempty (LeafWhiteoutMsisCollision rank width term budget))
+
+def Opened (s : Shape cap n) (f : Fork A s) : Prop :=
+  (∀ j i k, IsDigit2Int (f.witness j i k)) ∧
+  (∀ j r, dotR60 (keyPrefix A s.width r) (fun i => intToRq P60 64 (f.witness j i)) = f.T j r) ∧
+  (∀ j (v : Fin s.r → Fin 64 → Int), (∀ i k, IsDigit2Int (v i k)) →
+    (∀ r, dotR60 (keyPrefix A s.width r) (fun i => intToRq P60 64 (v i)) = f.T j r) →
+    (∃ i k, v i k ≠ f.witness j i k) →
+    Nonempty (InnerMsisCollision PCS_RANK_FAST R_BLK_STEPPED A 66048))
+
+/-- Keep the openings and binding conclusions at every node of the rewind tree. -/
+def Chain.Extracted (alt budget : Nat) :
+    ∀ {cap depth n : Nat} {d : Planes n}, Chain A term B cap depth n d → Prop
+  | _, _, _, _, .leaf l => l.Opened alt budget
+  | _, _, _, _, .layer s f left right =>
+    Opened s f ∧ (∀ j, (left j).Extracted alt budget) ∧ (∀ j, (right j).Extracted alt budget)
+
+theorem bottom_up {d : Planes n} (chain : Chain A term B cap depth n d)
+    {alt budget : Nat} (bound : 2 * (2 * (B + B) + 256 * 256 * alt) ≤ budget) :
+    Valid d ∧ chain.Extracted alt budget := by
+  induction chain with
+  | leaf l =>
+    obtain ⟨opened, agrees, binding⟩ := whiteout_response_extract l.fork
+    have size := l.capacity
+    change l.data + 12 ≤ 1152 at size
+    refine ⟨?_, by omega, l.capacity, l.checked, agrees, opened, ?_⟩
+    · exact fun i k => (l.planes_exact i k).1
+    · intro x e norm eq ne
+      obtain ⟨col⟩ := binding x e alt norm eq ne
+      exact ⟨⟨col.v1, col.v2, col.nonzero, Nat.le_trans col.l2Bound bound, col.kernel⟩⟩
+  | layer s f left right ih₁ ih₂ =>
+    let step : RecursiveLayerStep .twoBit PCS_RANK_FAST s.m s.r (keyPrefix A s.width) :=
+      ⟨f, fun j => (ih₁ j).1, fun j => (ih₂ j).1⟩
+    obtain ⟨digits, opens, bind⟩ := layer_fork_extract step
+    refine ⟨?_, ⟨digits, opens, ?_⟩, fun j => (ih₁ j).2, fun j => (ih₂ j).2⟩
+    · intro i k p _
+      unfold readPlanes
+      exact digits _ _ _
+    · intro j v valid eq ne
+      obtain ⟨col⟩ := bind j v valid eq ne
+      exact prefix_collision s.width col
+
+end Stepped
 
 end Spliff.FastHidingPcs
 
@@ -3815,6 +4143,14 @@ open PositiveConeGram.AxiomAudit in
   Spliff.FastHidingPcs.lhl_root_entropy_surplus_255_slots
   Spliff.FastHidingPcs.dual_mlwe_blinding_dimension_certified
   Spliff.FastHidingPcs.fast_pcs_rank12_8sigma_and_msis_200bit_certified
+  Spliff.FastHidingPcs.stepped_fold_margins
+  Spliff.FastHidingPcs.stepped_stat_lhl_layout
+  Spliff.FastHidingPcs.whiteout_response_extract
+  Spliff.FastHidingPcs.layer_fork_extract
+  Spliff.FastHidingPcs.Stepped.next_size_floor
+  Spliff.FastHidingPcs.Stepped.prefix_collision
+  Spliff.FastHidingPcs.Stepped.Leaf.planes_exact
+  Spliff.FastHidingPcs.Stepped.bottom_up
   Spliff.FastHidingPcs.whiteout_1col_leaf_256_msis_130bit_certified
   Spliff.FastHidingPcs.whiteout_1col_leaf_extract
   Spliff.FastHidingPcs.recursive_layer_step_extract

@@ -30,6 +30,49 @@ fn element(words: &[u32]) -> E4 {
     }))
 }
 
+pub(crate) fn blocks(
+    engine: &CudaAmpereEngine,
+    key: &[[u64; 128]],
+    digits: &[i8],
+    privacy: PrivacyMode,
+) -> Proof<Vec<spliff_prover::stage1::BlockSpectrum>> {
+    const BLOCK: usize = spliff_verify::pcs::PCS_BLOCK * 64;
+    let n = digits.len().div_ceil(BLOCK);
+    if !(1..=spliff_verify::pcs::layers::MAX_BLOCKS).contains(&n)
+        || !digits.len().is_multiple_of(64)
+    {
+        return Err(ProveError::Unsupported);
+    }
+    let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
+    let _ctx = gpu.d.bind().map_err(failure)?;
+    let ptr = gpu
+        .d
+        .alloc(128 << 20)
+        .map_err(|_| ProveError::Unsupported)?;
+    gpu.touch(privacy);
+    let prior = std::mem::take(&mut gpu.times);
+    let mut out = Vec::with_capacity(n);
+    let result = digits
+        .chunks(64 * BLOCK)
+        .enumerate()
+        .try_for_each(|(i, d)| {
+            tree_stripe(
+                &mut gpu,
+                privacy,
+                ptr,
+                (i == 0).then_some(key),
+                Stripe::Byte(d),
+                &mut out,
+            )
+        });
+    gpu.finish_phase("blocks", prior);
+    let retired = gpu.retire_buffers(&[ptr]);
+    let scrub = gpu.scrub();
+    retired.and(scrub).map_err(failure)?;
+    result.map_err(failure)?;
+    Ok(out)
+}
+
 pub(crate) fn run(
     engine: &CudaAmpereEngine,
     input: &Radix4Tail<'_>,
@@ -141,4 +184,294 @@ pub(crate) fn run(
     let scrub = gpu.scrub();
     retired.and(scrub).map_err(failure)?;
     result.map_err(failure)
+}
+
+#[path = "digit_range.rs"]
+mod digit_range;
+use spliff_prover::stage1::{BlockSpectrum, DigitRange, DigitsHandle, Radix4Weights};
+
+// Acquire the session per pass. Host work between passes can use Rayon.
+// Device storage stays registered with its original session until Drop.
+struct Allocation<'a> {
+    engine: &'a CudaAmpereEngine,
+    ptr: DevicePtr,
+}
+
+impl<'a> Allocation<'a> {
+    fn new(engine: &'a CudaAmpereEngine, bytes: usize) -> Proof<Self> {
+        let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
+        let _ctx = gpu.d.bind().map_err(failure)?;
+        let ptr = gpu.d.alloc(bytes).map_err(|_| ProveError::Unsupported)?;
+        Ok(Self { engine, ptr })
+    }
+
+    fn phase<T>(&self, phase: &str, run: impl FnOnce(&mut Session) -> Result<T>) -> Proof<T> {
+        let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
+        let _ctx = gpu.d.bind().map_err(failure)?;
+        let prior = std::mem::take(&mut gpu.times);
+        let result = run(&mut gpu);
+        gpu.finish_phase(phase, prior);
+        result.map_err(failure)
+    }
+}
+
+impl Drop for Allocation<'_> {
+    fn drop(&mut self) {
+        let mut gpu = self
+            .engine
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cleanup = gpu
+            .d
+            .bind()
+            .and_then(|_ctx| gpu.retire_buffers(&[self.ptr]));
+        if let Err(msg) = cleanup {
+            gpu.retire_session();
+            eprintln!("CUDA digit cleanup failed: {msg}");
+        }
+    }
+}
+
+struct Digits<'a> {
+    storage: Allocation<'a>,
+    width: usize,
+    rings: usize,
+    // Only whole blocks with identical logical zero input share an image.
+    blocks: Vec<u32>,
+    positions: Vec<usize>,
+}
+
+pub(crate) fn upload<'a>(
+    engine: &'a CudaAmpereEngine,
+    source: spliff_prover::stage1::DigitSource<'_>,
+    width: usize,
+    privacy: PrivacyMode,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    if privacy != PrivacyMode::ZkStructuralZeroSkip
+        || !matches!(width, 1024 | 2048 | 4096 | 8192)
+        || source.rings == 0
+        || source.rings > 1 << 24
+        || source.rings > width / 8 * spliff_verify::pcs::layers::MAX_BLOCKS
+    {
+        return Err(ProveError::Unsupported);
+    }
+    let rings = source.rings * 8;
+    let storage = Allocation::new(engine, rings * 64)?;
+    // Materialize checked i16s before taking the session mutex. Rayon
+    // may schedule another proof on this thread while reading the layer.
+    let coefficients = source.coefficients()?;
+    let mut blocks = Vec::with_capacity(rings.div_ceil(width));
+    let mut zero = None;
+    let positions = coefficients
+        .chunks(width / 8)
+        .enumerate()
+        .map(|(i, rows)| {
+            let idx = blocks.len();
+            if rows.len() == width / 8 && rows.iter().all(|r| *r == [0; 64]) {
+                if let Some(shared) = zero {
+                    return shared;
+                }
+                zero = Some(idx);
+            }
+            blocks.push(i as u32);
+            idx
+        })
+        .collect();
+    storage.phase("digits", |gpu| {
+        let encode = gpu.d.function(c"digit_encode")?;
+        gpu.begin()?;
+        let narrow = u32::from(source.narrow);
+        for (i, chunk) in coefficients
+            .as_flattened()
+            .chunks(RING_BYTES / 2)
+            .enumerate()
+        {
+            if i != 0 {
+                gpu.times.stream_syncs += 1;
+                gpu.d.sync(gpu.compute)?;
+            }
+            gpu.stage_digits(gpu.ring, chunk)?;
+            let dest = storage.ptr + (i * RING_BYTES * 4) as u64;
+            let n = chunk.len() as u32;
+            gpu.start_interval("digit_encode")?;
+            launch!(gpu,@encode,[n.div_ceil(256),1,1],256,gpu.ring,dest,n,narrow);
+            gpu.end_interval()?;
+        }
+        gpu.times.stream_syncs += 1;
+        gpu.d.sync(gpu.compute)?;
+        gpu.collect_intervals()?;
+        gpu.complete();
+        Ok(())
+    })?;
+    Ok(Box::new(Digits {
+        storage,
+        width,
+        rings,
+        blocks,
+        positions,
+    }))
+}
+
+impl DigitsHandle for Digits<'_> {
+    fn download(&self, out: &mut [i8]) -> Proof<()> {
+        if out.len() != self.rings * 64 {
+            return Err(ProveError::Layout);
+        }
+        self.storage.phase("digit_fallback", |gpu| {
+            gpu.begin()?;
+            for (i, chunk) in out.chunks_mut(RING_BYTES).enumerate() {
+                let words =
+                    gpu.read(self.storage.ptr + (i * RING_BYTES) as u64, chunk.len() / 4)?;
+                for (dst, &word) in chunk.chunks_exact_mut(4).zip(words) {
+                    dst.copy_from_slice(&word.to_le_bytes().map(|b| b as i8));
+                }
+            }
+            gpu.complete();
+            Ok(())
+        })
+    }
+
+    fn blocks(&self, key: &[[u64; 128]]) -> Proof<Vec<BlockSpectrum>> {
+        const WORDS: usize = S1_RANK * 256;
+        // Reuse 128 MiB of spectrum scratch across stripes. A logical
+        // block can span up to four physical 2048-ring tiles.
+        const SPECTRUM: usize = 128 << 20;
+        const PAGE: usize = RING_BYTES / (4 * WORDS);
+        let stride = key.len() / S1_RANK;
+        if key.len() != stride * S1_RANK
+            || !matches!(stride, 2048 | 4096 | 8192)
+            || stride < self.width
+        {
+            return Err(ProveError::Unsupported);
+        }
+        let tiles = self.width.div_ceil(2048);
+        let stripe = 64 / tiles;
+        let bytes = (key.len() + 64) * 128 * 8 + self.blocks.len() * 4;
+        let extra = if bytes > PROJECTION_BYTES { bytes } else { 0 };
+        let scratch = Allocation::new(self.storage.engine, SPECTRUM + extra)?;
+        let unique = self.storage.phase("blocks", |gpu| {
+            let spectrum = gpu.d.function(c"splf_spectrum")?;
+            let dot = gpu.d.function(c"splf_tree_dot")?;
+            let join = gpu.d.function(c"digit_join")?;
+            let key_ptr = if extra == 0 {
+                gpu.projection
+            } else {
+                scratch.ptr + SPECTRUM as u64
+            };
+            let basis = key_ptr + (key.len() * 128 * 8) as u64;
+            let ids = basis + 64 * 128 * 8;
+            let mut out = Vec::with_capacity(self.blocks.len());
+            gpu.begin()?;
+            gpu.stage_parts(
+                key_ptr,
+                [
+                    Session::as_words(key.as_flattened()),
+                    Session::as_words(SPECTRUM_BASIS.as_flattened()),
+                    &self.blocks,
+                ],
+            )?;
+            gpu.times.upload_bytes += bytes as u64;
+            let tiles = tiles as u32;
+            for (page, ids_host) in self.blocks.chunks(PAGE).enumerate() {
+                for first in (0..ids_host.len()).step_by(stripe) {
+                    let n = (ids_host.len() - first).min(stripe) as u32;
+                    let map = ids + ((page * PAGE + first) * 4) as u64;
+                    let dst = gpu.ring + (first * WORDS * 4) as u64;
+                    gpu.start_interval("splf_spectrum")?;
+                    launch!(gpu,@spectrum,[n*tiles*2048,1,1],128,self.storage.ptr,basis,scratch.ptr,
+                            gpu.program,self.rings as u32,self.width as u32,map);
+                    gpu.end_interval()?;
+                    gpu.start_interval("splf_tree_dot")?;
+                    let partial = if tiles == 1 { dst } else { gpu.tile };
+                    launch!(gpu,@dot,[n*tiles,S1_RANK as u32,1],128,scratch.ptr,key_ptr,partial,
+                        gpu.program,stride as u32,tiles);
+                    if tiles > 1 {
+                        launch!(gpu,@join,[n,S1_RANK as u32,1],128,gpu.tile,dst,tiles);
+                    }
+                    gpu.end_interval()?;
+                }
+                // No readback barriers between stripes of this page.
+                out.extend(spectra(gpu.read(gpu.ring, ids_host.len() * WORDS)?));
+            }
+            gpu.complete();
+            Ok(out)
+        })?;
+        if self.positions.len() == unique.len() {
+            return Ok(unique);
+        }
+        Ok(self.positions.iter().map(|&i| unique[i]).collect())
+    }
+
+    fn partials(&self, weights: &[E4]) -> Proof<Vec<[E4; 64]>> {
+        if weights.len() != self.width {
+            return Err(ProveError::Layout);
+        }
+        self.storage.phase("partials", |gpu| {
+            let partial = gpu.d.function(c"digit_partial")?;
+            let n = self.rings.div_ceil(self.width);
+            let width = self.width as u32;
+            let mut out = Vec::with_capacity(n);
+            gpu.begin()?;
+            gpu.stage_u64s(gpu.program, [limbs(weights)])?;
+            let chunk = RING_BYTES / (64 * BYTES);
+            for i in (0..n).step_by(chunk) {
+                let count = chunk.min(n - i);
+                let ptr = self.storage.ptr + (i * self.width * 64) as u64;
+                let rings = (self.rings - i * self.width) as u32;
+                gpu.start_interval("digit_partial")?;
+                launch!(gpu,@partial,[count as u32,1,1],256,ptr,gpu.program,gpu.ring,rings,width);
+                gpu.end_interval()?;
+                for row in gpu.read(gpu.ring, count * 512)?.chunks_exact(512) {
+                    out.push(std::array::from_fn(|k| element(&row[k * 8..])));
+                }
+            }
+            gpu.complete();
+            Ok(out)
+        })
+    }
+
+    fn fold(&self, coins: &[[i8; 64]], out: &mut [[i64; 64]]) -> Proof<()> {
+        if out.len() != self.width
+            || coins.len() != self.rings.div_ceil(self.width)
+            || coins.as_flattened().iter().any(|x| x.unsigned_abs() > 2)
+        {
+            return Err(ProveError::Layout);
+        }
+        let overflow = self.storage.phase("fold_digits", |gpu| {
+            let prepare = gpu.d.function(c"digit_coins")?;
+            let fold = gpu.d.function(c"digit_fold")?;
+            let finish = gpu.d.function(c"digit_finish")?;
+            let rings = self.rings as u32;
+            let width = self.width as u32;
+            let n = width * 64;
+            let blocks = coins.len() as u32;
+            let splits = blocks.div_ceil(32).min(RING_BYTES as u32 / (4 * n));
+            gpu.begin()?;
+            gpu.stage_bytes(gpu.program, coins.as_flattened())?;
+            gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
+            gpu.start_interval("digit_fold")?;
+            launch!(gpu,@prepare,[blocks.div_ceil(2),1,1],256,gpu.program,gpu.projection,blocks);
+            launch!(gpu,@fold,[width/16,splits,1],256,self.storage.ptr,gpu.projection,gpu.ring,rings,width,blocks);
+            launch!(gpu,@finish,[n/256,1,1],256,gpu.ring,gpu.program,n,splits,gpu.invalid);
+            gpu.end_interval()?;
+            let [flag, words] = gpu.read_many([(gpu.invalid, 1), (gpu.program, n as usize / 2)])?;
+            let overflow = flag[0] != 0;
+            for (pair, w) in out.as_flattened_mut().chunks_exact_mut(2).zip(words) {
+                pair[0] = i64::from(*w as i16);
+                pair[1] = i64::from((w >> 16) as i16);
+            }
+            gpu.complete();
+            Ok(overflow)
+        })?;
+        if overflow {
+            Err(ProveError::Response)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn range(&self, weights: Radix4Weights<'_>) -> Proof<Box<dyn DigitRange + '_>> {
+        digit_range::prepare(self, weights)
+    }
 }

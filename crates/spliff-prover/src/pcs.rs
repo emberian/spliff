@@ -2,11 +2,13 @@
 
 use rayon::prelude::*;
 use spliff_core::{field::*, PrivacyMode, Ring60, Slot8, Transcript, E4};
+#[cfg(any(test, not(target_family = "wasm")))]
+use spliff_verify::pcs::PCS_BLOCK;
 use spliff_verify::{
     pcs::{
         block_width_for_tree, e4_sc_next, negacyclic_bilinear, short_claim, AlignedLayerLayout,
         AlignedSeg, PcsKey, RootDigits, TensorChallenges, TreeCheckParams, DIGIT_OFFSET,
-        DIGIT_POWERS, DIGIT_SHIFT, PCS_BLOCK, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK,
+        DIGIT_POWERS, DIGIT_SHIFT, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK,
         PCS_ULO_BITS, PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, SHORT_MAX,
         SHORT_WIDTH, W_POWERS,
     },
@@ -14,6 +16,10 @@ use spliff_verify::{
 };
 
 pub mod layers;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// Committed geometric `A_inner` tree over a short-integer ring vector (`|coord| <= 16384`).
 /// Root is compressed via 32-bit `Power2Round` (`root = u_hi`, `root_lo` = 24 balanced digit rings).
@@ -173,14 +179,27 @@ fn commit_level_plane_major(
     privacy: PrivacyMode,
     repeated: &[bool],
 ) -> Vec<[i32; PM60_D]> {
+    let stride = len.div_ceil(r_blk).next_power_of_two();
+    commit_level(len, r_blk, stride, repeated, |scratch, range| {
+        scratch.commit(key, range.map(get), privacy)
+    })
+}
+
+fn commit_level(
+    len: usize,
+    r_blk: usize,
+    m_pad: usize,
+    repeated: &[bool],
+    commit: impl Fn(&mut BlockScratch, std::ops::Range<usize>) -> [Ring60; PCS_RANK] + Sync,
+) -> Vec<[i32; PM60_D]> {
     // Full blocks of encoded logical zero have the same nonzero image.
     // The key columns restart at zero in each block.
     let shared = repeated.iter().position(|&same| same).map(|j| {
         let start = j * r_blk;
-        BlockScratch::default().commit(key, (start..start + r_blk).map(get), privacy)
+        commit(&mut BlockScratch::default(), start..start + r_blk)
     });
     let m = len.div_ceil(r_blk);
-    let m_pad = m.next_power_of_two();
+    debug_assert!(m_pad >= m);
     let block_imgs: Vec<_> = (0..m)
         .into_par_iter()
         .map_init(BlockScratch::default, |scratch, j| {
@@ -189,7 +208,7 @@ fn commit_level_plane_major(
             }
             let start = j * r_blk;
             let end = (start + r_blk).min(len);
-            scratch.commit(key, (start..end).map(get), privacy)
+            commit(scratch, start..end)
         })
         .collect();
     let mut out = vec![[0i32; PM60_D]; PCS_GAMMA * m_pad];
@@ -444,13 +463,14 @@ impl LayerAdjoint {
         cols: usize,
         eta: &[E4; PCS_RANK],
     ) -> Vec<[E4; PM60_D]> {
+        let (slots, stride) = key.slots_for_width(cols);
         (0..cols)
             .into_par_iter()
             .map(|rho| {
                 // All 12 products are below 2^120. Reduce once per limb.
                 let mut acc = [[0u128; PM60_D]; 4];
                 for (k, e) in eta.iter().enumerate() {
-                    let a = &key.inner[k * PCS_BLOCK + rho];
+                    let a = &slots[k * stride + rho];
                     for (dst, &w) in acc.iter_mut().zip(&e.0) {
                         for (z, &v) in dst.iter_mut().zip(a) {
                             *z += v as u128 * w as u128;
@@ -923,7 +943,11 @@ fn fold_blocks(
             })
             .collect::<Vec<_>>()
     });
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let packed: Vec<_> = coins.iter().map(neon::Coin::new).collect();
     let product = |j: usize, x: &[i32; PM60_D]| {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return packed[j].product(x, sparse);
         #[cfg(target_arch = "x86_64")]
         if let Some(packed) = &packed {
             let (pairs, correction) = &packed[j];
@@ -936,6 +960,7 @@ fn fold_blocks(
                 return full_fold_product(pairs, correction, x);
             }
         }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         negacyclic_mul_i32_i32(&coins[j], x)
     };
     let mut folded = zeroize::Zeroizing::new(vec![[0i64; PM60_D]; width]);

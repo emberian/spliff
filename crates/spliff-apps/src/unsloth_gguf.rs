@@ -13,16 +13,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod blocks;
+pub(crate) mod blocks;
 mod catalog;
+mod integer;
+pub use integer::IntegerBank;
 mod circuit;
 mod trace;
+pub(crate) use catalog::is_pinned_catalog;
 pub use catalog::setup;
 pub use circuit::{verifier, verifier_for_statement, witness, Scope};
 pub use trace::audit;
 
 pub const REVISION: &str = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda";
-const SHA256: [&str; 2] = [
+pub(crate) const SHA256: [&str; 2] = [
     "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
 ];
@@ -34,7 +37,7 @@ const SHARED: usize = EXPERTS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u32)]
-enum Kind {
+pub(crate) enum Kind {
     F32 = 0,
     F16 = 1,
     Q8 = 8,
@@ -47,7 +50,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn parse(id: u32) -> Result<Self> {
+    pub(crate) fn parse(id: u32) -> Result<Self> {
         use Kind::*;
         Ok(match id {
             0 => F32,
@@ -63,7 +66,7 @@ impl Kind {
         })
     }
 
-    fn layout(self) -> (usize, usize) {
+    pub(crate) fn layout(self) -> (usize, usize) {
         use Kind::*;
         match self {
             F32 => (1, 4),
@@ -96,7 +99,7 @@ impl<R: Read + Seek> Header<R> {
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn value(&mut self, ty: u64) -> Result<String> {
+    fn value(&mut self, ty: u64, name: &str) -> Result<String> {
         let width = |tag| match tag {
             0 | 1 | 7 => Ok(1),
             2 | 3 => Ok(2),
@@ -112,6 +115,18 @@ impl<R: Read + Seek> Header<R> {
             let n = self.int::<8>()?;
             if n > 1 << 24 {
                 return Err("oversized GGUF array".into());
+            }
+            // Keep the small hash/config arrays needed by the full text graph.
+            if name.starts_with("qwen4exp.") && n <= 64 && matches!(elem, 5 | 7 | 10) {
+                let mut values = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    values.push(match elem {
+                        5 => self.int::<4>()?,
+                        7 => self.int::<1>()?,
+                        _ => self.int::<8>()?,
+                    });
+                }
+                return Ok(serde_json::to_string(&values)?);
             }
             if elem == 8 {
                 for _ in 0..n {
@@ -138,30 +153,33 @@ impl<R: Read + Seek> Header<R> {
 }
 
 #[derive(Debug)]
-struct Tensor {
-    kind: Kind,
-    dims: Vec<usize>,
-    offset: u64,
-    bytes: usize,
-    shard: usize,
+pub(crate) struct Tensor {
+    pub(crate) kind: Kind,
+    pub(crate) dims: Vec<usize>,
+    pub(crate) offset: u64,
+    pub(crate) bytes: usize,
+    pub(crate) shard: usize,
 }
 
-struct Model {
-    paths: [PathBuf; 2],
-    tensors: BTreeMap<String, Tensor>,
-    metadata: [BTreeMap<String, String>; 2],
+pub(crate) struct Model {
+    pub(crate) paths: [PathBuf; 2],
+    pub(crate) tensors: BTreeMap<String, Tensor>,
+    pub(crate) metadata: [BTreeMap<String, String>; 2],
 }
 
 impl Model {
-    fn open(root: &Path) -> Result<Self> {
-        let paths = std::array::from_fn(|i| {
+    pub(crate) fn paths(root: &Path) -> [PathBuf; 2] {
+        std::array::from_fn(|i| {
             root.join(format!(
                 "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-{:05}-of-00002.gguf",
                 i + 1
             ))
-        });
+        })
+    }
+
+    pub(crate) fn open(root: &Path) -> Result<Self> {
         let mut m = Self {
-            paths,
+            paths: Self::paths(root),
             tensors: BTreeMap::new(),
             metadata: Default::default(),
         };
@@ -201,7 +219,8 @@ impl Model {
         for _ in 0..k {
             let name = h.string()?;
             let ty = h.int::<4>()?;
-            if meta.insert(name, h.value(ty)?).is_some() {
+            let value = h.value(ty, &name)?;
+            if meta.insert(name, value).is_some() {
                 return Err("duplicate GGUF metadata".into());
             }
         }
@@ -308,6 +327,68 @@ impl Model {
         f.read_exact(&mut data)?;
         Ok((t.kind, data))
     }
+}
+
+pub(crate) fn co_inference_root(input: &Path) -> Result<&Path> {
+    let dir = if input.is_file() {
+        input.parent().ok_or("missing GGUF directory")?
+    } else {
+        input
+    };
+    let root = if dir.ends_with("UD-Q4_K_M") {
+        dir.parent().ok_or("missing model directory")?
+    } else {
+        dir
+    };
+    if input.is_file()
+        && input != root.join("ud-q4km.pub")
+        && !Model::paths(root).iter().any(|p| p == input)
+    {
+        return Err("expected one of the pinned Qwen4 UD-Q4_K_M shards".into());
+    }
+    Ok(root)
+}
+
+/// Resolve all three source files so a CLI output cannot replace any of them.
+pub fn co_inference_inputs(input: &Path) -> Result<[PathBuf; 3]> {
+    let root = co_inference_root(input)?;
+    let [a, b] = Model::paths(root);
+    Ok([root.join("ud-q4km.pub"), a, b])
+}
+
+/// Fixed subnetwork for the streaming demo. The UD catalog authenticates
+/// complete matrices before any rows are selected. It has no router tensor,
+/// so four rows from the shared gate act as the reduced model's router.
+pub(crate) fn co_inference_weights(input: &Path) -> Result<([u8; 32], Vec<i16>)> {
+    use crate::co_inference::{EXPERTS as N, WIDTH};
+    let root = co_inference_root(input)?;
+    let key = catalog::Catalog::load(root)?;
+    let model = Model::open(root)?;
+    let mut h = blake3::Hasher::new_derive_key("spliff/co-inference/ud-q4km/submatrix/v1");
+    let mut rows = |id, projection, count| -> Result<Vec<[i16; WIDTH]>> {
+        let (kind, data) = key.read(&model, 0, id, projection)?;
+        h.update(&key.leaf(0, id)).update(&[projection as u8]);
+        let (n, bytes) = kind.layout();
+        let width = if projection == 2 { 512 } else { 2048 };
+        let stride = width / n * bytes;
+        let mut out = Vec::new();
+        for row in data.chunks_exact(stride).take(count) {
+            let block = blocks::Block::decode(kind, &row[..bytes]);
+            out.push(std::array::from_fn(|i| block.integer(i)));
+        }
+        Ok(out)
+    };
+    let mut matrix = rows(SHARED, 0, N)?;
+    let mut down = [[0; N]; WIDTH];
+    for e in 0..N {
+        matrix.extend(rows(e, 0, 1)?);
+        matrix.extend(rows(e, 1, 1)?);
+        for (row, weights) in down.iter_mut().zip(rows(e, 2, WIDTH)?) {
+            row[e] = weights[0];
+        }
+    }
+    matrix.extend(down);
+    Ok((*h.finalize().as_bytes(), matrix.into_flattened()))
 }
 
 #[cfg(test)]

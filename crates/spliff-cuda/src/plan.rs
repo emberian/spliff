@@ -1,19 +1,22 @@
 //! Checked host side of the PTX ABI. No input-dependent schedule or ring mask.
 use crate::driver::Result;
 use spliff_core::{BitSliceOp, PrivacyMode, TableSpec};
-pub const CAP: usize = 65536;
+// Panel capacity and the device key tile are independent. Both the IMMA
+// swizzle and the quotient kernel address the key in 256-polynomial tiles.
+pub const CAP: usize = spliff_verify::b4_folded::MAX_WIDTH;
+pub const KEY_TILE_BITS: usize = 256 * 256;
 pub const MAX_K: usize = 1024;
 // The positive offset in fold_commitments must dominate all negative
 // products. This is checked independently of the i64 accumulator width.
 const _: () = assert!(MAX_K * 127 <= 131072);
 pub const MAX_SELECTORS: usize = 1 << 24;
-pub const RING_BYTES: usize = 16 << 20;
-pub const KEY_WORDS: usize = spliff_core::field::B4_RANK * 2 * CAP;
-pub const IMMA_KEY_WORDS: usize = 8 * 2 * CAP;
+pub const RING_BYTES: usize = 2 * CAP * MAX_K / 8;
+pub const KEY_WORDS: usize = spliff_core::field::B4_RANK * 2 * KEY_TILE_BITS;
+pub const IMMA_KEY_WORDS: usize = 8 * 2 * KEY_TILE_BITS;
 pub const CM_WORDS: usize = spliff_core::field::B4_RANK * 2 * 256;
 include!("limits.rs");
 pub const PLAN_WORDS: usize = 1 << 23;
-pub const INPUT_WORDS: usize = (1 << 22) + MAX_K / 2;
+pub const INPUT_WORDS: usize = RING_BYTES / 4 + MAX_K / 2;
 pub use spliff_core::b4::{simd_twiddles as twiddles, TWIDDLE_WORDS};
 // Replay uses two flat masks. Resident folds use the separate tensor layout.
 pub use spliff_cpu::panel::PROJECTIONS;
@@ -44,7 +47,14 @@ impl Work {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    Hash(crate::CompactHash),
+    KeccakRound,
+}
+
 pub struct Plan {
+    pub compiled: Option<Schedule>,
     pub work: Work,
     pub active_rings: u32,
     pub checks: u32,
@@ -65,12 +75,77 @@ pub struct Plan {
 }
 
 impl Plan {
+    // Pin complete canonical encodings, including public ties, link
+    // descriptors, scratch clears and the order of virtual Gram rows.
+    // The application IV restrictions and unlinked permutation have
+    // their own pins. A changed schedule always uses the interpreter.
+    pub fn compiled(tables: &spliff_core::SrelBundle, columns: usize) -> Option<Self> {
+        use crate::CompactHash::*;
+        use Schedule::*;
+        if !(32..=MAX_K).contains(&columns) || !columns.is_multiple_of(32) {
+            return None;
+        }
+        let [spec] = tables.tables.as_slice() else {
+            return None;
+        };
+        if !matches!(spec.num_wires, 20465 | 15962 | 8835 | 13809 | 102724) {
+            return None;
+        }
+        let digest = blake3::hash(&tables.try_encode()?).to_hex();
+        let (schedule, pairs): (_, usize) = match digest.as_str() {
+            "a8fe6369e37c6f4dbc50d8dbe867187cf3eadc4d2350dab0b6ad84468334271c"
+            | "18e2a9c0eff1b438e84eb2b3752f1f4e09c2989d888c03500342dbe55ea5e376" => {
+                (Hash(Sha256), 13312)
+            }
+            "03cf69dae44ed847c7eb5465074d4376cf8f65c991073925bbd7ba3edafdc397"
+            | "5f4d6060c4a0bc2493f71500ed59d55ed07f6dea73a41742c9b8e1ba61b9367d" => {
+                (Hash(Blake3), 6912)
+            }
+            "a020acc5816fa06abc0acfe3616a967b9e1a22139d7d8d963cc79b03c534944e" => {
+                (Hash(Simon128), 4352)
+            }
+            "b45113dac2f2b1e7cc6a6a09ef56b426e8e94e0707fffc0064cc873eb51b33e9" => {
+                (KeccakRound, 4800)
+            }
+            "4f136484a1cd6c33e6d380b3da8b10796c513493e7d13fd923b3bbf84c2597fc" => {
+                (Hash(Keccak), 55040)
+            }
+            _ => return None,
+        };
+        let words = (spec.num_wires as usize).div_ceil(256) * 8;
+        let vwords = pairs.div_ceil(128) * 4;
+        let per = (spec.num_hints + spec.public_ties) as usize * (columns / 32);
+        let batch = (RING_BYTES / ((words + vwords) * columns * 4))
+            .min(INPUT_WORDS / per)
+            .min(64);
+        (batch > 0).then_some(Self {
+            compiled: Some(schedule),
+            work: Work::Resident,
+            active_rings: (words / 8) as u32,
+            checks: 0,
+            physical: 1,
+            hot_offset: 0,
+            hot_count: 0,
+            hot_wide: 0,
+            data: Vec::new(),
+            groups: 0,
+            pair_offset: 0,
+            pairs: pairs as u32,
+            vwords: vwords as u32,
+            words: words as u32,
+            wires: spec.num_wires,
+            pack: 1,
+            columns: columns as u32,
+            batch,
+        })
+    }
+
     pub fn compact(hash: crate::CompactHash, columns: usize) -> Result<Self> {
         if !(32..=MAX_K).contains(&columns) || !columns.is_multiple_of(32) {
             return Err("compact column count must be a multiple of 32 up to 1024".into());
         }
         let (width, pairs) = hash.dimensions();
-        let pack = (CAP / width).min(64);
+        let pack = spliff_core::b4::layout(width).ok_or("compact layout")?.0;
         let words = (pack * width).div_ceil(256) * 8;
         let vwords = (pack * pairs).div_ceil(128) * 4;
         let batch = (RING_BYTES / ((words + vwords) * columns * 4))
@@ -80,6 +155,7 @@ impl Plan {
             return Err("compact panel too large".into());
         }
         Ok(Self {
+            compiled: None,
             work: Work::Replay(PrivacyMode::default()),
             active_rings: (words / 8) as u32,
             checks: 0,
@@ -377,7 +453,7 @@ impl Plan {
             }
         }
         let pair_offset = data.len();
-        // BMMA reads physical bits directly from W, so the 16 MiB
+        // BMMA reads physical bits directly from W, so the staging
         // arena stores only the remaining virtual rows in V.
         let mut pairs = 0;
         if work != Work::Trace && !spec.constraints.is_empty() {
@@ -391,7 +467,7 @@ impl Plan {
         }
         let vwords = (pack * pairs).div_ceil(128) * 4;
         if words + vwords > RING_BYTES / (columns * 4) {
-            return Err("W + V exceed 16 MiB panel arena".into());
+            return Err("W + V exceed CUDA panel arena".into());
         }
         // Append [dense exclusion mask, (base,length) pairs, Shoup powers].
         // The instruction and nonlinear-pair offsets remain unchanged.
@@ -431,6 +507,7 @@ impl Plan {
             .min(INPUT_WORDS / per.max(1))
             .min(64);
         Ok(Self {
+            compiled: None,
             work,
             active_rings,
             checks: 0,

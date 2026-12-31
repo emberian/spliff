@@ -28,7 +28,7 @@ from check_sources import (  # noqa: E402
 
 base = Path(__file__).resolve().parent
 root = base.parent
-TABLES, FIGURES, THEOREMS, CITATIONS = len(TABLE_NAMES), 1, 3, 34
+TABLES, FIGURES, THEOREMS, CITATIONS = len(TABLE_NAMES), 1, 3, 37
 
 
 def require(ok, why):
@@ -208,8 +208,10 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     for heading in (
         "Abstract",
         "1 Introduction",
-        "2 Integer Constraints for Boolean Circuits",
-        "5 Collaborative Proving and Split-Accumulation Recursion",
+        "2 Integer Constraints for Boolean and Arithmetic Circuits",
+        "3 Short-Integer Gram Folding",
+        "4 Polynomial Openings, Small-Radix Commitments, and Zero Knowledge",
+        "5 Collaborative Proving, Streaming Co-Inference, and Direct-Receipt Recursion",
         "6 Formal Results and Limitations",
         "7 Related Work",
         "8 Implementation and End-to-End Evaluation",
@@ -226,8 +228,8 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     meta_json = json.loads((base / "hexagon_meta.json").read_text())
     for k, v in [
         ("version", "v0.3.0"),
-        ("subject", "cs.CR"),
-        ("cross_subjects", "cs.LO, cs.PF"),
+        ("subject", "cs.CC"),
+        ("cross_subjects", "cs.CR, cs.LO, cs.PF"),
         ("msc", "94A60, 68Q25, 03B35, 11T71"),
         ("license", "CC BY 4.0"),
         ("entrypoint", "main.tex"),
@@ -305,8 +307,8 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     supplement["README.txt"] = (
         b"SPLIFF v0.3.0 proof supplement, Lean 4.37.1\n\n"
         b"From the lean directory run lake build PositiveConeGram SpliffCore.\n"
-        b"Appendix A (Tables 9-10) of the paper lists 93 selected declarations.\n"
-        b"The two roots audit the transitive axioms of all 11,142 theorem constants.\n"
+        b"Appendix A (Tables 10-11) of the paper lists 116 selected declarations.\n"
+        b"The two roots audit the transitive axioms of all theorem constants.\n"
     )
     bundle(build_dir / artifacts[1], supplement)
     for name in artifacts:
@@ -332,7 +334,15 @@ allowed = {
 }
 require(
     {p.name for p in (base / "bench").iterdir()}
-    == {"verification.csv", "applications.csv", "profiles.rs", "profiles.mjs", "run.py"},
+    == {
+        "verification.csv",
+        "applications.csv",
+        "standalone_sha256.csv",
+        "peers_epyc48.csv",
+        "profiles.rs",
+        "profiles.mjs",
+        "run.py",
+    },
     "unexpected benchmark artifacts",
 )
 require(

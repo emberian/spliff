@@ -551,7 +551,7 @@ fn standalone_b4_parity() {
             TerminalProfile::ZeroAbortZk,
         )
         .unwrap();
-        assert!(vk.verify(&w.statement, &receipt));
+        assert!(vk.verify_hiding(&w.statement, &receipt, TerminalProfile::ZeroAbortZk));
         let proof = SpliffProof::from_bytes(&receipt).unwrap();
         assert!(!proof.needs_replay());
         proof
@@ -559,8 +559,18 @@ fn standalone_b4_parity() {
     let gpu = CudaAmpereEngine::try_new().unwrap();
     let actual = run(&gpu);
     let expected = run(&spliff_cpu::CpuEngine::new());
-    assert_eq!(actual.tables, expected.tables);
-    assert_eq!(actual.sumcheck_rounds, expected.sumcheck_rounds);
+    // Fresh tree blinds enter stage1_digest before the first projection.
+    let layout = |p: &SpliffProof| {
+        p.tables
+            .iter()
+            .map(|t| (t.table_idx, t.active_rows, t.num_panels, t.pack_rows))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(layout(&actual), layout(&expected));
+    // Hiding masks are sampled independently on each backend.
+    assert_eq!(actual.sumcheck_rounds.len(), expected.sumcheck_rounds.len());
+    assert_eq!(actual.statement_digest, expected.statement_digest);
+    assert_eq!(actual.vk_digest, expected.vk_digest);
     assert_eq!(actual.columns, expected.columns);
     // A resident session returns both 32-bit Y and all the B4 images.
     let bytes = 1024 * (spliff_prover::stage1::BIN1_R + spliff_core::b4::IMAGE) * 4;
@@ -847,43 +857,62 @@ fn resident_parity() {
             TerminalProfile::ZeroAbortZk,
         )
         .unwrap();
-        assert!(vk.verify(&statement, &proof));
+        assert!(vk.verify_hiding(&statement, &proof, TerminalProfile::ZeroAbortZk));
         SpliffProof::from_bytes(&proof).unwrap()
     };
     let cpu = run(&vk, None);
     let gpu = run(&vk, Some(&engine));
     assert!(!gpu.needs_replay());
     assert_eq!(cpu.columns, gpu.columns);
-    // The terminal opening is randomized. The full preceding transcript
-    // and all extra roots must be bit-for-bit identical.
+    // Hiding randomizes the tree banks and sumcheck messages as well
+    // as the terminal opening. Compare the public binding and dimensions.
     assert_eq!(gpu.columns, 3);
-    assert_eq!(cpu.cascade_commitments, gpu.cascade_commitments);
-    assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
+    assert_eq!(cpu.cascade_commitments.len(), gpu.cascade_commitments.len());
+    assert_eq!(cpu.statement_digest, gpu.statement_digest);
+    assert_eq!(cpu.vk_digest, gpu.vk_digest);
+    assert_eq!(cpu.sumcheck_rounds.len(), gpu.sumcheck_rounds.len());
     let times = engine.last_times();
-    // The layout may group several narrow panels per C image.
-    // Only trace validity returns a flag. At K=128 the signed fold fits directly.
-    assert_eq!((fl.k, fl.z_digits), (128, 1));
-    let expected =
-        4 + 128 * spliff_prover::stage1::BIN1_R as u64 * 4 + 128 * 129 * 4 + (32773 + 2 * 65) * 36;
-    // Only large trees use 2048-ring stripes. Also count their first
-    // level output, 128 frequency values per rank per live block.
-    let blocks: usize = [fl.c_total, fl.z_total]
-        .into_iter()
-        .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)
-        .map(|n| n.div_ceil(2048))
-        .sum();
-    let images: usize = (0..fl.n.len())
-        .map(|t| fl.c_panels(t) * fl.k * fl.sb_cnt[t])
-        .sum();
-    let rank = spliff_prover::stage1::S1_RANK;
-    // Each retained source returns one E4 per logical ring. The zero
-    // suffix of its final PCS block stays on the device.
-    let projected: usize = [fl.c_total, fl.z_total]
-        .into_iter()
-        .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)
-        .sum();
-    let expected =
-        expected + (images * rank * 512 + blocks * rank * 128 * 8 + projected * 32) as u64;
+    let expected_download = |fl: &spliff_prover::stage1::FoldedLayout| {
+        // The layout may group several narrow panels per C image.
+        // Only trace validity returns a flag. At K=128 the signed fold fits directly.
+        assert_eq!((fl.k, fl.z_digits), (128, 1));
+        let expected = 4
+            + 128 * spliff_prover::stage1::BIN1_R as u64 * 4
+            + 128 * 129 * 4
+            + (32773 + 2 * 65) * 36;
+        // Only large trees use 2048-ring stripes. Also count their first
+        // level output, 128 frequency values per rank per live block.
+        let blocks: usize = [fl.c_total, fl.z_total]
+            .into_iter()
+            .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)
+            .map(|n| n.div_ceil(2048))
+            .sum();
+        let images: usize = (0..fl.n.len())
+            .map(|t| fl.c_panels(t) * fl.k * fl.sb_cnt[t])
+            .sum();
+        let rank = spliff_prover::stage1::S1_RANK;
+        // Each retained source returns one E4 per logical ring. The zero
+        // suffix of its final PCS block stays on the device.
+        let projected: usize = [fl.c_total, fl.z_total]
+            .into_iter()
+            .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)
+            .sum();
+        // Constant-time layers use the streamed physical tiles. Short
+        // 1024-ring layers stay on the host, wider blocks return one
+        // spectrum for each 2048-ring part before the host combines them.
+        use spliff_verify::pcs::layers::{Layer, Shape};
+        let mut shape = Shape::new(fl.w0_total, true).unwrap();
+        let mut digit_blocks = 0;
+        while !shape.leaf() {
+            let layer = Layer::new(shape).unwrap();
+            digit_blocks += layer.m * (layer.r_blk / spliff_verify::pcs::PCS_BLOCK);
+            shape = layer.next;
+        }
+        expected
+            + (images * rank * 512 + (blocks + digit_blocks) * rank * 128 * 8 + projected * 32)
+                as u64
+    };
+    let expected = expected_download(&fl);
     assert_eq!(times.download_bytes, expected);
 
     // The active bit and a delta at the far end of the wide table
@@ -907,10 +936,18 @@ fn resident_parity() {
     let linked = VerifierKey::from_srel(linked);
     let cpu = run(&linked, None);
     let gpu = run(&linked, Some(&engine));
-    assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
-    assert_eq!(engine.last_times().download_bytes, expected + 2 * 128 * 8);
+    assert_eq!(cpu.sumcheck_rounds.len(), gpu.sumcheck_rounds.len());
+    // Link masks can enlarge C, the retained projection and W0.
+    // Compute those sizes from the linked statement before counting
+    // the two gathered words for each padded row.
+    let layout =
+        spliff_verify::links::fold::Layout::new(&linked.srel, vec![33, 159], &statement).unwrap();
+    let linked_fl = spliff_prover::stage1::FoldedLayout::new(&linked.srel, &layout).unwrap();
+    assert_eq!(
+        engine.last_times().download_bytes,
+        expected_download(&linked_fl) + 2 * 128 * 8,
+    );
 }
-
 
 fn reused_scratch() -> TableSpec {
     let mut spec = relation(8192);
@@ -1001,4 +1038,31 @@ fn hiding_radix4_roundtrip() {
     assert!(vk.verify_hiding(&w.statement, &proof, profile));
     *proof.last_mut().unwrap() ^= 1;
     assert!(!vk.verify_hiding(&w.statement, &proof, profile));
+}
+
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn signed_byte_stripes() {
+    use spliff_core::field::{ntt16::forward_binary, P60};
+    use spliff_prover::stage1::S1_RANK;
+
+    let engine = CudaAmpereEngine::try_new().unwrap();
+    let key = vec![[1; 128]; S1_RANK * 2048];
+    // A full 64-block stripe, then one more ring. Check sign extension,
+    // reuse after empty blocks and zero padding past the final byte.
+    let mut digits = vec![0i8; (64 * 2048 + 1) * 64];
+    digits[0] = -2;
+    *digits.last_mut().unwrap() = 1;
+    for privacy in [
+        PrivacyMode::ZkConstantTime,
+        PrivacyMode::ZkStructuralZeroSkip,
+    ] {
+        let blocks = engine.radix4_blocks(&key, &digits, privacy).unwrap();
+        assert_eq!(blocks.len(), 65);
+        assert_eq!(blocks[0], [[P60 - 2; 128]; S1_RANK]);
+        assert!(blocks[1..64]
+            .iter()
+            .all(|block| *block == [[0; 128]; S1_RANK]));
+        assert_eq!(blocks[64], [forward_binary(1 << 63); S1_RANK]);
+    }
 }

@@ -106,7 +106,19 @@ kernel void pack_columns(constant Shape& s [[buffer(0)]],
     // once, including for one-hot tables, and produce 32 words per group.
     if((s.width&255)==0) {
         uint row=32*pos.y+lane, pitch=s.width/32;
-        uint plane=32*pos.y<s.rows ? planes[pos.y*s.width+32*pos.x+lane] : 0;
+        uint plane=0, wire=32*pos.x+lane;
+        if(32*pos.y<s.rows) {
+            // DIRECT_HINTS reads the shared plane-major input in place.
+            // Only wire 1 is set in the constant prefix. The final store
+            // below discards all dead lanes of the last plane.
+            if(s.kind & 0x80000000u) {
+                uint first=s.kind & 0x7fffffffu;
+                plane=wire<first ? (wire==1 ? ~0u:0u)
+                    : planes[(wire-first)*((s.rows+31)/32)+pos.y];
+            } else {
+                plane=planes[pos.y*s.width+wire];
+            }
+        }
         uint packed=transpose32(plane,lane);
         if(row<s.cols*s.pack) w[row*pitch+pos.x]=row<s.rows ? packed : 0;
         return;
@@ -553,7 +565,7 @@ kernel void standalone_project(constant uint* dims [[buffer(0)]],
     int4 sum=0;
     for(uint p=0;p<panels;++p) {
         for(uint j=lane;j<pitch;j+=32) {
-            uint idx=p*pad+j;
+            uint idx=dims[7]+p*pad+j;
             int sign=s1[(r<<l1)+(idx>>(l2+l3))]*s2[(r<<l2)+((idx>>l3)&m2)];
             if (sign) {
                 uint4 v;
