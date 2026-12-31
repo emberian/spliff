@@ -1,5 +1,11 @@
 # Standalone proving and verification
 
+The [full Qwen4 greedy generation proof](qwen4_proof.md) connects token
+embeddings, PLE, all 40 decoder layers and the vocabulary argmax. Its
+52-byte example statement contains the model root and token IDs. The
+receipt discloses the active expert addresses. See the [integer reference
+and page openings](qwen4_full_reference.md) for model and rounding details.
+
 [Qwen4-35B-A3B](qwen4_35b_real.md) separates the 40-layer CPU replay
 from the [standalone measurements](qwen4_35b_real.csv) for authenticated
 expert projections, router decisions and vocabulary comparisons.
