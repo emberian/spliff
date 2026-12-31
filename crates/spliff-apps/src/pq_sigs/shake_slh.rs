@@ -19,7 +19,6 @@ const GENERAL: usize = 1 + 14 + PATHS + 8 + ABSORBS;
 pub(super) const ROWS: usize = GENERAL + STEPS;
 const INPUT: u32 = OUT + 1600;
 const F: u16 = 2;
-const ABSORB: u16 = 3;
 // Compact F hints in little-endian order, before the ADRS byte reversal.
 const START: u32 = 2;
 const SEED: u32 = START + 128;
@@ -40,8 +39,13 @@ fn chain_table() -> TableSpec {
     }
     // The type is WOTS_HASH (zero). Encode the five variable fields
     // at the low end of their respective big-endian ADRS words.
-    for (last, base, bits) in [(19, LEVEL, 3), (31, TREE, 54), (39, LEAF, 9),
-                               (43, TAG, 6), (47, TAG + 6, 4)] {
+    for (last, base, bits) in [
+        (19, LEVEL, 3),
+        (31, TREE, 54),
+        (39, LEAF, 9),
+        (43, TAG, 6),
+        (47, TAG + 6, 4),
+    ] {
         for i in 0..bits {
             message[8 * (last - i / 8) + i % 8] = base + i as u32;
         }
@@ -81,7 +85,7 @@ pub(super) fn generate(n: usize) -> Result<Zeroizing<Vec<u8>>> {
 pub(super) struct Record {
     aux: Auxiliary,
     states: Zeroizing<Vec<State>>,
-    blocks: Zeroizing<Vec<[u64; 34]>>,
+    blocks: Zeroizing<Vec<(usize, [u64; 17])>>,
     starts: Zeroizing<Vec<Node>>,
     directions: Zeroizing<Vec<u8>>,
     seed: Node,
@@ -91,7 +95,9 @@ pub(super) fn record(rec: &[u8]) -> Result<Record> {
     let mut r = Record::default();
     r.states.reserve_exact(GENERAL);
     r.blocks.reserve_exact(ABSORBS);
-    r.starts.reserve_exact(STEPS);
+    r.starts.reserve_exact(STEPS - WOTS_ROWS);
+    r.aux.wots.reserve_exact(WOTS_ROWS);
+    r.aux.pairs.reserve_exact(PATHS);
     r.seed = node(rec);
     r.directions.resize(GENERAL, 0);
     let sig = &rec[64..];
@@ -121,7 +127,10 @@ pub(super) fn record(rec: &[u8]) -> Result<Record> {
             if typ == 0 {
                 // Only the chain input is needed for replay. Do not retain
                 // a 200-byte sponge state or a duplicate digest for F.
-                r.starts.push(node(m));
+                // slh_body already keeps the first input of each triple.
+                if y % 3 != 0 {
+                    r.starts.push(node(m));
+                }
                 let mut state = [0; 25];
                 for (lane, bytes) in state.iter_mut().zip(data.chunks_exact(8)) {
                     *lane = u64::from_le_bytes(bytes.try_into().unwrap());
@@ -147,7 +156,10 @@ pub(super) fn record(rec: &[u8]) -> Result<Record> {
                     last = padded(tail);
                     &last[..]
                 };
-                r.blocks.push(operands(state, block));
+                let before = std::array::from_fn(|j| {
+                    state[j] ^ u64::from_le_bytes(block[8 * j..][..8].try_into().unwrap())
+                });
+                r.blocks.push((start + 1 + i, before));
             }
             node(output.map(u64::to_le_bytes).as_flattened())
         },
@@ -157,7 +169,7 @@ pub(super) fn record(rec: &[u8]) -> Result<Record> {
     }
     assert_eq!(
         (r.states.len(), r.blocks.len(), r.starts.len()),
-        (GENERAL, ABSORBS, STEPS)
+        (GENERAL, ABSORBS, STEPS - WOTS_ROWS)
     );
     Ok(r)
 }
@@ -166,6 +178,9 @@ struct Plan {
     wiring: Wiring,
     absorbs: u32,
     direction: u32,
+    prefix_row: u32,
+    record: TableSpec,
+    rates: u32,
 }
 
 impl Plan {
@@ -175,8 +190,55 @@ impl Plan {
         Port(HASH, row, INPUT)
     }
 
+    // Recover the message from the two consecutive rate states. Its
+    // variable prefix consists of linked node bits. Fixed padding only
+    // needs equality or complementation, with no carry or message wire.
+    fn continuation(&mut self, output: Port, input: Port, block: &[Bit]) {
+        let before = self.rates + self.absorbs * 2 * RATE;
+        let after = before + RATE;
+        self.absorbs += 1;
+        self.wiring.links.extend([
+            WireLink::Copy(output, Port(PUBLIC, 0, before), RATE as u16),
+            WireLink::Copy(Port(PUBLIC, 0, after), input, RATE as u16),
+            WireLink::Copy(
+                Port(HASH, output.1, OUT + RATE),
+                Port(HASH, input.1, INPUT + RATE),
+                512,
+            ),
+        ]);
+        let n = block
+            .iter()
+            .take_while(|b| matches!(b, Bit::Wire(_)))
+            .count();
+        let t = &mut self.record;
+        let msg = t.num_wires;
+        t.num_wires += 2 * n as u32;
+        self.wiring.bind(Port(PUBLIC, 0, msg), &block[..n]);
+        for j in 0..RATE {
+            let (a, b) = (before + j, after + j);
+            if j < n as u32 {
+                let dst_lo = msg + j;
+                let dst_hi = dst_lo + n as u32;
+                t.forward_schedule.push(BitSliceOp::SkipAdd {
+                    dst_lo,
+                    dst_hi,
+                    inputs: [a, a, b, b, 0, 0, 0],
+                });
+                linear(t, [(a, 1), (b, 1), (dst_lo, -1), (dst_hi, -2)]);
+            } else {
+                match block[j as usize] {
+                    Bit::Fixed(false) => linear(t, [(a, 1), (b, -1)]),
+                    Bit::Fixed(true) => linear(t, [(a, 1), (b, 1), (1, -1)]),
+                    _ => unreachable!("expected SHAKE padding"),
+                }
+            }
+        }
+    }
+
     fn hash(&mut self, mut data: Bits) -> Bits {
         let rate = RATE as usize;
+        let bytes = data.len() / 8;
+        assert!(bytes <= 82 || bytes >= 136);
         data.extend(fixed(0x1f, 8));
         data.resize(data.len().next_multiple_of(rate), Bit::Fixed(false));
         *data.last_mut().unwrap() = Bit::Fixed(true);
@@ -186,11 +248,13 @@ impl Plan {
             if i == 0 {
                 // Every one-block message ends by byte 82. Reuse the
                 // zero suffix, final padding bit and capacity of H_msg.
-                let shared = if input.1 == 0 { 1600 } else if data.len() == rate { 83 * 8 } else { rate };
-                self.wiring.bind(input, &block[..shared.min(rate)]);
+                let shared = if data.len() == rate { 83 * 8 } else { rate };
                 if input.1 == 0 {
-                    self.wiring.bind(Port(HASH, 0, INPUT + RATE), &fixed(0, 512));
+                    self.wiring.bind(input, block);
+                    self.wiring
+                        .bind(Port(HASH, 0, INPUT + RATE), &fixed(0, 512));
                 } else {
+                    self.wiring.bind(input, &block[..shared]);
                     self.wiring.links.push(WireLink::Copy(
                         Port(HASH, 0, INPUT + shared as u32),
                         Port(HASH, input.1, INPUT + shared as u32),
@@ -198,18 +262,7 @@ impl Plan {
                     ));
                 }
             } else {
-                let row = self.absorbs;
-                self.absorbs += 1;
-                self.wiring.bind(Port(ABSORB, row, BLOCK), block);
-                self.wiring.links.extend([
-                    WireLink::Copy(output, Port(ABSORB, row, 2), RATE as u16),
-                    WireLink::Copy(Port(ABSORB, row, XOR), input, RATE as u16),
-                    WireLink::Copy(
-                        Port(HASH, output.1, OUT + RATE),
-                        Port(HASH, input.1, INPUT + RATE),
-                        512,
-                    ),
-                ]);
+                self.continuation(output, input, block);
             }
             output = Port(HASH, input.1, OUT);
         }
@@ -227,7 +280,15 @@ impl Plan {
     }
 
     fn node(&mut self, prefix: &[Bit], height: usize, index: &[Bit], msg: Bits) -> Bits {
-        let mut data = prefix.to_vec();
+        // Each path reuses the same PK.seed and 24-byte address prefix.
+        // Compare the symbolic sources, never private node contents.
+        let mut data = if self.wiring.previous == prefix {
+            wires(Port(HASH, self.prefix_row, INPUT), prefix.len())
+        } else {
+            self.prefix_row = self.wiring.row;
+            self.wiring.previous = prefix.to_vec();
+            prefix.to_vec()
+        };
         data.extend(be_bytes(&fixed(height as u64, 4), 4));
         data.extend(be_bytes(index, 4));
         data.extend(msg);
@@ -240,7 +301,8 @@ impl Plan {
         for level in 1..=depth {
             let row = self.wiring.row;
             self.wiring.path += 1;
-            self.wiring.bind(Port(HASH, row, self.direction), &pos[level - 1..level]);
+            self.wiring
+                .bind(Port(HASH, row, self.direction), &pos[level - 1..level]);
             self.wiring.bind(Port(HASH, row, self.direction + 1), &v);
             // The in-row mux selects the child directly from the message.
             v = self.node(prefix, level, &pos[level..], vec![Bit::Private; 256]);
@@ -262,7 +324,9 @@ impl Plan {
         for j in 0..LAYER as u32 {
             let row = first + j;
             self.wiring.links.push(WireLink::Copy(
-                Port(PUBLIC, 0, digits + 140 + j), Port(F, row, FLAG), 1,
+                Port(PUBLIC, 0, digits + 140 + j),
+                Port(F, row, FLAG),
+                1,
             ));
             if j % 15 == 14 {
                 ends.extend(wires(Port(F, row, CHOSEN), 128));
@@ -312,24 +376,37 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
     let states = Arc::clone(&records);
     let mut t = hashes::keccak(false);
     let direction = t.num_wires;
-    t.forward_schedule.push(BitSliceOp::Hint { dst: direction, hint_idx: t.num_hints });
+    t.forward_schedule.push(BitSliceOp::Hint {
+        dst: direction,
+        hint_idx: t.num_hints,
+    });
     t.num_hints += 1;
     t.num_wires += 257;
-    choose(&mut t, INPUT + 384, INPUT + 512, direction, direction + 1, direction + 129, true);
+    choose(
+        &mut t,
+        INPUT + 384,
+        INPUT + 512,
+        direction,
+        direction + 1,
+        direction + 129,
+        true,
+    );
     w.packed(t, n * GENERAL, move |out| {
         out.generated(|i| states[i / GENERAL].states[i % GENERAL]);
         out.bits(1, |i| states[i / GENERAL].directions[i % GENERAL].into());
     });
-    record_rows(
-        &mut w,
-        statement_table(true),
-        n,
-        Some(public),
-        &records,
-        |records, i, r| {
-            write_digits(r, &records[i].aux, true);
-        },
-    );
+    // Put the 30 T_l absorptions in the record row. This avoids a
+    // separate padded B4 group and a per-bit cross-row XOR sumcheck.
+    let mut record = statement_table(true);
+    let rates = record.num_wires;
+    for _ in 0..2 * RATE * ABSORBS as u32 {
+        record.forward_schedule.push(BitSliceOp::Hint {
+            dst: record.num_wires,
+            hint_idx: record.num_hints,
+        });
+        record.num_hints += 1;
+        record.num_wires += 1;
+    }
     let mut plan = Plan {
         wiring: Wiring {
             sha: false,
@@ -340,8 +417,26 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         },
         absorbs: 0,
         direction,
+        prefix_row: 0,
+        rates,
+        record,
     };
     plan.compile();
+    record_rows(
+        &mut w,
+        plan.record,
+        n,
+        Some(public),
+        &records,
+        |records, i, r| {
+            write_digits(r, &records[i].aux, true);
+            for (index, before) in records[i].blocks.iter() {
+                for &word in before.iter().chain(&records[i].states[*index][..17]) {
+                    r.put(word, 64);
+                }
+            }
+        },
+    );
     let mut hw = HotwireLinkSpec {
         regions: vec![],
         virtual_reads: vec![],
@@ -353,8 +448,18 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         out.generated(|i| {
             let r = &chains[i / STEPS];
             let j = i % STEPS;
+            let value = if j % 3 == 0 {
+                &r.aux.wots[j / 3].0
+            } else {
+                &r.starts[2 * (j / 3) + j % 3 - 1]
+            };
             let node = |v: &Node, start| u64::from_le_bytes(v[start..][..8].try_into().unwrap());
-            [node(&r.starts[j], 0), node(&r.starts[j], 8), node(&r.seed, 0), node(&r.seed, 8)]
+            [
+                node(value, 0),
+                node(value, 8),
+                node(&r.seed, 0),
+                node(&r.seed, 8),
+            ]
         });
         out.bits(63, |i| {
             let (tree, leaf) = chains[i / STEPS].aux.addresses[i % STEPS / LAYER];
@@ -367,28 +472,91 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         });
     });
     assert_eq!(id, F);
-    let fixed = hw.bindings.len();
-    let id = absorb(&mut w, &mut hw.bindings, n * ABSORBS, move |i| {
-        records[i / ABSORBS].blocks[i % ABSORBS]
-    });
-    assert_eq!(id, ABSORB);
-    // The XOR link already applies to every record.
-    repeat_links(&mut hw.bindings[..fixed], n, &w);
+    repeat_links(&mut hw.bindings, n, &w);
     // The address and step pattern repeats across all layers and records.
     for j in 0..LAYER as u32 {
         if j != 0 {
-            copy_rows(&mut hw.bindings, Port(F, 0, SEED), Port(F, j, SEED),
-                (TAG - SEED) as u16, n * 7, LAYER as u32);
+            copy_rows(
+                &mut hw.bindings,
+                Port(F, 0, SEED),
+                Port(F, j, SEED),
+                (TAG - SEED) as u16,
+                n * 7,
+                LAYER as u32,
+            );
         }
         hw.bindings.push(WireLink::PinStride(
-            Port(F, j, TAG), 10, u64::from(j / 15 | (j % 15) << 6),
-            (n * 7) as u16, LAYER as u32,
+            Port(F, j, TAG),
+            10,
+            u64::from(j / 15 | (j % 15) << 6),
+            (n * 7) as u16,
+            LAYER as u32,
         ));
     }
     for step in 1..15 {
-        copy_rows(&mut hw.bindings, Port(F, step - 1, CHOSEN), Port(F, step, START),
-            128, n * 7 * 35, 15);
+        copy_rows(
+            &mut hw.bindings,
+            Port(F, step - 1, CHOSEN),
+            Port(F, step, START),
+            128,
+            n * 7 * 35,
+            15,
+        );
     }
     w.srel.hotwire = Some(hw);
     w
+}
+
+#[test]
+fn chain_digest_and_selection() {
+    let t = chain_table();
+    assert!(t.num_wires < 98_000);
+    for active in [false, true] {
+        let hints: Vec<_> = (2..DIGEST)
+            .map(|w| {
+                if w == FLAG {
+                    active
+                } else {
+                    (w * 17 % 41) < 21
+                }
+            })
+            .collect();
+        let mut row = t.checked_row(&[], &hints).unwrap();
+        let mut bytes = [0u8; 64];
+        for (last, base, width) in [
+            (19, LEVEL, 3),
+            (31, TREE, 54),
+            (39, LEAF, 9),
+            (43, TAG, 6),
+            (47, TAG + 6, 4),
+        ] {
+            let value = row[base as usize..][..width]
+                .iter()
+                .rev()
+                .fold(0u64, |v, &b| 2 * v + b as u64);
+            bytes[last - 3..=last].copy_from_slice(&(value as u32).to_be_bytes());
+            if base == TREE {
+                bytes[24..32].copy_from_slice(&value.to_be_bytes());
+            }
+        }
+        for (offset, base) in [(0, SEED), (48, START)] {
+            for j in 0..128 {
+                bytes[offset + j / 8] |= (row[base as usize + j] as u8) << (j % 8);
+            }
+        }
+        let expected = shake(&mut vec![], &bytes);
+        for j in 0..128 {
+            let b = expected[j / 64] >> (j % 64) & 1 != 0;
+            assert_eq!(row[DIGEST as usize + j], b);
+            assert_eq!(
+                row[CHOSEN as usize + j],
+                if active { b } else { row[START as usize + j] }
+            );
+        }
+        for wire in [DIGEST, CHOSEN, CHOSEN + 128, t.num_wires - 1] {
+            row[wire as usize] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[wire as usize] ^= true;
+        }
+    }
 }

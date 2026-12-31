@@ -431,7 +431,7 @@ end Leaf
 /-! ### Interleaved two-plane tail
 
 The range check is on the committed, unfolded columns. The terminal
-Whiteout response opens their masked ring fold. In particular there is
+Whiteout response opens their ring fold. In particular there is
 no assumption that a coefficient of that fold is a 12-bit integer. -/
 
 def highBound (narrow : Bool) : Nat := if narrow then 4 else 8
@@ -456,12 +456,81 @@ theorem split_exact (x : Int) (narrow : Bool)
   refine ⟨?_, ?_, ?_, ?_, ?_, fun a b ha hb h => ?_⟩
   all_goals cases narrow <;> simp [highBound] at * <;> omega
 
+/-! ### Fraction tree used by the masked reduction -/
+
+/-- The relation records the exact input order and both outputs of every
+merge. The proof works for any parenthesization of the padded vector. -/
+inductive FractionTree (γ : E4) : List Row → E4 → E4 → Prop where
+  | input (x : F) (c : E4) : FractionTree γ [(x, c)] c (γ + embedF4 x)
+  | join {xs ys : List Row} {a b c d : E4} :
+      FractionTree γ xs a b → FractionTree γ ys c d →
+      FractionTree γ (xs ++ ys) (a * d + c * b) (b * d)
+
+open Lean.Grind
+
+private theorem sum_append (γ : E4) (xs ys : List Row) :
+    fracSum γ (xs ++ ys) = fracSum γ xs + fracSum γ ys := by
+  induction xs with
+  | nil => rw [List.nil_append, fracSum]; grind only
+  | cons x xs ih =>
+    cases x
+    rw [List.cons_append, fracSum, ih, fracSum]
+    grind only
+
+theorem FractionTree.correct {γ a b : E4} {rows : List Row}
+    (tree : FractionTree γ rows a b) (outside : γ ≠ embedF4 γ.a.a) :
+    b ≠ 0 ∧ a = fracSum γ rows * b := by
+  induction tree with
+  | input x c =>
+    have ne : γ + embedF4 x ≠ 0 := by
+      intro e
+      have eq : γ = embedF4 (-x) := by rw [embedF4_neg]; grind only
+      exact outside (by rw [eq]; rfl)
+    refine ⟨ne, ?_⟩
+    rw [fracSum, fracSum, Semiring.add_zero, Semiring.mul_assoc,
+      (invE4_spec _ ne).1, Semiring.mul_one]
+  | join _ _ left right =>
+    refine ⟨fun eq => right.1 (Domain.cancel left.1 eq), ?_⟩
+    rw [sum_append, left.2, right.2]
+    grind only
+
+private def scaleRows (a : E4) (rows : List Row) :=
+  rows.map fun r => (r.1, a * r.2)
+
+private theorem sum_scale (γ a : E4) (rows : List Row) :
+    fracSum γ (scaleRows a rows) = a * fracSum γ rows := by
+  unfold scaleRows
+  induction rows with
+  | nil => rw [List.map_nil, fracSum, Semiring.mul_zero]
+  | cons r rows ih =>
+    cases r
+    rw [List.map_cons, fracSum, ih, fracSum]
+    grind only
+
+private theorem sum_padding (γ : E4) (padding : Nat) :
+    fracSum γ (List.replicate padding (0, 0)) = 0 := by
+  induction padding with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.replicate_succ, fracSum, ih, Semiring.zero_mul, Semiring.add_zero]
+
+private theorem sum_interleaved (γ α : E4) (low high : Nat → F) (indices : List Nat) :
+    fracSum γ (indices.flatMap fun i => [(low i, 1), (high i, α)]) =
+      fracSum γ (witnessRows (indices.map low)) +
+      α * fracSum γ (witnessRows (indices.map high)) := by
+  unfold witnessRows
+  induction indices with
+  | nil => simp only [List.flatMap_nil, List.map_nil, fracSum]; grind only
+  | cons i is ih =>
+    simp only [List.flatMap_cons, List.cons_append, List.nil_append, List.map_cons, fracSum, ih]
+    grind only
+
 variable {column : Nat}
 
 /-- `words` contains the adjacent low/high pairs followed by two limbs per
 histogram count and the pad bank. `logical` includes linear mask rings.
-`tie` is the opening equation after the linear reduction. In the single
-column case there is no folding mask. -/
+`tie` is the opening equation after the linear reduction. The separate
+mask starts after the data prefix, at the blind bank. -/
 structure Tail (term : Fin rank → Fin width → R60) (riceK column n : Nat) where
   logical : Nat
   offset : Nat
@@ -473,12 +542,11 @@ structure Tail (term : Fin rank → Fin width → R60) (riceK column n : Nat) wh
   positive : 0 < cols
   capacity : 2 * (logical * 64 + 4096 + 2 * highBound narrow) ≤ cols * column * 64
   coins : Fin cols → R60
-  pad : Fin column → R60
   root : Fin rank → R60
   fork : WhiteoutResponses rank width column term root (responseBound width rank riceK)
   tie : ∀ i : Fin column, fork.witness (i.castLE fork.dataLeWidth) =
     if cols = 1 then fun k => words (i.val * 64 + k.val)
-    else fun k => dotR60 coins (fun j t => words ((j.val * column + i.val) * 64 + t.val)) k + pad i k
+    else dotR60 coins (fun j t => words ((j.val * column + i.val) * 64 + t.val))
 
 namespace Tail
 
@@ -495,6 +563,47 @@ def accept (p : E4 × E4) : Bool :=
   batchCheck 2048 (highBound l.narrow) (l.plane 0) (l.plane 1)
     (fun i : Fin 4096 => l.count i.val)
     (fun i : Fin (2 * highBound l.narrow) => l.count (4096 + i.val)) 0 p.1 p.2
+
+/-- The private tree interleaves digits, debits the low and high histograms
+in order, then fills the unused domain with 0/γ. -/
+def rows (α : E4) (padding : Nat) : List Row :=
+  ((List.range (l.logical * 64)).flatMap fun i =>
+    [(l.words (2 * i), 1), (l.words (2 * i + 1), α)]) ++
+  scaleRows (-1) (tableRows 2048 (fun i : Fin 4096 => l.count i.val)) ++
+  scaleRows (-α) (tableRows (highBound l.narrow)
+    (fun i : Fin (2 * highBound l.narrow) => l.count (4096 + i.val))) ++
+  List.replicate padding (0, 0)
+
+theorem rows_length (α : E4) (padding : Nat) :
+    (l.rows α padding).length =
+      2 * l.logical * 64 + (4096 + 2 * highBound l.narrow) + padding := by
+  simp only [rows, scaleRows, tableRows, List.length_append, List.length_map, List.length_finRange,
+    List.length_flatMap, List.length_cons, List.length_nil, List.length_replicate]
+  rw [show ((List.range (l.logical * 64)).map (fun _ => 0 + 1 + 1)).sum = l.logical * 64 * 2 by
+    change ((List.range (l.logical * 64)).map (Function.const _ 2)).sum = _
+    rw [List.map_const, List.sum_replicate_nat, List.length_range]]
+  omega
+
+/-- A vanishing numerator after removing the shared additive pad implies
+the weighted residue check, without assuming the tree denominator is a unit. -/
+theorem accept_of_root {p : E4 × E4} {padding : Nat} {num den mask : E4}
+    (outside : p.1 ≠ embedF4 p.1.a.a) (weight : p.2 ≠ 0)
+    (tree : FractionTree p.1 (l.rows p.2 padding) num den)
+    (root : num + mask = mask) : l.accept p = true := by
+  obtain ⟨nz, eq⟩ := tree.correct outside
+  have zero : fracSum p.1 (l.rows p.2 padding) = 0 := by
+    apply Domain.cancel nz
+    rw [CommSemiring.mul_comm, ← eq]
+    grind only
+  simp only [rows, sum_append, sum_scale, sum_padding] at zero
+  have inter := sum_interleaved p.1 p.2 (fun i => l.words (2 * i))
+    (fun i => l.words (2 * i + 1)) (List.range (l.logical * 64))
+  rw [inter] at zero
+  unfold accept batchCheck
+  apply _root_.decide_eq_true
+  refine ⟨outside, weight, ?_⟩
+  simp only [residual, plane, Nat.add_zero]
+  grind only
 
 def Ranged : Prop :=
   (∀ x ∈ l.plane 0, InRange 2048 x) ∧
@@ -622,6 +731,13 @@ def Extracted :
 
 variable {d : Stepped.Planes n} (chain : Chain A term riceK column cap depth n d)
 
+theorem map_all {P Q : ∀ {j}, Tail term riceK column j → E4 × E4 → Prop}
+    (h : chain.All P) (step : ∀ {j} (l : Tail term riceK column j) p, P l p → Q l p) :
+    chain.All Q := by
+  induction chain with
+  | leaf l p => exact step l p h
+  | layer _ _ _ _ ih₁ ih₂ => exact ⟨fun j => ih₁ j (h.1 j), fun j => ih₂ j (h.2 j)⟩
+
 /-- Per-leaf exceptions allow distinct draws in different rewinds. The
 numerical bound is per fixed leaf, with no independence claim across forks. -/
 theorem bottom_up (S : List E4)
@@ -656,6 +772,9 @@ open PositiveConeGram.AxiomAudit in
   Spliff.FastHidingPcs.LogUp.Leaf.extract
   Spliff.FastHidingPcs.LogUp.recompose_range
   Spliff.FastHidingPcs.LogUp.split_exact
+  Spliff.FastHidingPcs.LogUp.FractionTree.correct
+  Spliff.FastHidingPcs.LogUp.Tail.rows_length
+  Spliff.FastHidingPcs.LogUp.Tail.accept_of_root
   Spliff.FastHidingPcs.LogUp.Tail.exceptions_count
   Spliff.FastHidingPcs.LogUp.Tail.exceptions_error
   Spliff.FastHidingPcs.LogUp.Tail.planes_exact

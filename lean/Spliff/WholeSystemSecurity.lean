@@ -1,7 +1,7 @@
 import Spliff.ConfidenceTheorems
 import Spliff.Srel
 import Spliff.SinterVerifier
-import Spliff.FastHidingPcs
+import Spliff.PcsSoundness
 
 /-!
 # SPLF60 verifier interfaces and integer table semantics
@@ -2032,7 +2032,7 @@ abbrev Collision (A : Matrix) (tag width B : Nat)
   FastPcsMsisCollision 12 R_BLK_STEPPED (profileRank tag) width A term
     (betaInfExtracted .pcsUniversal12) (leafBudget B)
 
-/-- Both folded schedules use Rice k = 26. The 1152 rings include the
+/-- The original stepped schedules use Rice k = 26. The 1152 rings include the
 1140 leaf positions and twelve low root remainders, followed by the bank. -/
 def foldedTerminalSq (tag : Nat) :=
   (8 * profileMaxOp tag)^2 *
@@ -2292,15 +2292,14 @@ def RootFork.xExt (f : RootFork A term B depth T₀) (j : Fin m) (i : Fin R_BLK_
   mulRq P60 64 (invRq P60 3 ZETA16 δ)
     (fun t => intToRq P60 64 w₁ t - intToRq P60 64 w₂ t)
 
-theorem RootFork.extract (f : RootFork A term B depth T₀) :
-    Opens A T₀ f.step.witness ∧
-    ((∀ v, Opens A T₀ v → v = f.step.witness) ∨ Nonempty (Collision A tag width B term)) := by
-  let step : RecursiveLayerStep .twoBit 12 m R_BLK_STEPPED A :=
-    ⟨f.step, fun j => (Stepped.bottom_up (f.left j) (alt := B) (budget := leafBudget B)
-      (Nat.le_refl _)).1, fun j => (Stepped.bottom_up (f.right j) (alt := B)
-        (budget := leafBudget B) (Nat.le_refl _)).1⟩
+private theorem extract_step (depth : Nat) (f : LayerFork .twoBit 12 m R_BLK_STEPPED A)
+    (root : f.T = T₀) (left : ∀ j, Stepped.Valid (f.wDigits1 j))
+    (right : ∀ j, Stepped.Valid (f.wDigits2 j)) :
+    Opens A T₀ f.witness ∧
+    ((∀ v, Opens A T₀ v → v = f.witness) ∨ Nonempty (Collision A tag width B term)) := by
+  let step : RecursiveLayerStep .twoBit 12 m R_BLK_STEPPED A := ⟨f, left, right⟩
   obtain ⟨digits, opened, bind⟩ := layer_fork_extract step
-  refine ⟨⟨digits, fun j r => (opened j r).trans (congrFun (congrFun f.root j) r)⟩, ?_⟩
+  refine ⟨⟨digits, fun j r => (opened j r).trans (congrFun (congrFun root j) r)⟩, ?_⟩
   by_cases col : Nonempty (Collision A tag width B term)
   · exact .inr col
   left
@@ -2309,8 +2308,15 @@ theorem RootFork.extract (f : RootFork A term B depth T₀) :
   apply Classical.byContradiction
   intro ne
   obtain ⟨c, _⟩ := bind j (v j) (hv.1 j)
-    (fun r => (hv.2 j r).trans (congrFun (congrFun f.root.symm j) r)) ⟨i,k,ne⟩
+    (fun r => (hv.2 j r).trans (congrFun (congrFun root.symm j) r)) ⟨i,k,ne⟩
   exact col ⟨.inner depth c⟩
+
+theorem RootFork.extract (f : RootFork A term B depth T₀) :
+    Opens A T₀ f.step.witness ∧
+    ((∀ v, Opens A T₀ v → v = f.step.witness) ∨ Nonempty (Collision A tag width B term)) :=
+  extract_step depth f.step f.root
+    (fun j => (Stepped.bottom_up (f.left j) (alt := B) (budget := leafBudget B) (Nat.le_refl _)).1)
+    (fun j => (Stepped.bottom_up (f.right j) (alt := B) (budget := leafBudget B) (Nat.le_refl _)).1)
 
 /-- The structured message fixes its public root on each rewind. The
 three extraction trees have the same key and images, but can have
@@ -2372,6 +2378,213 @@ theorem folded_receipt_tables_or_msis_collision {n b : Nat} {key : Key}
     funext t
     exact (intToFq_centeredF60 ((r.gramFork a).xExt u i t)).symm
   · exact .inr col
+
+/-! ### Folded LogUp leaf
+
+These parameters describe the 512-ring column layout. The earlier
+1152-ring stepped calculation remains specific to its original layout.
+The probability here covers the fractional identity at a fixed leaf.
+Sumcheck reductions, transcript sampling and the fold tie are separate
+premises, as in the algebraic fork interface above. -/
+namespace LogUp12
+
+open Spliff.AdaptiveQrom.Splf60 (e4Coins e4Coins_spec)
+
+def column : Nat := 512
+def leafRank : Nat := 12
+def riceK : Nat := 26
+def leafWidth := column + 24 + 64 + 10
+def leafData := leafWidth + leafRank
+def encoded (tag : Nat) := leafData + bankWidth tag 0
+def bound (tag : Nat) := LogUp.responseBound (encoded tag) (profileRank tag) riceK
+
+/-- Width includes the partials, blind bank, linear masks, low remainders
+and terminal bank. The identity block is counted separately. -/
+theorem profile (tag : Nat) (lo : 1 ≤ tag) (hi : tag ≤ 4) :
+    leafRank = PCS_RANK_FAST ∧ leafWidth = 610 ∧ leafData = 622 ∧
+    receiptRiceK tag 3 = riceK ∧ receiptRiceK tag 5 = riceK ∧
+    profileRank tag = (if tag == 1 then 22 else if tag == 2 then 24 else 26) ∧
+    encoded tag = (if tag == 1 then 658 else if tag == 2 then 660 else 700) ∧
+    bound tag = 2 * (encoded tag + profileRank tag) * 64 * 2^(2 * 26) := by
+  have casesTag : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
+  rcases casesTag with rfl | rfl | rfl | rfl <;> decide +kernel
+
+def bins (narrow : Bool) := 4096 + 2 * LogUp.highBound narrow
+def domain (logical : Nat) (narrow : Bool) :=
+  (2 * logical * 64 + bins narrow).nextPowerOfTwo
+def pads (d : Nat) := 8 * d + 3 * d * (d - 1) / 2
+def rings (logical : Nat) (narrow : Bool) :=
+  2 * logical + (2 * bins narrow + 63) / 64 + (pads (domain logical narrow).log2 + 2) / 3
+def columns (logical : Nat) (narrow : Bool) := (rings logical narrow + column - 1) / column
+
+theorem layout (logical : Nat) (narrow : Bool) (fits : 8 * logical ≤ 24576) :
+    (2 * bins narrow + 63) / 64 = 129 ∧
+    2 * logical * 64 + bins narrow ≤ domain logical narrow ∧
+    domain logical narrow ≤ 2^19 ∧ (domain logical narrow).log2 ≤ 19 ∧
+    pads (domain logical narrow).log2 ≤ 665 ∧
+    rings logical narrow ≤ 6495 ∧ columns logical narrow ≤ 13 := by
+  have hb : bins narrow = 4104 ∨ bins narrow = 4112 := by cases narrow <;> decide
+  have low := Nat.le_nextPowerOfTwo (2 * logical * 64 + bins narrow)
+  have high : domain logical narrow ≤ 2^19 :=
+    Nat.nextPowerOfTwo_le (by omega) ⟨19, rfl⟩
+  have pos : domain logical narrow ≠ 0 := by unfold domain; omega
+  have hd : (domain logical narrow).log2 < 20 := (Nat.log2_lt pos).mpr (by omega)
+  have hp : pads (domain logical narrow).log2 ≤ 665 := by
+    have mul := Nat.mul_le_mul (Nat.mul_le_mul_left 3 (show (domain logical narrow).log2 ≤ 19 by omega))
+      (show (domain logical narrow).log2 - 1 ≤ 18 by omega)
+    unfold pads
+    omega
+  refine ⟨by omega, low, high, by omega, hp, ?_, ?_⟩
+  · unfold rings; omega
+  · unfold columns rings column; omega
+
+theorem max_layout (narrow : Bool) :
+    domain 3072 narrow = 2^19 ∧ (domain 3072 narrow).log2 = 19 ∧
+    pads 19 = 665 ∧ (pads 19 + 2) / 3 = 222 ∧
+    rings 3072 narrow = 6495 ∧ columns 3072 narrow = 13 := by
+  cases narrow <;> decide +kernel
+
+/-- The product experiment covers every pair, including draws rejected
+by the verifier. Its denominator is the square of the field size. -/
+theorem full_draws :
+    (LogUp.draws e4Coins).length = (P60 ^ 4) ^ 2 ∧
+    ∀ p : E4 × E4, p ∈ LogUp.draws e4Coins := by
+  constructor
+  · rw [LogUp.draws_length, e4Coins_spec.2, Nat.pow_two]
+  have pair (x : Slot.E2) : x ∈ Spliff.AdaptiveQrom.Splf60.e2Coins := by
+    unfold Spliff.AdaptiveQrom.Splf60.e2Coins
+    exact List.mem_flatMap.mpr ⟨x.a, List.mem_finRange _,
+      List.mem_map.mpr ⟨x.b, List.mem_finRange _, rfl⟩⟩
+  have mem (x : E4) : x ∈ e4Coins := by
+    unfold e4Coins
+    exact List.mem_flatMap.mpr ⟨x.a, pair _, List.mem_map.mpr ⟨x.b, pair _, rfl⟩⟩
+  intro p
+  exact List.mem_flatMap.mpr ⟨p.1, mem _, List.mem_map.mpr ⟨p.2, mem _, rfl⟩⟩
+
+/-- A single low digit lookup on the full extension field. -/
+theorem low_soundness (w : List F) (short : w.length < P60)
+    (m : Fin 4096 → F) (mask : E4 → E4)
+    (bad : ¬ ∀ x ∈ w, -2048 ≤ centeredF60 x ∧ centeredF60 x ≤ 2047) :
+    Frac.ofDiv (e4Coins.filter fun γ => LogUp.check 2048 w m (mask γ) γ).length
+        e4Coins.length ≤ Frac.ofDiv (w.length + 4096) (P60 ^ 4) := by
+  apply LogUp.sound_error (by decide) (by decide) w short m mask _ e4Coins
+    e4Coins_spec.1 e4Coins_spec.2
+  intro valid
+  apply bad
+  intro x hx
+  have bounds := valid x hx
+  unfold LogUp.InRange at bounds
+  omega
+
+abbrev Terminal (tag : Nat) := Fin (profileRank tag) → Fin (encoded tag) → R60
+
+variable {keyT : Terminal tag} {n : Nat} {d : Stepped.Planes n}
+
+/-- At most 3072 logical rings, including the linear mask rings. The
+extra one in the numerator is for the high-plane batching challenge. -/
+theorem lookup_error (l : LogUp.Tail keyT riceK column n) (fits : 8 * l.logical ≤ 24576) :
+    Frac.ofDiv (l.exceptions e4Coins).length (LogUp.draws e4Coins).length ≤
+      Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) ∧
+    Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) < Frac.twoNeg 222 := by
+  refine ⟨l.exceptions_error e4Coins e4Coins_spec.1 e4Coins_spec.2, ?_⟩
+  rw [Frac.lt_def]
+  simp only [Frac.ofDiv, Frac.twoNeg, dite_eq_left (show 0 < P60 ^ 4 by decide), Nat.one_mul]
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (show l.logical * 64 + 4096 + 1 ≤ 200705 by
+    omega)) (by decide +kernel)
+
+abbrev Branch (A : Matrix) (keyT : Terminal tag) (depth : Nat) {n : Nat} (d : Stepped.Planes n) :=
+  LogUp.Chain A keyT riceK column R_BLK_STEPPED depth n d
+
+/-- Algebraic output of the masked fraction-tree reduction. The last
+column is zero-extended after the pad bank. The tree itself is padded
+with zero numerators to the next power of two. -/
+structure LeafCheck (l : LogUp.Tail keyT riceK column n) (p : E4 × E4) : Prop where
+  fits : 8 * l.logical ≤ 24576
+  cols : l.cols = columns l.logical l.narrow
+  padded : ∀ j, rings l.logical l.narrow * 64 ≤ j → j < l.cols * column * 64 → l.words j = 0
+  outside : p.1 ≠ embedF4 p.1.a.a
+  weight : p.2 ≠ 0
+  root : ∃ num den mask : E4,
+    LogUp.FractionTree p.1 (l.rows p.2
+      (domain l.logical l.narrow - (2 * l.logical * 64 + bins l.narrow))) num den ∧
+    num + mask = mask
+
+theorem padded_length (l : LogUp.Tail keyT riceK column n) (fits : 8 * l.logical ≤ 24576)
+    (α : E4) :
+    (l.rows α (domain l.logical l.narrow - (2 * l.logical * 64 + bins l.narrow))).length =
+      domain l.logical l.narrow := by
+  rw [l.rows_length]
+  exact Nat.add_sub_of_le (layout _ _ fits).2.1
+
+def Checks (c : Branch A keyT depth d) : Prop := c.All LeafCheck
+
+def Good (c : Branch A keyT depth d) : Prop :=
+  c.All fun l p => p ∉ l.exceptions e4Coins
+
+theorem chain_extract (c : Branch A keyT depth d) (checks : Checks c) (good : Good c) :
+    Stepped.Valid d ∧ c.Extracted ∧
+    c.All (fun l _ => Frac.ofDiv (l.exceptions e4Coins).length (LogUp.draws e4Coins).length ≤
+      Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) ∧
+      Frac.ofDiv (l.logical * 64 + 4096 + 1) (P60 ^ 4) < Frac.twoNeg 222) := by
+  have ok : c.All fun l p => p ∈ LogUp.draws e4Coins ∧ l.accept p = true := by
+    apply c.map_all (P := @LeafCheck tag keyT) checks
+    intro j l p h
+    obtain ⟨_, _, _, tree, root⟩ := h.root
+    exact ⟨full_draws.2 p, l.accept_of_root h.outside h.weight tree root⟩
+  obtain ⟨digits, opened⟩ := c.bottom_up e4Coins ok good
+  refine ⟨digits, opened, ?_⟩
+  apply c.map_all (P := @LeafCheck tag keyT) checks
+  exact fun l _ h => lookup_error l h.fits
+
+/-- The full-width root has two independently rewound descendants for
+each block. The term key and data layout stay fixed on both sides. -/
+structure Root (A : Matrix) (keyT : Terminal tag) (depth : Nat) (T : Roots m) where
+  step : LayerFork .twoBit 12 m R_BLK_STEPPED A
+  root : step.T = T
+  left : ∀ j, Branch A keyT depth (step.wDigits1 j)
+  right : ∀ j, Branch A keyT depth (step.wDigits2 j)
+  checked : ∀ j, Checks (left j) ∧ Checks (right j)
+
+def Root.GoodDraws (r : Root A keyT depth T₀) : Prop :=
+  ∀ j, Good (r.left j) ∧ Good (r.right j)
+
+theorem Root.extract (r : Root A keyT depth T₀) (good : r.GoodDraws) :
+    Opens A T₀ r.step.witness ∧
+    ((∀ v, Opens A T₀ v → v = r.step.witness) ∨
+      Nonempty (Collision A tag (encoded tag) (bound tag) keyT)) :=
+  extract_step depth r.step r.root
+    (fun j => (chain_extract (r.left j) (r.checked j).1 (good j).1).1)
+    (fun j => (chain_extract (r.right j) (r.checked j).2 (good j).2).1)
+
+/-- Conditional folded soundness with the two-bit upper layers and
+the interleaved LogUp tail on all three views. Each view uses the
+same root for a given rewind. The range check on the initial sign
+plane and the unprojected integer checks are separate premises. -/
+theorem receipt_sound {n b : Nat} {key : Key} {panels : List (Folded.Panel K)}
+    {j : Folded.TensorBin1} {α : Fin K → Int} (s : Segments K)
+    {T : Option (Fin K) → Roots m}
+    (rng gram fold : ∀ a, Root A keyT depth (T a))
+    (good : ∀ a, (rng a).GoodDraws ∧ (gram a).GoodDraws ∧ (fold a).GoodDraws)
+    (sign : ∀ a, SignCheck (rng a).step.witness)
+    (common : s.common (fun a => (gram a).step.witness))
+    (checks : Folded.BasisChecks panels j (s.readout fun a => (gram a).step.witness))
+    (v4 : Folded.FoldCheck s.id key n b (s.readout fun a => (fold a).step.witness)
+      α (s.z (fold none).step.witness)) :
+    ((∀ a, Opens A (T a) (rng a).step.witness ∧ Ranged (rng a).step.witness) ∧
+      s.common (fun a => (rng a).step.witness) ∧
+      Folded.TablesValid panels (s.readout fun a => (rng a).step.witness).Z ∧
+      ∀ i, i < n → s.z (rng none).step.witness i =
+        Folded.mix (s.readout fun a => (rng a).step.witness).Z α i) ∨
+    Nonempty (Collision A tag (encoded tag) (bound tag) keyT) ∨
+    Nonempty (WholeSystemMsisCollision s.id key n) := by
+  have hr (a) := (rng a).extract (good a).1
+  exact opened_root_sound s (T := T) (fun a => ⟨_, hr a⟩)
+    (rng := fun a => (rng a).step.witness) (gram := fun a => (gram a).step.witness)
+    (fold := fun a => (fold a).step.witness) (fun a => (hr a).1)
+    (fun a => ((gram a).extract (good a).2.1).1)
+    (fun a => ((fold a).extract (good a).2.2).1) sign common checks v4
+
+end LogUp12
 
 end Radix
 
@@ -2750,3 +2963,13 @@ end Spliff.WholeSystemSecurity
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
   Spliff.WholeSystemSecurity.Radix.folded_response_floor
+  Spliff.WholeSystemSecurity.Radix.LogUp12.profile
+  Spliff.WholeSystemSecurity.Radix.LogUp12.layout
+  Spliff.WholeSystemSecurity.Radix.LogUp12.max_layout
+  Spliff.WholeSystemSecurity.Radix.LogUp12.full_draws
+  Spliff.WholeSystemSecurity.Radix.LogUp12.padded_length
+  Spliff.WholeSystemSecurity.Radix.LogUp12.low_soundness
+  Spliff.WholeSystemSecurity.Radix.LogUp12.lookup_error
+  Spliff.WholeSystemSecurity.Radix.LogUp12.chain_extract
+  Spliff.WholeSystemSecurity.Radix.LogUp12.Root.extract
+  Spliff.WholeSystemSecurity.Radix.LogUp12.receipt_sound

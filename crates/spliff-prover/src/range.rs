@@ -535,8 +535,8 @@ pub(crate) fn prove(
     };
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
-    if let Some(device) = engine
-        .filter(|_| device_range.is_some() || (codes.is_none() && resident.is_none()))
+    if let Some(device) =
+        engine.filter(|_| device_range.is_some() || (codes.is_none() && resident.is_none()))
     {
         let input = crate::stage1::Radix4Tail {
             digits,
@@ -850,34 +850,47 @@ pub(crate) mod logup {
     impl Fractions {
         pub fn new(layout: Layout, data: &[i32], (gamma, high): (E4, E4)) -> Self {
             let (digits, counts) = data.split_at(layout.digits * PM60_D);
-            let mut rows = Zeroizing::new(vec![[E4::ZERO, gamma, E4::ZERO, gamma]; 1 << (layout.depth-1)]);
-            rows[..digits.len()/2].par_iter_mut().zip(digits.par_chunks_exact(2))
+            let mut rows = Zeroizing::new(vec![
+                [E4::ZERO, gamma, E4::ZERO, gamma];
+                1 << (layout.depth - 1)
+            ]);
+            rows[..digits.len() / 2]
+                .par_iter_mut()
+                .zip(digits.par_chunks_exact(2))
                 .for_each(|(row, x)| {
                     let den = |v: i32| gamma.add(E4::from_scalar(signed60(v.into())));
                     *row = [E4::ONE, den(x[0]), high, den(x[1])];
                 });
             for j in 0..layout.bins {
                 let (v, weight) = layout.bin(j, high);
-                let m = i64::from(counts[2*j]) + RADIX as i64 * i64::from(counts[2*j+1]);
-                let pair = &mut rows[digits.len()/2+j/2];
-                pair[2*(j%2)] = weight.scale(signed60(-i128::from(m)));
-                pair[2*(j%2)+1] = gamma.add(v);
+                let m = i64::from(counts[2 * j]) + RADIX as i64 * i64::from(counts[2 * j + 1]);
+                let pair = &mut rows[digits.len() / 2 + j / 2];
+                pair[2 * (j % 2)] = weight.scale(signed60(-i128::from(m)));
+                pair[2 * (j % 2) + 1] = gamma.add(v);
             }
             let mut levels = Vec::with_capacity(layout.depth);
             while rows.len() > 1 {
-                let mut parent = Zeroizing::new(vec![[E4::ZERO;4];rows.len()/2]);
-                parent.par_iter_mut().with_min_len(256).zip(rows.par_chunks_exact(2))
+                let mut parent = Zeroizing::new(vec![[E4::ZERO; 4]; rows.len() / 2]);
+                parent
+                    .par_iter_mut()
+                    .with_min_len(256)
+                    .zip(rows.par_chunks_exact(2))
                     .for_each(|(dst, src)| {
                         for i in 0..2 {
-                            dst[2*i] = combine(src[i], E4::ZERO);
-                            dst[2*i+1] = src[i][1].mul(src[i][3]);
+                            dst[2 * i] = combine(src[i], E4::ZERO);
+                            dst[2 * i + 1] = src[i][1].mul(src[i][3]);
                         }
                     });
                 levels.push(rows);
                 rows = parent;
             }
             levels.push(rows);
-            Self { levels, rows: Zeroizing::new(Vec::new()), eq: Vec::new(), mix: E4::ZERO }
+            Self {
+                levels,
+                rows: Zeroizing::new(Vec::new()),
+                eq: Vec::new(),
+                mix: E4::ZERO,
+            }
         }
     }
 
@@ -892,34 +905,49 @@ pub(crate) mod logup {
         fn grid(&self) -> [E4; 4] {
             // eq and each child are affine in the next variable.
             let mix = self.mix;
-            self.rows.par_chunks(2048).zip(self.eq.par_chunks(2048))
+            self.rows
+                .par_chunks(2048)
+                .zip(self.eq.par_chunks(2048))
                 .map(|(rows, eq)| {
-                    let mut sums: [E4Products;4] = core::array::from_fn(|_| E4Products::default());
-                    for (&[a,b], &[p,q]) in rows.as_chunks::<2>().0.iter().zip(eq.as_chunks::<2>().0) {
+                    let mut sums: [E4Products; 4] = core::array::from_fn(|_| E4Products::default());
+                    for (&[a, b], &[p, q]) in
+                        rows.as_chunks::<2>().0.iter().zip(eq.as_chunks::<2>().0)
+                    {
                         let step: Pair = core::array::from_fn(|i| b[i].sub(a[i]));
                         let mut v = a;
                         let mut w = p;
                         for sum in &mut sums {
-                            sum.push(w, combine(v,mix));
+                            sum.push(w, combine(v, mix));
                             w = w.add(q.sub(p));
-                            for (value,d) in v.iter_mut().zip(step) { *value = value.add(d); }
+                            for (value, d) in v.iter_mut().zip(step) {
+                                *value = value.add(d);
+                            }
                         }
                     }
                     sums.map(E4Products::finish)
                 })
-                .reduce(|| [E4::ZERO;4], |a,b| core::array::from_fn(|i| a[i].add(b[i])))
+                .reduce(
+                    || [E4::ZERO; 4],
+                    |a, b| core::array::from_fn(|i| a[i].add(b[i])),
+                )
         }
 
         fn bind(&mut self, x: E4) {
-            let n = self.rows.len()/2;
-            let mut next = Zeroizing::new(vec![[E4::ZERO;4];n]);
-            next.par_iter_mut().with_min_len(512).zip(self.rows.par_chunks_exact(2))
-                .for_each(|(v,ab)| *v = core::array::from_fn(|i| lerp(ab[0][i],ab[1][i],x)));
+            let n = self.rows.len() / 2;
+            let mut next = Zeroizing::new(vec![[E4::ZERO; 4]; n]);
+            next.par_iter_mut()
+                .with_min_len(512)
+                .zip(self.rows.par_chunks_exact(2))
+                .for_each(|(v, ab)| *v = core::array::from_fn(|i| lerp(ab[0][i], ab[1][i], x)));
             self.rows = next;
-            for i in 0..n { self.eq[i] = lerp(self.eq[2*i],self.eq[2*i+1],x); }
+            for i in 0..n {
+                self.eq[i] = lerp(self.eq[2 * i], self.eq[2 * i + 1], x);
+            }
             self.eq.truncate(n);
         }
 
-        fn children(&self) -> Pair { self.rows[0] }
+        fn children(&self) -> Pair {
+            self.rows[0]
+        }
     }
 }

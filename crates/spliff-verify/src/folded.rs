@@ -2228,7 +2228,7 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         w0_claim,
     )?;
     let s_leaf = leaf.weights.len();
-    if s_leaf != layers::LEAF_WIDTH || !roots.is_empty() {
+    if s_leaf != fl.terminal_rings() || !roots.is_empty() {
         return None;
     }
     cursor.finish()?;

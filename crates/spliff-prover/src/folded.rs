@@ -1042,7 +1042,9 @@ impl<'a> PackedWitness<'a> {
 }
 
 mod digits;
-use crate::stage1::{W0Gram, W0GramTable, W0Linear, W0Matrix, W0Projection, W0Source, W0TableTensor, W0Z};
+use crate::stage1::{
+    W0Gram, W0GramTable, W0Linear, W0Matrix, W0Projection, W0Source, W0TableTensor, W0Z,
+};
 use digits::{c_ring, z_ring, ZDigits};
 
 /// Public link descriptors determine exactly which words the link
@@ -2799,13 +2801,18 @@ fn prove_with_ports(
     };
     let mut begun = false;
     let accelerated = device.map(|gpu| {
-        let tables: Vec<_> = s.tables.iter().enumerate().map(|(t, spec)| W0GramTable {
-            z: planes[t],
-            panels: fl.p_cnt[t],
-            rows: fl.v_cnt[t],
-            spec,
-            partial: fl.has_partial[t],
-        }).collect();
+        let tables: Vec<_> = s
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(t, spec)| W0GramTable {
+                z: planes[t],
+                panels: fl.p_cnt[t],
+                rows: fl.v_cnt[t],
+                spec,
+                partial: fl.has_partial[t],
+            })
+            .collect();
         let input = W0Gram {
             z: planes[0],
             panels: fl.p_cnt[0],
@@ -3366,7 +3373,10 @@ fn prove_with_ports(
         Some(x)
     };
     let accelerated = device.and_then(|gpu| {
-        let tensor = W0TableTensor { j: &j_mat, planes: &planes };
+        let tensor = W0TableTensor {
+            j: &j_mat,
+            planes: &planes,
+        };
         let input = W0Linear {
             rings: fl.w0_total,
             matrices: w0_matrices(&mut ops, &planes)?,
@@ -3506,7 +3516,15 @@ fn w0_matrices<'a>(ops: &'a mut [RingOp], planes: &[W0Z]) -> Option<Vec<W0Matrix
     }
     let mut matrices = Vec::with_capacity(ops.len());
     for op in ops {
-        if let RingOp::TensorZ { t, pack: 1, panel_w, wire_w, tau_w, scale } = op {
+        if let RingOp::TensorZ {
+            t,
+            pack: 1,
+            panel_w,
+            wire_w,
+            tau_w,
+            scale,
+        } = op
+        {
             let z = planes.get(*t)?;
             wire_w.resize(z.panel * PM60_D, E4::ZERO);
             let mut blocks = Vec::with_capacity(TAU * panel_w.len());
@@ -3518,7 +3536,10 @@ fn w0_matrices<'a>(ops: &'a mut [RingOp], planes: &[W0Z]) -> Option<Vec<W0Matrix
                     }
                 }
             }
-            matrices.push(W0Matrix { base: wire_w.as_chunks::<PM60_D>().0, blocks });
+            matrices.push(W0Matrix {
+                base: wire_w.as_chunks::<PM60_D>().0,
+                blocks,
+            });
         } else {
             matrices.extend(b4_folded::matrices(core::slice::from_mut(op), planes[0])?);
         }
@@ -4053,6 +4074,239 @@ mod privacy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_b4_host_rounds_and_receipt() {
+        use spliff_core::{
+            srel::{HotwireLinkSpec, Port, SparseRow, WireLink},
+            BitSliceOp, TableSpec,
+        };
+        use spliff_verify::{b4_folded::bundle_layout, links::fold::visit_v};
+
+        let s = SrelBundle {
+            name: "linked".into(),
+            tables: [5, 65]
+                .map(|num_wires| TableSpec {
+                    name: format!("linked_{num_wires}"),
+                    num_wires,
+                    public_ties: 0,
+                    num_hints: 0,
+                    onehot_chunks: vec![],
+                    forward_schedule: (2..num_wires)
+                        .map(|dst| BitSliceOp::Not { dst, a: 0 })
+                        .collect(),
+                    constraints: vec![SparseRow::product(vec![(4, 1)], 2, 3)],
+                })
+                .into(),
+            hotwire: Some(HotwireLinkSpec {
+                regions: vec![],
+                bindings: vec![WireLink::Copy(Port(0, 16, 2), Port(1, 31, 2), 1)],
+                virtual_reads: vec![],
+            }),
+            shout_roms: vec![],
+            twist_memories: vec![],
+        };
+        let mut stmt = b"SPLIFF-APP\x01".to_vec();
+        stmt.extend((s.name.len() as u32).to_le_bytes());
+        stmt.extend(s.name.as_bytes());
+        for n in [0u64, 17, 32] {
+            stmt.extend(n.to_le_bytes());
+        }
+        let (l, shapes) = bundle_layout(&s, vec![17, 32], &stmt, false).unwrap();
+        let fl = FoldedLayout::with_shapes(&s, &l, Some(&shapes), 0).unwrap();
+        let mode = PrivacyMode::ZkStructuralZeroSkip;
+        let mut tr = Transcript::cascade();
+        let mut f = || tr.draw_e4(b"test");
+        let lambda = core::array::from_fn(|_| f());
+        let mu = core::array::from_fn(|_| f());
+        let diag = f();
+        let eta = core::array::from_fn(|_| f());
+        let mut dense = vec![[E4::ZERO; 2]; 1 << fl.gram_vars()];
+        let mut wires = Vec::new();
+        let mut planes = Vec::new();
+        let mut ops = Vec::new();
+        for (t, spec) in s.tables.iter().enumerate() {
+            let z = W0Z::table(&fl, t);
+            planes.push(z);
+            let nw = spec.num_wires as usize;
+            let values: Vec<Row> = (0..nw * fl.p_cnt[t])
+                .map(|i| core::array::from_fn(|a| ((i * 37 + t * 19 + a * 11) % 255) as i16 - 127))
+                .collect();
+            for p in 0..fl.p_cnt[t] {
+                let start = ((t << fl.p_bits) + p) << fl.v_bits;
+                let panel = &mut dense[start..start + fl.v_cnt[t]];
+                panel.fill([E4::ZERO, E4::ZERO.sub(diag)]);
+                for a in 0..TAU {
+                    let mut dst = panel.iter_mut();
+                    visit_v(
+                        spec,
+                        fl.has_partial[t],
+                        |i| i64::from(values[p * nw + i][a]),
+                        |x| {
+                            for (v, w) in dst.next().unwrap().iter_mut().zip([lambda[a], mu[a]]) {
+                                *v = v.add(w.scale(signed60(x as i128)));
+                            }
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            wires.push(values);
+            ops.push(RingOp::TensorZ {
+                t,
+                pack: 1,
+                panel_w: vec![f(); fl.p_cnt[t]],
+                wire_w: (0..nw).map(|_| f()).collect(),
+                tau_w: mu,
+                scale: f(),
+            });
+        }
+        let result = host_gram(&fl, &s, &wires, lambda, mu, diag, mode, |grid| {
+            let want = prefix_grid(&dense);
+            assert_eq!([grid.zero, grid.two], [want.zero, want.two]);
+            let x = f();
+            bind_prefix(&mut dense, x);
+            Ok(x)
+        })
+        .unwrap();
+        assert_eq!(dense, [result]);
+
+        // Expand the device matrices and J explicitly at the physical ring
+        // addresses. Only allocate coefficient arrays for the live rings.
+        let j = TensorBin1::new(&mut tr, fl.log_j).unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for m in w0_matrices(&mut ops, &planes).unwrap() {
+            for (i, weight) in m.blocks {
+                for (r, base) in m.base.iter().enumerate() {
+                    let row = rows.entry(i + r).or_insert([[E4::ZERO; 2]; 64]);
+                    for (pair, &b) in row.iter_mut().zip(base) {
+                        pair[0] = pair[0].add(weight.mul(b));
+                    }
+                }
+            }
+        }
+        let mut data = std::collections::BTreeMap::new();
+        for (t, z) in planes.iter().enumerate() {
+            let nw = s.tables[t].num_wires as usize;
+            for r in 0..z.plane {
+                let p = r / z.panel;
+                for c in 0..64 {
+                    let w = (r % z.panel) * 64 + c;
+                    let x = fl.j_base(t, p) + w as u64;
+                    let left = eta.iter().enumerate().fold(E4::ZERO, |sum, (k, &e)| {
+                        sum.add(e.scale(signed60(i128::from(j_entry(&j, k, x)))))
+                    });
+                    for a in 0..TAU {
+                        let i = z.start + a * z.plane + r;
+                        let v = if w < nw && p < fl.p_cnt[t] {
+                            wires[t][p * nw + w][a]
+                        } else {
+                            0
+                        };
+                        data.entry(i).or_insert([0; 64])[c] = i32::from(v);
+                        let pair = &mut rows.entry(i).or_insert([[E4::ZERO; 2]; 64])[c];
+                        pair[0] = pair[0].add(left.mul(lambda[a]));
+                        pair[1] = E4::from_scalar(signed60(i128::from(v)));
+                    }
+                }
+            }
+        }
+        let mut top = vec![[E4::ZERO; 2]; fl.w0_total.next_power_of_two()];
+        let mut point = Vec::new();
+        let result = host_linear(
+            &fl,
+            &s,
+            ops,
+            &|i| data.get(&i).copied().unwrap_or([0; 64]),
+            mode,
+            &wires,
+            Zeroizing::new(Vec::new()),
+            &[],
+            None,
+            Projection::new(&j, &eta),
+            lambda,
+            &mut point,
+            |grid, point| {
+                let x = tr.draw_e4(b"bind");
+                let want = if point.len() < 6 {
+                    let n = 64 >> point.len();
+                    let mut sum = ProductGrid::default();
+                    for (&i, row) in &mut rows {
+                        sum = sum.add(prefix_grid(&row[..n]));
+                        bind_pairs(&mut row[..n], x);
+                        top[i] = row[0];
+                    }
+                    sum
+                } else {
+                    let sum = prefix_grid(&top);
+                    bind_prefix(&mut top, x);
+                    sum
+                };
+                assert_eq!([grid.zero, grid.two], [want.zero, want.two]);
+                point.push(x);
+                Ok(x)
+            },
+        )
+        .unwrap();
+        assert_eq!(top, [result]);
+
+        struct Rows(u64);
+        impl TableInputStream for Rows {
+            fn total_rows(&self) -> u64 {
+                self.0
+            }
+            fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {}
+        }
+        struct Cpu;
+        impl FusedTableEngine for Cpu {
+            fn name(&self) -> &'static str {
+                "cpu"
+            }
+            fn commit_binary_packed(
+                &self,
+                columns: &[Vec<u64>],
+                width: usize,
+                _: &[Chunk],
+                _: PrivacyMode,
+            ) -> Result<Vec<u32>, ProveError> {
+                let key = spliff_core::b4::key(width.div_ceil(B4_N));
+                Ok(columns
+                    .iter()
+                    .flat_map(|words| {
+                        spliff_verify::links::fold::image(
+                            &key,
+                            (0..width).map(|i| ((words[i / 64] >> (i % 64)) & 1) as i16),
+                        )
+                    })
+                    .collect())
+            }
+            fn prove_table_fused(
+                &self,
+                _: u16,
+                _: &TableSpec,
+                _: &dyn TableInputStream,
+                _: &[u8; 32],
+                _: PrivacyMode,
+            ) -> crate::FoldedTableState {
+                unreachable!()
+            }
+        }
+        let vk = VerifierKey::from_srel(s);
+        let profile = TerminalProfile::CompactZk;
+        let mut receipt = crate::prove_b4_standalone_with_engine(
+            &Cpu,
+            &vk,
+            &stmt,
+            &[&Rows(17), &Rows(32)],
+            mode,
+            profile,
+        )
+        .unwrap();
+        assert!(vk.verify_hiding(&stmt, &receipt, profile));
+        let mid = receipt.len() / 2;
+        receipt[mid] ^= 1;
+        assert!(!vk.verify_hiding(&stmt, &receipt, profile));
+    }
 
     #[test]
     fn tiled_matrix_matches_scalar_products() {

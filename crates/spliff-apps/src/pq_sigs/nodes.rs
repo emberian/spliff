@@ -189,7 +189,11 @@ pub(super) fn wots_table() -> TableSpec {
         };
         // Folding both SHA message sigmas of the two fixed final words
         // frees at least 4*32 carry wires in each compression.
-        let mask = if j == 2 { last_mask } else { nodes.reserve_node() };
+        let mask = if j == 2 {
+            last_mask
+        } else {
+            nodes.reserve_node()
+        };
         choose(nodes.table(), a, hash, WOTS_ACTIVE + j, next, mask, true);
         a = next;
     }

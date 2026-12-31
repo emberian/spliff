@@ -215,16 +215,23 @@ pub(super) fn linear(
         }
     }
     let count = columns + planes.iter().map(|p| p.columns()).sum::<usize>();
-    let max_plane = planes.iter().map(|p| p.z.plane).max().ok_or(ProveError::Unsupported)?;
+    let max_plane = planes
+        .iter()
+        .map(|p| p.z.plane)
+        .max()
+        .ok_or(ProveError::Unsupported)?;
     if count > (1 << 18) {
         return Err(ProveError::Unsupported);
     }
     let basis_bytes = distinct * 64 * BYTES;
     let block_bytes = blocks.len() * 40;
-    let signs = planes.iter().map(|p| {
-        let j = p.tensor();
-        j.s1.len() + j.s2.len() + j.b3.len()
-    }).sum::<usize>();
+    let signs = planes
+        .iter()
+        .map(|p| {
+            let j = p.tensor();
+            j.s1.len() + j.s2.len() + j.b3.len()
+        })
+        .sum::<usize>();
     let params = basis_bytes + block_bytes + (BIN1_R + TAU) * BYTES + signs;
     // After six folds all the left terms are in buffer A. Buffer B
     // then holds the ring pairs. Recycle A for the first ring bind.
@@ -246,7 +253,15 @@ pub(super) fn linear(
         let s2 = start + j.s1.len() as u64;
         let b3 = s2 + j.s2.len() as u64;
         projections.push(Projection {
-            s1: start, s2, b3, eta, beta, n1: 1 << j.l1, n2: 1 << j.l2, n3: 1 << j.l3, reserved: 0,
+            s1: start,
+            s2,
+            b3,
+            eta,
+            beta,
+            n1: 1 << j.l1,
+            n2: 1 << j.l2,
+            n3: 1 << j.l3,
+            reserved: 0,
         });
         signs_host.extend_from_slice(&j.s1);
         signs_host.extend_from_slice(&j.s2);

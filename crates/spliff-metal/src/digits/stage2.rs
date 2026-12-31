@@ -112,12 +112,21 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
     weights.write(words(input.lambda));
     weights.write_at(TAU * 8, words(input.mu));
     weights.write_at(2 * TAU * 8, words(&[input.diag]));
-    let mut a = job.try_buffer(grid.full * PAIR).ok_or(ProveError::Unsupported)?;
-    let b = job.try_buffer(grid.scratch * PAIR).ok_or(ProveError::Unsupported)?;
+    let mut a = job
+        .try_buffer(grid.full * PAIR)
+        .ok_or(ProveError::Unsupported)?;
+    let b = job
+        .try_buffer(grid.scratch * PAIR)
+        .ok_or(ProveError::Unsupported)?;
     let tables = grid.tables.len();
-    let mut rounds = Rounds::new(job, &[
-        (tables * grid.panels, grid.rows), (tables, grid.panels), (1, tables)
-    ])?;
+    let mut rounds = Rounds::new(
+        job,
+        &[
+            (tables * grid.panels, grid.rows),
+            (tables, grid.panels),
+            (1, tables),
+        ],
+    )?;
     for (t, table) in grid.tables.iter().enumerate() {
         let z = table.z;
         let wires = table.wires;
@@ -125,16 +134,23 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
         let direct = tables == 1 && table.skip == 0;
         // SAFETY: the public forms live through the last command.
         let offsets = unsafe { job.input(&table.forms) }.ok_or(ProveError::Unsupported)?;
-        let shape = job.upload(&[z.start * 64, z.panel * 64, z.plane * 64, wires, rows].map(|v| v as u32));
+        let shape =
+            job.upload(&[z.start * 64, z.panel * 64, z.plane * 64, wires, rows].map(|v| v as u32));
         let mut cmd = job.commands(&pool);
         // SAFETY: grid checks the TAU planes, form indices and both scratch bounds.
         unsafe {
             let dst = if direct { &a } else { &b };
-            cmd.dispatch(Kernel::gram_wires, &[&d.codes, &shape, &weights, dst],
-                [wires.div_ceil(128), table.panels, 1]);
+            cmd.dispatch(
+                Kernel::gram_wires,
+                &[&d.codes, &shape, &weights, dst],
+                [wires.div_ceil(128), table.panels, 1],
+            );
             if wires < rows {
-                cmd.dispatch(Kernel::gram_forms, &[&offsets, &shape, &weights, dst],
-                    [(rows - wires).div_ceil(128), table.panels, 1]);
+                cmd.dispatch(
+                    Kernel::gram_forms,
+                    &[&offsets, &shape, &weights, dst],
+                    [(rows - wires).div_ceil(128), table.panels, 1],
+                );
             }
         }
         cmd.commit().wait();
@@ -144,14 +160,22 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
             for p in 0..table.panels {
                 let dst = start + p * grid.rows * PAIR;
                 // SAFETY: both dispatches completed, including the final form.
-                let src = unsafe { b.read_range((p * rows + table.skip) * PAIR, table.rows * PAIR) };
+                let src =
+                    unsafe { b.read_range((p * rows + table.skip) * PAIR, table.rows * PAIR) };
                 a.write_at(dst, src);
                 a.cleared_range(dst + src.len(), (grid.rows - table.rows) * PAIR);
             }
-            a.cleared_range(start + table.panels * grid.rows * PAIR, (grid.panels - table.panels) * grid.rows * PAIR);
+            a.cleared_range(
+                start + table.panels * grid.rows * PAIR,
+                (grid.panels - table.panels) * grid.rows * PAIR,
+            );
         }
     }
     let result = rounds.run(job, [&a, &b], bind)?;
+    #[cfg(test)]
+    if tables > 1 {
+        linked::ACCEPTED.set([true, linked::ACCEPTED.get()[1]]);
+    }
     // SAFETY: the final bind has completed.
     Ok(unsafe { fields(result, 2) }.try_into().unwrap())
 }
@@ -261,14 +285,20 @@ pub(super) fn linear(
             return Err(ProveError::Unsupported);
         }
         let shape = job.upload(&[
-            z.start as u32, z.plane as u32, count as u32,
-            1 << j.l1, 1 << j.l2, 1 << j.l3,
+            z.start as u32,
+            z.plane as u32,
+            count as u32,
+            1 << j.l1,
+            1 << j.l2,
+            1 << j.l3,
         ]);
         // SAFETY: planes owns all restricted signs until both phases finish.
         let (s1, s2, b3) = unsafe {
-            (job.input(&j.s1).ok_or(ProveError::Unsupported)?,
-             job.input(&j.s2).ok_or(ProveError::Unsupported)?,
-             job.input(&j.b3).ok_or(ProveError::Unsupported)?)
+            (
+                job.input(&j.s1).ok_or(ProveError::Unsupported)?,
+                job.input(&j.s2).ok_or(ProveError::Unsupported)?,
+                job.input(&j.b3).ok_or(ProveError::Unsupported)?,
+            )
         };
         projections.push((shape, s1, s2, b3, z.plane, tensor));
         count += tensor;
@@ -295,8 +325,16 @@ pub(super) fn linear(
             );
         }
         for (shape, s1, s2, b3, plane, tensor) in &projections {
-            cmd.dispatch(Kernel::w0_z, &[&d.codes, shape, &beta, &b], [plane.div_ceil(2), 1, 1]);
-            cmd.dispatch(Kernel::w0_projection, &[shape, s1, s2, b3, &eta, &b, &a], [tensor / 2, 1, 1]);
+            cmd.dispatch(
+                Kernel::w0_z,
+                &[&d.codes, shape, &beta, &b],
+                [plane.div_ceil(2), 1, 1],
+            );
+            cmd.dispatch(
+                Kernel::w0_projection,
+                &[shape, s1, s2, b3, &eta, &b, &a],
+                [tensor / 2, 1, 1],
+            );
         }
     }
     cmd.commit().wait();
@@ -320,11 +358,19 @@ pub(super) fn linear(
             );
         }
         for (shape, s1, s2, _, plane, _) in &projections {
-            cmd.dispatch(Kernel::w0_complete, &[shape, s1, s2, &beta, terms, &b], [*plane, 1, 1]);
+            cmd.dispatch(
+                Kernel::w0_complete,
+                &[shape, s1, s2, &beta, terms, &b],
+                [*plane, 1, 1],
+            );
         }
     }
     cmd.commit().wait();
     let result = outer.run(job, [&b, &a], bind)?;
+    #[cfg(test)]
+    if planes.len() > 1 {
+        linked::ACCEPTED.set([linked::ACCEPTED.get()[0], true]);
+    }
     // SAFETY: the last bind wrote one pair and finished before returning.
     Ok(unsafe { fields(result, 2) }.try_into().unwrap())
 }
@@ -343,14 +389,17 @@ mod linked {
     };
     use spliff_verify::{links::fold::visit_v, VerifierKey};
 
+    thread_local! {
+        pub(super) static ACCEPTED: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+    }
+
     // Evaluate each degree-two message literally, including padded slots.
     fn check(mut pairs: Vec<[E4; 2]>, run: impl FnOnce(&mut W0Bind<'_>) -> Proof<[E4; 2]>) {
         let mut tr = Transcript::cascade();
         pairs.resize(pairs.len().next_power_of_two(), [E4::ZERO; 2]);
         let endpoints = run(&mut |actual| {
-            let at = |p: &[[E4; 2]], x: E4| {
-                [0, 1].map(|i| p[0][i].add(p[1][i].sub(p[0][i]).mul(x)))
-            };
+            let at =
+                |p: &[[E4; 2]], x: E4| [0, 1].map(|i| p[0][i].add(p[1][i].sub(p[0][i]).mul(x)));
             let expected = [E4::ZERO, E4::from_scalar(2)].map(|x| {
                 pairs.chunks_exact(2).fold(E4::ZERO, |acc, p| {
                     let [a, b] = at(p, x);
@@ -361,7 +410,8 @@ mod linked {
             let x = tr.draw_e4(b"bind");
             pairs = pairs.chunks_exact(2).map(|p| at(p, x)).collect();
             Some(x)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(pairs, [endpoints]);
     }
 
@@ -372,7 +422,9 @@ mod linked {
             public_ties: 0,
             num_hints: 0,
             onehot_chunks: vec![],
-            forward_schedule: (2..num_wires).map(|dst| BitSliceOp::Not { dst, a: 0 }).collect(),
+            forward_schedule: (2..num_wires)
+                .map(|dst| BitSliceOp::Not { dst, a: 0 })
+                .collect(),
             constraints: vec![
                 SparseRow::affine_bit(vec![(1, 1), (3, 3), (4, -3)]),
                 SparseRow::product(vec![(4, 1)], 2, 3),
@@ -397,27 +449,64 @@ mod linked {
         let s = bundle();
         let mode = PrivacyMode::ZkStructuralZeroSkip;
         let rings = 127;
-        let read = |i: usize| std::array::from_fn(|k| ((i * 1117 + k * 1777) % 32768) as i32 - 16384);
-        let d = engine.resident_digits(DigitSource { rings, narrow: true, read: &read }, 2048, mode).unwrap();
+        let read =
+            |i: usize| std::array::from_fn(|k| ((i * 1117 + k * 1777) % 32768) as i32 - 16384);
+        let d = engine
+            .resident_digits(
+                DigitSource {
+                    rings,
+                    narrow: true,
+                    read: &read,
+                },
+                2048,
+                mode,
+            )
+            .unwrap();
         // Opposite physical order, different pitches and a ragged panel axis.
         let planes = [
-            W0Z { start: 49, panel: 1, plane: 4 },
-            W0Z { start: 3, panel: 2, plane: 2 },
+            W0Z {
+                start: 49,
+                panel: 1,
+                plane: 4,
+            },
+            W0Z {
+                start: 3,
+                panel: 2,
+                plane: 2,
+            },
         ];
-        let tables: Vec<_> = s.tables.iter().enumerate().map(|(t, spec)| W0GramTable {
-            z: planes[t],
-            panels: [3, 1][t],
-            rows: spliff_verify::folded::table_v_count(spec, t == 0),
-            spec,
-            partial: t == 0,
-        }).collect();
+        let tables: Vec<_> = s
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(t, spec)| W0GramTable {
+                z: planes[t],
+                panels: [3, 1][t],
+                rows: spliff_verify::folded::table_v_count(spec, t == 0),
+                spec,
+                partial: t == 0,
+            })
+            .collect();
         let mut tr = Transcript::cascade();
         let mut f = || tr.draw_e4(b"w");
         let lambda = std::array::from_fn(|_| f());
         let mu = std::array::from_fn(|_| f());
         let diag = f();
-        let gram = W0Gram { z: planes[0], panels: 3, rows: tables[0].rows, spec: &tables, lambda: &lambda, mu: &mu, diag };
-        let stride = tables.iter().map(|t| t.rows).max().unwrap().next_power_of_two();
+        let gram = W0Gram {
+            z: planes[0],
+            panels: 3,
+            rows: tables[0].rows,
+            spec: &tables,
+            lambda: &lambda,
+            mu: &mu,
+            diag,
+        };
+        let stride = tables
+            .iter()
+            .map(|t| t.rows)
+            .max()
+            .unwrap()
+            .next_power_of_two();
         let mut pairs = vec![[E4::ZERO; 2]; 8 * stride];
         for (t, table) in tables.iter().enumerate() {
             let z = table.z;
@@ -427,24 +516,54 @@ mod linked {
                 panel.fill([E4::ZERO, E4::ZERO.sub(diag)]);
                 for j in 0..TAU {
                     let mut dst = panel.iter_mut();
-                    visit_v(table.spec, table.partial,
+                    visit_v(
+                        table.spec,
+                        table.partial,
                         |i| i64::from(read(z.start + j * z.plane + p * z.panel + i / 64)[i % 64]),
                         |x| {
                             for (v, w) in dst.next().unwrap().iter_mut().zip([lambda[j], mu[j]]) {
                                 *v = v.add(w.scale(signed60(x as i128)));
                             }
-                        }).unwrap();
+                        },
+                    )
+                    .unwrap();
                     assert!(dst.next().is_none());
                 }
             }
         }
         check(pairs, |bind| d.gram(&gram, bind));
+        let mut invalid = tables.clone();
+        invalid[1].z.start = rings;
+        assert!(matches!(
+            d.gram(
+                &W0Gram {
+                    spec: &invalid,
+                    ..gram
+                },
+                &mut |_| panic!("bound invalid table")
+            ),
+            Err(spliff_prover::ProveError::Unsupported)
+        ));
         let eta = std::array::from_fn(|_| f());
         let base = [std::array::from_fn(|_| f())];
         for (l1, l2, l3) in [(2, 2, 6), (3, 3, 4), (1, 2, 7)] {
-            let signs = |l: usize| (0..(768 << l)).map(|i| ((i * 13 + i / 7) % 3) as i8 - 1).collect();
-            let j = TensorBin1 { l1, l2, l3, s1: signs(l1), s2: signs(l2), b3: signs(l3) };
-            let tensor = W0TableTensor { j: &j, planes: &planes };
+            let signs = |l: usize| {
+                (0..(768 << l))
+                    .map(|i| ((i * 13 + i / 7) % 3) as i8 - 1)
+                    .collect()
+            };
+            let j = TensorBin1 {
+                l1,
+                l2,
+                l3,
+                s1: signs(l1),
+                s2: signs(l2),
+                b3: signs(l3),
+            };
+            let tensor = W0TableTensor {
+                j: &j,
+                planes: &planes,
+            };
             let blocks = vec![(0, f()), (3, f()), (50, f()), (126, f())];
             let mut pairs = vec![[E4::ZERO; 2]; rings * 64];
             for (i, row) in pairs.chunks_exact_mut(64).enumerate() {
@@ -453,7 +572,7 @@ mod linked {
                 }
             }
             for &(i, w) in &blocks {
-                for (p, b) in pairs[64*i..].iter_mut().zip(base[0]) {
+                for (p, b) in pairs[64 * i..].iter_mut().zip(base[0]) {
                     p[0] = w.mul(b);
                 }
             }
@@ -475,23 +594,42 @@ mod linked {
                     }
                 }
             }
-            let input = W0Linear { rings, matrices: vec![W0Matrix { base: &base, blocks }],
-                z: planes[0], j: &tensor, eta: &eta, beta: &lambda };
+            let input = W0Linear {
+                rings,
+                matrices: vec![W0Matrix {
+                    base: &base,
+                    blocks,
+                }],
+                z: planes[0],
+                j: &tensor,
+                eta: &eta,
+                beta: &lambda,
+            };
             check(pairs, |bind| d.linear(&input, bind));
         }
         drop(d);
         struct Rows(u64);
         impl TableInputStream for Rows {
-            fn total_rows(&self) -> u64 { self.0 }
+            fn total_rows(&self) -> u64 {
+                self.0
+            }
             fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {}
         }
         let mut stmt = Vec::new();
         crate::standalone::bind_public_rows(&mut stmt, &s, &[17, 32]);
         let vk = VerifierKey::from_srel(s);
         let profile = TerminalProfile::CompactZk;
+        ACCEPTED.set([false; 2]);
         let mut receipt = spliff_prover::prove_b4_standalone_with_engine(
-            &engine, &vk, &stmt, &[&Rows(17), &Rows(32)], mode, profile
-        ).unwrap();
+            &engine,
+            &vk,
+            &stmt,
+            &[&Rows(17), &Rows(32)],
+            mode,
+            profile,
+        )
+        .unwrap();
+        assert_eq!(ACCEPTED.get(), [true; 2], "linked proof took the host path");
         assert!(vk.verify_hiding(&stmt, &receipt, profile));
         let mid = receipt.len() / 2;
         receipt[mid] ^= 1;

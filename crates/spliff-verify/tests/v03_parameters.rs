@@ -84,3 +84,71 @@ fn folded_grids_and_leaf_capacity() {
     assert_eq!(layers::BLIND.div_ceil(blind), 6);
     assert_eq!(layers::TREE_BLIND, 51);
 }
+
+#[test]
+fn logup_leaf_wire_budget() {
+    use layers::{logup::Layout, Shape};
+    for narrow in [true, false] {
+        let mut max = 0;
+        for n in 1..=3072 {
+            let shape = Shape::new(n, narrow).unwrap();
+            if !shape.leaf() {
+                assert!(n > 3063);
+                continue;
+            }
+            max = n;
+            let layout = Layout::new(shape);
+            assert_eq!(layout.digits * 4, shape.size);
+            assert_eq!(layout.bins, if narrow { 4104 } else { 4112 });
+            assert_eq!(layout.counts, 129);
+            assert!(layout.depth <= 19 && layout.rings() <= 6495);
+            assert!(layout.columns() <= 13);
+            assert_eq!(layout.partials() == 0, layout.columns() == 1);
+            let images = if layout.columns() == 1 {
+                1
+            } else {
+                layout.columns() + 1
+            };
+            assert_eq!(shape.roots(), layers::image_rings(images));
+            let mut pads = 0;
+            let mut words = shape.masks() + PM60_D * layout.partials();
+            for d in 0..layout.depth {
+                pads += 1 + 3 * (d + 1) + 4;
+                words += 4 * (d + 1) + 4;
+            }
+            assert_eq!(layers::logup::CODEC.rings(pads), layout.pads);
+            assert_eq!(layout.words(), words);
+        }
+        assert_eq!(max, 3063);
+        let tail = Layout::new(Shape::new(max, narrow).unwrap());
+        assert_eq!((tail.rings(), tail.pads, tail.words()), (6495, 222, 1708));
+    }
+}
+
+#[test]
+fn five_digit_image_recursion_floor() {
+    // A 12-bit recursion with the existing t,z layout must carry five
+    // rings per row of t and per limb of z for each live block. Give
+    // the next witness only one plane and ignore all auxiliary rings.
+    let per_block = (spliff_verify::pcs::PCS_RANK + 4) * layers::logup::CODEC.digits;
+    let fixed = 4 * per_block;
+    let best = |n: usize| {
+        (1..=n)
+            .map(|m| n.div_ceil(m) + per_block * m)
+            .min()
+            .unwrap()
+    };
+    assert_eq!(fixed, 320);
+    assert_eq!(best(fixed), fixed);
+    // Every candidate is monotone in n. No step from above this point
+    // can reach the 256-ring target with this representation.
+    assert!(best(fixed + 1) > fixed);
+    let sizes = (0..3)
+        .scan(layers::LEAF_MAX, |n, _| {
+            *n = best(*n);
+            Some(*n)
+        })
+        .collect::<Vec<_>>();
+    eprintln!("12-bit t,z recursion before masks and blinding {sizes:?}");
+    assert!(sizes[2] > fixed);
+}

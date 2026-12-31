@@ -646,7 +646,11 @@ impl TreeNodes {
         t.num_wires += 3 * 128;
         let scratch = t.num_wires;
         t.num_wires += 2;
-        let mut g = Builder { t, scratch, temps: 2 };
+        let mut g = Builder {
+            t,
+            scratch,
+            temps: 2,
+        };
         let mut input = [0; 1600];
         input[..512].copy_from_slice(message);
         input[512..517].fill(1);
@@ -656,16 +660,18 @@ impl TreeNodes {
         // final padding bit into the parity. Stage intermediates above
         // every possible first-round carry, inside the next two banks.
         let tmp = g.t.num_wires + 2 * 320 + 512 + 13 * 320;
-        let cols: Vec<_> = (0..320).map(|k| {
-            let mut c = Bit::wire(input[k]);
-            for y in 1..5 {
-                let a = input[k + 320 * y];
-                if a != 0 {
-                    c = g.xor(&c, &Bit::wire(a), tmp + k as u32);
+        let cols: Vec<_> = (0..320)
+            .map(|k| {
+                let mut c = Bit::wire(input[k]);
+                for y in 1..5 {
+                    let a = input[k + 320 * y];
+                    if a != 0 {
+                        c = g.xor(&c, &Bit::wire(a), tmp + k as u32);
+                    }
                 }
-            }
-            c
-        }).collect();
+                c
+            })
+            .collect();
         let mut b = vec![Form::new(); 1600];
         let mut planes = [0; 1600];
         for x in 0..5 {

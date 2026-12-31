@@ -6,8 +6,8 @@ use crate::{folded::Weight, range, ProveError};
 use spliff_core::TerminalProfile;
 use spliff_verify::{
     hiding::masks::{Masker, PadCodec},
-    pcs::layers::*,
     links::protocol::Session,
+    pcs::layers::*,
     pcs::E4Cursor,
     range::Vanish,
 };
@@ -155,7 +155,7 @@ fn leaf_vector(
     let mut out = Zeroizing::new(vec![[0; PM60_D]; layout.rings()]);
     let (digits, rest) = out.split_at_mut(layout.digits);
     let (counts, pads) = rest.split_at_mut(layout.counts);
-    let bias = if narrow {16384} else {32768};
+    let bias = if narrow { 16384 } else { 32768 };
     for (i, rows) in digits.chunks_exact_mut(2).enumerate() {
         let ring = checked_ring(read(i), bias).ok_or(ProveError::InvalidRow)?;
         for (dst, x) in rows.as_flattened_mut().chunks_exact_mut(2).zip(ring) {
@@ -163,25 +163,29 @@ fn leaf_vector(
             dst[1] = i32::from(x) >> 12;
         }
     }
-    let mut hist = Zeroizing::new(vec![0i32;layout.bins]);
+    let mut hist = Zeroizing::new(vec![0i32; layout.bins]);
     let high_bias = (layout.bins - logup::RADIX) as i32 / 2;
     let pairs = digits.as_flattened().as_chunks::<2>().0;
     if skips_zero_rings(privacy) {
         for &[lo, hi] in pairs {
-            hist[(lo+2048) as usize] += 1;
-            hist[logup::RADIX+(hi+high_bias) as usize] += 1;
+            hist[(lo + 2048) as usize] += 1;
+            hist[logup::RADIX + (hi + high_bias) as usize] += 1;
         }
     } else {
         hist.par_iter_mut().enumerate().for_each(|(j, dst)| {
             let (i, value) = if j < logup::RADIX {
                 (0, j as i32 - 2048)
             } else {
-                (1, (j-logup::RADIX) as i32 - high_bias)
+                (1, (j - logup::RADIX) as i32 - high_bias)
             };
             *dst = pairs.iter().map(|pair| i32::from(pair[i] == value)).sum();
         });
     }
-    for (pair,&m) in counts.as_flattened_mut().chunks_exact_mut(2).zip(hist.iter()) {
+    for (pair, &m) in counts
+        .as_flattened_mut()
+        .chunks_exact_mut(2)
+        .zip(hist.iter())
+    {
         pair[0] = ((m + 2048) & 4095) - 2048;
         pair[1] = (m + 2048) >> 12;
     }
@@ -220,17 +224,23 @@ impl Columns {
     ) -> Result<(Self, Vec<Ring60>)> {
         let n = vector.len().div_ceil(COLUMN);
         if n == 1 {
-            let mut data = Zeroizing::new(vec![[0; PM60_D]; LEAF_WIDTH]);
-            data[..vector.len()].copy_from_slice(&vector);
-            data[MASK_START..][..bank.len()].copy_from_slice(bank);
-            blind(&mut data[BLIND_START..MASK_START], profile, BLIND_PACK)?;
+            let mut data = Zeroizing::new(vector.to_vec());
+            data.resize(vector.len() + BLIND_CAP, [0; PM60_D]);
+            blind(&mut data[vector.len()..], profile, BLIND_PACK)?;
+            data.extend_from_slice(bank);
             let (words, lo) = image(key, &data, 0, privacy);
-            let mut images = vec![[0;64];image_rings(1)];
+            let mut images = vec![[0; 64]; image_rings(1)];
             images.as_flattened_mut()[..IMAGE_WORDS].copy_from_slice(&words);
-            return Ok((Self {
-                vector, data, low: Zeroizing::new(lo.to_vec()),
-                partials: Zeroizing::new(Vec::new()), masks: Zeroizing::new(Vec::new())
-            },images));
+            return Ok((
+                Self {
+                    vector,
+                    data,
+                    low: Zeroizing::new(lo.to_vec()),
+                    partials: Zeroizing::new(Vec::new()),
+                    masks: Zeroizing::new(Vec::new()),
+                },
+                images,
+            ));
         }
         let mut data = Zeroizing::new(vec![[0; 64]; n * MASK_START]);
         let mut partials = Zeroizing::new(vec![[E4::ZERO; 64]; n]);
@@ -242,7 +252,7 @@ impl Columns {
             .zip(images.as_flattened_mut().par_chunks_exact_mut(IMAGE_WORDS))
             .enumerate()
             .try_for_each(|(j, (((rows, q), lo), words))| {
-                let src = &vector[j * COLUMN..vector.len().min((j+1) * COLUMN)];
+                let src = &vector[j * COLUMN..vector.len().min((j + 1) * COLUMN)];
                 rows[..src.len()].copy_from_slice(src);
                 // Six balanced base-1024 digits for each limb, laid out
                 // coefficient-wise so reading q commutes with the fold.
@@ -508,14 +518,31 @@ impl<'a> Committed<'a> {
         if shape.leaf() {
             let _span = spliff_verify::profile::Span::new("logup_commit");
             let layout = logup::Layout::new(shape);
-            let vector = leaf_vector(layout, shape.narrow, &|i| {
-                if i < shape.data { read(i) } else { bank[i - shape.data] }
-            },privacy)?;
+            let vector = leaf_vector(
+                layout,
+                shape.narrow,
+                &|i| {
+                    if i < shape.data {
+                        read(i)
+                    } else {
+                        bank[i - shape.data]
+                    }
+                },
+                privacy,
+            )?;
             let (columns, roots) = Columns::commit(key, vector, &mask_bank, profile, privacy)?;
             return Ok(Self {
-                routes, shape, resident: None, digits: Zeroizing::new(Vec::new()),
-                replay_bank: None, repeated: Vec::new(), linear, masks, tree: None,
-                columns: Some(columns), roots,
+                routes,
+                shape,
+                resident: None,
+                digits: Zeroizing::new(Vec::new()),
+                replay_bank: None,
+                repeated: Vec::new(),
+                linear,
+                masks,
+                tree: None,
+                columns: Some(columns),
+                roots,
             });
         }
         let mut timer = spliff_verify::profile::Span::new("digits");
@@ -657,7 +684,11 @@ impl<'a> Committed<'a> {
                 data.len()
             );
         }
-        timer.next(if shape.narrow { "w0_source" } else { "next_source" });
+        timer.next(if shape.narrow {
+            "w0_source"
+        } else {
+            "next_source"
+        });
         let (tree, columns, roots) = {
             let lay = layer.ok_or(ProveError::Layout)?;
             let streamed_levels = || {
@@ -860,71 +891,103 @@ fn open_columns(
     let shape = linear.shape;
     let layout = logup::Layout::new(shape);
     let coins = logup::challenges(tr).ok_or(ProveError::Sumcheck)?;
-    let pads = Zeroizing::new(logup::CODEC.values(&cols.vector[layout.digits+layout.counts..]));
+    let pads = Zeroizing::new(logup::CODEC.values(&cols.vector[layout.digits + layout.counts..]));
     let mut tree = range::logup::Fractions::new(layout, cols.vector.as_flattened(), coins);
     let mut unused = E4Cursor::new(&[]);
     let mut session = Session::prove(&mut unused, &pads);
-    let form = logup::reduce(tr, &mut session, Some(&mut tree), layout, coins, linear.target)
-        .ok_or(ProveError::Sumcheck)?;
+    let form = logup::reduce(
+        tr,
+        &mut session,
+        Some(&mut tree),
+        layout,
+        coins,
+        linear.target,
+    )
+    .ok_or(ProveError::Sumcheck)?;
     sink.extend(session.wire);
     drop(tree);
     timer.next("leaf_linear");
 
-    let len = layout.rings().next_power_of_two()*PM60_D;
+    let len = layout.rings().next_power_of_two() * PM60_D;
     let mut l = eq_e4(&form.point);
-    l.truncate(layout.digits*PM60_D);
+    l.truncate(layout.digits * PM60_D);
     let original = eq_e4(linear.point);
-    l.par_chunks_exact_mut(2).enumerate().for_each(|(i,pair)| {
-        let w = if i < shape.data*PM60_D {
+    l.par_chunks_exact_mut(2).enumerate().for_each(|(i, pair)| {
+        let w = if i < shape.data * PM60_D {
             original[i].mul(linear.scale)
         } else {
-            linear.pads.as_flattened()[i-shape.data*PM60_D]
+            linear.pads.as_flattened()[i - shape.data * PM60_D]
         };
         pair[0] = pair[0].mul(form.factor).add(w);
         pair[1] = pair[1].mul(form.factor).add(w.scale(logup::RADIX as u64));
     });
     l.extend_from_slice(form.aux.as_flattened());
-    l.resize(len,E4::ZERO);
-    let mut w = vec![E4::ZERO;len];
-    w.par_iter_mut().zip(cols.vector.as_flattened()).for_each(|(dst,&x)| {
-        *dst = E4::from_scalar(signed60(x.into()))
-    });
+    l.resize(len, E4::ZERO);
+    let mut w = vec![E4::ZERO; len];
+    w.par_iter_mut()
+        .zip(cols.vector.as_flattened())
+        .for_each(|(dst, &x)| *dst = E4::from_scalar(signed60(x.into())));
     let mut claim = form.target;
     let mask = LinearMask::new(masks, &mut claim);
-    let (mut r,scale) = inner_sumcheck(l,w,tr,sink,form.target,Some(mask))
-        .ok_or(ProveError::Sumcheck)?;
-    if scale != form.eval(linear,&r) { return Err(ProveError::Sumcheck); }
+    let (mut r, scale) =
+        inner_sumcheck(l, w, tr, sink, form.target, Some(mask)).ok_or(ProveError::Sumcheck)?;
+    if scale != form.eval(linear, &r) {
+        return Err(ProveError::Sumcheck);
+    }
     if cols.partials.is_empty() {
-        let (leaf,_) = finish_leaf(tr,roots,&r,claim,&[],shape,scale).ok_or(ProveError::Sumcheck)?;
+        let (leaf, _) =
+            finish_leaf(tr, roots, &r, claim, &[], shape, scale).ok_or(ProveError::Sumcheck)?;
         cols.data.extend_from_slice(&cols.low);
-        return Ok(Opening {data: cols.data,leaf});
+        return Ok(Opening {
+            data: cols.data,
+            leaf,
+        });
     }
     timer.next("open_columns");
-    let weights: Vec<_> = eq_e4(&r[6..COLUMN_VARS]).into_iter().map(Weight::new).collect();
-    let mut z = Zeroizing::new(cols.data.par_chunks_exact(MASK_START)
-        .map(|rows| digit_partial(&weights, &rows[..COLUMN], privacy)).collect::<Vec<_>>());
+    let weights: Vec<_> = eq_e4(&r[6..COLUMN_VARS])
+        .into_iter()
+        .map(Weight::new)
+        .collect();
+    let mut z = Zeroizing::new(
+        cols.data
+            .par_chunks_exact(MASK_START)
+            .map(|rows| digit_partial(&weights, &rows[..COLUMN], privacy))
+            .collect::<Vec<_>>(),
+    );
     let coeff = eq_e4(&r[..6]);
     let columns = eq_e4(&r[COLUMN_VARS..]);
-    let at = |v:&[[E4;64]]| E4::sum_products(v.iter().zip(&columns)
-        .map(|(row,&e)| (spliff_verify::pcs::e4_dot(row,&coeff),e)));
-    let (value,pad) = (at(&z),at(&cols.partials));
+    let at = |v: &[[E4; 64]]| {
+        E4::sum_products(
+            v.iter()
+                .zip(&columns)
+                .map(|(row, &e)| (spliff_verify::pcs::e4_dot(row, &coeff), e)),
+        )
+    };
+    let (value, pad) = (at(&z), at(&cols.partials));
     // Resume the same Libra mask at the extra variable. No clear
     // evaluation or pad is sent to the verifier.
-    let mut mask = LinearMask::new(masks,&mut claim);
+    let mut mask = LinearMask::new(masks, &mut claim);
     for &x in &r {
-        mask.masker.bind(x,mask.pads[0],mask.pads[1]);
+        mask.masker.bind(x, mask.pads[0], mask.pads[1]);
         mask.pads = &mask.pads[2..];
     }
     let zero = scale.mul(value);
     let two = E4::ZERO.sub(scale.mul(value.add(pad.add(pad))));
     let mut truth = zero;
-    let x = mask.round(tr,sink,b"pcs/sc",&mut truth,zero,two).ok_or(ProveError::Sumcheck)?;
+    let x = mask
+        .round(tr, sink, b"pcs/sc", &mut truth, zero, two)
+        .ok_or(ProveError::Sumcheck)?;
     r.push(x);
-    for (y,&q) in z.as_flattened_mut().iter_mut().zip(cols.partials.as_flattened()) {
+    for (y, &q) in z
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(cols.partials.as_flattened())
+    {
         *y = y.add(x.mul(q));
         sink.push_e4(*y);
     }
-    let (leaf, coins) = finish_leaf(tr, roots, &r, claim, &z, shape, scale).ok_or(ProveError::Sumcheck)?;
+    let (leaf, coins) =
+        finish_leaf(tr, roots, &r, claim, &z, shape, scale).ok_or(ProveError::Sumcheck)?;
     let coins: Vec<_> = coins.iter().map(|c| c.map(i32::from)).collect();
     let folded = fold_blocks(
         &coins,
@@ -1088,7 +1151,15 @@ pub(crate) fn prove<'a>(
         });
         let linear = Linear::new(shape, &point, scale, claim);
         if let Some(cols) = current.columns {
-            return open_columns(cols, &current.roots, tr, sink, &linear, &current.masks, privacy);
+            return open_columns(
+                cols,
+                &current.roots,
+                tr,
+                sink,
+                &linear,
+                &current.masks,
+                privacy,
+            );
         }
         let v = Vanish::draw(tr, vars(shape.size), shape.narrow);
         let (r, last, w) = range::prove(
@@ -1302,6 +1373,170 @@ mod tests {
     use super::*;
     use spliff_verify::pcs::{draw_e4_vec, run_e4_sumcheck, E4Cursor};
 
+    #[test]
+    fn balanced_planes_and_lookup_counts() {
+        use PrivacyMode::*;
+        for narrow in [true, false] {
+            let n = if narrow { 512 } else { 1024 };
+            let bias = (n * PM60_D / 2) as i32;
+            let lay = logup::Layout::new(Shape::new(n, narrow).unwrap());
+            let read = |i| core::array::from_fn(|k| ((i % n) * PM60_D + k) as i32 - bias);
+            let fast = leaf_vector(lay, narrow, &read, ZkStructuralZeroSkip).unwrap();
+            let dense = leaf_vector(lay, narrow, &read, ZkConstantTime).unwrap();
+            let end = lay.digits + lay.counts;
+            assert_eq!(fast[..end], dense[..end]);
+            assert_ne!(fast[end..], dense[end..]);
+            let mut hist = vec![0; lay.bins];
+            let hi = bias / 4096;
+            for (i, pair) in fast[..lay.digits]
+                .as_flattened()
+                .chunks_exact(2)
+                .enumerate()
+            {
+                assert!((-2048..2048).contains(&pair[0]));
+                assert!((-hi..hi).contains(&pair[1]));
+                assert_eq!(
+                    pair[0] + 4096 * pair[1] + 2048,
+                    read(i / PM60_D)[i % PM60_D]
+                );
+                hist[(pair[0] + 2048) as usize] += 1;
+                hist[4096 + (pair[1] + hi) as usize] += 1;
+            }
+            for (m, pair) in hist
+                .iter()
+                .zip(fast[lay.digits..end].as_flattened().chunks_exact(2))
+            {
+                assert_eq!(*m, pair[0] + 4096 * pair[1]);
+            }
+            for bad in [-bias - 1, bias] {
+                assert!(
+                    leaf_vector(lay, narrow, &|_| [bad; PM60_D], ZkStructuralZeroSkip).is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn logup_leaf_roundtrip() {
+        use spliff_verify::{hiding::masks::mask_terms, pcs::e4_dot};
+        let key = PcsKey::universal();
+        for (n, narrow, mode) in [
+            (1, true, PrivacyMode::ZkConstantTime),
+            (61, true, PrivacyMode::ZkConstantTime),
+            (129, true, PrivacyMode::ZkStructuralZeroSkip),
+            (3063, false, PrivacyMode::ZkStructuralZeroSkip),
+        ] {
+            let shape = Shape::new(n, narrow).unwrap();
+            let layout = logup::Layout::new(shape);
+            let bias = if narrow { 16384 } else { 32768 };
+            let data: Vec<Ring> = (0..n)
+                .map(|i| {
+                    core::array::from_fn(|k| ((i * PM60_D + k) as i32 * 17) % (2 * bias) - bias)
+                })
+                .collect();
+            let mut tr = Transcript::cascade();
+            let start = std::time::Instant::now();
+            let cm = Committed::new(
+                key,
+                shape,
+                &|i| data[i],
+                TerminalProfile::ZeroAbortZk,
+                mode,
+                None,
+                None,
+                Routes::default(),
+            )
+            .unwrap();
+            tr.absorb_rings(b"test", &cm.roots);
+            let point = draw_e4_vec(&mut tr, b"point", vars(n));
+            let scale = tr.draw_e4(b"scale");
+            let claim = scale
+                .mul(eval_rings_e4(&data, &point))
+                .sub(mask_terms(&point, E4::ZERO, 0).eval(&cm.linear).unwrap());
+            let linear = Linear::new(shape, &point, scale, claim);
+            let mut verifier = tr.clone();
+            let mut sink = E4Sink::default();
+            let opening = open_columns(
+                cm.columns.unwrap(),
+                &cm.roots,
+                &mut tr,
+                &mut sink,
+                &linear,
+                &cm.masks,
+                mode,
+            )
+            .unwrap();
+            eprintln!(
+                "leaf logical={n} columns={} mode={mode:?} elapsed={:?}",
+                layout.columns(),
+                start.elapsed()
+            );
+            assert_eq!(sink.buf.len(), layout.words());
+            let wire = sink.finish();
+            let mut reader = E4Cursor::new(&wire);
+            let leaf = verify(
+                key,
+                &mut verifier,
+                &mut &[][..],
+                &mut reader,
+                shape,
+                &cm.roots,
+                point,
+                scale,
+                claim,
+            )
+            .unwrap();
+            reader.finish().unwrap();
+            assert_eq!(leaf.value, opening.leaf.value);
+            assert_eq!(leaf.root, opening.leaf.root);
+            assert_eq!(leaf.weights, opening.leaf.weights);
+            assert_eq!(tr.squeeze_digest(b"end"), verifier.squeeze_digest(b"end"));
+            assert_eq!(leaf.weights.len(), layout.width());
+            let (rows, low) = opening.data.split_at(layout.width());
+            let actual: Vec<_> = rows
+                .as_flattened()
+                .iter()
+                .map(|&v| E4::from_scalar(signed60(v.into())))
+                .collect();
+            assert_eq!(leaf.value, e4_dot(leaf.weights.as_flattened(), &actual));
+            let root = BlockScratch::default().commit(key, rows.iter().copied(), mode);
+            for k in 0..PCS_RANK {
+                for i in 0..PM60_D {
+                    assert_eq!(
+                        root[k][i],
+                        add60(leaf.root[k][i], signed60(low[k][i].into()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logup_rejects_inconsistent_counts_and_digits() {
+        let lay = logup::Layout::new(Shape::new(1, true).unwrap());
+        let input = leaf_vector(
+            lay,
+            true,
+            &|_| [0; PM60_D],
+            PrivacyMode::ZkStructuralZeroSkip,
+        )
+        .unwrap();
+        let pads = Zeroizing::new(logup::CODEC.values(&input[lay.digits + lay.counts..]));
+        for (at, value) in [(0, 2048), (1, 4), (lay.digits * PM60_D, 1)] {
+            let mut bad = input.clone();
+            bad.as_flattened_mut()[at] = value;
+            let mut tr = Transcript::cascade();
+            let coins = logup::challenges(&mut tr).unwrap();
+            let mut tree = range::logup::Fractions::new(lay, bad.as_flattened(), coins);
+            let mut empty = E4Cursor::new(&[]);
+            let mut session = Session::prove(&mut empty, &pads);
+            assert!(
+                logup::reduce(&mut tr, &mut session, Some(&mut tree), lay, coins, E4::ZERO)
+                    .is_none()
+            );
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn striped_commitments_match_wide_cpu_with_ragged_tail() {
@@ -1457,7 +1692,10 @@ mod tests {
                 for row in expanded.chunks_exact(PLANES).take(PM60_D) {
                     assert_eq!(row, d);
                 }
-                assert_eq!(&expanded[PM60_D * PLANES..], digits(0, narrow).unwrap().repeat(PM60_D));
+                assert_eq!(
+                    &expanded[PM60_D * PLANES..],
+                    digits(0, narrow).unwrap().repeat(PM60_D)
+                );
                 assert!(d.iter().all(|v| (-2..=1).contains(v)));
                 assert!(!narrow || (0..=1).contains(&d[7]));
                 let sum = d.iter().rev().fold(0, |s, &v| 4 * s + i32::from(v));

@@ -24,7 +24,9 @@ pub const COLUMN_VARS: usize = 6 + COLUMN.ilog2() as usize;
 // Keep the upper radix-four cutoff independent of the final column width.
 pub const LEAF_MAX: usize = 24_576;
 pub const LEAF_LOW_RINGS: usize = PCS_RANK;
-pub const LEAF_WIDTH: usize = BLIND_START + 64 + MASK_CAP;
+pub const BLIND_CAP: usize = 64;
+/// Maximum. A single image uses just its live rings and two banks.
+pub const LEAF_WIDTH: usize = BLIND_START + BLIND_CAP + MASK_CAP;
 /// Tree tops commit logical rings before radix decomposition. All profiles
 /// use the full statistical bank at this width, including on narrow W0.
 pub const TREE_BLIND: usize = PadCodec::WIDE.blind_rings(PCS_RANK);
@@ -124,7 +126,9 @@ impl Shape {
         }
     }
     pub fn offset(self) -> u64 {
-        if self.leaf() { return logup::HALF as u64; }
+        if self.leaf() {
+            return logup::HALF as u64;
+        }
         // sum_{d<7} 2*4^d, minus the binary sign offset on W0.
         if self.narrow {
             P60 - 5462
@@ -312,7 +316,7 @@ pub fn leaf_width(data: usize) -> Option<usize> {
     while !shape.leaf() {
         shape = Layer::new(shape)?.next;
     }
-    Some(LEAF_WIDTH)
+    Some(logup::Layout::new(shape).width())
 }
 
 /// Independent nonzero quinary polynomials from one transcript squeeze.
@@ -657,8 +661,8 @@ fn leaf_words_are_canonical_truncations() {
     }
     assert_eq!(leaf_row(&image, 0)[0], 15);
     assert_eq!(leaf_row(&image, 0)[1], 128);
-    assert_eq!(image_rings(25) * PM60_D * 4, 124_928);
-    for count in [2, 3, 25] {
+    assert_eq!(image_rings(14) * PM60_D * 4, 69_888);
+    for count in [1, 2, 3, 13, 14] {
         let mut batch = vec![[0; PM60_D]; image_rings(count)];
         for dst in batch.as_flattened_mut().chunks_exact_mut(IMAGE_WORDS) {
             dst.copy_from_slice(&image);
@@ -692,24 +696,43 @@ pub fn finish_leaf(
     shape: Shape,
     scale: E4,
 ) -> Option<(Leaf, Vec<[i8; PM60_D]>)> {
-    if !shape.leaf() || point.len() != shape.rounds()
-        || partials.len() != logup::Layout::new(shape).partials() {
+    if !shape.leaf()
+        || point.len() != shape.rounds()
+        || partials.len() != logup::Layout::new(shape).partials()
+    {
         return None;
     }
     let n = partials.len();
     let images = leaf_words(images, n + 1)?;
-    let mut weights = vec![[E4::ZERO; PM60_D]; LEAF_WIDTH];
-    let mut terms = mask_terms(point, claim, 0).scale(E4::ZERO.sub(E4::ONE)).terms;
+    let layout = logup::Layout::new(shape);
+    let mut weights = vec![[E4::ZERO; PM60_D]; layout.width()];
+    let mut terms = mask_terms(point, claim, 0)
+        .scale(E4::ZERO.sub(E4::ONE))
+        .terms;
     if n == 0 {
         let root = core::array::from_fn(|k| leaf_row(images, k));
-        for (dst, w) in weights.as_flattened_mut().iter_mut().zip(eq_e4(point)) {
+        for (dst, w) in weights[..layout.rings()]
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(eq_e4(point))
+        {
             *dst = scale.mul(w);
         }
-        weights[MASK_START..].copy_from_slice(&PadCodec::WIDE.weight_rings(&terms, MASK_CAP));
-        return Some((Leaf {root, weights, value: claim}, Vec::new()));
+        let bank = &mut weights[layout.rings() + BLIND_CAP..];
+        bank.copy_from_slice(&PadCodec::WIDE.weight_rings(&terms, bank.len()));
+        return Some((
+            Leaf {
+                root,
+                weights,
+                value: claim,
+            },
+            Vec::new(),
+        ));
     }
     let (&x, r) = point.split_last()?;
-    if x == E4::ZERO || x == E4::ONE { return None; }
+    if x == E4::ZERO || x == E4::ONE {
+        return None;
+    }
     let cols = eq_e4(&r[COLUMN_VARS..]);
     let coeff = eq_e4(&r[..6]);
     let w = partials

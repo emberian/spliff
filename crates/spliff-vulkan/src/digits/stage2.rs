@@ -125,7 +125,9 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
     let tables = grid.tables.len();
     let direct = tables == 1 && grid.tables[0].skip == 0;
     let mut gpu = Lease::new(&d.engine.gpu, MODE).map_err(failure)?;
-    let rows = gpu.alloc((grid.full + grid.scratch) * PAIR).map_err(|_| Unsupported)?;
+    let rows = gpu
+        .alloc((grid.full + grid.scratch) * PAIR)
+        .map_err(|_| Unsupported)?;
     for (t, table) in grid.tables.iter().enumerate() {
         if (2 * TAU + 1) * 8 + table.forms.len() > ARENA_WORDS as usize {
             return Err(Unsupported);
@@ -137,35 +139,82 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
         let diag = gpu.upload_e4(mu, input.mu);
         let offset = gpu.upload_e4(diag, &[input.diag]);
         gpu.upload(offset, &table.forms);
-        gpu.begin(0..offset + table.forms.len() as u32, 0..0).map_err(failure)?;
+        gpu.begin(0..offset + table.forms.len() as u32, 0..0)
+            .map_err(failure)?;
         gpu.stamp(1);
         let panels = table.panels as u32;
         let n = (table.rows + table.skip) as u32;
         let w = table.wires as u32;
-        let params = |pass| [start, z.panel as u32 * 64, z.plane as u32 * 64,
-            w, n, offset, packed.is_some() as u32, pass];
-        gpu.dispatch(device::W0_GRAM, &params(0), w.div_ceil(128).min(65535), panels);
+        let params = |pass| {
+            [
+                start,
+                z.panel as u32 * 64,
+                z.plane as u32 * 64,
+                w,
+                n,
+                offset,
+                packed.is_some() as u32,
+                pass,
+            ]
+        };
+        gpu.dispatch(
+            device::W0_GRAM,
+            &params(0),
+            w.div_ceil(128).min(65535),
+            panels,
+        );
         if n > w {
             gpu.barrier();
-            gpu.dispatch(device::W0_GRAM, &params(1), (n - w).div_ceil(128).min(65535), panels);
+            gpu.dispatch(
+                device::W0_GRAM,
+                &params(1),
+                (n - w).div_ceil(128).min(65535),
+                panels,
+            );
         }
         if !direct {
             let start = grid.scratch + t * grid.panels * grid.rows;
             for p in 0..table.panels {
                 let dst = start + p * grid.rows;
-                pack(&gpu, &rows, Some(p * n as usize + table.skip), dst, table.rows);
+                pack(
+                    &gpu,
+                    &rows,
+                    Some(p * n as usize + table.skip),
+                    dst,
+                    table.rows,
+                );
                 pack(&gpu, &rows, None, dst + table.rows, grid.rows - table.rows);
             }
-            pack(&gpu, &rows, None, start + table.panels * grid.rows, (grid.panels - table.panels) * grid.rows);
+            pack(
+                &gpu,
+                &rows,
+                None,
+                start + table.panels * grid.rows,
+                (grid.panels - table.panels) * grid.rows,
+            );
         }
         gpu.finish(0..0).map_err(failure)?;
     }
     gpu.begin(0..0, 0..0).map_err(failure)?;
     gpu.stamp(1);
-    let pair = if direct { [0, grid.full as u32] } else { [grid.scratch as u32, 0] };
-    let pair = rounds(&mut gpu, pair, (tables * grid.panels) as u32, grid.rows as u32, bind)?;
+    let pair = if direct {
+        [0, grid.full as u32]
+    } else {
+        [grid.scratch as u32, 0]
+    };
+    let pair = rounds(
+        &mut gpu,
+        pair,
+        (tables * grid.panels) as u32,
+        grid.rows as u32,
+        bind,
+    )?;
     let pair = rounds(&mut gpu, pair, tables as u32, grid.panels as u32, bind)?;
     let pair = rounds(&mut gpu, pair, 1, tables as u32, bind)?;
+    #[cfg(test)]
+    if tables > 1 {
+        linked::ACCEPTED.set([true, linked::ACCEPTED.get()[1]]);
+    }
     finish(&mut gpu, &rows, pair[0])
 }
 
@@ -296,10 +345,13 @@ pub(super) fn linear(
     }
     let count = columns + planes.iter().map(|p| p.columns()).sum::<usize>();
     let max_plane = planes.iter().map(|p| p.z.plane).max().ok_or(Unsupported)?;
-    let signs = planes.iter().map(|plane| {
-        let j = plane.tensor();
-        (j.s1.len() + j.s2.len() + j.b3.len()) / 4
-    }).sum::<usize>();
+    let signs = planes
+        .iter()
+        .map(|plane| {
+            let j = plane.tensor();
+            (j.s1.len() + j.s2.len() + j.b3.len()) / 4
+        })
+        .sum::<usize>();
     let params = PARAMS as usize + (BIN1_R + TAU) * 8 + signs + 9 * indices.len();
     if count > 1 << 18 || params > ARENA_WORDS as usize {
         return Err(Unsupported);
@@ -333,8 +385,19 @@ pub(super) fn linear(
         gpu.upload_bytes(b3, &j.b3);
         signs = b3 + j.b3.len() as u32 / 4;
         projections.push([
-            1 << j.l1, 1 << j.l2, 1 << j.l3, s1, s2, b3, PARAMS / 8, beta / 8,
-            (columns + plane.first) as u32, b, plane.z.plane as u32, plane.z.start as u32, 0,
+            1 << j.l1,
+            1 << j.l2,
+            1 << j.l3,
+            s1,
+            s2,
+            b3,
+            PARAMS / 8,
+            beta / 8,
+            (columns + plane.first) as u32,
+            b,
+            plane.z.plane as u32,
+            plane.z.start as u32,
+            0,
         ]);
     }
     let weight = signs;
@@ -367,10 +430,25 @@ pub(super) fn linear(
     for (plane, params) in planes.iter().zip(&projections) {
         let z = plane.z;
         gpu.barrier();
-        gpu.dispatch(device::W0_Z, &[(z.start * 64) as u32, (z.plane * 64) as u32, beta / 8, 2 * b, shorts],
-            (z.plane as u32).div_ceil(2).min(65535), 1);
+        gpu.dispatch(
+            device::W0_Z,
+            &[
+                (z.start * 64) as u32,
+                (z.plane * 64) as u32,
+                beta / 8,
+                2 * b,
+                shorts,
+            ],
+            (z.plane as u32).div_ceil(2).min(65535),
+            1,
+        );
         gpu.barrier();
-        dispatch_2d(&gpu, device::W0_PROJECTION, params, plane.columns() as u32 / 2);
+        dispatch_2d(
+            &gpu,
+            device::W0_PROJECTION,
+            params,
+            plane.columns() as u32 / 2,
+        );
     }
 
     let mut point = Vec::with_capacity(6);
@@ -402,9 +480,18 @@ pub(super) fn linear(
     for (plane, mut params) in planes.iter().zip(projections) {
         gpu.barrier();
         params[12] = 1;
-        dispatch_2d(&gpu, device::W0_PROJECTION, &params, (plane.z.plane as u32).div_ceil(4));
+        dispatch_2d(
+            &gpu,
+            device::W0_PROJECTION,
+            &params,
+            (plane.z.plane as u32).div_ceil(4),
+        );
     }
     let pair = rounds(&mut gpu, [b, 0], 1, n as u32, bind)?;
+    #[cfg(test)]
+    if planes.len() > 1 {
+        linked::ACCEPTED.set([linked::ACCEPTED.get()[0], true]);
+    }
     finish(&mut gpu, &rows, pair[0])
 }
 
@@ -422,14 +509,17 @@ mod linked {
     };
     use spliff_verify::{links::fold::visit_v, VerifierKey};
 
+    thread_local! {
+        pub(super) static ACCEPTED: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+    }
+
     // Evaluate each degree-two message literally, including padded slots.
     fn check(mut pairs: Vec<[E4; 2]>, run: impl FnOnce(&mut W0Bind<'_>) -> Proof<[E4; 2]>) {
         let mut tr = Transcript::cascade();
         pairs.resize(pairs.len().next_power_of_two(), [E4::ZERO; 2]);
         let endpoints = run(&mut |actual| {
-            let at = |p: &[[E4; 2]], x: E4| {
-                [0, 1].map(|i| p[0][i].add(p[1][i].sub(p[0][i]).mul(x)))
-            };
+            let at =
+                |p: &[[E4; 2]], x: E4| [0, 1].map(|i| p[0][i].add(p[1][i].sub(p[0][i]).mul(x)));
             let expected = [E4::ZERO, E4::from_scalar(2)].map(|x| {
                 pairs.chunks_exact(2).fold(E4::ZERO, |acc, p| {
                     let [a, b] = at(p, x);
@@ -440,7 +530,8 @@ mod linked {
             let x = tr.draw_e4(b"bind");
             pairs = pairs.chunks_exact(2).map(|p| at(p, x)).collect();
             Some(x)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(pairs, [endpoints]);
     }
 
@@ -451,7 +542,9 @@ mod linked {
             public_ties: 0,
             num_hints: 0,
             onehot_chunks: vec![],
-            forward_schedule: (2..num_wires).map(|dst| BitSliceOp::Not { dst, a: 0 }).collect(),
+            forward_schedule: (2..num_wires)
+                .map(|dst| BitSliceOp::Not { dst, a: 0 })
+                .collect(),
             constraints: vec![
                 SparseRow::affine_bit(vec![(1, 1), (3, 3), (4, -3)]),
                 SparseRow::product(vec![(4, 1)], 2, 3),
@@ -477,27 +570,64 @@ mod linked {
         let s = bundle();
         let mode = PrivacyMode::ZkStructuralZeroSkip;
         let rings = 127;
-        let read = |i: usize| std::array::from_fn(|k| ((i * 1117 + k * 1777) % 32768) as i32 - 16384);
-        let d = engine.resident_digits(DigitSource { rings, narrow: true, read: &read }, 2048, mode).unwrap();
+        let read =
+            |i: usize| std::array::from_fn(|k| ((i * 1117 + k * 1777) % 32768) as i32 - 16384);
+        let d = engine
+            .resident_digits(
+                DigitSource {
+                    rings,
+                    narrow: true,
+                    read: &read,
+                },
+                2048,
+                mode,
+            )
+            .unwrap();
         // Opposite physical order, different pitches and a ragged panel axis.
         let planes = [
-            W0Z { start: 49, panel: 1, plane: 4 },
-            W0Z { start: 3, panel: 2, plane: 2 },
+            W0Z {
+                start: 49,
+                panel: 1,
+                plane: 4,
+            },
+            W0Z {
+                start: 3,
+                panel: 2,
+                plane: 2,
+            },
         ];
-        let tables: Vec<_> = s.tables.iter().enumerate().map(|(t, spec)| W0GramTable {
-            z: planes[t],
-            panels: [3, 1][t],
-            rows: spliff_verify::folded::table_v_count(spec, t == 0),
-            spec,
-            partial: t == 0,
-        }).collect();
+        let tables: Vec<_> = s
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(t, spec)| W0GramTable {
+                z: planes[t],
+                panels: [3, 1][t],
+                rows: spliff_verify::folded::table_v_count(spec, t == 0),
+                spec,
+                partial: t == 0,
+            })
+            .collect();
         let mut tr = Transcript::cascade();
         let mut f = || tr.draw_e4(b"w");
         let lambda = std::array::from_fn(|_| f());
         let mu = std::array::from_fn(|_| f());
         let diag = f();
-        let gram = W0Gram { z: planes[0], panels: 3, rows: tables[0].rows, spec: &tables, lambda: &lambda, mu: &mu, diag };
-        let stride = tables.iter().map(|t| t.rows).max().unwrap().next_power_of_two();
+        let gram = W0Gram {
+            z: planes[0],
+            panels: 3,
+            rows: tables[0].rows,
+            spec: &tables,
+            lambda: &lambda,
+            mu: &mu,
+            diag,
+        };
+        let stride = tables
+            .iter()
+            .map(|t| t.rows)
+            .max()
+            .unwrap()
+            .next_power_of_two();
         let mut pairs = vec![[E4::ZERO; 2]; 8 * stride];
         for (t, table) in tables.iter().enumerate() {
             let z = table.z;
@@ -507,24 +637,54 @@ mod linked {
                 panel.fill([E4::ZERO, E4::ZERO.sub(diag)]);
                 for j in 0..TAU {
                     let mut dst = panel.iter_mut();
-                    visit_v(table.spec, table.partial,
+                    visit_v(
+                        table.spec,
+                        table.partial,
                         |i| i64::from(read(z.start + j * z.plane + p * z.panel + i / 64)[i % 64]),
                         |x| {
                             for (v, w) in dst.next().unwrap().iter_mut().zip([lambda[j], mu[j]]) {
                                 *v = v.add(w.scale(signed60(x as i128)));
                             }
-                        }).unwrap();
+                        },
+                    )
+                    .unwrap();
                     assert!(dst.next().is_none());
                 }
             }
         }
         check(pairs, |bind| d.gram(&gram, bind));
+        let mut invalid = tables.clone();
+        invalid[1].z.start = rings;
+        assert!(matches!(
+            d.gram(
+                &W0Gram {
+                    spec: &invalid,
+                    ..gram
+                },
+                &mut |_| panic!("bound invalid table")
+            ),
+            Err(spliff_prover::ProveError::Unsupported)
+        ));
         let eta = std::array::from_fn(|_| f());
         let base = [std::array::from_fn(|_| f())];
         for (l1, l2, l3) in [(2, 2, 6), (3, 3, 4), (1, 2, 7)] {
-            let signs = |l: usize| (0..(768 << l)).map(|i| ((i * 13 + i / 7) % 3) as i8 - 1).collect();
-            let j = TensorBin1 { l1, l2, l3, s1: signs(l1), s2: signs(l2), b3: signs(l3) };
-            let tensor = W0TableTensor { j: &j, planes: &planes };
+            let signs = |l: usize| {
+                (0..(768 << l))
+                    .map(|i| ((i * 13 + i / 7) % 3) as i8 - 1)
+                    .collect()
+            };
+            let j = TensorBin1 {
+                l1,
+                l2,
+                l3,
+                s1: signs(l1),
+                s2: signs(l2),
+                b3: signs(l3),
+            };
+            let tensor = W0TableTensor {
+                j: &j,
+                planes: &planes,
+            };
             let blocks = vec![(0, f()), (3, f()), (50, f()), (126, f())];
             let mut pairs = vec![[E4::ZERO; 2]; rings * 64];
             for (i, row) in pairs.chunks_exact_mut(64).enumerate() {
@@ -533,7 +693,7 @@ mod linked {
                 }
             }
             for &(i, w) in &blocks {
-                for (p, b) in pairs[64*i..].iter_mut().zip(base[0]) {
+                for (p, b) in pairs[64 * i..].iter_mut().zip(base[0]) {
                     p[0] = w.mul(b);
                 }
             }
@@ -555,14 +715,25 @@ mod linked {
                     }
                 }
             }
-            let input = W0Linear { rings, matrices: vec![W0Matrix { base: &base, blocks }],
-                z: planes[0], j: &tensor, eta: &eta, beta: &lambda };
+            let input = W0Linear {
+                rings,
+                matrices: vec![W0Matrix {
+                    base: &base,
+                    blocks,
+                }],
+                z: planes[0],
+                j: &tensor,
+                eta: &eta,
+                beta: &lambda,
+            };
             check(pairs, |bind| d.linear(&input, bind));
         }
         drop(d);
         struct Rows(u64);
         impl TableInputStream for Rows {
-            fn total_rows(&self) -> u64 { self.0 }
+            fn total_rows(&self) -> u64 {
+                self.0
+            }
             fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {}
         }
         let mut stmt = b"SPLIFF-APP\x01".to_vec();
@@ -573,9 +744,17 @@ mod linked {
         }
         let vk = VerifierKey::from_srel(s);
         let profile = TerminalProfile::CompactZk;
+        ACCEPTED.set([false; 2]);
         let mut receipt = spliff_prover::prove_b4_standalone_with_engine(
-            &engine, &vk, &stmt, &[&Rows(17), &Rows(32)], mode, profile
-        ).unwrap();
+            &engine,
+            &vk,
+            &stmt,
+            &[&Rows(17), &Rows(32)],
+            mode,
+            profile,
+        )
+        .unwrap();
+        assert_eq!(ACCEPTED.get(), [true; 2], "linked proof took the host path");
         assert!(vk.verify_hiding(&stmt, &receipt, profile));
         let mid = receipt.len() / 2;
         receipt[mid] ^= 1;

@@ -68,7 +68,11 @@ fn one_column_through_layer_boundaries() {
     ] {
         assert_eq!(
             leaf_width(n).unwrap() + LEAF_LOW_RINGS,
-            622,
+            match n {
+                1 => 333,
+                61 => 476,
+                _ => 622,
+            },
             "data rings {n}"
         );
     }

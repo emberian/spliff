@@ -199,16 +199,41 @@ fn aggregation_layouts() -> Result<()> {
         } else {
             tree_relation(name, &public)?
         };
-        let rows: Vec<_> = stmt[stmt.len() - 8 * s.tables.len()..].chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+        let rows: Vec<_> = stmt[stmt.len() - 8 * s.tables.len()..]
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
+            .collect();
         let links = &s.hotwire.as_ref().unwrap().bindings;
         let expanded: usize = links.iter().map(|l| usize::from(l.repetitions())).sum();
-        let bits: usize = s.tables.iter().zip(&rows).map(|(t, n)| *n * t.num_wires as usize).sum();
-        let tables: Vec<_> = s.tables.iter().map(|t| (&t.name,t.num_wires,t.num_hints,t.constraints.len(),t.onehot_chunks.len())).collect();
-        eprintln!("{name} {n} {rows:?} {tables:?} links={} expanded={expanded} bits={bits}", links.len());
+        let bits: usize = s
+            .tables
+            .iter()
+            .zip(&rows)
+            .map(|(t, n)| *n * t.num_wires as usize)
+            .sum();
+        let tables: Vec<_> = s
+            .tables
+            .iter()
+            .map(|t| {
+                (
+                    &t.name,
+                    t.num_wires,
+                    t.num_hints,
+                    t.constraints.len(),
+                    t.onehot_chunks.len(),
+                )
+            })
+            .collect();
+        eprintln!(
+            "{name} {n} {rows:?} {tables:?} links={} expanded={expanded} bits={bits}",
+            links.len()
+        );
         let (layout, shapes) = b4_folded::bundle_layout(&s, rows, &stmt, false).unwrap();
         let folded = FoldedLayout::with_shapes(&s, &layout, Some(&shapes), 0).unwrap();
-        eprintln!("{name} {n} k={} w0={} panels={:?}", folded.k, folded.w0_total,folded.p_cnt);
+        eprintln!(
+            "{name} {n} k={} w0={} panels={:?}",
+            folded.k, folded.w0_total, folded.p_cnt
+        );
     }
     Ok(())
 }

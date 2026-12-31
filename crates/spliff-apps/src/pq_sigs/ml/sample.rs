@@ -243,7 +243,8 @@ fn shuffle_spec() -> TableSpec {
                 // new = old + moved * (i_bit - old).
                 t.constraints.push(SparseRow::bilinear_product(
                     vec![(old, 1), (moved, ((i >> bit) & 1) as i8), (new, -1)],
-                    vec![(moved, 1)], vec![(old, 1)],
+                    vec![(moved, 1)],
+                    vec![(old, 1)],
                 ));
                 selected.extend([(old, 1), (new, -1)]);
             }
@@ -253,7 +254,9 @@ fn shuffle_spec() -> TableSpec {
         // Summing old - new + hit*i recovers the displaced address.
         for (bit, terms) in selected.into_iter().enumerate() {
             t.constraints.push(SparseRow::bilinear_product(
-                terms, vec![(hit, 1)], vec![(choice + bit as u32, 1)],
+                terms,
+                vec![(hit, 1)],
+                vec![(choice + bit as u32, 1)],
             ));
         }
         positions[k] = choice;
@@ -264,7 +267,10 @@ fn shuffle_spec() -> TableSpec {
     // insertions displaced by a later draw.
     for (k, &position) in positions.iter().enumerate() {
         let base_wire = LOCATIONS + 256 * k as u32;
-        t.onehot_chunks.push(OneHotChunkSpec { base_wire, log_width: 8 });
+        t.onehot_chunks.push(OneHotChunkSpec {
+            base_wire,
+            log_width: 8,
+        });
         let mut index = vec![(position, 8, -1)];
         index.extend((1..256).map(|j| (base_wire + j, 1, i64::from(j))));
         equation(&mut t, &index, 0);
@@ -286,7 +292,10 @@ fn shuffle_spec() -> TableSpec {
             let first = LOCATIONS + 768 * group + j;
             // Negative positions are a subset of this triple.
             t.constraints.push(SparseRow::affine_bit(vec![
-                (first, 1), (first + 256, 1), (first + 512, 1), (negative, -1),
+                (first, 1),
+                (first + 256, 1),
+                (first + 512, 1),
+                (negative, -1),
             ]));
             value.push((negative, 1, Q - 2));
         }
@@ -322,13 +331,14 @@ fn write_shuffle(row: &mut Row, sample: &Sample, c: &Poly) {
         let i = (FIRST + k) as u8;
         let choice = positions[k];
         row.put((i - choice).into(), 8);
-        row.put(positions[..k].contains(&choice) as u64, 1);
+        let hit = positions[..k]
+            .iter()
+            .fold(0u8, |hit, &p| hit | u8::from(p == choice));
+        row.put(hit.into(), 1);
         for position in &mut positions[..k] {
-            let moved = *position == choice;
-            row.put(moved as u64, 1);
-            if moved {
-                *position = i;
-            }
+            let moved = u8::from(*position == choice);
+            row.put(moved.into(), 1);
+            *position ^= (*position ^ i) & moved.wrapping_neg();
             row.put((*position).into(), 8);
         }
     }
@@ -454,6 +464,8 @@ mod tests {
     #[test]
     fn shuffle_repeated_positions_and_self_moves() {
         let t = shuffle_spec();
+        assert!(t.num_wires <= 32768);
+        assert_eq!(t.onehot_chunks.len(), TAU);
         let mut sample = Sample {
             blocks: vec![],
             signs: 0x5555555555,
@@ -472,5 +484,34 @@ mod tests {
                 row[j as usize] ^= true;
             }
         }
+    }
+
+    #[test]
+    fn shuffle_displacements_and_signed_subsets() {
+        let t = shuffle_spec();
+        // Every draw after the second displaces a previously displaced
+        // insertion. Exercise all eight sign patterns of the first triple.
+        let mut sample = Sample {
+            blocks: vec![],
+            signs: 0,
+            choices: from_fn(|k| if k < 2 { 3 } else { (FIRST + k - 1) as u8 }),
+        };
+        for signs in 0..8 {
+            sample.signs = signs;
+            let c = sample.polynomial();
+            rebuild(&t, |r| write_shuffle(r, &sample, &c));
+        }
+        // Swap two signs, including the negative bitmap and the canonical
+        // coefficients. Population alone would accept this assignment.
+        sample.signs = 1;
+        let mut row = rebuild(&t, |r| write_shuffle(r, &sample, &sample.polynomial()));
+        row.swap((NEGATIVE + 255) as usize, (NEGATIVE + 3) as usize);
+        for bit in 0..23 {
+            row.swap(
+                (POLY + 23 * 255 + bit) as usize,
+                (POLY + 23 * 3 + bit) as usize,
+            );
+        }
+        assert!(!t.check_assignment(&row));
     }
 }

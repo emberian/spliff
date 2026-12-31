@@ -650,7 +650,13 @@ pub trait W0GramSpec {
 
 impl W0GramSpec for TableSpec {
     fn tables(&self, z: W0Z, panels: usize, rows: usize) -> Vec<W0GramTable<'_>> {
-        vec![W0GramTable { z, panels, rows, spec: self, partial: false }]
+        vec![W0GramTable {
+            z,
+            panels,
+            rows,
+            spec: self,
+            partial: false,
+        }]
     }
 }
 
@@ -680,8 +686,8 @@ pub struct W0Gram<'a> {
 }
 
 /// Physical wires precede the public forms in the device scratch. For a
-/// partial table the forms include the whole interleaved (wire, active -
-/// wire) prefix. Discard the physical scratch prefix before binding.
+/// partial table the forms include every `(wire, active - wire)` pair.
+/// Discard the physical scratch prefix before binding.
 pub struct W0Cone {
     pub z: W0Z,
     pub panels: usize,
@@ -711,23 +717,41 @@ impl W0Gram<'_> {
         if full > 1 << 25 {
             return None;
         }
-        let tables = tables.into_iter().map(|t| t.cone(rings)).collect::<Option<Vec<_>>>()?;
+        let tables = tables
+            .into_iter()
+            .map(|t| t.cone(rings))
+            .collect::<Option<Vec<_>>>()?;
         let mut scratch = groups * rows.div_ceil(2);
         for table in &tables {
             if tables.len() > 1 || table.skip > 0 {
                 scratch = scratch.max(table.panels * (table.rows + table.skip));
             }
         }
-        Some(W0Grid { tables, panels, rows, full, scratch })
+        Some(W0Grid {
+            tables,
+            panels,
+            rows,
+            full,
+            scratch,
+        })
     }
 }
 
 impl W0GramTable<'_> {
     fn cone(self, rings: usize) -> Option<W0Cone> {
-        let Self { z, panels, rows, spec, partial } = self;
+        let Self {
+            z,
+            panels,
+            rows,
+            spec,
+            partial,
+        } = self;
         let wires = spec.num_wires as usize;
-        if !z.valid(rings) || wires < 2 || wires > z.panel * 64
-            || !(1..=65535).contains(&panels) || panels > z.plane / z.panel
+        if !z.valid(rings)
+            || wires < 2
+            || wires > z.panel * 64
+            || !(1..=65535).contains(&panels)
+            || panels > z.plane / z.panel
             || rows > (1 << 25) / panels
             || rows != spliff_verify::folded::table_v_count(spec, partial)
         {
@@ -770,8 +794,11 @@ impl W0GramTable<'_> {
             } else {
                 append(&mut g.coefficients())?;
                 if let Some((a, b)) = g.mul_pair {
-                    append(&mut [(a, 1), (b, 1)].into_iter()
-                        .chain(g.coefficients().map(|(i, c)| (i, c.saturating_mul(-2)))))?;
+                    append(
+                        &mut [(a, 1), (b, 1)]
+                            .into_iter()
+                            .chain(g.coefficients().map(|(i, c)| (i, c.saturating_mul(-2)))),
+                    )?;
                 }
             }
         }
@@ -779,7 +806,14 @@ impl W0GramTable<'_> {
             return None;
         }
         offsets.extend(terms);
-        Some(W0Cone { z, panels, wires, rows, skip, forms: offsets })
+        Some(W0Cone {
+            z,
+            panels,
+            wires,
+            rows,
+            skip,
+            forms: offsets,
+        })
     }
 }
 
@@ -798,8 +832,12 @@ pub trait W0Tensor {
 }
 
 impl W0Tensor for TensorBin1 {
-    fn tensor(&self) -> &TensorBin1 { self }
-    fn planes(&self, z: W0Z) -> Vec<W0Z> { vec![z] }
+    fn tensor(&self) -> &TensorBin1 {
+        self
+    }
+    fn planes(&self, z: W0Z) -> Vec<W0Z> {
+        vec![z]
+    }
 }
 
 pub struct W0TableTensor<'a> {
@@ -808,13 +846,19 @@ pub struct W0TableTensor<'a> {
 }
 
 impl W0Tensor for W0TableTensor<'_> {
-    fn tensor(&self) -> &TensorBin1 { self.j }
-    fn planes(&self, _: W0Z) -> Vec<W0Z> { self.planes.to_vec() }
+    fn tensor(&self) -> &TensorBin1 {
+        self.j
+    }
+    fn planes(&self, _: W0Z) -> Vec<W0Z> {
+        self.planes.to_vec()
+    }
 }
 
 impl core::ops::Deref for dyn W0Tensor + '_ {
     type Target = TensorBin1;
-    fn deref(&self) -> &Self::Target { self.tensor() }
+    fn deref(&self) -> &Self::Target {
+        self.tensor()
+    }
 }
 
 pub struct W0Linear<'a> {
@@ -855,11 +899,17 @@ impl W0Linear<'_> {
         let p = planes.iter().map(|z| z.plane / z.panel).max()?.ilog2() as usize;
         let bits = w + p + planes.len().next_power_of_two().ilog2() as usize;
         let j = self.j.tensor();
-        if bits > MAX_LOG_J || [j.l1, j.l2, j.l3].iter().any(|&l| l > 24)
+        if bits > MAX_LOG_J
+            || [j.l1, j.l2, j.l3].iter().any(|&l| l > 24)
             || j.l1 + j.l2 + j.l3 != bits
-            || j.s1.len() != BIN1_R << j.l1 || j.s2.len() != BIN1_R << j.l2
+            || j.s1.len() != BIN1_R << j.l1
+            || j.s2.len() != BIN1_R << j.l2
             || j.b3.len() != BIN1_R << j.l3
-            || j.s1.iter().chain(&j.s2).chain(&j.b3).any(|&v| !(-1..=1).contains(&v))
+            || j.s1
+                .iter()
+                .chain(&j.s2)
+                .chain(&j.b3)
+                .any(|&v| !(-1..=1).contains(&v))
         {
             return None;
         }
@@ -873,7 +923,12 @@ impl W0Linear<'_> {
             } else {
                 Some(restrict_tensor(j, variable, fixed)?)
             };
-            let plane = W0Plane { z, first, tensor: j, local };
+            let plane = W0Plane {
+                z,
+                first,
+                tensor: j,
+                local,
+            };
             first += plane.columns();
             if first > 1 << 18 {
                 return None;
@@ -885,50 +940,60 @@ impl W0Linear<'_> {
 }
 
 fn restrict_tensor(j: &TensorBin1, variable: u64, fixed: u64) -> Option<TensorBin1> {
-    // Do not split an original sign factor. Fuse adjacent inner factors
-    // when the low six coefficient bits cross a factor boundary.
-    let inner = if j.l3 >= 6 { j.l3 } else if j.l2 + j.l3 >= 6 {
-        j.l2 + j.l3
-    } else { j.l1 + j.l2 + j.l3 };
-    let middle = (j.l2 + j.l3).max(inner);
-    let axis = |lo: usize, hi: usize, factors: u8| {
-        let mask = ((1u64 << hi) - 1) ^ ((1u64 << lo) - 1);
-        let mut live = variable & mask;
+    // Select one Boolean slice of each factor. Enumerating the variable
+    // bits from low to high preserves the physical order within a plane.
+    let axis = |src: &[i8], shift: usize, bits: usize| {
+        let mask = (1u64 << bits) - 1;
+        let mut live = (variable >> shift) & mask;
         let len = live.count_ones() as usize;
         if len > 14 {
             return None;
         }
-        let mut index = vec![fixed & mask];
+        let mut index = vec![((fixed >> shift) & mask) as usize];
         while live != 0 {
             let bit = live & live.wrapping_neg();
             for i in 0..index.len() {
-                index.push(index[i] | bit);
+                index.push(index[i] | bit as usize);
             }
             live ^= bit;
         }
         let mut signs = Vec::with_capacity(BIN1_R << len);
-        for k in 0..BIN1_R {
-            for &x in &index {
-                let mut v = 1;
-                if factors & 1 != 0 {
-                    v *= j.b3[(k << j.l3) + (x as usize & ((1 << j.l3) - 1))];
-                }
-                if factors & 2 != 0 {
-                    v *= j.s2[(k << j.l2) + ((x >> j.l3) as usize & ((1 << j.l2) - 1))];
-                }
-                if factors & 4 != 0 {
-                    v *= j.s1[(k << j.l1) + (x >> (j.l2 + j.l3)) as usize];
-                }
-                signs.push(v);
-            }
+        for row in src.chunks_exact(1 << bits) {
+            signs.extend(index.iter().map(|&i| row[i]));
         }
         Some((len, signs))
     };
-    let fused = if j.l3 >= 6 { 1 } else if j.l2 + j.l3 >= 6 { 3 } else { 7 };
-    let (l3, b3) = axis(0, inner, fused)?;
-    let (l2, s2) = axis(inner, middle, 2 & !fused)?;
-    let (l1, s1) = axis(middle, j.l1 + j.l2 + j.l3, 4 & !fused)?;
-    Some(TensorBin1 { l1, l2, l3, s1, s2, b3 })
+    let (mut l1, mut s1) = axis(&j.s1, j.l2 + j.l3, j.l1)?;
+    let (mut l2, mut s2) = axis(&j.s2, j.l3, j.l2)?;
+    let (mut l3, mut b3) = axis(&j.b3, 0, j.l3)?;
+    // The kernel binds six coefficient bits inside b3. Fuse whole
+    // factors when a small tensor splits those bits across axes.
+    for _ in 0..2 {
+        if l3 >= 6 {
+            break;
+        }
+        if l2 + l3 > 14 {
+            return None;
+        }
+        let mut inner = Vec::with_capacity(BIN1_R << (l2 + l3));
+        for (mid, low) in s2.chunks_exact(1 << l2).zip(b3.chunks_exact(1 << l3)) {
+            for &sign in mid {
+                inner.extend(low.iter().map(|&x| sign * x));
+            }
+        }
+        b3 = inner;
+        l3 += l2;
+        (l2, s2) = (l1, s1);
+        (l1, s1) = (0, vec![1; BIN1_R]);
+    }
+    (l3 >= 6).then_some(TensorBin1 {
+        l1,
+        l2,
+        l3,
+        s1,
+        s2,
+        b3,
+    })
 }
 
 /// Host transcript callback for a quadratic round at 0 and 2.

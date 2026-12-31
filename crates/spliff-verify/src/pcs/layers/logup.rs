@@ -13,15 +13,14 @@
 //! claim are batched *before* the last linear sumcheck.
 
 use super::*;
-use crate::{
-    folded::lt_prefix_e4,
-    hiding::Aff,
-    links::protocol::Session,
-};
+use crate::{folded::lt_prefix_e4, hiding::Aff, links::protocol::Session};
 
 pub const RADIX: usize = 4096;
 pub const HALF: usize = RADIX / 2;
-pub const CODEC: PadCodec = PadCodec { bits: 12, digits: 5 };
+pub const CODEC: PadCodec = PadCodec {
+    bits: 12,
+    digits: 5,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -44,7 +43,13 @@ impl Layout {
         // Each level consumes c0, three pads per cubic round, three
         // for the extra variable and four for the child evaluations.
         let pads = CODEC.rings(8 * depth + 3 * depth * (depth - 1) / 2);
-        Self { digits, counts, pads, bins, depth }
+        Self {
+            digits,
+            counts,
+            pads,
+            bins,
+            depth,
+        }
     }
 
     pub fn rings(self) -> usize {
@@ -56,17 +61,33 @@ impl Layout {
     }
 
     pub fn partials(self) -> usize {
-        if self.columns() == 1 { 0 } else { self.columns() }
+        if self.columns() == 1 {
+            0
+        } else {
+            self.columns()
+        }
     }
 
     pub fn rounds(self) -> usize {
         vars(self.rings()) + usize::from(self.columns() > 1)
     }
 
+    /// In the single-image case there is no quinary fold, partial pad
+    /// bank or power-of-two column padding in the Whiteout witness.
+    pub fn width(self) -> usize {
+        if self.columns() == 1 {
+            self.rings() + BLIND_CAP + PadCodec::WIDE.rings(2 * self.rounds())
+        } else {
+            LEAF_WIDTH
+        }
+    }
+
     pub fn words(self) -> usize {
         // Four grid values per cubic, plus four masked children.
-        2 * self.depth * (self.depth - 1) + 8 * self.depth
-            + 2 * self.rounds() + PM60_D * self.partials()
+        2 * self.depth * (self.depth - 1)
+            + 8 * self.depth
+            + 2 * self.rounds()
+            + PM60_D * self.partials()
     }
 
     pub fn bin(self, j: usize, high: E4) -> (E4, E4) {
@@ -137,9 +158,8 @@ pub fn reduce(
             for i in 0..=3 {
                 let t = E4::from_scalar(i);
                 let keep = E4::ONE.sub(t);
-                let blinded = core::array::from_fn(|j| {
-                    keep.mul(values[j]).add(t.mul(pads[ids[j] as usize]))
-                });
+                let blinded =
+                    core::array::from_fn(|j| keep.mul(values[j]).add(t.mul(pads[ids[j] as usize])));
                 grid.push(eq.mul(keep).mul(combine(blinded, mix)));
             }
             Some(grid)
@@ -157,7 +177,9 @@ pub fn reduce(
         let t = tr.draw_e4(b"leaf/side");
         mix = tr.draw_e4(b"leaf/denominator");
         let [a, b, c, d] = child;
-        claim = a.add(&b.scale(mix)).scale(E4::ONE.sub(t))
+        claim = a
+            .add(&b.scale(mix))
+            .scale(E4::ONE.sub(t))
             .add(&c.add(&d.scale(mix)).scale(t));
         point.clear();
         point.push(t);
@@ -166,7 +188,9 @@ pub fn reduce(
     let batch = tr.draw_e4(b"leaf/lookup");
     let ledger = tr.draw_e4(b"leaf/ledger");
     let factor = batch.mul(mix);
-    let mut fixed = E4::ONE.sub(point[0]).add(point[0].mul(high))
+    let mut fixed = E4::ONE
+        .sub(point[0])
+        .add(point[0].mul(high))
         .mul(lt_prefix_e4(layout.digits * PM60_D / 2, &point[1..]))
         .add(mix.mul(gamma));
     let mut aux = vec![[E4::ZERO; PM60_D]; layout.counts];
@@ -185,15 +209,27 @@ pub fn reduce(
     if CODEC.rings(session.pads()) != layout.pads {
         return None;
     }
-    let mut terms = session.ledger.pads.iter().enumerate()
-        .map(|(i, &v)| (i as u32, v.mul(ledger))).collect::<Vec<_>>();
+    let mut terms = session
+        .ledger
+        .pads
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v.mul(ledger)))
+        .collect::<Vec<_>>();
     for (i, v) in claim.terms {
         let w = &mut terms.get_mut(i as usize)?.1;
         *w = w.sub(batch.mul(v));
     }
     aux.extend(CODEC.weight_rings(&terms, layout.pads));
-    let target = target.add(batch.mul(claim.c.sub(fixed))).add(ledger.mul(session.ledger.rhs));
-    Some(Form { target, point, factor, aux })
+    let target = target
+        .add(batch.mul(claim.c.sub(fixed)))
+        .add(ledger.mul(session.ledger.rhs));
+    Some(Form {
+        target,
+        point,
+        factor,
+        aux,
+    })
 }
 
 impl Form {
@@ -201,17 +237,30 @@ impl Form {
     pub fn eval(&self, linear: &Linear<'_>, r: &[E4]) -> E4 {
         let layout = Layout::new(linear.shape);
         let (plane, logical) = r.split_first().unwrap();
-        let mut value = linear.scale
-            .mul(range::eq_prefix(linear.point, &logical[..linear.point.len()], linear.shape.data * PM60_D))
+        let mut value = linear
+            .scale
+            .mul(range::eq_prefix(
+                linear.point,
+                &logical[..linear.point.len()],
+                linear.shape.data * PM60_D,
+            ))
             .mul(eq_bits_e4(&logical[linear.point.len()..], 0));
         let coeff = eq_e4(&logical[..6]);
         for (j, row) in linear.pads.iter().enumerate() {
-            value = value.add(eq_bits_e4(&logical[6..], linear.shape.data + j).mul(e4_dot(&coeff, row)));
+            value = value
+                .add(eq_bits_e4(&logical[6..], linear.shape.data + j).mul(e4_dot(&coeff, row)));
         }
         value = value.mul(E4::ONE.add(plane.scale(RADIX as u64 - 1)));
         let (shared, rest) = r.split_at(self.point.len());
-        value = value.add(self.factor.mul(range::eq_prefix(&self.point, shared, layout.digits * PM60_D))
-            .mul(eq_bits_e4(rest, 0)));
+        value = value.add(
+            self.factor
+                .mul(range::eq_prefix(
+                    &self.point,
+                    shared,
+                    layout.digits * PM60_D,
+                ))
+                .mul(eq_bits_e4(rest, 0)),
+        );
         let coeff = eq_e4(&r[..6]);
         for (j, row) in self.aux.iter().enumerate() {
             value = value.add(eq_bits_e4(&r[6..], layout.digits + j).mul(e4_dot(&coeff, row)));
