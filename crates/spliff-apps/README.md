@@ -241,12 +241,18 @@ the stack in v2. Register r0 on exit is public.
 The instruction bound defaults to 65,536. The supported subset includes
 64-bit arithmetic, comparisons, bitwise operations, shifts, endian
 conversion and 1/2/4/8-byte memory operations including unaligned
-accesses. Use `text-v2` for PQR signed division and remainder. In v3
+accesses. The 32-bit ALU supports ADD, SUB, MOV, AND, OR, XOR, LSH,
+RSH, ARSH and v3 NEG. V2 MOV32 from a register sign extends, as do
+v3 ADD32 and SUB32. The other supported ALU32 results zero extend.
+Use `text-v2` for PQR signed division and remainder. In v3
 the same instruction class denotes 32-bit branches. Unsupported opcodes,
 invalid branch targets, division traps and incomplete runs fail closed.
 
-The key specializes the opcode schedule, byte shifts, effective addresses
-and account identities. Use an expected key and statement. Each register
+The key specializes the opcode schedule, shift counts, equality paths,
+effective addresses and account identities. Straight-line ALU blocks
+share register reads and writes across up to 64 instructions. Every
+fetch and PC transition remains linked. Regenerate keys and statements
+when changing the layout. Use an expected key and statement. Each register
 or aligned RAM word has two exact 32-bit Twist lanes sharing an address.
 The public transfer statement includes r0, source before and after,
 destination before and after, amount, 32 pairs of pre/post lattice
@@ -255,18 +261,21 @@ lamports followed by data, executable byte, owner and key. A zero balance
 removes the image. The receipt binds RAM to both halves of every BLAKE3
 XOF block, all 1,024 modular differences and the final two SHA-256 hashes.
 
-For a combined proof, `spliff solana` uses the bundled transfer selection
-for the requested slot. The key fixes the starting lattice, account keys
-and BLAKE3 tree layouts. Each non-guest change subtracts a preimage hash
-and adds a postimage hash modulo 65,536. Thirty-two Twist lanes share
-each block address. Because the updates commute, the two guest records
+The combined proof uses the bundled transfer selection for the requested
+slot. The key fixes account identities and BLAKE3 tree layouts. Check
+the public starting lattice digest with `capture_verifier`. Each non-guest
+change subtracts a preimage hash and adds a postimage hash modulo 65,536.
+One equation per coordinate covers up to six changes, with copies between
+consecutive groups. Because the updates commute, the two guest records
 can run last. Their public starting lattice must equal the journal's
 last write at every coordinate. The final SHA-256 digest must match the
-bank hash inside the signed footer.
+bank hash inside the signed footer. The [full-slot example](../../benchmarks/e2e/solana_ssa.md)
+uses the wide CPU layout. Set `SOLCAP_DIR` to the capture root and choose
+a fresh output directory.
 
 ```sh
-spliff solana 482658242 --input "$SOLCAP_DIR" --srel slot.srel --statement slot.pub --out slot.proof
-spliff verify slot.srel slot.pub slot.proof
+cargo run --release -p spliff-apps --example solana_metrics -- slot 482658242 slot
+cargo run --release -p spliff-apps --example solana_metrics -- verify slot
 ```
 
 Use the expected verification key and statement. Other journal entries
