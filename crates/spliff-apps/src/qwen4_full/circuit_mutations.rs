@@ -47,6 +47,16 @@ impl Segment<'_> {
                     panic!("no argmax port")
                 };
                 score.id
+            } else if name == "expert product" {
+                // Input to the first routed down projection is the rounded
+                // SiLU(gate) * up product, before the probability mixture.
+                let (_, down) = self
+                    .ports
+                    .jobs
+                    .iter()
+                    .find(|((name, _, _), _)| name.ends_with(".ffn_down_exps.weight"))
+                    .expect("missing routed expert");
+                down.calls[0].0[0].id
             } else {
                 POINTS.with_borrow(|points| points[name])
             };
