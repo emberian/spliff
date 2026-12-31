@@ -14,15 +14,19 @@ The A100 run maps prompt $[9419]$ to $[11]$.
 \Cref{tab:graph} separates the generation and proof interval from self-verification and reading the sealed packet on another CPU.
 
 \begin{table*}[t]
-\caption{Full Q20 causal graph, one sequence per row on an A100-SXM4-40GB with a one-token prompt. Times are seconds. Total includes the forward pass, weight decoding, transfers, chaining and proof generation. Startup, publication and verification are timed separately. Independent readers use one logical CPU each. A dash denotes an unrecorded reader time. Source \texttt{qwen4\_35b\_full\_graph.csv}.}\label{tab:graph}
+\caption{Full Q20 causal graph, one sequence per row on an A100-SXM4-40GB with a one-token prompt. Times are seconds. Total includes the forward pass, weight decoding, transfers, chaining and proof generation. Startup, publication and verification are timed separately. Readers use one logical CPU each and the matching circuit. Wasm SIMD128 uses 32-bit memory for one token and 64-bit memory for 16. Source \texttt{qwen4\_35b\_full\_graph.csv}.}\label{tab:graph}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rrrrrrrrrrr@{}}
 \toprule
-New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Self-check & Native & Wasm32\\\midrule
+New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Self-check & Native & Wasm\\\midrule
 \dataset{graph}
 \bottomrule
 \end{tabular*}
 \end{table*}
+
+The shared-layout CUDA experiment in \code{qwen4_35b_templates.md} builds six circuit templates for the same one-token statement.
+It took \factSharedTotal{}~s to generate and prove, with a \factSharedBytes{}-byte receipt.
+On a pinned CPU the corresponding readers took \factSharedNative{}~s in Rust and \factSharedWasm{}~s in Wasm32.
 
 For the two-ID prompt $[9419,1814]$, the proof binds greedy token $0$, exactly the token selected by \code{llama.cpp}.
 The Q20 and reference winners also agree at all three recorded steps on each of the two prompts in \code{qwen4_full_reference.md}.
@@ -38,7 +42,7 @@ The 40-block experiments use synthetic inputs and weights requantized to $[-31,3
 On M2 Max the 40-block seal for one input took \factMoEMetalS{}~s including self-verification (\factMoEMetalBytes{} bytes).
 On A100 the median of five openings took \factMoECudaS{}~s (\factMoECudaBytes{} bytes), excluding capture, key construction and self-check.
 The independent native reader took \factMoECudaVerify{}~s on one core.
-These clocks and layouts follow \code{co_inference_m2.md} and \code{colab_gpu_qwen4_35b.md}.
+The M2 method is in \code{co_inference_m2.md}. The A100 figures use the linked SPLF60 trials in the GPU report under \code{benchmarks/e2e}.
 
 \paragraph{Local checks and reduced fixture.}
 Unsealed checks of 4,096 synthetic inputs produced no proof.
@@ -57,7 +61,7 @@ The standalone GPU measurements include proof serialization.
 \Cref{tab:standalone} keeps the times and lengths of each run together.
 
 \begin{table*}[t]
-\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The delegation $^*$ is a folded measurement with decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
+\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The starred delegation row records decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrr@{}}
 \toprule
@@ -70,6 +74,28 @@ Circuit & Platform & Path & $K$ & Prove (ms) & Size (KiB) & Verify (ms)\\\midrul
 For SHA-256 the matching $\factPcsStripe{}$-ring configuration took \factRtxNarrowMS{}~ms and \factRtxNarrowKiB{}~KiB in the same experiment (\code{rtx3080_standalone_turbo.csv}).
 On RX 6750 XT, moving B4 commitments and non-leaf range work to the GPU changed the AMDVLK time from \factRxHost{} to \factRxDevice{}~ms. RADV took \factRxRadv{}~ms for the GPU path.
 Each driver and configuration supplied one SHA-256 run (\code{RX6750XT.md}).
+
+\begin{table*}[t]
+\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
+\fontsize{7.7}{9.5}\selectfont\setlength{\tabcolsep}{1.8pt}\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llllrrrrr@{}}
+\toprule
+Path & Platform & A & B & Pairs & A (ms) & B (ms) & Difference & B wins\\\midrule
+\dataset{fleet}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\begin{table*}[t]
+\caption{One direct SPL transfer on Apple M2 Max. Each driver used one worker without core pinning, 20 warm-ups and 200 timed verifications. Load average at launch was \factVerifyLoad{}. Node \factVerifyNode{} ran the \factVerifyModule{}-byte SIMD128 module with zero imports. Timings in milliseconds, excluding key preparation.}\label{tab:verifier}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrr@{}}
+\toprule
+Tag & Profile & Rank & Secret rings & Bytes & Native & Native p95 & Wasm & Wasm p95\\\midrule
+\dataset{verifier}
+\bottomrule
+\end{tabular*}
+\end{table*}
 
 \paragraph{Applications.}
 The RV64IM measurements in \cref{tab:rv64im} separate active from padded width.
@@ -94,37 +120,20 @@ Adding CPU workers to the discrete Radeon lost every replay pair. Adding Vulkan 
 A further XDNA~2 neural processor increased median paired cost. Enabling a device also reserves a feeder thread.
 For resident B4 on RTX 3080 the two arms split the wins.
 
-\begin{table*}[t]
-\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
-\fontsize{7.7}{9.5}\selectfont\setlength{\tabcolsep}{1.8pt}\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llllrrrrr@{}}
-\toprule
-Path & Platform & A & B & Pairs & A (ms) & B (ms) & Difference & B wins\\\midrule
-\dataset{fleet}
-\bottomrule
-\end{tabular*}
-\end{table*}
-
 \Cref{tab:verifier} reports the four direct profiles of the local v0.3.0 release build.
 The native and WebAssembly (Wasm) drivers read identical transfer receipts with a prepared key.
 The recorded hashes in \code{paper/bench/verification.csv} identify the module and each packet.
-
-\begin{table*}[t]
-\caption{One direct SPL transfer on Apple M2 Max. Each driver used one worker without core pinning, 20 warm-ups and 200 timed verifications. Load average at launch was \factVerifyLoad{}. Node \factVerifyNode{} ran the \factVerifyModule{}-byte SIMD128 module with zero imports. Timings in milliseconds, excluding key preparation.}\label{tab:verifier}
-\smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrr@{}}
-\toprule
-Tag & Profile & Rank & Secret rings & Bytes & Native & Native p95 & Wasm & Wasm p95\\\midrule
-\dataset{verifier}
-\bottomrule
-\end{tabular*}
-\end{table*}
 
 \subsection{Published Benchmarks}
 
 \Cref{tab:peers} groups the measurements by the statement each prover checks.
 Padded trace rows, guest instructions and independent compressions count different operations.
 The SPLIFF hash statement publishes each result. The VM and aggregation rows use the public inputs of the cited systems.
+
+For a guest program, the relevant denominator is the number of instructions executed by that program.
+For a chain of hashes, each compression consumes the preceding digest.
+The independent inputs of \cref{tab:standalone} instead share a circuit and can fill a panel simultaneously.
+The signature rows in \cref{tab:apps} time only reduction to the opening problem. The published aggregation times include proof generation.
 
 \begin{table*}[t]
 \caption{Published costs and hardware. Linked system names identify the benchmark reports. Throughput for guest code counts executed instructions except where the source reports padded rows.}\label{tab:peers}

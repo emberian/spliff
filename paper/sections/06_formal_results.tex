@@ -45,14 +45,14 @@ Trace-specialized keys reveal the selected schedule.
 
 \paragraph{Extraction.}
 \emph{Statement.} \Cref{thm:gram,thm:lift,thm:knowledge} give the coupled error, integer extraction alternatives and linear uniqueness loss.
-The operational bounds are $K+1$ expected calls each for extraction and consistency and $2(K+1)$ for uniqueness, with slack \eqref{eq:fuel}.
+The finite version is \code{theorem3_operational_wald_linear_knowledge_soundness} (\cref{tab:lean_core}). It allows $K+1$ expected calls each for extraction and consistency and $2(K+1)$ for uniqueness, with slack \eqref{eq:fuel}.
 At $T\ge146\cdot255^{18}$ and $W_f+1\ge2^{136}$ the interactive statistical sum is below $2^{-133}$ for either projection law at the dimensions of \cref{sec:fold}.
 For shared dense blocks both the two-attempt and Wald bounds hold.
 \emph{Assumptions.} A nonempty finite key list, a resettable classical tape, the margins \eqref{eq:radii}, coprime nonzero differences and the stated independent coin laws.
 \emph{Not covered.} Wall time, quantum rewinding and an implementation of independent tensor draws by a concrete hash.
 
 \paragraph{Completeness.}
-\emph{Statement.} For each of $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. The projection term in \cref{sec:fold} uses an entry cap of $524{,}800$ at standard deviation at most $362.04$.
+\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. The projection term in \cref{sec:fold} uses an entry cap of $524{,}800$ at standard deviation at most $362.04$.
 \emph{Assumptions.} Rows fixed before the challenges, independent signed-byte columns and independent bit-difference factors.
 \emph{Not covered.} A joint failure rate for all commitment layers and terminal retries, or privacy of a witness-dependent abort.
 
@@ -121,14 +121,15 @@ One raw panel contains $K(n+2^m)$ integers by definition.
 \emph{Not covered.} Process memory, the cost of the folded log and a dimension-independent receipt size.
 
 \paragraph{Integer transformer.}
-\emph{Statement.} \code{Certificate.discharge} derives \code{LocalChecks} from the circuit rows and safe projections.
+\emph{Statement.} The circuit rows and safe projections imply \code{LocalChecks} by \code{Certificate.discharge}.
 \code{qwen4_integer_graph_sound} gives agreement on every generated prefix, a short rank-26 boundary collision, or pass probability at most $p^{-4}$.
 The affine batch version gives $2p^{-4}$.
 \emph{Assumptions.} Supplied Q20 weights and lookup tables, fixed extracted trace, valid input, block, head and edge rows, and the required marginal draw laws. The batch needs a fresh isolating coefficient.
-\emph{Not covered.} Parsing GGUF model files, deriving that batch law from the byte transcript or equivalence with floating-point inference.
+\emph{Not covered.} Parsing GGUF model files, deriving that batch law from the byte transcript or equivalence with floating-point inference. In the A100 series, 64 new tokens exceeded staging capacity, and 256 and 1,024 exceeded the statement limit.
 
 \paragraph{Direct recursion.}
-\emph{Statement.} Satisfying the direct parent circuit implies child acceptance for the reconstructed projection. In the history scheme an accepted tip yields a valid chain and an accumulator witness.
+\emph{Statement.} The implication from the parent circuit to child acceptance for the reconstructed projection is \code{direct_recursion_circuit_implies_child_acceptance}.
+In the history scheme \code{history_valid} derives a valid chain and an accumulator witness from an accepted tip.
 \emph{Assumptions.} The bytes encode the same private assignment, and the oracle agrees with transcript draws. Tree budgets assume local extraction and failure bounds.
 \emph{Not covered.} Private-opening extraction from history validity, in-circuit verification of folded PCS children or a self-verifying incremental proof.
 

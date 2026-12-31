@@ -395,7 +395,12 @@ impl ResidentFold for State<'_> {
         z: &[FoldRow],
     ) -> Proof<Vec<[spliff_core::B4Ring; 2]>> {
         self.cache.invalidate();
-        let key = self.split.get_mut(table).ok_or(Layout)?.take().ok_or(Unsupported)?;
+        let key = self
+            .split
+            .get_mut(table)
+            .ok_or(Layout)?
+            .take()
+            .ok_or(Unsupported)?;
         let result = key.contract(&mut self.gpu, z);
         self.gpu.bind_aux(self.trace.as_ref());
         self.gpu.release(key.buffer).map_err(failure)?;

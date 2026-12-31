@@ -40,7 +40,7 @@ pub(super) struct Slot {
 }
 
 pub(super) fn begin(t: &mut TableSpec) {
-    // Scratch for gates::arithmetic. The last writes below restore zero.
+    // Scratch for arithmetic and register shifts. The last writes restore zero.
     t.num_wires += 2;
 }
 // The runtime allows sliding carries to borrow future output planes.
@@ -381,9 +381,8 @@ impl Layout {
                 }
                 _ => {
                     let shift = shift::Shift::new(tag).unwrap();
-                    slot.aux = hints(t, shift.hints());
                     let packed = pack(t, x, width);
-                    shift.constrain(t, packed[0], y.unwrap(), slot.z, slot.aux, id, links);
+                    slot.aux = shift.constrain(t, packed[0], y.unwrap(), slot.z, id, links);
                 }
             }
         }

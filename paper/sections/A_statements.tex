@@ -68,7 +68,7 @@ Require $2b'$ and $n'(2b')^2$ within the extracted infinity and squared budgets,
 Assume compiler coverage and headroom, at most $2^r-2$ values before padding, and exact zero batched defect for more than $2^r$ distinct nonzero $\gamma$ at $r$ rounds.
 Then the decoded tables of $x$ are valid or a bounded kernel vector exists.
 
-\paragraph{Folded opened-witness consistency.}
+\paragraph{Consistency of openings.}
 For each rewind, \code{opened_root_sound} takes three digit-valid openings of the same roots, uniqueness or a PCS collision, sign checks, common data, exact basis checks (V5)--(V8) and the fold check (V4).
 The result gives the ranged openings, valid decoded tables and the response mixture or a collision.
 For \code{FoldedSplf60V2Receipt}, the range, Gram and fold trees supply those openings and binding.
@@ -117,12 +117,8 @@ In the split history scheme, successful tip verification at length $t$ implies t
 Each step checks the prefix by replay.
 The scalar norm-reset rule with challenge $\chi$ bounds the recomposed witness magnitude by $129\cdot2^{21}$ for $\norm{\chi}_1\le128$. The history step checks the full matrix relation.
 
-\subsection{Declaration index}
-
-\Cref{tab:lean_core,tab:lean_ext,tab:lean_apps} give the result, namespace, source file and declaration.
-The file column omits the library directory and \code{.lean} suffix.
-Prefix both file and namespace with \code{PositiveConeGram} for the first group of \cref{tab:lean_core} and with \code{Spliff} thereafter.
-The libraries contain \factLeanPcgMods{} and \factLeanSpliffMods{} source modules respectively.
+\paragraph{Declaration index.}
+In \cref{tab:lean_core,tab:lean_ext,tab:lean_apps} add \code{.lean} to filenames. The file and namespace prefix is \code{PositiveConeGram} (\factLeanPcgMods{} modules) above the first divider and \code{Spliff} (\factLeanSpliffMods{} modules) thereafter.
 
 \begin{table*}[p]
 \caption{Integer circuits, projections and extraction. Source paths are relative to the library directory.}\label{tab:lean_core}

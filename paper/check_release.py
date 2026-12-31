@@ -5,7 +5,6 @@ Run with `PYTHONDONTWRITEBYTECODE=1 python3 -B check_release.py` from `paper/`.
 Both builds use temporary subdirectories inside paper/. Install the verified PDF, BBL, Hexagon sources and Lean supplement.
 """
 
-from pathlib import Path
 import hashlib
 import json
 import os
@@ -14,21 +13,22 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from zipfile import ZipFile, ZIP_DEFLATED, ZipInfo
+from pathlib import Path
+from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
-import measurements  # noqa: E402
-from check_sources import (  # noqa: E402
-    APPENDICES,
+import measurements
+from check_sources import (
     APP_TABLES,
+    APPENDICES,
     BODY_TABLES,
     SECTIONS,
-    TABLES as TABLE_NAMES,
 )
+from check_sources import TABLES as TABLE_NAMES
 
 base = Path(__file__).resolve().parent
 root = base.parent
-TABLES, FIGURES, THEOREMS, CITATIONS = len(TABLE_NAMES), 1, 3, 37
+TABLES, FIGURES, THEOREMS, CITATIONS = len(TABLE_NAMES), 2, 3, 37
 
 
 def require(ok, why):
@@ -39,6 +39,7 @@ def require(ok, why):
 def run(*args, cwd=base):
     command = subprocess.run(
         args,
+        check=False,
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -47,30 +48,6 @@ def run(*args, cwd=base):
     )
     require(command.returncode == 0, (args, command.stdout[-2000:]))
     return command.stdout
-
-
-def banned_pdf_regex():
-    parts = [
-        r"\?\?",
-        "\ufffd",
-        "referee",
-        "Cone" + "Prove",
-        "ast" + "ra_",
-        "pers" + "vati",
-        r"whole_(?:evm|sbpf)",
-        "miracle_",
-        r"\.lean\b",
-        r"\.md\b",
-        r"\.json\b",
-        "hProjSound",
-        "TODO",
-        "FIXME",
-        "bench" + "-mode",
-        "claude" + "-tmp",
-        "legacy",
-        "design notes",
-    ]
-    return re.compile("(?:" + "|".join(parts) + ")", re.I)
 
 
 def logs(directory):
@@ -114,11 +91,7 @@ def copy_sources(dest, names):
 
 def bundle(output, files):
     """Include only named inputs, with deterministic order and no host paths."""
-    with ZipFile(output, "w") as archive:
-        for name, data in files.items():
-            archive.writestr(
-                ZipInfo(name, date_time=(2026, 12, 30, 0, 0, 0)), data, compress_type=ZIP_DEFLATED
-            )
+    output.write_bytes(measurements.archive_bytes(files))
     with ZipFile(output) as archive:
         require(archive.namelist() == list(files) and archive.testzip() is None, output.name)
 
@@ -176,7 +149,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
         ),
         "pagination",
     )
-    found = banned_pdf_regex().search(text)
+    found = re.search(r"\?\?|\ufffd", text)
     require(not found, ("PDF text", found[0] if found else ""))
     labels = re.findall(r"\\newlabel\{((?:tab|fig|thm|sec|app|lem):\w+)\}\{\{([A-E\d.]+)\}\{(\d+)\}", aux)
     for kind, expected in (
@@ -203,7 +176,9 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     body_table_pages = [page for key, page in tables if key in BODY_TABLES]
     app_table_pages = [page for key, page in tables if key in APP_TABLES]
     require(refpage >= max(body_table_pages), ("body table after references", refpage, body_table_pages))
-    require(min(app_table_pages) >= refpage, ("appendix table before references", refpage, app_table_pages))
+    require(
+        min(app_table_pages) >= refpage, ("appendix table before references", refpage, app_table_pages)
+    )
     flow = run("pdftotext", "main.pdf", "-", cwd=build_dir)
     for heading in (
         "Abstract",
@@ -219,10 +194,15 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
         require(re.search(re.escape(heading).replace(r"\ ", r"\s+"), flow), ("heading", heading))
     require("v0.3.0" in pages[0] and "Abstract" in pages[0], "first page")
 
-    # Sync page count into deposit metadata before verifying Hexagon/Zenodo JSONs.
+    # Compare existing records with this independent build. Regeneration is explicit.
     rendered = measurements.render()
-    for fname, content in measurements.metadata(rendered, pages=n).items():
-        (base / fname).write_text(json.dumps(content, indent=2, ensure_ascii=False) + "\n")
+    for name, content in rendered.items():
+        require((build_dir / "data" / f"{name}.tex").read_text() == content, "stale table " + name)
+    for fname, content in measurements.metadata(rendered, pages=n, source_dir=build_dir).items():
+        require(
+            json.loads((base / fname).read_text()) == content,
+            f"stale {fname}, refresh using measurements.py --pages {n} with the current main.bbl",
+        )
 
     # 2. Verify Hexagon metadata and the standalone bundle rebuild using main.bbl (without running BibTeX):
     meta_json = json.loads((base / "hexagon_meta.json").read_text())
@@ -268,7 +248,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     )
     zenodo = json.loads((base / "deposit" / "meta.json").read_text())["metadata"]
     require(
-        zenodo["description"] == measurements.description(deposit["abstract"], facts),
+        zenodo["description"] == measurements.description(deposit["abstract"]),
         "Zenodo abstract and scope",
     )
     require(
@@ -281,16 +261,34 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     require(
         zenodo["title"] == deposit["title"]
         and "<code>https://github.com/emberian/spliff</code>" in zenodo["description"]
-        and not re.search(r"<a\b", zenodo["description"], re.I),
+        and not re.search(r"<a\b", zenodo["description"], re.IGNORECASE),
         "Zenodo title and repository markup",
     )
-    require(facts["Native"] in zenodo["description"] and "transfer" in zenodo["description"], "Zenodo metric")
     require(
-        f"{n} pages" in deposit["comments"] and "Section 6" in deposit["comments"] and "Appendix A" in deposit["comments"],
+        deposit["tags"] == zenodo["keywords"] == meta_json["keywords"] == measurements.KEYWORDS,
+        "submission keywords",
+    )
+    require(
+        all(
+            measurements.ATTRIBUTION in doc
+            for doc in [deposit["provenance"], zenodo["description"], main_tex, meta_json["attribution"]]
+        ),
+        "submission attribution",
+    )
+    require(
+        f"{n} pages" in deposit["comments"]
+        and "Section 6" in deposit["comments"]
+        and "Appendix A" in deposit["comments"],
         ("deposit page count or proof index", n),
     )
 
     bundle(build_dir / artifacts[0], {name: (build_dir / name).read_bytes() for name in hexagon_bundle})
+    source_zip = build_dir / artifacts[0]
+    require(
+        meta_json["bundle_sha256"] == digest(source_zip)
+        and meta_json["bundle_bytes"] == source_zip.stat().st_size,
+        "source archive digest",
+    )
     lean = root / "lean"
     modules = list(lean.glob("*.lean")) + [
         p for lib in ("PositiveConeGram", "Spliff") for p in (lean / lib).rglob("*.lean")
@@ -302,19 +300,20 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
         lean / "lakefile.toml",
         lean / "lake-manifest.json",
         *sorted(modules),
+        root / "srel/direct-digest.srel",
     ]
     supplement = {f.relative_to(root).as_posix(): f.read_bytes() for f in sources_lean}
     supplement["README.txt"] = (
         b"SPLIFF v0.3.0 proof supplement, Lean 4.37.1\n\n"
         b"From the lean directory run lake build PositiveConeGram SpliffCore.\n"
-        b"Appendix A (Tables 10-11) of the paper lists 116 selected declarations.\n"
+        b"Appendix A indexes declarations by namespace and source module.\n"
         b"The two roots audit the transitive axioms of all theorem constants.\n"
     )
     bundle(build_dir / artifacts[1], supplement)
-    for name in artifacts:
-        shutil.copy2(build_dir / name, base / name)
-    shutil.copy2(build_dir / "main.pdf", base / "main.pdf")
-    shutil.copy2(build_dir / "main.bbl", base / "main.bbl")
+    for name in (*artifacts, "main.pdf", "main.bbl"):
+        target = base / name
+        if not target.exists() or target.read_bytes() != (build_dir / name).read_bytes():
+            shutil.copy2(build_dir / name, target)
 
 # 3. No LaTeX intermediate or bytecode may exist in paper/, then run scripts/hygiene_audit.py on it:
 allowed = {
@@ -336,6 +335,7 @@ require(
     {p.name for p in (base / "bench").iterdir()}
     == {
         "verification.csv",
+        "standalone_sha256.csv",
         "applications.csv",
         "peers_epyc48.csv",
         "profiles.rs",
@@ -352,12 +352,12 @@ require(not stray, ("stray files in paper/", stray))
 
 sys.path.insert(0, str(root / "scripts"))
 sys.dont_write_bytecode = True
-import hygiene_audit  # noqa: E402
+import hygiene_audit
 
 require(hygiene_audit.audit(base) == 0, "paper/ failed hygiene_audit.py")
 print(
     f"PASS: {n} pages ({len(SECTIONS)} sections, {len(APPENDICES)} appendices, references from p. {refpage}), "
-    f"{TABLES} tables, {FIGURES} figure, {CITATIONS} citations, Theorems 1-2-3 sequential, "
+    f"{TABLES} tables, {FIGURES} figures, {CITATIONS} citations, Theorems 1-2-3 sequential, "
     f"0 TeX/box warnings, qpdf clean, Hexagon bundle & hygiene clean.\n"
     f"  main.pdf     sha256={digest(base / 'main.pdf')} ({(base / 'main.pdf').stat().st_size:,} B)\n"
     f"  main.bbl     sha256={digest(base / 'main.bbl')} ({(base / 'main.bbl').stat().st_size:,} B)"

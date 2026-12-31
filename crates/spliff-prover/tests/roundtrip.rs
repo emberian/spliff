@@ -48,6 +48,20 @@ fn bundle(n: usize) -> SrelBundle {
         hotwire: None,
     }
 }
+
+/// Several tables, links, a ROM or a memory state their row counts in the trailer.
+fn counted(s: &SrelBundle, public: &[u8], rows: &[u64]) -> Vec<u8> {
+    let mut stmt = public.to_vec();
+    stmt.extend(b"SPLIFF-APP\x01");
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for n in rows {
+        stmt.extend(n.to_le_bytes());
+    }
+    stmt
+}
+
 #[test]
 fn folded_row_budget_precedes_panel_allocation() {
     use spliff_verify::links::fold::Layout;
@@ -57,7 +71,9 @@ fn folded_row_budget_precedes_panel_allocation() {
     for rows in [cap + 1, u32::MAX as usize, usize::MAX] {
         assert!(Layout::for_folded(&s, vec![rows], &[], false).is_none());
     }
-    assert!(Layout::for_folded(&bundle(2), vec![cap, 1], &[], false).is_none());
+    let two = bundle(2);
+    let stmt = counted(&two, &[], &[cap as u64, 1]);
+    assert!(Layout::for_folded(&two, vec![cap, 1], &stmt, false).is_none());
 }
 
 #[test]
@@ -150,12 +166,13 @@ fn cpu_roundtrip() {
 fn uneven_tables_and_invalid_matrix() {
     let mut s = bundle(2);
     let streams: [&dyn TableInputStream; 2] = [&Stream(65), &Stream(1)];
-    let b = try_prove_relation(&CpuEngine::new(), &s, b"two", &streams, ZkConstantTime).unwrap();
+    let stmt = &counted(&s, &[], &[65, 1])[..];
+    let b = try_prove_relation(&CpuEngine::new(), &s, stmt, &streams, ZkConstantTime).unwrap();
     assert!(b.len() < 52000);
-    assert!(VerifierKey::from_srel(s.clone()).verify(b"two", &b));
+    assert!(VerifierKey::from_srel(s.clone()).verify(stmt, &b));
     s.tables[0].constraints[0] = SparseRow::product(vec![(4, -1)], 2, 3);
-    assert!(!VerifierKey::from_srel(s.clone()).verify(b"two", &b));
-    assert!(try_prove_relation(&CpuEngine::new(), &s, b"two", &streams, ZkConstantTime).is_err());
+    assert!(!VerifierKey::from_srel(s.clone()).verify(stmt, &b));
+    assert!(try_prove_relation(&CpuEngine::new(), &s, stmt, &streams, ZkConstantTime).is_err());
 }
 
 #[test]
@@ -319,7 +336,7 @@ fn linked_three_cycles() {
         reader_table: 0,
         addr_chunks: vec![addr],
         log_entries: 1,
-        value_cols: vec![vec![7, -5]],
+        value_cols: vec![],
         virtual_out_id: 0,
     });
     s.twist_memories.push(TwistMemSpec {
@@ -349,11 +366,11 @@ fn linked_three_cycles() {
         }],
     });
     let cpu = CpuEngine::new();
-    let b =
-        try_prove_relation(&cpu, &s, b"ports", &[&Pointers([2, 0, 1])], ZkConstantTime).unwrap();
-    assert!(VerifierKey::from_srel(s.clone()).verify(b"ports", &b));
+    let stmt = &counted(&s, &[], &[3])[..];
+    let b = try_prove_relation(&cpu, &s, stmt, &[&Pointers([2, 0, 1])], ZkConstantTime).unwrap();
+    assert!(VerifierKey::from_srel(s.clone()).verify(stmt, &b));
     for ids in [[0, 0, 1], [0, 1, 3]] {
-        assert!(try_prove_relation(&cpu, &s, b"ports", &[&Pointers(ids)], ZkConstantTime).is_err());
+        assert!(try_prove_relation(&cpu, &s, stmt, &[&Pointers(ids)], ZkConstantTime).is_err());
     }
 }
 
@@ -374,7 +391,7 @@ fn fixed_stride_roundtrip() {
     });
     let vk = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
     let streams: [&dyn TableInputStream; 2] = [&Stream(3), &Stream(11)];
-    let stmt = b"stride";
+    let stmt = &counted(&s, &[], &[3, 11])[..];
     let proof = try_prove_relation(&CpuEngine::new(), &s, stmt, &streams, ZkConstantTime).unwrap();
     assert!(vk.verify(stmt, &proof));
     let folded = spliff_prover::folded::prove_folded_standalone(

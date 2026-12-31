@@ -1,8 +1,8 @@
 //! Weighted word additions. A Bit has a plane in the executable schedule
 //! and an affine expression over final committed wires in the matrix. A
-//! temporary plane never occurs in the matrix. All scratch is cleared
-//! before packing. Only the 32 result bits and the overflow digits of an
-//! addition survive, regardless of the number of intermediate full adders.
+//! temporary value never occurs in the matrix. Scratch is cleared or
+//! reused for final outputs before packing. Only the 32 result bits and
+//! the overflow digits of an addition survive the intermediate adders.
 use super::*;
 use BitSliceOp::*;
 
@@ -161,6 +161,11 @@ impl Builder {
             } else {
                 x[(i + c) % 32].plane
             };
+            // Message padding and length bits are fixed for node hashes.
+            // Round sigmas (shift=false) still need writable planes.
+            if shift && a <= 1 && b <= 1 && c <= 1 {
+                return Bit::wire(a ^ b ^ c);
+            }
             let plane = self.tmp(tmp + i);
             let m = self.wire();
             self.full(plane, m, a, b, c);
@@ -716,7 +721,7 @@ pub(super) fn tree(counter: bool) -> TableSpec {
     schedule(Hash::Blake3, if counter { 896 } else { 832 })
 }
 
-/// Private 128-bit node compressions sharing one cleared scratch bank.
+/// Private 128-bit node compressions sharing one scratch bank.
 pub(crate) struct TreeNodes {
     builder: Builder,
     sha: bool,
@@ -763,6 +768,21 @@ impl TreeNodes {
                 g.digest_bit(dst, &v[j / 32][j % 32], &v[8 + j / 32][j % 32], None);
             }
         }
+    }
+
+    /// After the last compression the caller can overwrite the scratch
+    /// bank with constrained outputs. Only clear the unused prefix.
+    pub(crate) fn finish_with_outputs(mut self, bits: u32) -> (TableSpec, u32) {
+        let g = &mut self.builder;
+        let base = if bits <= g.temps {
+            g.temps -= bits;
+            g.scratch + g.temps
+        } else {
+            let base = g.t.num_wires;
+            g.t.num_wires += bits;
+            base
+        };
+        (self.finish(), base)
     }
 
     pub(crate) fn finish(self) -> TableSpec {

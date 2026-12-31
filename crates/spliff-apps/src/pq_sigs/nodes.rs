@@ -18,63 +18,45 @@ pub(super) fn key_bits(sha: bool) -> u32 {
     }
 }
 
-// A mask product has an extra, necessarily zero high bit. The link
-// checks all bits of each 1 x n -> n+1 unsigned product, including it.
-// For p = s*a, z = a-p+s*b iff s+b-2*(z+p-a) is a bit: the unique
-// integer q with s+b-2q in {0,1} is floor((s+b)/2). The child of an
-// interior path step already exists as the preceding digest.
-pub(super) fn choose(
-    t: &mut TableSpec,
-    links: &mut Vec<WireLink>,
-    table: u16,
-    a: u32,
-    b: u32,
-    s: u32,
-    z: u32,
-    compute: bool,
-) {
-    for (start, len) in [(0, 48), (48, 48), (96, 32)] {
-        let out = t.num_wires;
-        t.num_wires += len + 1;
-        links.push(WireLink::Product {
-            table,
-            a: s,
-            b: a + start,
-            out,
-            a_bits: 1,
-            b_bits: len as u8,
-        });
-        for j in 0..len {
-            let i = start + j;
-            let (a, b, z, p) = (a + i, b + i, z + i, out + j);
-            if compute {
-                // Doubling the inputs yields their XOR and AND together.
-                // If a and b differ, the third vote selects the child.
-                t.forward_schedule.extend([
-                    BitSliceOp::SkipAdd {
-                        dst_lo: z,
-                        dst_hi: p,
-                        inputs: [s, s, a, a, 0, 0, 0],
-                    },
-                    BitSliceOp::Maj3 { dst: z, a, b, c: z },
-                ]);
-            } else {
-                t.forward_schedule.push(BitSliceOp::And { dst: p, a, b: s });
-            }
-            t.constraints.push(SparseRow::affine_bit(vec![
-                (s, 1),
-                (b, 1),
-                (z, -2),
-                (p, -2),
-                (a, 2),
-            ]));
+// A bilinear gate requires Boolean factors, so b-a cannot be a factor.
+// Instead check p = s*a and z-a+p = s*b. The second equality selects
+// a when s=0 and b when s=1, including the case (a,b)=(1,0).
+fn choose(t: &mut TableSpec, a: u32, b: u32, s: u32, z: u32, mask: u32, compute: bool) {
+    for i in 0..128 {
+        let (a, b, z, p) = (a + i, b + i, z + i, mask + i);
+        if compute {
+            // Doubling the inputs yields s XOR a and s AND a together.
+            // If a and b differ, the third vote selects the child.
+            t.forward_schedule.extend([
+                BitSliceOp::SkipAdd {
+                    dst_lo: z,
+                    dst_hi: p,
+                    inputs: [s, s, a, a, 0, 0, 0],
+                },
+                BitSliceOp::Maj3 { dst: z, a, b, c: z },
+            ]);
+        } else {
+            // An interior child is already the preceding digest.
+            t.forward_schedule.push(BitSliceOp::And { dst: p, a, b: s });
         }
-        t.forward_schedule.push(BitSliceOp::Xor {
-            dst: out + len,
-            a: 0,
-            b: 0,
-        });
+        t.constraints.push(SparseRow::bilinear_product(
+            vec![(p, 1)],
+            vec![(s, 1)],
+            vec![(a, 1)],
+        ));
+        t.constraints.push(SparseRow::bilinear_product(
+            vec![(z, 1), (a, -1), (p, 1)],
+            vec![(s, 1)],
+            vec![(b, 1)],
+        ));
     }
+}
+
+pub(super) fn selector_table(name: &str) -> TableSpec {
+    let mut t = table(name, 257);
+    t.num_wires += 2 * 128;
+    choose(&mut t, 2, 130, 258, 259, 259 + 128, true);
+    t
 }
 
 // The first 256 entries are the CV. Byte offsets below are relative to
@@ -166,7 +148,7 @@ pub(super) fn wots_tag(layer: usize, chain: usize, first: usize) -> u64 {
     (layer | chain << 3 | first << 9 | (first + 1) << 13 | (first + 2) << 17) as u64
 }
 
-pub(super) fn wots_table(links: &mut Vec<WireLink>) -> TableSpec {
+pub(super) fn wots_table() -> TableSpec {
     let mut t = table("slh_wots_3", WOTS_OUT - 2);
     t.num_wires += 128;
     let mut nodes = hashes::TreeNodes::new(t, true);
@@ -183,16 +165,10 @@ pub(super) fn wots_table(links: &mut Vec<WireLink>) -> TableSpec {
         } else {
             nodes.reserve_node()
         };
-        choose(
-            nodes.table(),
-            links,
-            WOTS,
-            a,
-            hash,
-            WOTS_ACTIVE + j,
-            next,
-            true,
-        );
+        // Folding both SHA message sigmas of the two fixed final words
+        // frees at least 4*32 carry wires in each compression.
+        let mask = nodes.reserve_node();
+        choose(nodes.table(), a, hash, WOTS_ACTIVE + j, next, mask, true);
         a = next;
     }
     nodes.finish()
@@ -239,23 +215,13 @@ impl PathLayout {
         tag as u64
     }
 
-    pub fn table(self, links: &mut Vec<WireLink>) -> TableSpec {
+    pub fn table(self) -> TableSpec {
         let mut t = table("merkle_path", self.child - 2);
         t.num_wires += 256;
         let mut nodes = hashes::TreeNodes::new(t, self.sha);
-        let mut child = self.child;
+        let mut children = vec![self.child];
         for j in 0..self.levels {
             let pair = 2 + 256 * j as u32;
-            choose(
-                nodes.table(),
-                links,
-                PATH,
-                pair,
-                pair + 128,
-                self.pos + j as u32,
-                child,
-                j == 0,
-            );
             let shift = j + 1;
             let b = if self.slh {
                 let mut b = BlockWires::slh(self.key, self.addr, self.tag, 54);
@@ -275,13 +241,59 @@ impl PathLayout {
                 b.node((offset + 128) / 8, pair, 256);
                 b
             };
-            child = if shift == self.levels {
+            let parent = if shift == self.levels {
                 self.child + 128
             } else {
-                nodes.reserve_node()
+                let digest = nodes.reserve_node();
+                children.push(digest);
+                digest
             };
-            nodes.compress(&b.wires, child);
+            nodes.compress(&b.wires, parent);
         }
-        nodes.finish()
+        // Hashing reads the ordered pairs directly. Delay selection until
+        // BLAKE3's 256 scratch bits are free. SHA saves the same space
+        // per node in its constant message schedule as in WOTS.
+        let (mut t, masks) = nodes.finish_with_outputs(128 * self.levels as u32);
+        for (j, child) in children.into_iter().enumerate() {
+            let j = j as u32;
+            let pair = 2 + 256 * j;
+            choose(
+                &mut t,
+                pair,
+                pair + 128,
+                self.pos + j,
+                child,
+                masks + 128 * j,
+                j == 0,
+            );
+        }
+        t
+    }
+}
+
+#[test]
+fn mux_truth_table() {
+    let t = selector_table("mux");
+    // Cycle through (a,b) = 00, 10, 01, 11 in each node.
+    let mut hints = vec![false; 257];
+    for i in 0..128 {
+        hints[i] = i & 1 != 0;
+        hints[i + 128] = i & 2 != 0;
+    }
+    for s in [false, true] {
+        hints[256] = s;
+        let mut row = t.checked_row(&[], &hints).unwrap();
+        let start = usize::from(s) * 128;
+        assert_eq!(row[259..387], hints[start..start + 128]);
+        // Reject either a forged output or a coordinated mask change.
+        for i in 0..4 {
+            row[259 + i] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[387 + i] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[259 + i] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[387 + i] ^= true;
+        }
     }
 }

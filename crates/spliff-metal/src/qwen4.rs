@@ -1,12 +1,11 @@
 //! Exact Qwen4 contractions over shared, row-major i16 panels.
 use super::{
-    runtime::{output, Buffer, Device, Pool},
+    runtime::{output, Buffer, Device, Kernel, Pool},
     MetalAmxEngine,
 };
 use spliff_core::{PrivacyMode, E4};
 use spliff_prover::ProveError;
 use std::{collections::HashMap, sync::Arc};
-use crate::runtime::Kernel;
 
 type Proof<T> = Result<T, ProveError>;
 const DIM: usize = 8192;
@@ -44,7 +43,8 @@ impl MetalAmxEngine {
         raw: &mut [i64],
     ) -> Proof<bool> {
         let (cols, rows) = (input.len(), raw.len());
-        if !(1..=DIM).contains(&cols) || !(1..=PANEL).contains(&rows)
+        if !(1..=DIM).contains(&cols)
+            || !(1..=PANEL).contains(&rows)
             || weights.is_some_and(|w| w.len() != rows * cols)
         {
             return Err(ProveError::Layout);
@@ -69,7 +69,11 @@ impl MetalAmxEngine {
             let x = d.input(input).ok_or(ProveError::Unsupported)?;
             output(&d, raw, rows, "qwen_matvec", |dst, pool| {
                 let mut cmd = d.commands(pool);
-                cmd.dispatch(Kernel::qwen_matvec, &[&matrix.0, &x, dst, &width], [rows, 1, 1]);
+                cmd.dispatch(
+                    Kernel::qwen_matvec,
+                    &[&matrix.0, &x, dst, &width],
+                    [rows, 1, 1],
+                );
                 Ok(cmd.commit().wait())
             })?;
         }
@@ -112,34 +116,46 @@ impl spliff_apps::qwen4_full::FullBackend for &MetalAmxEngine {
         input: &[i32],
         raw: &mut [i64],
     ) -> spliff_apps::Result<bool> {
-        Ok(self.matvec_i16(name, first, None, input, raw)
+        Ok(self
+            .matvec_i16(name, first, None, input, raw)
             .map_err(|e| format!("Metal cached matvec failed: {e:?}"))?)
     }
 }
 
-pub(super) enum Weights<'a> {
+enum Weights<'a> {
     Rows(&'a [i16]),
-    Cached(&'a str, usize, usize),
+    Cached(&'a Buffer),
 }
 
-pub(super) fn project(engine: &MetalAmxEngine, weights: Weights<'_>, r: &[E4]) -> Proof<Vec<E4>> {
-    let cols = match weights {
-        Weights::Rows(w) => {
-            if r.is_empty() || !w.len().is_multiple_of(r.len()) || !(1..=DIM).contains(&(w.len()/r.len())) {
-                return Err(ProveError::Layout);
-            }
-            w.len()/r.len()
-        }
-        Weights::Cached(_, _, cols) => cols,
-    };
-    let cached = match weights {
-        Weights::Cached(name, first, _) => Some(engine.matrix(&(name.to_owned(), first, cols, r.len()))?
-            .ok_or(ProveError::Unsupported)?),
-        Weights::Rows(_) => None,
-    };
+pub(super) fn project(device: &Device, w: &[i16], r: &[E4]) -> Proof<Vec<E4>> {
+    if r.is_empty() || !w.len().is_multiple_of(r.len()) {
+        return Err(ProveError::Layout);
+    }
+    let cols = w.len() / r.len();
+    if !(1..=DIM).contains(&cols) {
+        return Err(ProveError::Layout);
+    }
+    project_rows(device, Weights::Rows(w), cols, r)
+}
+
+pub(super) fn project_cached(
+    engine: &MetalAmxEngine,
+    name: &str,
+    first: usize,
+    cols: usize,
+    r: &[E4],
+) -> Proof<Vec<E4>> {
+    let panel = engine
+        .matrix(&(name.to_owned(), first, cols, r.len()))?
+        .ok_or(ProveError::Unsupported)?;
+    project_rows(&engine.device, Weights::Cached(&panel.0), cols, r)
+}
+
+fn project_rows(device: &Device, weights: Weights<'_>, cols: usize, r: &[E4]) -> Proof<Vec<E4>> {
     let _pool = Pool::new();
-    let d = engine.device.job(PrivacyMode::ZkConstantTime);
-    let parts = d.try_buffer(cols * 8 * r.len().min(PANEL).div_ceil(SPLIT))
+    let d = device.job(PrivacyMode::ZkConstantTime);
+    let parts = d
+        .try_buffer(cols * 8 * r.len().min(PANEL).div_ceil(SPLIT))
         .ok_or(ProveError::Unsupported)?;
     let mut result = vec![E4::ZERO; cols];
     // SAFETY: E4 is four u64s. Each split writes cols E4s and the merge
@@ -155,19 +171,26 @@ pub(super) fn project(engine: &MetalAmxEngine, weights: Weights<'_>, r: &[E4]) -
                 let w = match weights {
                     Weights::Rows(w) => {
                         let start = i * PANEL * cols;
-                        upload = d.input(&w[start..start+rows*cols]).ok_or(ProveError::Unsupported)?;
+                        upload = d
+                            .input(&w[start..start + rows * cols])
+                            .ok_or(ProveError::Unsupported)?;
                         &upload
                     }
-                    Weights::Cached(..) => &cached.as_ref().unwrap().0,
+                    Weights::Cached(panel) => panel,
                 };
                 let coins = d.input(chunk).ok_or(ProveError::Unsupported)?;
                 let shape = d.upload(&[cols as u32, rows as u32, SPLIT as u32, u32::from(i != 0)]);
                 let mut cmd = d.commands(&pool);
                 cmd.dispatch(
-                    Kernel::qwen_project, &[w, &coins, &parts, &shape],
+                    Kernel::qwen_project,
+                    &[w, &coins, &parts, &shape],
                     [cols.div_ceil(8), rows.div_ceil(SPLIT), 1],
                 );
-                cmd.dispatch(Kernel::qwen_merge, &[&parts, dst, &shape], [(4*cols).div_ceil(128),1,1]);
+                cmd.dispatch(
+                    Kernel::qwen_merge,
+                    &[&parts, dst, &shape],
+                    [(4 * cols).div_ceil(128), 1, 1],
+                );
                 ms += cmd.commit().wait();
             }
             Ok(ms)
@@ -184,7 +207,7 @@ pub(super) fn dominance(
     score: i32,
 ) -> Proof<Vec<i64>> {
     let n = raw.len();
-    if !(2..=VOCAB).contains(&n) || shifts.len()!=n || winner>=n {
+    if !(2..=VOCAB).contains(&n) || shifts.len() != n || winner >= n {
         return Err(ProveError::InvalidRow);
     }
     let _pool = Pool::new();
@@ -192,24 +215,28 @@ pub(super) fn dominance(
     let shape = d.upload(&[n as u32, winner as u32, score as u32, 0]);
     let invalid = d.upload(&[0]);
     // Round the output to a whole page so the vocabulary can be mapped.
-    let mut margins = vec![0i64; (n-1).next_multiple_of(2048)];
+    let mut margins = vec![0i64; (n - 1).next_multiple_of(2048)];
     // SAFETY: one output per non-winner, in order. The last rounded-up
     // group checks n before reading either input or writing the margin.
     unsafe {
         let scores = d.input(raw).ok_or(ProveError::Unsupported)?;
         let scales = d.input(shifts).ok_or(ProveError::Unsupported)?;
-        output(&d, &mut margins, n-1, "qwen_margins", |dst, pool| {
+        output(&d, &mut margins, n - 1, "qwen_margins", |dst, pool| {
             let mut cmd = d.commands(pool);
             cmd.dispatch(
-                Kernel::qwen_margins, &[&scores, &scales, dst, &invalid, &shape],
-                [(n-1).div_ceil(128),1,1],
+                Kernel::qwen_margins,
+                &[&scores, &scales, dst, &invalid, &shape],
+                [(n - 1).div_ceil(128), 1, 1],
             );
             Ok(cmd.commit().wait())
         })?;
-        if invalid.read(1)[0]!=0 {
+        if invalid.read(1)[0] != 0 {
             return Err(ProveError::InvalidRow);
         }
     }
-    margins.truncate(n-1);
+    margins.truncate(n - 1);
     Ok(margins)
 }
+
+#[cfg(test)]
+mod tests;

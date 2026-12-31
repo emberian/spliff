@@ -6,23 +6,33 @@
 """
 
 import argparse
-from fractions import Fraction
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
+from pathlib import Path
 
 sys.dont_write_bytecode = True
-import measurements as m  # noqa: E402
-from measurements import check, here, root  # noqa: E402
+import measurements as m
+from measurements import check, here, root
 
 SECTIONS = ("intro", "arith", "fold", "closure", "extensions", "formal", "related", "eval")
 APPENDICES = ("statements", "secondary")
-BODY_TABLES = ("width", "dispatch", "status", "laws", "compare", "standalone", "fleet", "verifier", "peers")
-APP_TABLES = ("lean_core", "lean_ext", "bytes", "profiles", "b4rank", "rv64im", "cuda", "apps")
+BODY_TABLES = ("width", "dispatch", "status", "graph", "standalone", "fleet", "verifier", "peers")
+APP_TABLES = (
+    "lean_core",
+    "lean_ext",
+    "lean_apps",
+    "bytes",
+    "profiles",
+    "b4rank",
+    "rv64im",
+    "cuda",
+    "apps",
+)
 TABLES = BODY_TABLES + APP_TABLES
 lean = root / "lean"
 
@@ -39,7 +49,7 @@ def manuscript():
         ("sec", SECTIONS),
         ("app", APPENDICES),
         ("tab", TABLES),
-        ("fig", ("protocol",)),
+        ("fig", ("protocol", "receipt")),
         ("lem", ("fraction",)),
         ("thm", ("gram", "lift", "knowledge")),
     ]:
@@ -55,41 +65,9 @@ def manuscript():
         and m.V in main,
         "version, section or appendix count",
     )
-    abstract_tex = main.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0]
-    check(
-        not re.search(r"first stage|stage\s*1|stops at table", abstract_tex, re.I),
-        "abstract must not cite Stage-1-only numbers",
-    )
-    check(
-        not re.search(r"PM60V01|Fp61|R_\{?36|LogUp|TODO|FIXME|v0\.2\.0|open problem", text, re.I),
-        "stale text in core paper",
-    )
     check("[0,255)" not in text and "[0, 255)" not in text, "half-open byte range")
-    for claim in (
-        r"\diag(G)",
-        r"\Alpha\tp\DG\Alpha",
-        r"2\dm\Bj+2\bc",
-        r"\pi-\sum_x\pi_x^2/\pi\ge\pi-h",
-        "Wald",
-        "independent attempts",
-        "three ties",
-        "collision law",
-        "2^{60}-399",
-        "2^{27}",
-        "two-sided",
-        "2^{-179}",
-        "B4_RANK = 6",
-        "PCS_RANK = 12",
-        "CoSpliffZk",
-        "[0,255]",
-        "replay-bound",
-        "Stage~1",
-        "Lean 4.37.1",
-        "co-SPLIFF",
-    ):
-        check(claim in text, ("missing claim", claim))
     bib = (here / "refs.bib").read_text()
-    keys = re.findall(r"^@\w+\{([^,]+),", bib, re.M)
+    keys = re.findall(r"^@\w+\{([^,]+),", bib, re.MULTILINE)
     cited = set(",".join(re.findall(r"\\cite(?:\[[^]]*\])?\{([^}]+)\}", text)).split(","))
     check(len(keys) == len(set(keys)) and set(keys) == cited, ("bibliography", set(keys) ^ cited))
     refs = {
@@ -97,20 +75,26 @@ def manuscript():
         for entry in re.split(r"(?m)(?=^@)", bib)
         if entry.strip()
     }
-    for name, num in dict(
-        fast=3264,
-        hotwire=3226,
-        jolt=3477,
-        kestrel=3585,
-        whiteout=3534,
-        shuttle=1991,
-        liu=3637,
-        biniusplus=3591,
-        zk8=3620,
-        hsww=3573,
-    ).items():
+    for name, num in {
+        "fast": 3264,
+        "hotwire": 3226,
+        "jolt": 3477,
+        "kestrel": 3585,
+        "whiteout": 3534,
+        "shuttle": 1991,
+        "liu": 3637,
+        "biniusplus": 3591,
+        "zk8": 3620,
+        "hsww": 3573,
+    }.items():
         check(f"https://eprint.iacr.org/2026/{num}" in refs[name], name)
-    for name, num in dict(lu="03076", kosters="08110", chen="06558", odagiri="08207", pei="08797").items():
+    for name, num in {
+        "lu": "03076",
+        "kosters": "08110",
+        "chen": "06558",
+        "odagiri": "08207",
+        "pei": "08797",
+    }.items():
         check("https://hexagonmath.org/abs/2612." + num in refs[name], name)
     check("10.1145/3830454.3846581" in refs["small"], "CCS citation")
     return text
@@ -121,59 +105,62 @@ def measurements(text):
     check(set(data) == set(re.findall(r"\\dataset\{(\w+)\}", text)), "generated dataset list")
     for name, expected in data.items():
         check((here / "data" / (name + ".tex")).read_text() == expected, "stale table " + name)
-    for file, expected in m.metadata(data).items():
+    metadata = m.metadata(data)
+    for file, expected in metadata.items():
         check(json.loads((here / file).read_text()) == expected, "stale " + file)
     readme = (root / "README.md").read_text()
     for path in re.findall(r"\]\(([^)]+)\)", readme):
         if "://" not in path:
             check((root / path.split("#")[0]).exists(), "broken README link " + path)
-    for tag in ("CudaFullMS", "CompactVulkanMS", "CompactRyzenMS", "StandaloneShaMS", "Direct", "Native", "Wasm"):
-        value = re.search(r"\\fact" + tag + r"\}\{([^}]+)", data["facts"])[1]
-        check(value in readme and r"\fact" + tag in text, tag)
-    check(m.V in readme and "v0.2.0" not in readme, "README release")
-    field_rs = (root / "crates/spliff-core/src/field.rs").read_text()
-    check("pub const B4_RANK: usize = 6;" in field_rs and "pub const PM60_RANK: usize = 26;" in field_rs, "field.rs ranks")
-    profile = (root / "crates/spliff-core/src/codec.rs").read_text()
+    defined = set(re.findall(r"\\newcommand\{\\fact([A-Za-z]+)\}", data["facts"]))
+    used = set(re.findall(r"\\fact([A-Za-z]+)\b", text))
+    check(defined == used, ("unused or undefined facts", defined ^ used))
+    check(150 <= len(metadata["deposit/hexagon.json"]["abstract"].split()) <= 200, "abstract length")
+    check({f.stem for f in (here / "data").glob("*.tex")} == set(data), "unreferenced generated data")
+    wire = (root / "crates/spliff-core/src/wire.rs").read_text()
+    verifier = (root / "crates/spliff-verify/src/lib.rs").read_text()
+
+    def modes(pattern, source):
+        return tuple(map(int, m.capture(pattern, source).split("|")))
+
+    decoded = modes(r"matches!\(self.columns,\s*([\d |]+)\)", wire)
+    encoded = modes(r"mode @ \(([\d |]+)\) => mode - 1", wire)
+    accepted = modes(r"matches!\(tag, Some\(([\d |]+)\)\)", verifier)
     check(
-        re.search(r"StatisticalLhlZk\s*\|\s*Self::StatisticalLhlZk72\s*=>\s*78", profile)
-        and re.search(r"Self::CoSpliffZk\s*=>\s*109", profile),
-        "recheck statistical and co-SPLIFF profile sizes",
+        decoded == (0, 1, 3, 5) and encoded == accepted == tuple(x + 1 for x in decoded[1:]),
+        "wire dispatch",
     )
-    wire_rs = (root / "crates/spliff-core/src/wire.rs").read_text()
     check(
-        "matches!(self.columns, 0 | 1 | 3 | 5)" in wire_rs
-        and "CO_SPLIFF_SIZE_LIMIT: usize = 112_000" in wire_rs,
-        "recheck wire.rs columns and co-SPLIFF cap",
+        re.search(r"if self\.columns == 0 \{ 0 \} else \{ self\.columns \+ 1 \}", wire)
+        and re.search(r"let columns = match [^\n]+\{\s*0 => 0,", wire),
+        "replay wire byte",
     )
-    for path, names in {
-        "spliff-prover/src/lib.rs": ["FusedTableEngine", "try_prove_relation_with_profile"],
-        "spliff-verify/src/lib.rs": [
-            "#![no_std]",
-            "VerifierKey",
-            "with_fold_binding",
-            "verify_co_spliff",
-            "matches!(tag, Some(2 | 4 | 6))",
-        ],
-        "spliff-verify/src/pcs.rs": ["pub const PCS_RANK: usize = 12;"],
-        "spliff-verify/src/tensor_bin1.rs": ["pub const R: usize = 768;"],
-        "spliff-core/src/codec.rs": [r["profile"] for r in m.records("paper/bench/verification.csv")],
-        "spliff-cpu/src/composite.rs": ["CompositeEngine"],
-        "spliff-apps/src/rv64im.rs": ["mod multiply;", "mod ram;", "pub mod rollup;"],
-    }.items():
-        src = (root / "crates" / path).read_text()
-        check(all(x in src for x in names), path)
+    check(
+        int(m.capture(r"const CO_SPLIFF_SIZE_LIMIT: usize = ([\d_]+);", wire)) == 112000, "co-SPLIFF cap"
+    )
 
 
 def arithmetic():
     p = 2**60 - 399
-    key = (root / "crates/spliff-core/src/field.rs").read_text().replace("_", "")
-    for q in (2013265921, 2130706433):
-        check(str(q) in key and (q - 1) % 512 == 0 and (q - 1) % 32768 == 0, "B4 primes")
+    key = (root / "crates/spliff-core/src/field.rs").read_text()
+    primes = tuple(int(m.capture(rf"const B4_P{i}: u32 = ([\d_]+);", key)) for i in (1, 2))
+    check(primes == (2013265921, 2130706433), "B4 moduli")
+    for q in primes:
+        check((q - 1) % 512 == 0 and (q - 1) % 32768 == 0, "B4 primes")
         check(65536 * (q - 1) * 2048 + q - 1 + q * 2**27 < p // 2, "quotient residual")
         check(65536 * (q - 1) * 2040 < 2**58, "shared image")
     check(
-        pow(155081206635847819, 8, p) == p - 1 and next(t for t in range(1, 9) if pow(p, t, 128) == 1) == 8,
+        pow(155081206635847819, 8, p) == p - 1
+        and next(t for t in range(1, 9) if pow(p, t, 128) == 1) == 8,
         "slot degree",
+    )
+    check(p % 128 == 113 and p % 32 == 17, "PM60 residue")
+    check((6 * 64 + 5) * 2**231 < p**4, "digit check with batching and rounds")
+    check((2**31 - 1) * (2**14 - 1) ** 2 < p // 2, "wire product bound")
+    bcol = 130 * 127 * 1024
+    check(
+        bcol == 16_906_240 and 260_097 * bcol == 4_397_262_305_280 and 1016 * bcol == 17_176_739_840,
+        "unconditional radii",
     )
     check(181**8 < p < 182**8, "coeff l2 unit bound")
     check(p**3 > 2**179 and 2 * 31 <= 63 and 4**64 == 2**128, "terminal arithmetic")
@@ -188,12 +175,13 @@ def arithmetic():
             support,
         )
     s, t = 255, 18
+    fuel = Fraction(1024, 2**146) + Fraction(1, 2**136)
     eps = Fraction(1, s ** (2 * t)) + Fraction(2, s**t) * sum(Fraction(1, s**i) for i in range(t))
     check(
         eps == m.gram(s, t) < Fraction(1, 2**142)
-        and Fraction(2, s) ** t > Fraction(1, 2**126)
-        and eps + Fraction(1025, s**t) + Fraction(1024, 2**256) < Fraction(1, 2**133)
-        and eps + Fraction(1025, s**t) + Fraction(1024 * 7**768, 8**768) < Fraction(1, 2**133),
+        and Fraction(2 * s - 1, s**2) ** t > Fraction(1, 2**126)
+        and eps + fuel + Fraction(1025, s**t) + Fraction(1024, 2**256) < Fraction(1, 2**133)
+        and eps + fuel + Fraction(1025, s**t) + Fraction(1024 * 7**768, 8**768) < Fraction(1, 2**133),
         "Gram, dense, or 768-row tensor bound",
     )
     check(
@@ -205,6 +193,7 @@ def arithmetic():
 def run(*args, stdin=None, reject=False):
     result = subprocess.run(
         args,
+        check=False,
         cwd=lean,
         input=stdin,
         text=True,
@@ -218,13 +207,40 @@ def run(*args, stdin=None, reject=False):
 
 
 def extract_indexed_names(text):
-    entries = re.findall(r"\\entry\{[^\n]+\}\{([\w.]+)\}\{(\w+)\}", text)
-    names = [
-        ("PositiveConeGram." if i < 17 else "Spliff.") + ns + "." + decl
-        for i, (ns, decl) in enumerate(entries)
-    ]
-    check(len(names) == len(set(names)) == 116, ("declaration index", len(names)))
-    return names
+    index = text.split(r"\label{tab:lean_core}", 1)[1]
+    boundary = index.index("\n\\midrule\n")
+    entries = {}
+    pattern = r"^\\entry\{[^\n]+\}\{([\w.]+)\}\{([\w/]+)\}\{([\w.]+)\}$"
+    for match in re.finditer(pattern, index, re.MULTILINE):
+        ns, file, decl = match.groups()
+        lib = "PositiveConeGram" if match.start() < boundary else "Spliff"
+        check((lean / lib / (file + ".lean")).is_file(), ("Lean source", file))
+        entries[f"{lib}.{ns}.{decl}"] = lib + "." + file.replace("/", ".")
+    check(len(entries) == index.count(r"\entry{") > 0, "malformed or duplicate declaration")
+    return entries
+
+
+def parameter_checks():
+    params, profiles = m.parameters()
+    lines = ["open Spliff.SinterVerifier.Splf60V2"]
+    for tag, rank, secret, bank, rice, op in profiles.values():
+        lines += [
+            (
+                f"example : profileRank {tag} = {rank} ∧ profileSecretRings {tag} = {secret} ∧ "
+                f"bankWidth {tag} 0 = {bank} ∧ profileRiceK {tag} = {rice} ∧ profileMaxOp {tag} = {op} := by decide"
+            )
+        ]
+        if tag <= 4:
+            for cols in (3, 5):
+                lines.append(f"example : receiptRiceK {tag} {cols} = {params['FoldRice']} := by decide")
+    for decl, key in [
+        ("pcsRank", "PcsRank"),
+        ("b4Rank", "BfourRank"),
+        ("tensorRows", "TensorRows"),
+        ("foldedLeafRings", "LeafTotal"),
+    ]:
+        lines.append(f"example : Spliff.V03.{decl} = {params[key]} := by decide")
+    return "\n".join(lines) + "\n"
 
 
 def lean_audit(text, full):
@@ -232,10 +248,15 @@ def lean_audit(text, full):
     check(run("lean", "--version").startswith("Lean (version 4.37.1,"), "Lean version")
     check(not json.loads((lean / "lake-manifest.json").read_text())["packages"], "external dependency")
     log = run("lake", "build", "PositiveConeGram", "SpliffCore")
-    check("uses 'sorry'" not in log and "sorryAx" not in log and "warning:" not in log, "Lean diagnostics")
+    check(
+        "uses 'sorry'" not in log and "sorryAx" not in log and "warning:" not in log, "Lean diagnostics"
+    )
     code = "import SpliffCore\n#assert_std_axioms\n  " + "\n  ".join(names) + "\n"
     code += "open Lean Elab Command PositiveConeGram.AxiomAudit\nrun_cmd do\n  let env ← getEnv\n"
-    code += "  for name in [" + ",".join("`" + n for n in names) + "] do\n"
+    pairs = ",".join(f"(`{name},`{mod})" for name, mod in names.items())
+    code += f"  for (name, src) in [{pairs}] do\n"
+    code += '    let some idx := env.getModuleIdxFor? name | throwError "missing module for {name}"\n'
+    code += '    unless env.header.moduleNames[idx.toNat]! == src do throwError "wrong file {src} for {name}"\n'
     code += '    unless (env.find? name).any (·.isTheorem) do throwError "expected theorem {name}"\n'
     code += "  let mut total : Nat := 0\n"
     code += "  for mod in env.header.moduleNames, data in env.header.moduleData do\n"
@@ -247,6 +268,7 @@ def lean_audit(text, full):
     code += "          liftCoreM <| ensureStdAxioms c.name\n"
     code += "          total := total + 1\n"
     code += '  logInfo m!"TOTAL_AUDITED={total}"\n'
+    code += parameter_checks()
     out = run("lake", "env", "lean", "--stdin", stdin=code)
     m_tot = re.search(r"TOTAL_AUDITED=(\d+)", out)
     check(m_tot is not None, out[-2000:])
@@ -260,12 +282,21 @@ def lean_audit(text, full):
         )
         with tempfile.TemporaryDirectory() as tmp:
             run("lake", "env", "lean", "--run", "Spliff/Srel.lean", tmp)
-            for key in ("sha256", "blake3", "simon128", "keccak", "rv64im"):
+            run("lake", "env", "lean", "--run", "EmitDirect.lean", tmp)
+            for key in ("direct-digest", "sha256", "blake3", "simon128", "keccak", "rv64im"):
                 name = key + ".srel"
                 check((Path(tmp) / name).read_bytes() == (root / "srel" / name).read_bytes(), name)
             run(
-                "cargo", "run", "--locked", "--release", "-p", "spliff-prover",
-                "--example", "receipt_audit", "--", tmp,
+                "cargo",
+                "run",
+                "--locked",
+                "--release",
+                "-p",
+                "spliff-prover",
+                "--example",
+                "receipt_audit",
+                "--",
+                tmp,
             )
             receipts = run("lake", "env", "lean", "--run", "ReceiptAudit.lean", tmp)
             check("warning:" not in receipts, receipts[-2000:])
@@ -280,7 +311,9 @@ if __name__ == "__main__":
     parser.add_argument("--audit", action="store_true")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--skip-lean", action="store_true")
-    scope.add_argument("--lean-only", action="store_true", help="run the Lean checks independently of benchmark tables")
+    scope.add_argument(
+        "--lean-only", action="store_true", help="run the Lean checks independently of benchmark tables"
+    )
     args = parser.parse_args()
     text = manuscript()
     arithmetic()

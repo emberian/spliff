@@ -465,6 +465,7 @@ fn parallel_link_histograms_match_row_order() {
             coeff,
         });
         let lp = LinkProver {
+            batches: None,
             pw,
             sparse: None,
             polys: vec![],

@@ -674,6 +674,28 @@ fn bindings(
                 );
                 continue;
             }
+            WireLink::Xor { table, a, b, out, bits } => {
+                // Batch 2*a*b - a - b + out with an independent coin per
+                // bit. The product and linear terms use the same row point.
+                let t = usize::from(table);
+                let linear = grouped.entry((t, None)).or_default();
+                for j in 0..u32::from(bits) {
+                    let coin = tr.draw_e4(b"xor-tie");
+                    rows.push(Term {
+                        t,
+                        coeff: coin.add(coin),
+                        factors: vec![
+                            Factor::Eq(tau[..row_log(l, t)].to_vec()),
+                            Factor::W(vec![((a + j) as usize, F::ONE)]),
+                            Factor::W(vec![((b + j) as usize, F::ONE)]),
+                        ],
+                    });
+                    limb(linear, a + j, 1, F::ZERO.sub(coin));
+                    limb(linear, b + j, 1, F::ZERO.sub(coin));
+                    limb(linear, out + j, 1, coin);
+                }
+                continue;
+            }
             WireLink::Rom(i, j, w, n) => {
                 let v = roms.get(i as usize)?.get(j as usize)?;
                 let t = s.shout_roms[i as usize].reader_table;

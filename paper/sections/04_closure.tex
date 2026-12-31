@@ -11,15 +11,15 @@ In a standalone receipt the verifier reconstructs challenges from the public inp
 A replay-bound receipt also takes a separately computed digest of the reduction of each panel, a group of columns processed together (\cref{tab:dispatch}).
 
 \begin{table*}[t]
-\caption{Verification paths in \texttt{SPLF60} v2. The wire byte equals the decoded \texttt{columns} field plus one. A separate byte selects a terminal profile (\cref{tab:profiles}).}\label{tab:dispatch}
+\caption{Verification paths in \texttt{SPLF60} v2. Replay uses byte zero. For standalone paths the wire byte equals the decoded \texttt{columns} field plus one. A separate byte selects a terminal profile (\cref{tab:profiles}).}\label{tab:dispatch}
 \smalltable
 \begin{tabularx}{\textwidth}{@{}c l Y@{}}
 \toprule
 \texttt{columns} & Public input to verification & Reduction to one terminal column\\\midrule
 0 & Key, statement and \texttt{FoldBinding} & Replay-bound opening using the supplied panel digest.\\
 1 & Key and statement & Direct matrix over \texttt{Slot8}, with optional links. Three-party tag 5 selects an unlinked table.\\
-3 & Key and statement & PM60 block commitments of rank 12, tensor projection, masked link and Gram checks, radix-4 PCS.\\
-5 & Key and statement & B4 commitments of rank 6, tensor projection, quotient identities and radix-4 PCS (\cref{fig:receipt}).\\
+3 & Key and statement & PM60 block commitments of rank \factPcsRank{}, tensor projection, masked link and Gram checks, radix-4 PCS.\\
+5 & Key and statement & B4 commitments of rank \factBfourRank{}, tensor projection, quotient identities and radix-4 PCS (\cref{fig:receipt}).\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -32,7 +32,7 @@ A replay-bound receipt also takes a separately computed digest of the reduction 
 Both sides initialize the transcript with the verification key digest, profile, mode, statement digest, table identifiers and active row counts.
 Each challenge uses the transcript through the preceding message.
 \begin{enumerate}[label=\textbf{\arabic*.}]
-\item Commit to the B4 block images $C$. Absorb their root. Derive $J$ with 768 three-factor rows and reduce the cross-table links to linear forms.
+\item Commit to the B4 block images $C$. Absorb their root. Derive $J$ with \factTensorRows{} three-factor rows and reduce the cross-table links to linear forms.
 \item Commit to the projections $Y$, the triangle of $G$ and the link data. Absorb the root and derive the 18 columns of $\Alpha$ by rejecting byte 255 and subtracting 127 from each remaining byte.
 \item Form $Z=W\Alpha$ and the split quotients for (V4). Bind the response with its own root and commit to the initial digit layer. Check ranges and reduce (V6)--(V7) by masked row sumcheck.
 \item Batch the remaining linear constraints, including the quotient, projection and port equations. At each PCS layer check recomposition and digit vanishing together and pass the resulting linear forms to the next layer.
@@ -44,9 +44,9 @@ Each challenge uses the transcript through the preceding message.
 
 \subsection{Exact Quotient Lifting in a Splitting Cyclotomic Ring}
 
-An equality in a large prime field certifies a smaller-modulus congruence once the prover supplies the integer quotient: bounding the signed residual strictly below half the large modulus forces its centered lift to vanish over $\Z$.
+An equality in a large prime field certifies a smaller-modulus congruence once the prover supplies the integer quotient. Bounding the signed residual strictly below half the large modulus forces its centered lift to vanish over $\Z$.
 Set $p=P_{60}=2^{60}-399=1{,}152{,}921{,}504{,}606{,}846{,}577$ and $R_{60}=\F_p[X]/(X^{64}+1)$.
-Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative order $8$ modulo $128$, and the root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials:
+Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative order $8$ modulo $128$, and the root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials
 \[
  X^{64}+1 = \prod_{j=0}^{7} (X^8 - \zeta^{2j+1}),
  \qquad
@@ -63,17 +63,17 @@ For a Stage-1 B4 congruence modulo a prime $p_j\in\{p_1,p_2\}$ with canonical re
  \langle a,z\rangle - C \equiv p_j Q \pmod p
 \end{equation}
 under $M\le 2^{16}$, $|a_m|<p_j$, $|z_m|\le 2^{11}$, and $|Q|\le 2^{27}$ keeps $|\langle a,z\rangle-C-p_jQ|<p/2$, forcing exact equality over $\Z$ and $\langle a,z\rangle\equiv C\pmod{p_j}$ (including cross-table combinations $C_j=(\sum_\ell\gamma_\ell C_{\ell j})\bmod p_j$ of byte-bounded vectors with $\sum_\ell|\gamma_\ell|\le 8$).
-For wide standalone B4 receipts (\code{columns = 5}, up to $131{,}072$ wires and $2^{20}$ stacked coefficients), writing $B=2^{15}=32{,}768$, $p_j=1+Bh_j$ (since $p_1\equiv p_2\equiv 1\pmod{2^{15}}$), $A=A_0+BA_1$, and $Q=q_0+Bq_1$ splits the congruence into two coupled identities with carry $t$:
+For wide standalone B4 receipts (\code{columns = 5}, up to $131{,}072$ wires and $2^{20}$ stacked coefficients), writing $B=2^{15}=32{,}768$, $p_j=1+Bh_j$ (since $p_1\equiv p_2\equiv 1\pmod{2^{15}}$), $A_{\rm key}=A_0+BA_1$, and $Q=q_0+Bq_1$ splits the congruence into two coupled identities with carry $t$,
 \[
  A_0 Z - C\Alpha - q_0 - Bt = 0,
  \qquad
  A_1 Z + t - h_j q_0 - p_j q_1 = 0 .
 \]
-Both integer residuals remain strictly below $P_{60}/2$, and adding $B$ times the second identity to the first cancels $t$ and yields $AZ-C\Alpha=p_jQ$ over $\Z$ without a GKR fraction tree.
+Both integer residuals remain strictly below $P_{60}/2$, and adding $B$ times the second identity to the first cancels $t$ and yields $A_{\rm key}Z-C\Alpha=p_jQ$ over $\Z$ without a GKR fraction tree.
 
 \subsection{Row-Only Sumcheck and Linear Checks by Constant Coefficients}
 
-A matrix equality contains $\tau^2$ scalar equalities; contracting both sides with independent field vectors reduces it to one inner product whose summation index is a row.
+A matrix equality contains $\tau^2$ scalar equalities. Contracting both sides with independent field vectors reduces it to one inner product whose summation index is a row.
 Fix $\Vo$ and $G$ before drawing independent mixers $\lambda,\mu\in\F_{\rm sc}^{\tau}$ for $\F_{\rm sc}\in\{\E,\E_4\}$, and set $a=\Vo\lambda$, $b=\Vo\mu$ padded to $2^m$ rows.
 To lift (V7) require both integer sides to have magnitude below $p/2$ entrywise.
 For $N<2^{31}$ and $|\Vo_{ij}|<2^{14}$ the left side is bounded by $N2^{28}<p/2$.
@@ -86,7 +86,7 @@ If $D_G=\Vo\tp\Vo-\Alpha\tp G\Alpha\neq 0$ over $\F_{\rm sc}$, $\Pr[\lambda\tp D
 \end{equation}
 which the live folded verifier batches with (V6) via an active-row indicator weight.
 In $\mathsf{Ex}$ ($N=8,m=3$), taking $\lambda=\mu=1$ without masks and pairing adjacent entries of $\Vo=(1,3,3,-2,-2,0,3,0)\tp$ gives $g(X)=23-52X+42X^2$, so $g(0)+g(1)=23+13=36$.
-The wire message is $(g(0),g(2))=(23,87)$, from which the verifier recovers $a=(g(2)-2g(1)+g(0))/2=42$ and updates $s_{\rm claim}\gets g(0)+r(g(1)-g(0)+(r-1)a)$.
+The wire message is $(g(0),g(2))=(23,87)$, from which the verifier recovers $a_2=(g(2)-2g(1)+g(0))/2=42$ and updates $s_{\rm claim}\gets g(0)+r(g(1)-g(0)+(r-1)a_2)$.
 For a fixed false field claim with exact terminal verification, $m$ quadratic rounds add error at most $2m/|\F_{\rm sc}|$.
 At the all-zero corner in $\mathsf{Ex}$, $\Vo_0=1=3\cdot 1-2\cdot 1$ corresponds to the first unit stored-coordinate functional.
 Two dummy rows randomize the terminal multiplicands on the direct path while contributing zero on the Boolean cube, and following Libra~\cite{libra}, each direct round masks its polynomial by $u(1-2X)+vX(X-1)$.
@@ -98,13 +98,13 @@ For any fixed nonzero residual $\delta\in\F_p^f$, a nonzero pivot leaves $f-1$ f
  \Pr[\forall t<3,\ u_t\tp\delta=0]
  = \frac{(p^{f-1})^3}{(p^f)^3} = p^{-3} < 2^{-179}.
 \end{equation}
-The direct endpoint projects $f=24$ base-field coordinates, whereas the folded leaf projects $f=8$; three ties are minimal for $128$-bit security because $p^2<2^{128}<p^3$ (one tie misses with probability $p^{-1}>2^{-60}$).
+The direct endpoint projects $f=24$ base-field coordinates, whereas the folded leaf projects $f=8$. Three ties are minimal for $128$-bit security because $p^2<2^{128}<p^3$ (one tie misses with probability $p^{-1}>2^{-60}$).
 As in LaBRADOR~\cite{lab}, defining $a^\star(X)=a_0-\sum_{i=1}^{63}a_i X^{64-i}$ makes $[X^0](a^\star x)=\sum_{i=0}^{63}a_i x_i$ (giving $[X^0](a^\star x)=36$ on $\mathsf{Ex}$'s zero-padded $\Vo$), while adding a uniform ring mask with zero constant coefficient hides all $63$ nonconstant coefficients bijectively.
 
 \subsection{Hiding Small-Radix Polynomial Commitments}
 
 \paragraph{Motivation for per-layer digit bounds.}
-The shared key has $\factPcsRank{}\times\factPcsWidth{}$ entries over $R_{60}$.
+The shared key has $\factPcsRank{}\times\text{\factPcsWidth{}}$ entries over $R_{60}$.
 Tree operations use the first $\factPcsStripe{}$ columns.
 A stripe is one such consecutive group of columns, and wide upper layers use four stripes.
 A stepped layout takes successively shorter prefixes of the same key.
@@ -147,7 +147,7 @@ At the leaf, an extra variable in $(1-x)F(w+xQ)$ masks the partial evaluations f
 
 A blind is a random entry with coefficient zero in the requested linear form.
 Tree roots use 51 fifteen-bit blinding rings.
-At the leaf 377 two-bit blinding rings are packed into $\factLeafBlind{}$ positions.
+At the leaf, tags 3 and 4 pack 377 two-bit blinding rings into \factLeafBlind{} positions. Tags 1 and 2 use one blind per position.
 The verifier requires $\factLeafWidth{}$ positions, comprising $\factLeafColumn{}$ data rings, $\factLeafPartial{}$ partials, $\factLeafBlind{}$ packed blinds and $\factLeafMasks{}$ masks.
 Appending $\factLeafLow{}$ low-root remainders gives $\factLeafTotal{}$ rings before the profile bank, the extra rings for secrets and pads.
 
@@ -159,12 +159,22 @@ The analogous bound for magnitude $16{,}384$ is $33{,}280$.
 \subsection{Invertibility of Challenge Differences and Terminal Profiles}
 
 \paragraph{Invertibility of mod-4 lifts and root rounding.}
-A 128-bit digest prefix specifies 64 residues modulo four; each coefficient adds four times a signed four-bit nibble and rejects $-32$ (32 bytes across all tags), so $\norm{c}_\infty\le 31$ and distinct labels satisfy $\norm{c-c'}_\infty\le 62\le 63$, ensuring two-sided invertibility in $R_{60}$ by Lyubashevsky--Seiler~\cite{ls18}.
-Separately, any nonzero $g\in\Z^{64}$ with $\norm{g}_2\le 181$ ($181^8<P_{60}<182^8$) is a unit in $R_{60}$ (whereas an explicit eight-term zero-divisor $f_{\rm zd}$ has $\norm{f_{\rm zd}}_\infty=132$).
-Adapting SHUTTLE's normalized transition and HAETAE-style hint recovery~\cite{shuttle}, terminal roots drop $18$ low bits ($T_{\rm true}=2^{18}T_1+T_0$ with 42-bit $T_1$ and $\norm{T_0}_\infty\le 2^{17}$; internal PCS roots retain $32$ bits, and final leaf column images use $52$ bits).
-From $b=Az_1-c(2^{18}T_1)$, the carry hint recovers bin $h$ at spacing $2^{k+2}$ and charges $z_2=\ctr_p(2^{k+2}h-b)$ to the squared norm; two forks with common $(2^{k+2}h,T_1)$ and tie nonces bound the rounding correction by $\norm{(c_1-c_2)T_0}_\infty\le 64\cdot 62\cdot 2^{17}=520{,}093{,}696$.
+A 128-bit digest prefix gives 64 residues modulo four.
+For each residue add four times a signed four-bit integer and reject $-32$.
+The 32-byte lift has $\norm{c}_\infty\le31$.
+For distinct labels, $\norm{c-c'}_\infty\le62$, so their difference is a unit in $R_{60}$ by Lyubashevsky--Seiler~\cite{ls18}.
+A separate sufficient condition for a nonzero $g\in\Z^{64}$ to be a unit is $\norm{g}_2\le181$, since $181^8<p<182^8$.
+An eight-term zero divisor has maximum coefficient magnitude 132.
 
-\paragraph{Iterative rejection sampling and statistical hiding.}
+Internal roots retain 32 bits and final leaf column images retain 52.
+Following SHUTTLE~\cite{shuttle}, write the terminal root as $T_{\rm true}=2^{18}T_1+T_0$ with 42-bit $T_1$ and $\norm{T_0}_\infty\le2^{17}$.
+From $b=Az_1-c(2^{18}T_1)$, the carry hint recovers bin $h$ at spacing $2^{k+2}$ and charges $z_2=\ctr_p(2^{k+2}h-b)$ to the squared norm.
+For two forks with common $(2^{k+2}h,T_1)$ and tie nonces the correction satisfies
+\[
+ \norm{(c_1-c_2)T_0}_\infty\le64\cdot62\cdot2^{17}=520{,}093{,}696.
+\]
+
+\paragraph{Rejection sampling.}
 A shifted response could reveal the witness through the probabilities of its possible values.
 Whiteout~\cite{whiteout} equalizes these weights by iterative rejection sampling along 64 coordinates.
 In the ideal identity the shifts preserve $z-cx$ and a common nonzero factor cancels from the accepted weights.

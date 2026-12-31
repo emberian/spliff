@@ -17,7 +17,8 @@ struct Digits {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    sources: [Option<Digits>; 2],
+    // C and Z also feed the PM60 contraction. Y/G is B4-only.
+    sources: [Option<Digits>; 3],
     active: Option<usize>,
 }
 
@@ -38,7 +39,7 @@ impl W0Contraction for Pending<'_> {
     where
         Self: 'a,
     {
-        let [Some(c), Some(z)] = self.cache.sources.each_ref().map(Option::as_ref) else {
+        let [Some(c), Some(z), yg] = self.cache.sources.each_ref().map(Option::as_ref) else {
             return Err(ProveError::Unsupported);
         };
         if self.privacy != PrivacyMode::ZkStructuralZeroSkip
@@ -49,9 +50,18 @@ impl W0Contraction for Pending<'_> {
         {
             return Err(ProveError::Unsupported);
         }
-        // The readback of the block flags completes both source reads
-        // before dropping the cache and returning the independent handle.
-        radix4::cached(self.engine, source, width, layout, c.ptr, z.ptr)
+        let yg = yg.filter(|d| d.written == d.padded && d.len == layout.ygz_total);
+        // The flag readback completes all source reads before the cache
+        // is dropped. The returned handle owns its encoding independently.
+        radix4::cached(
+            self.engine,
+            source,
+            width,
+            layout,
+            c.ptr,
+            z.ptr,
+            yg.map(|d| d.ptr),
+        )
     }
 
     fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
@@ -104,8 +114,15 @@ impl Cache {
     }
 
     pub fn select(&mut self, gpu: &mut Session, source: W0Source, len: usize) -> bool {
+        self.select_index(gpu, source as usize, len)
+    }
+
+    pub fn select_yg(&mut self, gpu: &mut Session, len: usize) {
+        self.select_index(gpu, 2, len);
+    }
+
+    fn select_index(&mut self, gpu: &mut Session, index: usize, len: usize) -> bool {
         self.active = None;
-        let index = source as usize;
         if self.sources[index].is_some() || len == 0 || gpu.d.function(c"splf_contract_w0").is_err()
         {
             return false;

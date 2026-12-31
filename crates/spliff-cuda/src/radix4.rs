@@ -237,8 +237,8 @@ struct Digits<'a> {
     positions: Vec<usize>,
 }
 
-/// Reuse the exact checked short coefficients bound to the first two
-/// source trees. Upload the much smaller remaining intervals together.
+/// Reuse the checked shorts bound to the source trees. Upload the
+/// much smaller remaining intervals together.
 pub(super) fn cached<'a>(
     engine: &'a CudaAmpereEngine,
     source: spliff_prover::stage1::DigitSource<'_>,
@@ -246,6 +246,7 @@ pub(super) fn cached<'a>(
     fl: &FoldedLayout,
     c: DevicePtr,
     z: DevicePtr,
+    yg: Option<DevicePtr>,
 ) -> Proof<Box<dyn DigitsHandle + 'a>> {
     if !source.narrow
         || !matches!(width, 1024 | 2048 | 4096 | 8192)
@@ -254,13 +255,14 @@ pub(super) fn cached<'a>(
         || source.rings > width / 8 * spliff_verify::pcs::layers::MAX_BLOCKS
         || fl.w0_c_levels.first().map(|v| v.1) != Some(fl.c_total)
         || fl.w0_z_levels.first().map(|v| v.1) != Some(fl.z_total)
+        || (yg.is_some() && fl.w0_ygz_levels.first().map(|v| v.1) != Some(fl.ygz_total))
     {
         return Err(ProveError::Unsupported);
     }
     let mut host = Vec::new();
     for levels in [
         &fl.w0_c_levels[1..],
-        &fl.w0_ygz_levels[..],
+        &fl.w0_ygz_levels[usize::from(yg.is_some())..],
         &fl.w0_z_levels[1..],
     ] {
         host.extend(levels.iter().map(|(seg, len, _, _)| (seg.offset, *len)));
@@ -276,6 +278,9 @@ pub(super) fn cached<'a>(
         (fl.w0_c_levels[0].0.offset, fl.c_total, c),
         (fl.w0_z_levels[0].0.offset, fl.z_total, z),
     ];
+    if let Some(yg) = yg {
+        spans.push((fl.w0_ygz_levels[0].0.offset, fl.ygz_total, yg));
+    }
     let mut ptr = staging.ptr;
     for (start, len) in host {
         spans.push((start, len, ptr));
@@ -452,6 +457,14 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn blocks(&self, key: &[[u64; 128]]) -> Proof<Vec<BlockSpectrum>> {
+        let (rows, map) = self.indexed_blocks(key)?;
+        Ok(match map {
+            None => rows,
+            Some(ids) => ids.iter().map(|&i| rows[i]).collect(),
+        })
+    }
+
+    fn indexed_blocks(&self, key: &[[u64; 128]]) -> Proof<(Vec<BlockSpectrum>, Option<&[usize]>)> {
         const PAGE: usize = RING_BYTES / (4 * TREE_WORDS);
         let stride = key.len() / S1_RANK;
         if key.len() != stride * S1_RANK
@@ -501,10 +514,8 @@ impl DigitsHandle for Digits<'_> {
             gpu.complete();
             Ok(out)
         })?;
-        if self.positions.len() == unique.len() {
-            return Ok(unique);
-        }
-        Ok(self.positions.iter().map(|&i| unique[i]).collect())
+        let map = (self.positions.len() != unique.len()).then_some(self.positions.as_slice());
+        Ok((unique, map))
     }
 
     fn partials(&self, weights: &[E4]) -> Proof<Vec<[E4; 64]>> {

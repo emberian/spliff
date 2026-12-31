@@ -639,6 +639,15 @@ pub enum WireLink {
         a_bits: u8,
         b_bits: u8,
     },
+    /// Bitwise XOR of two wire intervals on every row of the table.
+    /// The link sumcheck enforces 2*a*b = a + b - out separately per bit.
+    Xor {
+        table: u16,
+        a: u32,
+        b: u32,
+        out: u32,
+        bits: u16,
+    },
     /// Zero-sumcheck Off-Diagonal Gram column-equality invariant (`0` extra proof bytes):
     /// enforces `sum_{a < L - 1} (G[a,a] + G[a+1,a+1] - 2*G[a+1,a]) == 0` over `Z`
     /// on single-panel folded layouts (`nt == L <= k`), certifying all active rows
@@ -730,6 +739,11 @@ impl WireLink {
                 f(Port(table, 0, b), b_bits.into());
                 f(Port(table, 0, out), width);
             }
+            Self::Xor { table, a, b, out, bits } if bits != 0 => {
+                for start in [a, b, out] {
+                    f(Port(table, 0, start), bits.into());
+                }
+            }
             Self::UniformColumns => {}
             _ => return None,
         }
@@ -800,6 +814,14 @@ impl WireLink {
                 out.extend(dst.to_le_bytes());
                 out.extend([a_bits, b_bits]);
             }
+            Self::Xor { table, a, b, out: dst, bits } => {
+                out.push(9);
+                out.extend(table.to_le_bytes());
+                out.extend(a.to_le_bytes());
+                out.extend(b.to_le_bytes());
+                out.extend(dst.to_le_bytes());
+                out.extend(bits.to_le_bytes());
+            }
             Self::UniformColumns => out.push(5),
             Self::Virtual { read_index, dst, bits } => {
                 out.push(6);
@@ -832,6 +854,13 @@ impl WireLink {
             },
             7 => Self::CopyStride(port(r)?, port(r)?, r.u16()?, r.u16()?, r.u32()?, r.u32()?),
             8 => Self::PinStride(port(r)?, r.u8()?, r.i64()? as u64, r.u16()?, r.u32()?),
+            9 => Self::Xor {
+                table: r.u16()?,
+                a: r.u32()?,
+                b: r.u32()?,
+                out: r.u32()?,
+                bits: r.u16()?,
+            },
             _ => return None,
         })
     }

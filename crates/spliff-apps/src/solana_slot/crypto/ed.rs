@@ -194,7 +194,21 @@ impl<'a> Edwards<'a> {
 }
 
 pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
-    let key = leader(slot)?;
+    records(
+        c,
+        leader(slot)?,
+        leaders.iter().map(|l| (&l.signature, &l.root)),
+        32,
+    )
+}
+
+pub(super) fn records<'a>(
+    c: &Circuit,
+    key: Digest,
+    records: impl ExactSizeIterator<Item = (&'a [u8; 64], &'a Digest)>,
+    len: usize,
+) -> Result<u16> {
+    let n = records.len();
     let p = (Nat::from(1u8) << 255usize) - 19u8;
     let l = (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128);
     let d = (&p - 121665u32) * Nat::from(121666u32).modinv(&p).unwrap() % &p;
@@ -207,28 +221,38 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
     let f = Field::new(c, "ed25519", p, 32);
     let scalar = Field::new(c, "ed25519_scalar", l, 32);
     let d = f.constant(d);
-    for Leader {
-        signature: sig,
-        root,
-        ..
-    } in leaders
-    {
+    for (sig, root) in records {
         if Nat::from_bytes_le(&sig[32..]) >= scalar.p {
             return Err("noncanonical Ed25519 S".into());
         }
-        let mut public = [0; 96];
-        public[..64].copy_from_slice(sig);
-        public[64..].copy_from_slice(root);
-        let row = c.row("ed25519_leader", || sha::leader(&key, &scalar.p), &public);
+        let mut data = zeroize::Zeroizing::new([0; 96]);
+        let row = if c.signatures == Signatures::Public {
+            data[..64].copy_from_slice(sig);
+            data[64..].copy_from_slice(root);
+            c.row("ed25519_leader", || sha::leader(&key, &scalar.p), &data[..])
+        } else {
+            data[..32].copy_from_slice(root);
+            data[32..].copy_from_slice(sig);
+            let p = c.row(
+                "ed25519_message",
+                || sha::ed25519(&key, &scalar.p, false, len),
+                &data[..],
+            );
+            at(p, 256)
+        };
         let hash: [u8; 64] = Sha512::new()
             .chain_update(&sig[..32])
             .chain_update(key)
-            .chain_update(root)
+            .chain_update(&root[..len])
             .finalize()
             .into();
         let (wide, h) = scalar.reduce(&hash);
         c.copy(Port(row.0, row.1, sha::DIGEST), wide, 512);
-        let (x, y) = decompress(&f.p, &d.val(), sig[..32].try_into()?)?;
+        let (x, y) = if c.signatures == Signatures::Relation {
+            Point::default()
+        } else {
+            decompress(&f.p, &d.val(), sig[..32].try_into()?)?
+        };
         let r = Edwards(f.var(x), f.var(y));
         c.copy(r.1.port, row, 255);
         c.bit(at(r.1.port, 255), false);
@@ -280,7 +304,7 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
             c.copy(at(row, 256 + 4 * i), at(port, 768), 4);
             c.copy(at(h.port, 4 * i), at(port, 772), 4);
             if row.1 == 0 {
-                for (start, count) in stride_runs(leaders.len()) {
+                for (start, count) in stride_runs(n) {
                     let p = Port(port.0, port.1 + 64 * start, port.2 + 776);
                     c.edges.borrow_mut().push(if count == 1 {
                         WireLink::Pin(p, 6, i as u64)
@@ -302,5 +326,9 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
         let r8 = r.times8();
         r8.0.inv();
     }
-    Ok(c.table_id("ed25519_leader"))
+    Ok(c.table_id(if c.signatures == Signatures::Public {
+        "ed25519_leader"
+    } else {
+        "ed25519_message"
+    }))
 }

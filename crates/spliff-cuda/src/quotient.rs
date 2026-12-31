@@ -19,11 +19,7 @@ fn twiddles() -> [u32; 1024] {
     out
 }
 
-pub(super) fn run(
-    state: &mut State<'_>,
-    table: usize,
-    z: &[FoldRow],
-) -> Proof<Vec<[B4Ring; 2]>> {
+pub(super) fn run(state: &mut State<'_>, table: usize, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]>> {
     let fl = state.layout;
     let spec = state.tables.tables.get(table).ok_or(ProveError::Layout)?;
     let width = spec.num_wires as usize;

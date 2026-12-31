@@ -24,6 +24,8 @@ fn read_batch(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 mod nodes;
+mod shake_slh;
+mod sponge;
 use nodes::*;
 
 #[derive(Default, zeroize::ZeroizeOnDrop)]
@@ -139,8 +141,6 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
     rows.aux.key = input_iv;
     let h = sha_chain(rows, IV, 0, &[&sig[..16], pk, &[0, 0], msg]);
     let d = sha_chain(rows, IV, 0, &[&sig[..16], &pk[..16], &h, &[0; 4]]);
-    let mut tree = u64::from_be_bytes(d[20..28].try_into().unwrap()) & ((1 << 54) - 1);
-    let mut leaf = u16::from_be_bytes([d[28], d[29]]) as u32 & 511;
     let hash = |t: &mut Trace, layer: u8, tree: u64, typ: u8, k: u32, x: u32, y: u32, m: &[u8]| {
         let mut addr = [0; 22];
         addr[0] = layer;
@@ -155,6 +155,18 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
             node(&sha_chain(t, input_iv, 64, &[&addr, m]))
         }
     };
+    slh_body(rows, sig, &d, hash)
+}
+
+// Both 128s parameter sets use the same FORS, WOTS+ and XMSS geometry.
+fn slh_body(
+    rows: &mut Trace,
+    sig: &[u8],
+    d: &[u8],
+    mut hash: impl FnMut(&mut Trace, u8, u64, u8, u32, u32, u32, &[u8]) -> Node,
+) -> Node {
+    let mut tree = u64::from_be_bytes(d[20..28].try_into().unwrap()) & ((1 << 54) - 1);
+    let mut leaf = u16::from_be_bytes([d[28], d[29]]) as u32 & 511;
     let mut roots = [[0; 16]; 14];
     let mut path = sig[16..].chunks_exact(16);
     for j in 0..14 {
@@ -936,6 +948,21 @@ fn record_rows<T: Send + Sync + 'static>(
     w.output_table(t, rows, public, 1, move |i, r| emit(&records, i, r))
 }
 
+fn write_digits(r: &mut Row, aux: &Auxiliary, slh: bool) {
+    for &digest in &aux.digests {
+        r.bytes(&digest);
+        if slh {
+            let digits = slh_digits(digest);
+            for &d in digits[32..].iter().rev() {
+                r.put(d.into(), 4);
+            }
+            for d in digits {
+                r.put((0x7fff << d) & 0x7fff, 15);
+            }
+        }
+    }
+}
+
 fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, slh: bool) {
     let n = public.len() / if slh { 64 } else { 68 };
     assert!(aux.is_empty() || aux.len() == n);
@@ -964,24 +991,13 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
         bindings: Vec::with_capacity(plan.links.len() + if slh { 18 } else { 4 * n + 80 }),
     };
     let id = record_rows(w, t, n, Some(public), &aux, move |aux, i, r| {
-        for &digest in &aux[i].digests {
-            r.bytes(&digest);
-            if slh {
-                let digits = slh_digits(digest);
-                for &d in digits[32..].iter().rev() {
-                    r.put(d.into(), 4);
-                }
-                for d in digits {
-                    r.put((0x7fff << d) & 0x7fff, 15);
-                }
-            }
-        }
+        write_digits(r, &aux[i], slh);
     });
     assert_eq!(id, PUBLIC);
 
     let layout = PathLayout::new(slh, sha);
     let per = plan.path as usize;
-    let path = layout.table(&mut hw.bindings);
+    let path = layout.table();
     let id = record_rows(w, path, n * per, None, &aux, move |aux, i, r| {
         let record = &aux[i / per];
         let start = (i % per) * layout.levels;
@@ -1015,7 +1031,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     });
     assert_eq!(id, PATH);
     if slh {
-        let t = wots_table(&mut hw.bindings);
+        let t = wots_table();
         let id = record_rows(w, t, n * WOTS_ROWS, None, &aux, move |aux, i, r| {
             let record = &aux[i / WOTS_ROWS];
             let j = i % WOTS_ROWS;
@@ -1065,8 +1081,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
             );
         }
     }
-    // Product links already apply to every row. Only the fixed template
-    // needs relocation by the per-record row pitches.
+    // Relocate the fixed template by the per-record row pitches.
     let mut template = HotwireLinkSpec {
         regions: vec![],
         virtual_reads: vec![],
@@ -1078,7 +1093,32 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     w.srel.hotwire = Some(hw);
 }
 
+use crate::solana_slot::crypto::standalone;
+pub use standalone::{
+    bls12_381_quorum, bls12_381_quorum_relation, ed25519_batch, ed25519_relation,
+};
+
 pub fn batch(profile: &str, input: Option<&Path>, count: Option<usize>) -> Result<Witness> {
+    if profile == "ed25519" {
+        let Some(path) = input else {
+            return ed25519_batch(&standalone::generate_ed25519(count.unwrap_or(1))?);
+        };
+        let data = read_batch(path, 1024 * 128)?;
+        let n = count.unwrap_or(data.len() / 128);
+        if !data.len().is_multiple_of(128) || n > data.len() / 128 {
+            return Err("unexpected Ed25519 count or record length".into());
+        }
+        return ed25519_batch(&data[..128 * n]);
+    }
+    if profile == "bls12-381-quorum" {
+        if count.unwrap_or(1) != 1 {
+            return Err("expected one BLS12-381 quorum certificate".into());
+        }
+        return match input {
+            Some(path) => bls12_381_quorum(&read_batch(path, 220)?),
+            None => bls12_381_quorum(standalone::CERTIFICATE),
+        };
+    }
     if profile == "lamport-blake3" {
         let n = count.unwrap_or(2);
         if input.is_some() || !(1..=1024).contains(&n) {
@@ -1089,6 +1129,10 @@ pub fn batch(profile: &str, input: Option<&Path>, count: Option<usize>) -> Resul
     }
     if profile == "ml-dsa-44" {
         return ml::batch(input, count.unwrap_or(1024));
+    }
+    if profile == shake_slh::NAME && input.is_none() {
+        let n = count.unwrap_or(1);
+        return tree_batch(profile, &shake_slh::generate(n)?, Some(n));
     }
     let (stride, capacity, _, _) = tree_shape(profile)?;
     let path = input.ok_or("supply --input BATCH or --input DIRECTORY")?;
@@ -1104,6 +1148,7 @@ pub fn batch(profile: &str, input: Option<&Path>, count: Option<usize>) -> Resul
 fn tree_shape(profile: &str) -> Result<(usize, usize, usize, Hash)> {
     Ok(match profile {
         "slh-dsa-64" => (7920, 64, 93, Hash::Sha256),
+        shake_slh::NAME => (7920, shake_slh::MAX, shake_slh::ROWS, Hash::Keccak),
         "leanxmss-sha256" => (2468, 1408, 34, Hash::Sha256),
         "leanxmss-blake3" => (2468, 1408, 33, Hash::Blake3),
         _ => return Err("unknown signature suite".into()),
@@ -1115,11 +1160,15 @@ fn tree_shape(profile: &str) -> Result<(usize, usize, usize, Hash)> {
 /// leanXMSS only, a little-endian u32 leaf index.
 pub fn tree_relation(profile: &str, public_records: &[u8]) -> Result<(SrelBundle, Vec<u8>)> {
     let (_, capacity, per, hash) = tree_shape(profile)?;
-    let slh = profile == "slh-dsa-64";
+    let slh = matches!(profile, "slh-dsa-64" | shake_slh::NAME);
     let stride = if slh { 64 } else { 68 };
     let n = public_records.len() / stride;
     if !(1..=capacity).contains(&n) || public_records.len() != n * stride {
         return Err("invalid public signature batch shape".into());
+    }
+    if hash == Hash::Keccak {
+        let w = shake_slh::assemble(public_records.to_vec(), vec![]);
+        return Ok((w.srel, w.statement));
     }
     let mut w = Witness::new(profile, &[]);
     let spec = hashes::tree_compression(hash)?;
@@ -1130,6 +1179,7 @@ pub fn tree_relation(profile: &str, public_records: &[u8]) -> Result<(SrelBundle
 
 fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witness> {
     let (stride, capacity, per, hash) = tree_shape(profile)?;
+    let count = count.or_else(|| (hash == Hash::Keccak).then_some(data.len() / stride));
     let n = count.unwrap_or(capacity);
     if n == 0
         || n > capacity
@@ -1140,12 +1190,19 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
     {
         return Err("unexpected signature count or record length".into());
     }
-    let slh_profile = profile == "slh-dsa-64";
+    let slh_profile = matches!(profile, "slh-dsa-64" | shake_slh::NAME);
     let public_len = if slh_profile { 64 } else { 68 };
     let data = &data[..n * stride];
     let mut public = Vec::with_capacity(n * public_len);
     for rec in data.chunks_exact(stride) {
         public.extend_from_slice(&rec[..public_len]);
+    }
+    if hash == Hash::Keccak {
+        let records = data
+            .par_chunks_exact(stride)
+            .map(shake_slh::record)
+            .collect::<Result<_>>()?;
+        return Ok(shake_slh::assemble(public, records));
     }
     let pad = Block::new(IV, &[0; 64], if hash == Hash::Blake3 { 11 } else { 0 });
     let mut rows = Zeroizing::new(vec![pad; n * per]);
@@ -1194,6 +1251,12 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
 
 mod ml;
 pub use ml::{ml_dsa44_preprocess, ml_dsa44_relation};
+
+#[cfg(test)]
+mod signature_tests;
+
+#[cfg(test)]
+pub(crate) use tests::evaluate_rows;
 
 #[cfg(test)]
 mod tests {
@@ -1317,10 +1380,6 @@ mod tests {
             4
         );
         for (&run, &single) in packed.iter().zip(template) {
-            if matches!(single, WireLink::Product { .. }) {
-                assert_eq!(run, single);
-                continue;
-            }
             let per = single.repetitions();
             assert_eq!(run.repetitions(), 3 * per);
             for j in 0..per {
@@ -1460,7 +1519,7 @@ mod tests {
     // links and ordered states on the resulting assignments.
     type Rows = Vec<Vec<Vec<bool>>>;
 
-    fn linked(s: &SrelBundle, rows: &Rows) -> bool {
+    pub(super) fn linked(s: &SrelBundle, rows: &Rows) -> bool {
         let hw = s.hotwire.as_ref().unwrap();
         let get = |Port(t, r, w): Port, n: usize| &rows[t as usize][r as usize][w as usize..][..n];
         for binding in hw
@@ -1470,26 +1529,11 @@ mod tests {
         {
             let ok = match binding {
                 WireLink::Copy(a, b, n) => get(a, n.into()) == get(b, n.into()),
+                WireLink::Xor { .. } => sponge::xor_holds(binding, rows),
                 WireLink::Pin(a, n, v) => get(a, n.into())
                     .iter()
                     .enumerate()
                     .all(|(j, &b)| b == (v >> j & 1 == 1)),
-                WireLink::Product {
-                    table,
-                    a,
-                    b,
-                    out,
-                    a_bits,
-                    b_bits,
-                } => rows[table as usize].iter().all(|row| {
-                    let read = |w: u32, n: u8| {
-                        row[w as usize..][..n as usize]
-                            .iter()
-                            .rev()
-                            .fold(0u64, |x, &bit| (x << 1) | u64::from(bit))
-                    };
-                    read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits)
-                }),
                 _ => unreachable!(),
             };
             if !ok {
@@ -1562,6 +1606,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ed25519_forged_scalar() -> Result<()> {
+        use spliff_prover::ProveError;
+        let data = standalone::generate_ed25519(1)?;
+        let w = ed25519_batch(&data)?;
+        let (key, statement) = ed25519_relation(&data[..64])?;
+        let vk = spliff_verify::VerifierKey::from_srel(key);
+        let id = w
+            .srel
+            .tables
+            .iter()
+            .position(|t| t.name == "ed25519_message")
+            .unwrap();
+        // Bypass the builder's early rejection. S remains canonical and
+        // SHA-512 still hashes the original R, A and message.
+        let mut changed = Replace::new(&w, id as u16, 0);
+        changed.hints[256] ^= 1;
+        let mut streams = w.streams();
+        streams[id] = &changed;
+        match spliff_prover::try_prove_relation(
+            &spliff_cpu::composite::CompositeEngine::new(4),
+            &w.srel,
+            &statement,
+            &streams,
+            spliff_core::PrivacyMode::ZkConstantTime,
+        ) {
+            Ok(proof) => assert!(!vk.verify(&statement, &proof)),
+            Err(ProveError::InvalidRow | ProveError::Sumcheck) => (),
+            Err(e) => panic!("unrelated prover failure {e:?}"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate_rows(w: &Witness) -> Rows {
+        w.streams
+            .iter()
+            .enumerate()
+            .map(|(t, stream)| {
+                let spec = &w.srel.tables[t];
+                let n = stream.total_rows() as usize;
+                let mut p = vec![!0; n * spec.public_ties.div_ceil(32) as usize];
+                let mut h = vec![!0; n.div_ceil(32) * spec.num_hints as usize];
+                stream.fill_batch(0, n, &mut p, &mut h);
+                (0..n)
+                    .into_par_iter()
+                    .with_min_len(8)
+                    .map_init(
+                        || spec.row_evaluator().unwrap(),
+                        |eval, i| {
+                            eval.evaluate_packed(&p, &h, n, i)
+                                .unwrap_or_else(|| panic!("{} row {i}", spec.name))
+                                .to_vec()
+                        },
+                    )
+                    .collect()
+            })
+            .collect()
+    }
+
     fn check_chain(w: &Witness, prove: bool) {
         use spliff_core::TerminalProfile::CompactZk;
         use spliff_prover::{folded::prove_folded_standalone, ProveError};
@@ -1582,30 +1685,7 @@ mod tests {
                 .non_linear
         );
         let vk = VerifierKey::from_srel(s);
-        let mut rows: Rows = w
-            .streams
-            .iter()
-            .enumerate()
-            .map(|(t, stream)| {
-                let spec = &vk.srel.tables[t];
-                let n = stream.total_rows() as usize;
-                let mut p = vec![!0; n * spec.public_ties.div_ceil(32) as usize];
-                let mut h = vec![!0; n.div_ceil(32) * spec.num_hints as usize];
-                stream.fill_batch(0, n, &mut p, &mut h);
-                (0..n)
-                    .into_par_iter()
-                    .with_min_len(8)
-                    .map_init(
-                        || spec.row_evaluator().unwrap(),
-                        |eval, i| {
-                            eval.evaluate_packed(&p, &h, n, i)
-                                .unwrap_or_else(|| panic!("{} row {i}", spec.name))
-                                .to_vec()
-                        },
-                    )
-                    .collect()
-            })
-            .collect();
+        let mut rows = evaluate_rows(w);
         assert!(linked(&vk.srel, &rows));
         if prove {
             let proof =
@@ -1625,21 +1705,31 @@ mod tests {
         assert!(!vk.srel.tables[PUBLIC as usize].check_assignment(digest));
         digest[first] ^= true;
 
-        // A forged high bit of an unsigned mask satisfies the local
-        // matrix but must fail its exact-width product binding.
-        for &link in &vk.srel.hotwire.as_ref().unwrap().bindings {
-            if let WireLink::Product {
-                table, out, b_bits, ..
-            } = link
-            {
-                let high = (out + u32::from(b_bits)) as usize;
-                let table = table as usize;
-                rows[table][0][high] ^= true;
-                assert!(vk.srel.tables[table].check_assignment(&rows[table][0]));
-                assert!(!linked(&vk.srel, &rows));
-                rows[table][0][high] ^= true;
-                break;
-            }
+        // The selected child and WOTS result are both bound locally.
+        assert!(vk
+            .srel
+            .hotwire
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .all(|link| !matches!(link, WireLink::Product { .. })));
+        let mut check_output = |id: u16, base: u32, max_width: u32| {
+            let spec = &vk.srel.tables[id as usize];
+            let row = &mut rows[id as usize][0];
+            eprintln!("{}: {} wires", spec.name, spec.num_wires);
+            assert!(spec.num_wires <= max_width);
+            row[base as usize] ^= true;
+            assert!(!spec.check_assignment(row));
+            row[base as usize] ^= true;
+        };
+        // Widths of the original hash tables without any product limbs.
+        let path = PathLayout::new(slh, sha);
+        if slh {
+            check_output(PATH, path.child, 59786);
+            check_output(WOTS, WOTS_OUT, 59394);
+        } else {
+            check_output(PATH, path.child, if sha { 39990 } else { 30165 });
         }
         let active = if slh {
             rows[WOTS as usize]
@@ -1652,7 +1742,6 @@ mod tests {
                 .position(|r| !r[STAGE as usize])
                 .unwrap()
         };
-        let path = PathLayout::new(slh, sha);
         let parent = rows[PATH as usize].len() - 2;
         let side = usize::from(!rows[PATH as usize][parent][path.pos as usize + path.levels - 1]);
 
@@ -1746,10 +1835,7 @@ mod tests {
         // A whole compression is wider than the direct opening. Exercise
         // the identical selector and both fixed link kinds on two nodes.
         let mut w = Witness::new("direct_tree_mux", &[]);
-        let mut mux = table("tree_mux", 257);
-        mux.num_wires += 128;
-        let mut bindings = vec![];
-        choose(&mut mux, &mut bindings, 0, 2, 130, 258, 259, true);
+        let mux = selector_table("tree_mux");
         w.table(mux, 2, |i, r| {
             r.bytes(&[0x55; 16]);
             r.bytes(&[0xaa; 16]);
@@ -1766,12 +1852,12 @@ mod tests {
             1,
             |_, _| {},
         );
-        bindings.extend([
+        let bindings = vec![
             WireLink::Pin(Port(0, 0, 258), 1, 0),
             WireLink::Pin(Port(0, 1, 258), 1, 1),
             WireLink::Copy(Port(0, 0, 259), Port(1, 0, 2), 128),
             WireLink::Copy(Port(0, 1, 259), Port(1, 0, 130), 128),
-        ]);
+        ];
         w.srel.hotwire = Some(HotwireLinkSpec {
             regions: vec![(1, vec![], vec![], vec![])],
             bindings,

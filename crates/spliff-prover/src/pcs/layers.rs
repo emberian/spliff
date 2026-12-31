@@ -350,17 +350,20 @@ impl<'a> Committed<'a> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(device) = engine.filter(|_| resident.is_some() || lay.r_blk >= PCS_BLOCK) {
             let blocks = match resident {
-                Some(handle) => handle.blocks(key.freqs_for_width(lay.r_blk).0),
+                Some(handle) => handle.indexed_blocks(key.freqs_for_width(lay.r_blk).0),
                 None => striped_blocks(key, lay.r_blk, data, |matrix, stripe| {
                     device.radix4_blocks(matrix, stripe, privacy)
-                }),
+                })
+                .map(|rows| (rows, None)),
             };
             match blocks {
-                Ok(blocks) => {
-                    if blocks.len() != lay.m {
+                Ok((blocks, map)) => {
+                    if map.map_or(blocks.len(), |ids| ids.len()) != lay.m
+                        || map.is_some_and(|ids| ids.iter().any(|&i| i >= blocks.len()))
+                    {
                         return Err(ProveError::Layout);
                     }
-                    let next = spectrum_level(blocks, lay.mp);
+                    let next = spectrum_level(blocks, map, lay.mp);
                     if let Some(handle) = resident
                         .filter(|_| !lay.compact() && block_width_for_tree(next.len()) == PCS_BLOCK)
                     {
@@ -370,7 +373,7 @@ impl<'a> Committed<'a> {
                                 if rows.len() != n {
                                     return Err(ProveError::Layout);
                                 }
-                                let upper = spectrum_level(rows, n.next_power_of_two());
+                                let upper = spectrum_level(rows, None, n.next_power_of_two());
                                 let mut levels = vec![Vec::new(), next];
                                 levels.extend(PcsTree::build_levels(key, upper, privacy));
                                 return Ok(levels);
@@ -459,10 +462,12 @@ impl<'a> Committed<'a> {
             _ => None,
         };
         let mut data = Zeroizing::new(Vec::new());
-        let replay = resident.is_none()
-            && shape.data >= 262_144
-            && skips_zero_rings(privacy)
-            && !cfg!(target_family = "wasm");
+        // A device that can hold the digit commitment may still lack
+        // workspace for the range proof. Keep a reader for that fallback
+        // instead of downloading eight full digit planes.
+        let can_replay =
+            shape.data >= 262_144 && skips_zero_rings(privacy) && !cfg!(target_family = "wasm");
+        let replay = resident.is_none() && can_replay;
         if !replay && resident.is_none() {
             data.resize(shape.size * 64, 0i8);
             data.par_chunks_mut(64 * PLANES)
@@ -541,7 +546,7 @@ impl<'a> Committed<'a> {
             (None, Some(cols), roots)
         } else {
             let lay = layer.ok_or(ProveError::Layout)?;
-            let levels = if replay {
+            let streamed_levels = || {
                 #[cfg(target_family = "wasm")]
                 unreachable!();
                 #[cfg(not(target_family = "wasm"))]
@@ -560,26 +565,30 @@ impl<'a> Committed<'a> {
                     levels.insert(0, Vec::new());
                     levels
                 }
+            };
+            let levels = if replay {
+                streamed_levels()
             } else {
-            match Self::digit_levels(
-                key,
-                &lay,
-                &data,
-                privacy,
-                &repeated,
-                engine,
-                resident.as_deref(),
-            ) {
-                Err(ProveError::Unsupported) => {
-                    data.resize(shape.size * 64, 0);
-                    resident
-                        .as_ref()
-                        .ok_or(ProveError::Layout)?
-                        .download(&mut data)?;
-                    Self::digit_levels(key, &lay, &data, privacy, &repeated, None, None)?
+                match Self::digit_levels(
+                    key,
+                    &lay,
+                    &data,
+                    privacy,
+                    &repeated,
+                    engine,
+                    resident.as_deref(),
+                ) {
+                    Err(ProveError::Unsupported) if can_replay => streamed_levels(),
+                    Err(ProveError::Unsupported) => {
+                        data.resize(shape.size * 64, 0);
+                        resident
+                            .as_ref()
+                            .ok_or(ProveError::Layout)?
+                            .download(&mut data)?;
+                        Self::digit_levels(key, &lay, &data, privacy, &repeated, None, None)?
+                    }
+                    other => other?,
                 }
-                other => other?,
-            }
             };
             timer.next("hide_source");
             let tree = hide_tree(levels, key, &mask_bank, privacy)?;
@@ -590,7 +599,7 @@ impl<'a> Committed<'a> {
             shape,
             resident,
             digits: data,
-            replay_bank: replay.then_some(bank),
+            replay_bank: can_replay.then_some(bank),
             repeated,
             linear,
             masks,
@@ -884,7 +893,11 @@ pub(crate) fn prove<'a>(
         let source = current.replay_bank.as_deref();
         let read = |i: usize| {
             let ring = if i >= shape.data {
-                source.unwrap().get(i - shape.data).copied().unwrap_or([0; PM60_D])
+                source
+                    .unwrap()
+                    .get(i - shape.data)
+                    .copied()
+                    .unwrap_or([0; PM60_D])
             } else if let Some(data) = &previous {
                 data[i]
             } else {
@@ -959,7 +972,7 @@ pub(crate) fn prove<'a>(
         let partials = match current.resident.as_ref().map(|h| h.partials(&weights)) {
             Some(Ok(v)) if v.len() == lay.m => v,
             Some(Ok(_)) => return Err(ProveError::Layout),
-            None if codes.is_some() => {
+            None | Some(Err(ProveError::Unsupported)) if codes.is_some() => {
                 let row = DigitWeights::new(&weights);
                 let width = lay.r_blk / PLANES;
                 (0..lay.m)
@@ -1011,7 +1024,7 @@ pub(crate) fn prove<'a>(
             h.fold(&c, &mut out).map(|()| out)
         }) {
             Some(Ok(v)) => v,
-            None if codes.is_some() => {
+            None | Some(Err(ProveError::Unsupported)) if codes.is_some() => {
                 let mut out = Zeroizing::new(vec![[0i64; PM60_D]; lay.r_blk]);
                 let mut buf = Zeroizing::new(Vec::new());
                 const BLOCKS: usize = 32;
@@ -1023,7 +1036,7 @@ pub(crate) fn prove<'a>(
                         &c[first..end],
                         lay.r_blk,
                         &buf,
-                        &current.repeated[first..current.repeated.len().min(end)],
+                        current.repeated.get(first..end).unwrap_or_default(),
                         privacy,
                     );
                     for (sum, &x) in out.as_flattened_mut().iter_mut().zip(part.as_flattened()) {

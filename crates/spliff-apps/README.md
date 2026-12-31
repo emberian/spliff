@@ -70,6 +70,9 @@ spliff hashes sha256 --rows 16384 --sample
 spliff hashes blake3 --rows 65536 --fastbool --trace
 spliff hashes keccak --rows 16384 --sample
 spliff pq slh-dsa-64 --input "$BATCH_DIR" --sample
+spliff pq slh-dsa-shake-128s --count 1 --sample
+spliff pq ed25519 --count 2 --sample
+spliff pq bls12-381-quorum --sample
 spliff pq leanxmss-blake3 --input "$BATCH_DIR" --sample
 spliff pq ml-dsa-44 --rows 1 --sample
 spliff rv64im fibonacci --rows 1048576 --trace
@@ -90,10 +93,16 @@ rows with a host fallback. Small direct openings run on the host.
 The default `--privacy structural` skips zero words and rings. Timing and
 cache accesses can reveal witness patterns, and engine scratch may retain
 data until reuse. Use `--privacy constant-time` (also `constant`) to pad
-selected operations and scrub engine scratch. Both modes support
-`--fold-k 1024` on CPU and produce identical receipts for identical inputs
-and random coins. Guest execution, file access and preprocessing can still
-depend on the inputs.
+selected operations and scrub engine scratch. Guest execution, file access
+and preprocessing can still depend on the inputs.
+
+Eligible linked applications use B4 column commitments on the accelerated
+CPU, CUDA, Metal and Vulkan engines. The verifier recomputes the panel
+schedule from the relation and row counts. For a linked PQ or RV64IM job
+with at least 513 active rows in one table, `--fold-k 1024` requests the
+wide schedule. This option defaults to CPU unless you name a device with
+`--engine`. See the [linked fold measurements](../../benchmarks/e2e/linked_folds.md)
+for memory use and the effect of panel padding on small jobs.
 
 For a small direct opening, use fresh output filenames.
 
@@ -110,6 +119,39 @@ per row and hint planes with one bit per instance. Packed streams transpose
 32 rows at a time into the caller's planes. Row zero in a request always
 means its starting offset. An incomplete last word has zero padding. The
 backend chooses panel width and packing independently of record boundaries.
+
+## ECDSA authorizations
+
+```sh
+spliff ecdsa p256-passkey --count 1 --engine cpu --profile compact
+spliff ecdsa secp256k1 --count 2 --engine cpu --profile compact
+```
+
+The CLI uses reproducible test keys. For independent verification, build the
+relation and statement from trusted public inputs with the Rust API. Both
+workloads use linked tables and folded receipts, including at count one.
+The direct scalar test covers only the range checks on `r` and `s`.
+A single SHA-256 compression already exceeds the 13,312-coordinate limit
+for a direct opening.
+
+* `ecdsa::RelyingParty::passkeys` accepts a `Wallet` and a private `Passkey`
+  per assertion. The verifier calls `RelyingParty::statement` with the
+  expected challenge and enrolled commitment for each wallet. The exact
+  JSON bytes come from `client_data_json`, with an unpadded base64url
+  challenge, a fixed HTTPS origin and `crossOrigin` set to false. The
+  37-byte authenticator data must have the expected RP ID hash and both
+  presence and verification flags. The private counter is signed. The
+  application handles registration, replay protection and counter policy.
+  The commitment is SHA-256 over `SPLIFF/WebAuthn/v1`, the 64-byte key
+  and a secret 32-byte salt. Reusing a public commitment links assertions.
+* `ecdsa::secp256k1` and `ecdsa::ethereum_statement` take public
+  `Ethereum` records with the transaction digest, recovered key, raw
+  signature and recovery byte 27 or 28. `Ethereum::recover` constructs
+  a record from a signature and digest. The relation enforces low s.
+
+Both APIs use big-endian 32-byte coordinates and scalars, concatenated
+as `X || Y` and `r || s`. Convert browser DER signatures before use.
+The proof system is experimental. Authorization still depends on ECDSA.
 
 ## Fixture checks
 
@@ -175,12 +217,30 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   again. Regenerating the batch changes its public keys.
 * Each tree record contains 32 public key bytes, 32 message bytes and a
   7,856-byte SLH-DSA signature or a 2,404-byte leanXMSS signature.
-  leanXMSS also includes a four-byte index. SLH-DSA packs three WOTS+
+  leanXMSS also includes a four-byte index. SLH-DSA-SHA2 packs three WOTS+
   steps or three Merkle levels per row. leanXMSS packs two Merkle levels
   per row and hashes each active chain step in its Hotwire transition.
   The public record row checks the private digits and binds the final
   digest directly to the public root. The frontend checks every root
   and leanXMSS codeword before returning a witness.
+* `slh-dsa-shake-128s` accepts 1 to 192 records. Without a file, the
+  `fips205` signer generates deterministic examples using public test seeds.
+  Each F or H uses one Keccak-f[1600] row with a full 32-byte address.
+  The FORS and WOTS+ root hashes use three and five permutations respectively.
+  `tree_relation` takes the concatenated public keys and messages.
+* `ed25519` accepts 1 to 1,024 records of 32-byte key, 32-byte message and
+  64-byte signature. A single key determines the joint lookup table for the
+  batch. Without a file it signs distinct messages with a public test seed.
+  `ed25519_relation` takes a key and message per record. Even a single
+  strict verification exceeds the direct prover's coordinate limit and folds.
+* `bls12-381-quorum` accepts one 81-byte rank bitmap (low bit first),
+  43-byte FastFinal vote and 96-byte compressed G2 signature. The default
+  certificate for slot 482658242 has 426 signers. The circuit checks at
+  least 80% of stake in the 644-key epoch 1117 registry, assuming proofs of
+  possession at enrollment. `bls12_381_quorum_relation` takes just the
+  bitmap and vote. The standalone statement makes no ledger execution claim.
+  For all three profiles, `spliff pq verify SUITE PUBLIC_RECORDS RECEIPT`
+  uses the same public inputs as the corresponding Rust relation builder.
 * ML-DSA-44 accepts a concatenation of 1,312-byte public keys, 32-byte
   messages and 2,420-byte signatures, interleaved per record. Without a file
   it signs deterministic benchmark messages using a public test seed.
@@ -223,7 +283,10 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   epoch-1117 identity. The relation links SHA-256 Merkle paths to the
   signed roots, computes the Ed25519 SHA-512 challenge and checks 64
   four-bit windows over both bases. It binds the footer bitmap to both
-  the four-fifths stake test and 644 G1 accumulator steps. The public
+  the four-fifths stake test and the aggregate public key. The slot
+  reads 161 groups of four rank bits from one epoch-specific Shout ROM.
+  Each address binds a fixed group index and its four signer bits. The
+  addition circuit removes the fixed offsets after aggregation. The public
   FastFinal vote, compressed G2 signature and aggregate key feed the
   BLS12-381 POP check with XMD, the G2 map, two Miller inputs and final
   exponentiation. Arithmetic uses shared radix-65536 tables and fixed

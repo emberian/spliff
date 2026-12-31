@@ -5,7 +5,7 @@ mod co_spliff;
 mod qwen4_full;
 mod solana;
 use spliff_apps::{
-    hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
+    ecdsa, hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
 use spliff_core::{PrivacyMode, SpliffProof, TerminalProfile, PROOF_MAGIC};
 use spliff_ffi::{fleet::Fleet, parse_privacy};
@@ -44,13 +44,21 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              --expect-tags 1,3,5 pins the ordered bytes during replay.
              --expect-head HEX pins the 32-byte step digest.
   hashes     sha256 | blake3 | simon128 | keccak [--fastbool]
+  ecdsa      p256-passkey | secp256k1 [--count N] (default 1)
+             Deterministic test credentials. The passkey profile requires
+             user verification. Ethereum exposes the recovered key and v.
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
-             SLH-DSA and leanXMSS require --input BATCH.
-             --fold-k 1024   experimental wide fold for large linked batches
+             slh-dsa-shake-128s [--count 1..192] | ed25519 [--count 1..1024]
+             bls12-381-quorum   one FastFinal certificate, 644 validators
+             slh-dsa-64 and leanXMSS require --input BATCH.
+             SHAKE, Ed25519 and BLS default to one built-in example.
+             --fold-k 1024   wide linked fold (CPU unless --engine names a device)
              verify SUITE PUBLIC_RECORDS RECEIPT [--sample-blocks FILE] [--profile PROFILE]
              Concatenate public key and 32-byte message per record, plus the
              u32 LE index for leanXMSS. ML-DSA-44 uses one sample block per
              record unless FILE supplies a nonzero count byte per record.
+             Ed25519 uses one shared key. BLS uses an 81-byte rank bitmap
+             followed by the 43-byte vote.
   rv64im     fibonacci | sha256 | chacha20 | ipv4 | mul_chain50 | mul_chain88 | ram_pointer_chase
              sha2-chain | sha3-chain  [--iters 1..32768] [--input SEED | --seed HEX]
              SHA-256 or Keccak-256, default 2 iterations on 32 zero bytes.
@@ -62,10 +70,12 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              rollup-block [--input FILE] | rollup-chain [--blocks N] [--input FILE]
              One folded execution proof. Input has two u32 balances, a 32-byte
              sibling and two u32 transfers per block (little endian).
-             --fold-k 1024   experimental wide fold (CPU by default, at least 513 active rows)
+             --fold-k 1024   wide linked fold (CPU by default, at least 513 active rows)
              verify-rollup N STATEMENT RECEIPT   derive the key from the guest
   solana     482653434 | 482658242    --input SOLCAP_DIR [--full-trace FILE]
-             Prove the signed ledger, certificate, bank and one sBPF transfer.
+             Prove the signed ledger, certificate, bank and one net change.
+             The single-frame sBPF guest assumes signer privileges and
+             does not replay the historical transaction.
              --full-trace replaces the bundled transfer selection.
              verify SLOT RELATION.srel STATEMENT RECEIPT --pre-lattice-digest HEX
              (--vk-digest HEX | --input SOLCAP_DIR [--full-trace FILE])
@@ -77,7 +87,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              SLOT --input SOLCAP_DIR --full-trace FILE
              Prove a selected net change against the captured bank hash.
   zkml       qwen4-full --input GGUF_DIRECTORY --prompt ID[,ID...] --tokens N
-             [--engine cpu|cuda] [--statement FILE --out FILE] [--tamper]
+             [--engine cpu|cuda|metal] [--statement FILE --out FILE] [--tamper]
              Generate and prove greedy Qwen4 Q20 tokens. Use --forward-only
              for generation without a receipt or --check-trace to validate
              the generated witness without sealing. Reports JSON timings.
@@ -256,7 +266,12 @@ fn inspect(w: &Witness, all: bool) -> Result<()> {
         let pw = (t.public_ties as usize).div_ceil(32);
         let every = matches!(
             t.name.as_str(),
-            "tree_root" | "challenge" | "votor_bls_agg" | "ed25519_leader"
+            "tree_root"
+                | "slh_record"
+                | "challenge"
+                | "votor_bls_agg"
+                | "ed25519_leader"
+                | "ed25519_message"
         );
         let mut samples = vec![0, n / 2, n - 1];
         samples.dedup();
@@ -606,6 +621,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let (srel, statement) = match (algorithm.as_str(), blocks) {
             ("ml-dsa-44", Some(counts)) => pq_sigs::ml_dsa44_relation(&records, &counts)?,
             ("ml-dsa-44", None) => pq_sigs::ml_dsa44_preprocess(&records)?,
+            ("ed25519", None) => pq_sigs::ed25519_relation(&records)?,
+            ("bls12-381-quorum", None) => pq_sigs::bls12_381_quorum_relation(&records)?,
             _ => pq_sigs::tree_relation(&algorithm, &records)?,
         };
         let vk = VerifierKey::from_srel(srel);
@@ -702,7 +719,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--blocks" if rollup && name == "rollup-chain" => {
                 blocks = Some(val()?.parse::<usize>()?)
             }
-            "--rows" => rows = Some(val()?.parse::<usize>()?),
+            "--count" if matches!(suite.as_str(), "ecdsa" | "pq") && rows.is_none() => {
+                rows = Some(val()?.parse::<usize>()?)
+            }
+            "--rows" if suite != "ecdsa" && (suite != "pq" || rows.is_none()) => {
+                rows = Some(val()?.parse::<usize>()?)
+            }
             "--pre-lattice-digest" if suite == "solana" => {
                 pre_lattice = Some(solana::digest(&val()?)?)
             }
@@ -789,7 +811,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if rows.is_some() && !vm_text
         && !matches!(
             suite.as_str(),
-            "hashes" | "pq" | "contract" | "rv64im" | "zkml"
+            "hashes" | "pq" | "contract" | "rv64im" | "zkml" | "ecdsa"
         )
         || input.is_some() && !rollup && !rv_image && !rv_chain && !vm_text && !vm_capture
             && !matches!(suite.as_str(), "solana" | "pq" | "zkml")
@@ -837,6 +859,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let expert = None;
     let start = Instant::now();
     let w = match suite.as_str() {
+        "ecdsa" => ecdsa::batch(&name, rows.unwrap_or(1))?,
         "hashes" => hashes::batch(
             hashes::Hash::parse(&name)?,
             rows.unwrap_or(if name == "simon128" { 65536 } else { 16384 }),
@@ -1117,6 +1140,24 @@ mod tests {
 
     fn invoke(args: &[&str]) -> Result<()> {
         run(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn standalone_signatures() -> Result<()> {
+        invoke(&["pq", "slh-dsa-shake-128s", "--count", "1", "--sample"])?;
+        invoke(&["pq", "ed25519", "--count", "2", "--sample"])?;
+        invoke(&["pq", "bls12-381-quorum", "--sample"])?;
+        assert!(invoke(&["pq", "ed25519", "--rows", "1", "--count", "1", "--sample"]).is_err());
+        assert!(invoke(&["pq", "bls12-381-quorum", "--count", "2", "--sample"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ecdsa_examples() -> Result<()> {
+        invoke(&["ecdsa", "p256-passkey", "--count", "1", "--sample"])?;
+        invoke(&["ecdsa", "secp256k1", "--count", "2", "--sample"])?;
+        assert!(invoke(&["ecdsa", "secp256k1", "--count", "0", "--sample"]).is_err());
+        Ok(())
     }
 
     #[test]

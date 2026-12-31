@@ -139,7 +139,7 @@ pub(super) struct Device {
     pipelines: Vec<Object>,
 }
 // MTLDevice, MTLCommandQueue and immutable pipeline states support concurrent
-// use. Encoders, buffers and autorelease pools are local to each invocation.
+// use. Encoders, writable buffers and pools are local to each invocation.
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 

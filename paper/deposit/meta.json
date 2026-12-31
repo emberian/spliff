@@ -14,19 +14,20 @@
     "license": "cc-by-4.0",
     "version": "v0.3.0",
     "publication_date": "2026-12-30",
-    "description": "<p><strong>SPLIFF v0.3.0, 30 December 2026</strong></p><p>Batch arguments for Boolean and bounded-integer circuits must certify that wires carry bits and executions satisfy shared constraints. Over the integers, each non-Boolean entry contributes positively to a sum of quadratic terms. We present SPLIFF, a lattice-based interactive argument checking K executions together. The prover commits under a Module-SIS key, answers a projection drawn from differences of fair bits, and sends the integer Gram matrix of the wire vectors before receiving random integer coefficients; checking inner products of the folded combinations removes the execution index from sumcheck. With 1,024 columns, 18 combinations uniform on -127 to 127, and 256 dense (or 768 three-factor tensor) projection rows, statistical extraction terms sum to less than 2^(-133). The extractor uses at most K+1 expected prover calls, and the Module-SIS uniqueness reduction uses at most 2(K+1) expected calls with linear loss. Standalone openings close over a splitting cyclotomic ring via a rank-12 hiding quaternary polynomial commitment and one rejection-sampled terminal column. Lean 4.37.1 machine-checks the reductions, three-party proving, streaming matrix checks, and direct-receipt recursion. For one transfer, standalone verification takes a median of 0.496 ms on one M2 Max core with a prepared key.</p><p>Lean 4.37.1 proofs, Rust implementation and benchmark records are available at <code>https://github.com/emberian/spliff</code>. Predominantly AI-generated work directed by Ember Arlynx.</p>",
+    "description": "<p><strong>SPLIFF v0.3.0, 30 December 2026</strong></p><p>A batch proof for a Boolean circuit must certify both the gate equations and the bit range of every wire. Over the integers, each nonbinary wire contributes positively to a quadratic sum. We present SPLIFF, a batch argument based on the module short integer solution assumption. The prover commits to K executions and sends their Gram matrix before the verifier chooses random combinations. Checking inner products of these combinations removes the execution index from the remaining polynomial proof. For 1,024 executions, 18 combinations with coefficients uniform from -127 to 127, and 256 dense or 768 tensor projection rows, statistical extraction terms including timeouts total less than 2^(-133). Extraction uses at most K+1 expected prover calls. Lean 4.37.1 verifies the interactive reduction, the classical random oracle reduction for the fold, conditional extraction from folded receipts, and direct receipt recursion. We prove the tensor completeness estimate and combine the digit test errors on paper. We apply the construction to a causal integer transformer graph. Generating and proving one greedy token across all 40 layers of Qwen4-35B-A3B took 263.20 seconds on an A100.</p><p>Project repository at <code>https://github.com/emberian/spliff</code>. All versions at https://doi.org/10.5281/zenodo.25770422.</p><p>Predominantly AI-generated work directed and co-authored by Ember Arlynx.</p>",
     "keywords": [
       "interactive proofs",
+      "folding schemes",
       "lattice-based cryptography",
       "Module-SIS",
       "Module-LWE",
-      "folding schemes",
       "zero-knowledge proofs",
       "post-quantum cryptography",
       "Boolean circuits",
       "Lean 4",
       "machine-checked proof",
-      "zkVM"
+      "zkVM",
+      "verifiable computation"
     ],
     "related_identifiers": [
       {
@@ -34,6 +35,12 @@
         "relation": "isSupplementTo",
         "resource_type": "software",
         "scheme": "url"
+      },
+      {
+        "identifier": "10.5281/zenodo.25770422",
+        "relation": "isVersionOf",
+        "resource_type": "publication-preprint",
+        "scheme": "doi"
       }
     ]
   }

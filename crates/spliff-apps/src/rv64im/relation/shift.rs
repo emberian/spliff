@@ -1,5 +1,5 @@
-//! A one-hot multiplier shifts every operand limb by the same distance.
-//! For right shifts use the multiplier 2^(n-1-s) and read at bit n-1.
+//! Shift 32-bit limbs by the low digit, then select a 16-bit offset.
+//! Right shifts use the complementary distance and read at bit width - 1.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -23,32 +23,107 @@ impl Shift {
         })
     }
 
-    // Each product fits in 56 bits. Discard tiles wholly outside the
-    // output window. The final one-bit tile supplies the sign fill.
-    fn tiles(self) -> impl Iterator<Item = (u32, u32, u32)> {
-        (0..self.width).step_by(32).flat_map(move |b| {
-            (0..self.width)
-                .step_by(24)
-                .filter_map(move |a| {
-                    let bits = 24.min(self.width - a);
-                    (a + b < self.start + self.width && a + b + bits + 31 > self.start)
-                        .then_some((a, b, bits))
-                })
-                .chain(self.signed.then_some((self.width - 1, b, 1)))
-        })
-    }
-
-    pub fn hints(self) -> u32 {
-        self.width + self.tiles().map(|(_, _, n)| n + 32).sum::<u32>()
-    }
-
     pub fn write(self, r: &mut Row, x: u64, y: u64) {
-        let power = 1u64 << (self.start ^ (y as u32 & (self.width - 1)));
-        r.put(power, self.width as usize);
-        for (a, b, n) in self.tiles() {
-            let limb = x >> a & ((1 << n) - 1);
-            r.put(limb * (power >> b & 0xffff_ffff), (n + 32) as usize);
+        let eff = self.start ^ (y as u32 & (self.width - 1));
+        let lo = eff & 15;
+        r.put(1 << lo, 16);
+        r.put(1 << (eff >> 4), (self.width / 16) as usize);
+        for a in (0..self.width).step_by(32) {
+            r.put(u64::from(((x >> a) as u32).rotate_left(lo)), 32);
         }
+    }
+
+    // A rotated limb packs the low 32 product bits and the spill into
+    // 32 hints. For j < lo the rotated bit belongs at j+32, else at j.
+    // The link checks all 48 unpacked bits independently of the schedule.
+    fn products(
+        self,
+        t: &mut TableSpec,
+        x: u32,
+        lo: u32,
+        table: u16,
+        links: &mut Vec<WireLink>,
+    ) -> u32 {
+        use BitSliceOp::{And, Hint, Xor};
+        let first = t.num_wires;
+        let mask = 2 + t.public_ties;
+        let rotated = mask + 1;
+        for a in (0..self.width).step_by(32) {
+            let out = t.num_wires;
+            t.num_wires += 48;
+            links.push(WireLink::Product {
+                table,
+                a: x + a,
+                b: lo,
+                out,
+                a_bits: 32,
+                b_bits: 16,
+            });
+            for j in 0..16 {
+                // XOR of the one-hot prefix is [lo <= j].
+                t.forward_schedule.extend([
+                    Xor {
+                        dst: mask,
+                        a: if j == 0 { 0 } else { mask },
+                        b: lo + j,
+                    },
+                    Hint {
+                        dst: rotated,
+                        hint_idx: t.num_hints + j,
+                    },
+                    And {
+                        dst: out + j,
+                        a: mask,
+                        b: rotated,
+                    },
+                    Xor {
+                        dst: out + 32 + j,
+                        a: rotated,
+                        b: out + j,
+                    },
+                    Hint {
+                        dst: out + 16 + j,
+                        hint_idx: t.num_hints + 16 + j,
+                    },
+                ]);
+            }
+            t.num_hints += 32;
+        }
+        first
+    }
+
+    // Select bit k of p0 + (p1 << 32). In the overlap, p0 >> 32 is
+    // below 2^lo and p1 is divisible by 2^lo. Their sum is a bit in
+    // each column, so the XOR needs only scratch and there is no carry.
+    fn select(self, t: &mut TableSpec, p: u32, k: u32, selector: u32) -> u32 {
+        if self.width == 32 || k < 32 {
+            return and(t, selector, p + k);
+        }
+        let high = p + 48 + (k - 32);
+        if k >= 47 {
+            return and(t, selector, high);
+        }
+        let scratch = 2 + t.public_ties;
+        let dst = t.num_wires;
+        t.num_wires += 1;
+        t.forward_schedule.extend([
+            BitSliceOp::Xor {
+                dst: scratch,
+                a: p + k,
+                b: high,
+            },
+            BitSliceOp::And {
+                dst,
+                a: selector,
+                b: scratch,
+            },
+        ]);
+        t.constraints.push(SparseRow::bilinear_product(
+            vec![(dst, 1)],
+            vec![(selector, 1)],
+            vec![(p + k, 1), (high, 1)],
+        ));
+        dst
     }
 
     pub fn constrain(
@@ -57,58 +132,68 @@ impl Shift {
         x: u32,
         y: Word,
         z: u32,
-        base: u32,
         table: u16,
         links: &mut Vec<WireLink>,
-    ) -> Word {
-        let result = bits(z);
-        // The active position is s for left shifts and its complement
-        // for right shifts. Higher register bits are architecturally ignored.
-        t.onehot_chunks.push(OneHotChunkSpec {
-            base_wire: base,
-            log_width: self.width.ilog2() as u8,
-        });
-        for k in 0..self.width.ilog2() {
-            linear(
-                t,
-                (0..self.width)
-                    .filter(|i| (i ^ self.start) >> k & 1 != 0)
-                    .map(|i| (base + i, 1))
-                    .chain([(y[k as usize], -1)]),
-            );
-        }
-        let mut out = base + self.width;
-        let mut rows = result[..self.width as usize]
-            .iter()
-            .map(|&r| vec![(r, -1)])
-            .collect::<Vec<_>>();
-        for (a, b, n) in self.tiles() {
-            links.push(WireLink::Product {
-                table,
-                a: x + a,
-                b: base + b,
-                out,
-                a_bits: n as u8,
-                b_bits: 32,
+    ) -> u32 {
+        let groups = self.width / 16;
+        let lo = hints(t, 16);
+        let hi = hints(t, groups);
+        for (base, offset, size) in [(lo, 0, 16), (hi, 4, groups)] {
+            t.onehot_chunks.push(OneHotChunkSpec {
+                base_wire: base,
+                log_width: size.ilog2() as u8,
             });
-            // Only one power limb is nonzero. Shifted operand limbs
-            // have disjoint support, as does the sign extension above
-            // position n-1-s. Each column sum is therefore a bit.
-            for (i, row) in rows.iter_mut().enumerate() {
-                let i = i as u32;
-                if n == 1 {
-                    row.extend((0..i.saturating_sub(b).min(32)).map(|j| (out + j, 1)));
-                } else if let Some(j) = (self.start + i).checked_sub(a + b) {
-                    if j < n + 31 {
-                        row.push((out + j, 1));
-                    }
+            for k in 0..size.ilog2() {
+                linear(
+                    t,
+                    (0..size)
+                        .filter(|i| (i ^ (self.start >> offset)) >> k & 1 != 0)
+                        .map(|i| (base + i, 1))
+                        .chain([(y[(offset + k) as usize], -1)]),
+                );
+            }
+        }
+        let p = self.products(t, x, lo, table, links);
+        let right = self.start != 0;
+        let edge = if right {
+            p + 48 * (self.width / 32 - 1) + 31
+        } else {
+            p
+        };
+        let sign = x + self.width - 1;
+        // At width-1+j the product has ended exactly when lo < j.
+        // The sign prefix and product bit are therefore disjoint.
+        let mut partial = vec![];
+        if self.signed {
+            partial.extend((0..15).map(|j| (and(t, sign, lo + j), 1)));
+        }
+        let mut fill = vec![];
+        for g in 0..groups {
+            // For output 16*g+j the h=g source is the edge bit j.
+            // Smaller h on right shifts selects a whole group of fill.
+            if self.signed && g > 0 {
+                fill.push((and(t, sign, hi + g - 1), -1));
+            }
+            for j in 0..16 {
+                let i = 16 * g + j;
+                let mut out = vec![(z + i, 1)];
+                out.extend_from_slice(&fill);
+                for h in if right { g + 1..groups } else { 0..g } {
+                    let k = self.start + i - 16 * h;
+                    out.push((self.select(t, p, k, hi + h), -1));
+                }
+                // Charge the last masked bit directly to the result.
+                if self.signed && j > 0 {
+                    let mut source = vec![(edge + j, 1)];
+                    source.extend_from_slice(&partial[..j as usize]);
+                    t.constraints
+                        .push(SparseRow::bilinear_product(out, vec![(hi + g, 1)], source));
+                } else {
+                    t.constraints
+                        .push(SparseRow::product(out, hi + g, edge + j));
                 }
             }
-            out += n + 32;
         }
-        assert_eq!(out, base + self.hints());
-        t.constraints
-            .extend(rows.into_iter().map(SparseRow::linear));
-        result
+        lo
     }
 }

@@ -1143,7 +1143,10 @@ fn replay_grid(
         .reduce(ProductGrid::default, ProductGrid::add)
 }
 
+mod link_batches;
+
 struct LinkProver<'a> {
+    batches: Option<link_batches::Batches>,
     pw: &'a PackedWitness<'a>,
     sparse: Option<SparseTwist>,
     polys: Vec<LinkPoly>,
@@ -1656,6 +1659,7 @@ impl Channel for LinkProver<'_> {
         Some(v)
     }
     fn start(&mut self, work: Work<'_>) -> Option<()> {
+        self.batches = None;
         self.polys.clear();
         self.columns.clear();
         if std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some() {
@@ -1691,7 +1695,15 @@ impl Channel for LinkProver<'_> {
                     cols: vec![0, 1],
                 }]
             }
-            Work::Rows(rows) => self.products(rows),
+            Work::Rows(rows) => {
+                // At most 512 MiB of dense E4 columns after replay.
+                self.batches = link_batches::Batches::new(self.pw.l, rows, 1 << 24);
+                if self.batches.is_some() {
+                    Vec::new()
+                } else {
+                    self.products(rows)
+                }
+            }
             Work::Projection(..) => return None,
         };
         Some(())
@@ -1705,6 +1717,11 @@ impl Channel for LinkProver<'_> {
         mut grid: Vec<E4>,
         claim: Option<E4>,
     ) -> Option<Vec<E4>> {
+        if let Some(batches) = self.batches.take() {
+            let result = batches.round(self, d);
+            self.batches = Some(batches);
+            return result;
+        }
         let y = if let Some(st) = &mut self.sparse {
             grid.clear();
             grid.extend(st.round());
@@ -1720,19 +1737,29 @@ impl Channel for LinkProver<'_> {
         if let Some(st) = &mut self.sparse {
             st.bind(x);
         } else {
-            for term in &mut self.polys {
-                if self.columns[term.cols[0]].len() == 1 {
-                    term.coeff = term.coeff.mul(E4::ONE.sub(x));
-                }
-            }
-            let entries: usize = self.columns.iter().map(LinkColumn::len).sum();
-            if entries < 2048 || self.columns.len() == 1 {
-                for col in &mut self.columns {
-                    col.bind(x);
-                }
+            if let Some(batches) = self.batches.take() {
+                self.batches = batches.bind(self, x);
             } else {
-                self.columns.par_iter_mut().for_each(|col| col.bind(x));
+                self.bind_columns(x);
             }
+        }
+    }
+}
+
+impl LinkProver<'_> {
+    fn bind_columns(&mut self, x: E4) {
+        for term in &mut self.polys {
+            if self.columns[term.cols[0]].len() == 1 {
+                term.coeff = term.coeff.mul(E4::ONE.sub(x));
+            }
+        }
+        let entries: usize = self.columns.iter().map(LinkColumn::len).sum();
+        if entries < 2048 || self.columns.len() == 1 {
+            for col in &mut self.columns {
+                col.bind(x);
+            }
+        } else {
+            self.columns.par_iter_mut().for_each(|col| col.bind(x));
         }
     }
 }
@@ -2281,6 +2308,7 @@ fn prove_with_ports(
     // Only full-width trees use device stripes.
     let full_width = |len| spliff_verify::pcs::block_width_for_tree(len) == PCS_BLOCK;
     let cache_b4 = use_b4
+        && s.tables.len() == 1
         && privacy == PrivacyMode::ZkStructuralZeroSkip
         && full_width(fl.c_total)
         && full_width(fl.z_total)
@@ -2311,6 +2339,7 @@ fn prove_with_ports(
     let mut link_ledger = Ledger::default();
     let link_op = if fl.non_linear {
         let mut lp = LinkProver {
+            batches: None,
             pw: &pw,
             sparse: None,
             polys: Vec::new(),
@@ -2436,6 +2465,9 @@ fn prove_with_ports(
     let (gram_bank, gram_values) = layers::pads(7 + 2 * fl.gram_vars())?;
     x_ygz[fl.mask_seg.offset..][..fl.mask_seg.len].copy_from_slice(&gram_bank);
     let levels = if use_b4 && resident.is_some() {
+        if let Some(gpu) = resident.as_mut().filter(|_| cache_b4 && full_width(fl.ygz_total)) {
+            gpu.retain_b4_yg();
+        }
         let mut levels = PcsTree::source_levels(
             pcs_key,
             x_ygz.len(),

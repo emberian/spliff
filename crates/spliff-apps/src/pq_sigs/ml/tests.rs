@@ -17,6 +17,7 @@ fn holds(rows: &Rows, link: WireLink) -> bool {
         WireLink::CopyStride(..) | WireLink::PinStride(..) => {
             (0..link.repetitions()).all(|i| holds(rows, link.instance(i).unwrap()))
         }
+        WireLink::Xor { .. } => xor_holds(link, rows),
         WireLink::Product {
             table,
             a,
@@ -208,8 +209,8 @@ fn coordinated_edits_fail_the_serialized_relation() -> Result<()> {
     assert!(failures(&rows).contains(&Copy(Port(0, 1, OUT + RATE), Port(0, 2, INPUT + RATE), 512)));
     rows[0][2] = saved;
 
-    // Change both rate operands, preserving their XOR. Repair the carry
-    // planes and check that the incoming rate and payload both disagree.
+    // Change both rate operands, preserving their XOR. The incoming
+    // rate and payload must both disagree with their source links.
     let saved = rows[abs][1].clone();
     let mut h = saved[2..BLOCK as usize + RATE as usize].to_vec();
     h[0] ^= true;
@@ -455,6 +456,7 @@ fn strided_public_batch_size() -> Result<()> {
         Pin(..) => 20,
         WireLink::CopyStride(..) => 33,
         WireLink::PinStride(..) => 26,
+        WireLink::Xor { .. } => 17,
         _ => unreachable!(),
     };
     let expanded: usize = links

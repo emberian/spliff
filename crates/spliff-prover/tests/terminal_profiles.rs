@@ -232,7 +232,15 @@ fn nineteen_table_folded_profiles() {
     s.tables.resize(19, s.tables[0].clone());
     let cpu = CpuEngine::scalar();
     let vk = VerifierKey::from_srel(s);
-    let stmt = b"nineteen folded tables";
+    // Several tables state their row counts in the trailer.
+    let mut stmt = b"SPLIFF-APP\x01".to_vec();
+    stmt.extend((vk.srel.name.len() as u32).to_le_bytes());
+    stmt.extend(vk.srel.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for _ in &vk.srel.tables {
+        stmt.extend(44u64.to_le_bytes());
+    }
+    let stmt = &stmt[..];
     let states: Vec<_> = vk
         .srel
         .tables

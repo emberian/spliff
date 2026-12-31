@@ -26,6 +26,17 @@ Each value is the median of nine valid calls after two warmups. CPU is time on t
 | ML-DSA-44 | 724.923 | 211.312 | 394.196 | 907.475 | 348.303 | 652.444 |
 | BLAKE3 | 477.412 | 114.706 | 361.887 | 811.925 | 193.332 | 604.634 |
 
+### Native cross-check
+
+A second run used logical CPU 6 and measured misses first, then the baseline, then replay. Scheduling delays were much higher in this run. The direction of the CPU change for misses reversed on both SHA-256 and BLAKE3. RV64IM misses took more CPU time in both runs. ML-DSA-44 misses took less in both runs.
+
+| Workload | Before CPU | Replay CPU | Miss CPU | Before wall | Replay wall | Miss wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SHA-256 | 170.525 | 47.535 | 131.512 | 769.190 | 255.328 | 771.068 |
+| RV64IM | 87.819 | 59.251 | 140.950 | 856.628 | 733.623 | 971.265 |
+| ML-DSA-44 | 229.004 | 78.851 | 173.677 | 2893.862 | 311.809 | 1804.945 |
+| BLAKE3 | 112.239 | 53.050 | 164.119 | 1798.431 | 895.095 | 1857.752 |
+
 ## Key setup and first valid verification
 
 Times are single observations in milliseconds on a new process or Wasm instance. Initialization includes canonical relation decoding, hashing and direct terminal key expansion. It excludes file I/O, module instantiation and input copies. The first verification includes lazy matrix expansion, spectra preparation and plan construction.

@@ -150,21 +150,37 @@ fn add(t: &mut TableSpec, args: &[Operand<'_>], digest: Option<u32>) -> Word {
 // One SHA-512 block for R || A || root. Public bytes start with R,S,
 // then the signed root. The leader key is fixed by the slot schedule.
 pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
-    let mut t = public_table(768);
+    ed25519(key, l, true, 32)
+}
+
+// Both layouts use the same 768 input wires. A standalone row starts
+// with the public message followed by the private R || S.
+pub(super) fn ed25519(key: &Digest, l: &Nat, public: bool, len: usize) -> TableSpec {
+    assert!(len <= 32);
+    let (mut t, sig, msg) = if public {
+        (public_table(768), 2, 514)
+    } else {
+        (crate::public_table("", 256, 512), 258, 2)
+    };
+    for i in len * 8..256 {
+        linear(&mut t, [(msg + i as u32, 1)]);
+    }
     t.num_wires += 512 + TEMPS;
-    let mut m: Vec<Word> = (0..12)
+    let mut m: Vec<Word> = (0..13)
         .map(|j| {
             from_fn(|i| {
                 let bit = (7 - i / 8) * 8 + i % 8;
-                if (4..8).contains(&j) {
-                    u32::from(key[(j - 4) * 8 + bit / 8] >> (bit % 8) & 1)
-                } else {
-                    2 + (j * 64 + bit) as u32
+                let offset = j * 64 + bit;
+                match offset / 8 {
+                    0..32 => sig + offset as u32,
+                    32..64 => u32::from(key[offset / 8 - 32] >> (bit % 8) & 1),
+                    byte if byte < 64 + len => msg + (offset - 512) as u32,
+                    byte => u32::from(byte == 64 + len && bit % 8 == 7),
                 }
             })
         })
         .collect();
-    m.extend([1 << 63, 0, 0, 768].map(constant));
+    m.extend([0, 0, (512 + 8 * len) as u64].map(constant));
     for i in 16..80 {
         m.push(add(
             &mut t,
@@ -225,7 +241,7 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
         );
         state = [next_a, a, b, c, next_e, e, f, g];
     }
-    canonical(&mut t, 258, 256, l);
+    canonical(&mut t, sig + 256, 256, l);
     for i in [1, 2, 3, 5, 6, 7] {
         add(
             &mut t,

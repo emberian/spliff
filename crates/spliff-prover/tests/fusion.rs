@@ -100,6 +100,19 @@ impl TableInputStream for Rows {
         }
     }
 }
+/// Linked relations state their row counts in the trailer.
+fn counted(s: &SrelBundle, public: &[u8], rows: &[u64]) -> Vec<u8> {
+    let mut stmt = public.to_vec();
+    stmt.extend(b"SPLIFF-APP\x01");
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for n in rows {
+        stmt.extend(n.to_le_bytes());
+    }
+    stmt
+}
+
 fn chunk(base_wire: u32) -> Chunk {
     Chunk {
         base_wire,
@@ -175,7 +188,7 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
         reader_table: 1,
         log_entries: 2,
         virtual_out_id: 2,
-        value_cols: vec![vec![-3, 7, 11, 0], vec![0, -1, 0, 1]],
+        value_cols: vec![],
         addr_chunks: vec![chunk(2)],
     });
     s.shout_roms.push(ShoutRomSpec {
@@ -403,12 +416,13 @@ fn mixed_fixed_bindings_and_rom_consumer() {
                 WireLink::Copy(Port(1, i % 6, 14), Port(2, 5 + i % 6, 14), 1)
             });
         }
-        let proof = links::prove(&s, &[], &inputs).unwrap();
+        let stmt = counted(&s, &[], &[5, 6, 11]);
+        let proof = links::prove(&s, &stmt, &inputs).unwrap();
         let vk = VerifierKey::from_srel(s.clone());
-        assert!(verify_explicit(&vk, &[], &proof));
+        assert!(verify_explicit(&vk, &stmt, &proof));
         *s.hotwire.as_mut().unwrap().bindings.last_mut().unwrap() =
             WireLink::Pin(Port(0, 0, 14), 1, 1);
-        assert!(links::prove(&s, &[], &inputs).is_err());
+        assert!(links::prove(&s, &stmt, &inputs).is_err());
     }
 }
 
@@ -430,7 +444,7 @@ fn adjacent_regions_offsets_and_corruptions() {
         n: 11,
         corrupt: false,
     };
-    let stmt = b"public";
+    let stmt = &counted(&s, &[], &[5, 6, 11])[..];
     let mut proof = links::prove(&s, stmt, &[&a, &b, &ram]).unwrap();
     let vk = VerifierKey::from_srel(s.clone());
     assert!(verify_explicit(&vk, stmt, &proof));
@@ -594,24 +608,25 @@ fn unary_rom_has_no_sumcheck_payload() {
     r.reader_table = 0;
     r.log_entries = 2;
     r.addr_chunks = vec![chunk(2)];
-    r.value_cols = vec![vec![17, -5, 0, 65536]];
+    r.value_cols = vec![];
     let a = Rows {
         base: 0,
         n: 257,
         corrupt: false,
     };
-    let l = Layout::new(&s, vec![257], &[]).unwrap();
-    let mut proof = links::prove(&s, &[], &[&a]).unwrap();
+    let stmt = counted(&s, &[], &[257]);
+    let l = Layout::new(&s, vec![257], &stmt).unwrap();
+    let mut proof = links::prove(&s, &stmt, &[&a]).unwrap();
     let vk = VerifierKey::from_srel(s);
     assert!(proof.starts_with(MAGIC));
     assert_eq!(
         proof.len(),
         80 + 4 * l.k * (spliff_core::b4::IMAGE + 256) + 2 * l.k * (l.k + 1) + 2 * TAU * l.m
     );
-    assert!(verify_explicit(&vk, &[], &proof));
+    assert!(verify_explicit(&vk, &stmt, &proof));
     *proof.last_mut().unwrap() ^= 1;
-    assert!(!verify_explicit(&vk, &[], &proof));
-    assert!(links::prove(&vk.srel, &[], &[&Rows { corrupt: true, ..a }]).is_err());
+    assert!(!verify_explicit(&vk, &stmt, &proof));
+    assert!(links::prove(&vk.srel, &stmt, &[&Rows { corrupt: true, ..a }]).is_err());
 }
 
 struct ByteRows {
@@ -682,13 +697,14 @@ fn byte_ports_and_real_two_byte_rom() {
             log_entries: 8,
             virtual_out_id: 0,
             addr_chunks: chunks[..1].to_vec(),
-            value_cols: vec![(0..256).map(|i| 65536 - i * 600).collect()],
+            value_cols: vec![],
         }],
         hotwire: None,
         twist_memories: vec![],
     };
-    let mut statement = [0xaa; 33];
-    statement[32] = 0;
+    let mut public = [0xaa; 33];
+    public[32] = 0;
+    let mut statement = counted(&s, &public, &[257]);
     let rows = ByteRows { bad: false };
     for pair in [false, true] {
         if pair {
@@ -748,12 +764,13 @@ fn engine_shared_fold_matches_reference() {
         corrupt: false,
     };
     let streams: [&dyn TableInputStream; 3] = [&a, &b, &ram];
-    let reference = links::prove(&s, b"public", &streams).unwrap();
+    let stmt = counted(&s, &[], &[5, 6, 11]);
+    let reference = links::prove(&s, &stmt, &streams).unwrap();
     let cpu = spliff_cpu::CpuEngine::new();
     let mode = PrivacyMode::ZkConstantTime;
-    let out = links::prove_with_engine(&cpu, &s, b"public", &streams, mode).unwrap();
+    let out = links::prove_with_engine(&cpu, &s, &stmt, &streams, mode).unwrap();
     assert!(reference == out);
-    let fold = links::stage1(&cpu, &s, b"public", &streams, mode).unwrap();
+    let fold = links::stage1(&cpu, &s, &stmt, &streams, mode).unwrap();
     let k = fold.alpha.len();
     assert_eq!(k, 16);
     assert_eq!(fold.z.len(), 3 * 23);
@@ -773,7 +790,7 @@ fn engine_shared_fold_matches_reference() {
     assert!(links::prove_with_engine(
         &cpu,
         &s,
-        b"public",
+        &stmt,
         &[&a, &Rows { corrupt: true, ..b }, &ram],
         mode
     )

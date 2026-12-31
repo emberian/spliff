@@ -1,13 +1,15 @@
 //! FastFinal, min-pk POP. The epoch registry supplies keys with assumed
 //! proofs of possession. Compilation checks encoding and subgroup membership.
-//! No selected key, aggregate, hash point, line
-//! coefficient or target-field value is embedded in the verification key.
+//! The verification key contains all shifted subsets, independent of
+//! which validators signed. The aggregate and pairing inputs are linked.
 use super::*;
-use ark_bls12_381::{g2, Fq, Fq12, Fq2, Fq6, G1Affine, G2Affine};
-use ark_ec::{hashing::curve_maps::wb::WBConfig, AffineRepr};
-use ark_ff::{BigInteger, Field as ArkField, PrimeField};
+use ark_bls12_381::{g2, Fq, Fq12, Fq2, Fq6, G1Affine, G1Projective, G2Affine};
+use ark_ec::{hashing::curve_maps::wb::WBConfig, AffineRepr, CurveGroup};
+use ark_ff::{BigInteger, CyclotomicMultSubgroup, Field as ArkField, PrimeField, Zero};
 use ark_serialize::CanonicalDeserialize;
-use std::array::from_fn;
+use num_bigint::BigInt;
+use num_integer::Integer;
+use std::{array::from_fn, sync::LazyLock};
 
 const ABS_X: u64 = 0xd201000000010000;
 fn nat(x: Fq) -> Nat {
@@ -34,70 +36,152 @@ impl<'a> G1<'a> {
         self.1.sq().eq(self.0.sq() * self.0 + self.0.f.k(4));
     }
 }
-fn select() -> TableSpec {
-    let mut t = table("", 1 + 2 * 768);
-    let out = t.num_wires;
-    let tmp = out + 768;
-    t.num_wires = tmp + 1;
-    for i in 0..768 {
-        choose(&mut t, tmp, out + i, 2, 771 + i, 3 + i);
+
+const GROUP: usize = 8;
+const FQ_BITS: usize = 384;
+const VOTE_START: usize = 2 * FQ_BITS;
+
+// Each new key supplies the high mask bit. Do all additions in projective
+// coordinates, then normalize the whole table with one inversion.
+fn subset_points(group: usize, voters: &[(u64, &[u8])], width: usize) -> Result<Vec<G1Affine>> {
+    let generator = G1Affine::generator();
+    let mut sums = Vec::with_capacity(1 << voters.len());
+    sums.push(generator.mul_bigint([2 * group as u64 + 1]));
+    for &(_, key) in voters {
+        let pk = G1Affine::deserialize_compressed(key).map_err(|_| "invalid epoch G1 key")?;
+        if pk.is_zero() {
+            return Err("infinite epoch key".into());
+        }
+        for mask in 0..sums.len() {
+            sums.push(sums[mask] + pk);
+        }
     }
-    t.forward_schedule.push(BitSliceOp::Xor {
-        dst: tmp,
-        a: 0,
-        b: 0,
-    });
-    linear(&mut t, [(tmp, 1)]);
-    t
+    // Each subset excludes at most one offset. Keep the groups' sequences
+    // of odd multiples disjoint even if a key cancels the initial offset.
+    while sums.iter().any(Zero::is_zero) {
+        let step = generator.mul_bigint([2 * 644u64.div_ceil(width as u64)]);
+        for sum in &mut sums {
+            *sum += step;
+        }
+    }
+    Ok(G1Projective::normalize_batch(&sums))
 }
+
+fn subset_table(group: usize, voters: &[(u64, &[u8])]) -> Result<(TableSpec, Vec<G1Affine>)> {
+    let points = subset_points(group, voters, GROUP)?;
+    // Hints are x, y, the rank bits in registry order, then one selector.
+    let base = (VOTE_START + voters.len()) as u32;
+    let mut t = table("", base + points.len() as u32);
+    let chunk = OneHotChunkSpec {
+        base_wire: 2 + base,
+        log_width: voters.len() as u8,
+    };
+    decode_pointer(&mut t, &[chunk], 2 + VOTE_START as u32);
+    t.onehot_chunks.push(chunk);
+
+    let mut limbs: [Vec<_>; 24] = from_fn(|_| Vec::with_capacity(32 + 4 * points.len()));
+    for (mask, p) in points.iter().enumerate() {
+        let wire = chunk.base_wire + mask as u32;
+        let words = p.x.into_bigint().0.into_iter().chain(p.y.into_bigint().0);
+        let digits = words.flat_map(|w| [w as u32, (w >> 32) as u32]);
+        for (terms, limb) in limbs.iter_mut().zip(digits) {
+            // Signed byte digits, including any carry into bit 32.
+            let mut value = i64::from(limb);
+            while value != 0 {
+                let shift = value.trailing_zeros();
+                let digit = (value >> shift) as i8;
+                terms.push((wire, digit, shift as u8));
+                value -= i64::from(digit) << shift;
+            }
+        }
+    }
+    for (i, mut terms) in limbs.into_iter().enumerate() {
+        let start = 2 + 32 * i as u32;
+        terms.extend((0..32).map(|j| (start + j, -1, j as u8)));
+        t.constraints.push(SparseRow::weighted(terms));
+    }
+    Ok((t, points))
+}
+
+mod registry;
+
 fn aggregate<'a>(
     f: &'a Field<'a>,
     selected: &[bool; 644],
     quorum: u16,
     voters: &[(u64, &[u8])],
 ) -> Result<G1<'a>> {
-    let c = f.c;
-    let g = G1Affine::generator();
-    let mut acc = G1::fixed(f, g);
-    for (i, (_, key)) in voters.iter().enumerate() {
-        let pk = G1Affine::deserialize_compressed(*key).map_err(|_| "invalid epoch G1 key")?;
-        if pk.is_zero() {
-            return Err("infinite epoch key".into());
-        }
-        let key = G1::fixed(f, pk);
-        let sum = acc.add(key);
-        let next = if selected[i] { sum } else { acc };
-        let mut writer = [0; 25];
-        let mut r = Row {
-            data: &mut writer,
-            pos: 0,
-        };
-        r.put(selected[i] as u64, 1);
-        for p in [acc, sum] {
-            p.0.write(&mut r);
-            p.1.write(&mut r);
-        }
-        let row = c.words("votor_bls_agg", select, &writer);
-        c.copy(Port(quorum, 0, 2 + i as u32), row, 1);
-        if i == 0 {
-            c.copy(acc.0.port, at(row, 1), 384);
-            c.copy(acc.1.port, at(row, 385), 384);
-            // Every subsequent G1 input is the preceding mux output.
-            copy_rows(&mut c.edges.borrow_mut(), at(row, 1537), Port(row.0, 1, 3),
-                768, voters.len() - 1, 1);
-        }
-        c.copy(sum.0.port, at(row, 769), 384);
-        c.copy(sum.1.port, at(row, 1153), 384);
-        // Use the mux output on both paths. Never use a host-selected
-        // edge, which would make the key depend on the signer bitmap.
-        acc = G1(
-            f.from_port(at(row, 1537), next.0.val()),
-            f.from_port(at(row, 1921), next.1.val()),
-        );
+    use rayon::prelude::*;
+    if voters.len() != selected.len() {
+        return Err("unexpected registry size".into());
     }
-    let pk = acc.add(G1::fixed(f, -g));
+    // H = (0, 2) has order three, outside the prime-order subgroup S.
+    // Every prefix is in H + S, so it is finite and cannot equal either
+    // sign of a table entry in S. This rules out equal x for every bitmap.
+    let h = G1Affine::new_unchecked(Fq::zero(), Fq::from(2u64));
+    assert!(h.is_on_curve() && h + h == -h);
+    let mut offset = h.into_group();
+    let mut acc = G1::fixed(f, h);
+    if f.c.registry_rom {
+        (acc, offset) = registry::accumulate(f, selected, quorum, voters, acc, offset)?;
+    } else {
+        let tables = voters
+            .par_chunks(GROUP)
+            .enumerate()
+            .map(|(i, keys)| subset_table(i, keys))
+            .collect::<Result<Vec<_>>>()?;
+        for (i, ((spec, points), votes)) in
+            tables.into_iter().zip(selected.chunks(GROUP)).enumerate()
+        {
+            offset += points[0];
+            let mask = votes
+                .iter()
+                .enumerate()
+                .fold(0, |m, (b, &v)| m | (usize::from(v) << b));
+            let x = nat(points[mask].x);
+            let y = nat(points[mask].y);
+            let mut writer = [0; (VOTE_START + GROUP + (1 << GROUP)).div_ceil(64)];
+            let mut r = Row {
+                data: &mut writer,
+                pos: 0,
+            };
+            arithmetic::put_nat(&mut r, &x, FQ_BITS);
+            arithmetic::put_nat(&mut r, &y, FQ_BITS);
+            r.put(mask as u64, votes.len());
+            r.select(mask, points.len());
+            let words = r.pos.div_ceil(64);
+            // The matrix is specific to these epoch keys. Only hints depend
+            // on the mask, and both coordinates always use the same ports.
+            let row =
+                f.c.words(&format!("votor_bls_agg_{i}"), || spec, &writer[..words]);
+            f.c.copy(
+                Port(quorum, 0, 2 + (i * GROUP) as u32),
+                at(row, VOTE_START),
+                votes.len(),
+            );
+            acc = acc.add(G1(f.from_port(row, x), f.from_port(at(row, FQ_BITS), y)));
+        }
+    }
+    // The opposite coset -H + S is disjoint from H + S. Equal x here
+    // can only mean an infinite aggregate, rejected by the inverse check.
+    let pk = acc.add(G1::fixed(f, -offset.into_affine()));
     pk.on_curve();
     Ok(pk)
+}
+
+#[test]
+fn bls_subset_offset_cancellation() -> Result<()> {
+    use ark_serialize::CanonicalSerialize;
+    let g = G1Affine::generator();
+    let mut key = vec![];
+    (-g).serialize_compressed(&mut key).unwrap();
+    // The first singleton would cancel the initial offset G.
+    let (_, points) = subset_table(0, &[(1, &key[..]); 4])?;
+    for (mask, point) in points.iter().enumerate() {
+        assert!(!point.is_zero());
+        assert_eq!(*point + g.mul_bigint([mask.count_ones() as u64]), points[0]);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +422,22 @@ fn fp6_mul_01<'a>(x: [E<'a>; 3], d0: E<'a>, d1: E<'a>) -> [E<'a>; 3] {
     [c0, c1, c2]
 }
 
+// N = q^4 - q^2 + 1 = r H. Invert the entire root map on the subgroup
+// of order H. Check coprimality with H directly, including the factor r
+// of q - x, since gcd(q - x, N) = r alone would not rule out r^2 | N.
+static ROOT_EXPONENT: LazyLock<Vec<u64>> = LazyLock::new(|| {
+    let q = Nat::from(Fq::MODULUS);
+    let r = Nat::from(ark_bls12_381::Fr::MODULUS);
+    let q2 = &q * &q;
+    let (h, rem) = (&q2 * &q2 - &q2 + 1u8).div_rem(&r);
+    let q_minus_x = q + ABS_X;
+    assert!(rem.is_zero() && q_minus_x.is_multiple_of(&r));
+    let h = BigInt::from(h);
+    let e = BigInt::from((q2 + 1u8) * q_minus_x).extended_gcd(&h);
+    assert_eq!(e.gcd, BigInt::from(1));
+    e.x.mod_floor(&h).to_u64_digits().1
+});
+
 #[derive(Clone, Copy)]
 struct T<'a>([E<'a>; 6]);
 impl<'a> T<'a> {
@@ -371,13 +471,16 @@ impl<'a> T<'a> {
             self.0[i].conj() * E::fixed(f, root.pow([i as u64]))
         }))
     }
+    fn val(self) -> Fq12 {
+        let [a, b, c, d, e, g] = self.0.map(E::val);
+        Fq12::new(Fq6::new(a, c, e), Fq6::new(b, d, g))
+    }
+    fn hint(f: &'a Field<'a>, z: Fq12) -> Self {
+        Self([z.c0.c0, z.c1.c0, z.c0.c1, z.c1.c1, z.c0.c2, z.c1.c2].map(|x| E::hint(f, x)))
+    }
     fn inv(self) -> Self {
         let f = self.0[0].0.f;
-        let [a, b, c, d, e, g] = self.0.map(E::val);
-        let z = Fq12::new(Fq6::new(a, c, e), Fq6::new(b, d, g))
-            .inverse()
-            .unwrap_or_default();
-        let v = Self([z.c0.c0, z.c1.c0, z.c0.c1, z.c1.c1, z.c0.c2, z.c1.c2].map(|x| E::hint(f, x)));
+        let v = Self::hint(f, self.val().inverse().unwrap_or_default());
         (v * self).eq(Self::one(f));
         v
     }
@@ -408,8 +511,8 @@ impl<'a> T<'a> {
             (b1 + t5).twice() + b1,
         ])
     }
-    // Only called after the easy exponent, on the cyclotomic subgroup.
-    fn exp_x(self) -> Self {
+    // Cyclotomic inputs only. The initial accumulator accounts for bit 63.
+    fn pow_abs_x(self) -> Self {
         let mut a = self;
         for i in (0..63).rev() {
             a = a.cyclotomic_sq();
@@ -417,19 +520,45 @@ impl<'a> T<'a> {
                 a = a * self;
             }
         }
-        a.conj()
+        a
     }
-    // The BLS12 final exponentiation chain used by ark-ec. Inversion
-    // before the easy part is constrained by multiplication, so a zero
-    // Miller output cannot be accepted.
     fn final_check(self) {
+        // The inverse equation excludes zero. The easy part puts m in
+        // the cyclotomic group of order N, with final target m^H = 1.
         let v = self.conj() * self.inv();
-        let r = v.frob().frob() * v;
-        let a = r.exp_x() * r.conj();
-        let b = a.exp_x() * a.conj();
-        let c = b.frob() * b.exp_x();
-        let d = c.exp_x().exp_x() * c.frob().frob() * c.conj();
-        (r * r.cyclotomic_sq() * d).eq(Self::one(self.0[0].0.f));
+        let m = v.frob().frob() * v;
+        m.hard_check();
+    }
+    fn hard_check(self) {
+        let f = self.0[0].0.f;
+        let m = self.val();
+        // Shape-only compilation uses zero scratch values. Always allocate
+        // the same twelve canonical hints, even for the identity.
+        let root = if m.is_zero() || m == Fq12::ONE {
+            Fq12::ONE
+        } else {
+            m.cyclotomic_exp(&*ROOT_EXPONENT)
+        };
+        let c = Self::hint(f, root);
+        // For any unitary c, u^N = c^((q^2+1)N) = c^(q^6+1) = 1.
+        // This justifies cyclotomic squaring even for an untrusted hint.
+        (c * c.conj()).eq(Self::one(f));
+        let u = c.frob().frob() * c;
+        // x is negative. Since r divides q - x, this forces m^H = 1.
+        // Conversely, for m^H = 1 the inverse exponent above gives a root.
+        let image = u.frob() * u.pow_abs_x();
+        image.eq(self);
+
+        #[cfg(any(debug_assertions, test))]
+        if !m.is_zero() {
+            assert_eq!(root * root.frobenius_map(6), Fq12::ONE);
+            let u = root.frobenius_map(2) * root;
+            let expected = u.frobenius_map(1) * u.cyclotomic_exp([ABS_X]);
+            assert_eq!(image.val(), expected);
+            if f.c.error.get().is_none() {
+                assert_eq!(expected, m);
+            }
+        }
     }
     fn line(self, p: G1<'a>, r: &mut G2<'a>, q: Option<G2<'a>>) -> Self {
         let (next, slope) = r.step(q);
@@ -459,6 +588,61 @@ impl Mul for T<'_> {
         let c1 = fp6_sub(fp6_sub(m2, m0), m1);
         Self::combine(c0, c1)
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_miller(c: &Circuit, value: Fq12) {
+    let f = Field::new(c, "bls", Nat::from(Fq::MODULUS), 48);
+    T::hint(&f, value).final_check();
+}
+
+#[test]
+fn bls_abs_x_and_hard_part_rows() {
+    use ark_ff::UniformRand;
+    use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
+
+    let z = Fq12::rand(&mut ChaCha20Rng::from_seed([172; 32]));
+    let v = z.frobenius_map(6) * z.inverse().unwrap();
+    let u = v.frobenius_map(2) * v;
+    assert_eq!(ABS_X >> 63, 1);
+    let circuit = Circuit::new(&Witness::new("bls", &[]));
+    let f = Field::new(&circuit, "bls", Nat::from(Fq::MODULUS), 48);
+    let actual = T::hint(&f, u).pow_abs_x().val();
+    assert_eq!(actual, u.cyclotomic_exp([ABS_X]));
+    assert_ne!(actual, actual.frobenius_map(6));
+
+    // Count only the two hard parts on the same nontrivial H-torsion
+    // input, with the Frobenius constants already allocated by the easy part.
+    let m = T::hint(&f, u.cyclotomic_exp(ark_bls12_381::Fr::MODULUS));
+    let _ = m.frob();
+    let counts = || {
+        let batches = circuit.batches.borrow();
+        let count = |name| batches[circuit.table_id(name) as usize].len();
+        let rows = batches.iter().map(Batch::len).sum::<usize>();
+        (rows, count("bls_mul"), count("bls_pair"))
+    };
+    let start = counts();
+    m.hard_check();
+    let mid = counts();
+    // Previous five signed chains, retained only as a unit-test baseline.
+    fn exp_x(z: T<'_>) -> T<'_> {
+        z.pow_abs_x().conj()
+    }
+    let a = exp_x(m) * m.conj();
+    let b = exp_x(a) * a.conj();
+    let c = b.frob() * exp_x(b);
+    let d = exp_x(exp_x(c)) * c.frob().frob() * c.conj();
+    (m * m.cyclotomic_sq() * d).eq(T::one(&f));
+    let end = counts();
+    assert_eq!(circuit.error.get(), None);
+    let (before, after) = (end.0 - mid.0, mid.0 - start.0);
+    eprintln!(
+        "BLS hard part: {before} -> {after} rows ({:.2}x), Fp mul {} -> {}, Fp2 pair {} -> {}",
+        before as f64 / after as f64,
+        end.1 - mid.1, mid.1 - start.1, end.2 - mid.2, mid.2 - start.2
+    );
+    assert!(before > 4 * after);
+    assert_eq!(mid.1 - start.1, 63 * 18);
 }
 
 fn pairing<'a>(pk: G1<'a>, hash: G2<'a>, sig: G2<'a>) {
@@ -507,8 +691,12 @@ pub(super) fn prove(
         48,
     );
     let pk = aggregate(&f, &cert.selected, quorum, voters)?;
-    let point = G2Affine::deserialize_compressed(&cert.sig[..])
-        .map_err(|_| "invalid certificate signature encoding")?;
+    let point = if c.signatures == Signatures::Relation {
+        G2Affine::generator()
+    } else {
+        G2Affine::deserialize_compressed(&cert.sig[..])
+            .map_err(|_| "invalid certificate signature encoding")?
+    };
     if point.is_zero() {
         return Err("infinite BLS signature".into());
     }
@@ -524,7 +712,11 @@ pub(super) fn prove(
     let vote = c.row(
         "votor_certificate",
         || {
-            let mut t = public_table(8 * (43 + 96 + 48));
+            let mut t = if c.signatures == Signatures::Public {
+                public_table(8 * (43 + 96 + 48))
+            } else {
+                crate::public_table("", 8 * 43, 8 * (96 + 48))
+            };
             for (i, b) in [(0, 1u8), (41, 50093u16 as u8), (42, (50093u16 >> 8) as u8)] {
                 for j in 0..8 {
                     linear(&mut t, [(2 + i * 8 + j, 1), (1, -((b >> j & 1) as i8))]);

@@ -15,6 +15,7 @@ mod bls;
 mod ed;
 mod ledger;
 mod sha;
+pub(crate) mod standalone;
 pub(crate) use arithmetic::{Field, F};
 pub(crate) use sha::sha_byte;
 pub(super) use ledger::BlockClaim;
@@ -24,6 +25,7 @@ pub(crate) fn at(Port(t, r, w): Port, offset: usize) -> Port {
 }
 
 struct Batch {
+    count: usize,
     spec: TableSpec,
     equation: Option<arithmetic::Equation>,
     rows: zeroize::Zeroizing<Vec<u64>>,
@@ -39,11 +41,7 @@ impl Batch {
     }
 
     fn len(&self) -> usize {
-        if self.spec.num_hints != 0 {
-            self.rows.len() / self.stride()
-        } else {
-            self.public.len() / (4 * self.spec.public_ties.div_ceil(32) as usize)
-        }
+        self.count
     }
 
     fn emit(self, w: &mut Witness) {
@@ -54,6 +52,7 @@ impl Batch {
             rows,
             public,
             equation,
+            ..
         } = self;
         let width = spec.num_hints as usize;
         let source = Packed::new(n, &spec, move |out| {
@@ -80,7 +79,18 @@ impl Batch {
     }
 }
 
+// Slot captures expose the signatures. Standalone batches prove knowledge
+// of them and compile the same edges from public records alone.
+#[derive(Clone, Copy, PartialEq)]
+enum Signatures {
+    Public,
+    Private,
+    Relation,
+}
+
 pub(crate) struct Circuit {
+    signatures: Signatures,
+    registry_rom: bool,
     first: u16,
     first_rom: u16,
     index: RefCell<HashMap<String, usize>>,
@@ -92,6 +102,8 @@ pub(crate) struct Circuit {
 impl Circuit {
     pub(crate) fn new(w: &Witness) -> Self {
         Self {
+            signatures: Signatures::Public,
+            registry_rom: false,
             first: w.srel.tables.len() as u16,
             first_rom: w.srel.shout_roms.len() as u16,
             index: RefCell::default(),
@@ -100,6 +112,9 @@ impl Circuit {
             edges: RefCell::default(),
             error: std::cell::Cell::new(None),
         }
+    }
+    pub(crate) fn relation(w: &Witness) -> Self {
+        Self { signatures: Signatures::Relation, ..Self::new(w) }
     }
     fn rom(&self, mut spec: spliff_core::ShoutRomSpec) -> u16 {
         let mut roms = self.roms.borrow_mut();
@@ -118,6 +133,9 @@ impl Circuit {
                 batch
                     .public
                     .resize(batch.public.len().next_multiple_of(4), 0);
+            }
+            if self.signatures == Signatures::Relation {
+                return;
             }
             for chunk in data[n / 8..].chunks(8) {
                 let mut bytes = [0; 8];
@@ -148,6 +166,7 @@ impl Circuit {
             spec.name = name.into();
             let id = batches.len();
             batches.push(Batch {
+                count: 0,
                 spec,
                 equation: None,
                 rows: Default::default(),
@@ -158,7 +177,10 @@ impl Circuit {
         };
         let b = &mut batches[id];
         let row = b.len();
-        write(b);
+        b.count += 1;
+        if self.signatures != Signatures::Relation || b.spec.public_ties != 0 {
+            write(b);
+        }
         Port(
             u16::try_from(usize::from(self.first) + id).expect("too many circuit tables"),
             u32::try_from(row).expect("too many circuit rows"),
@@ -185,7 +207,7 @@ impl Circuit {
             ));
         }
     }
-    pub(crate) fn bit(&self, p: Port, v: bool) {
+    fn bit(&self, p: Port, v: bool) {
         self.edges.borrow_mut().push(WireLink::Pin(p, 1, v as u64));
     }
     fn fail(&self, message: &'static str) {
@@ -197,12 +219,6 @@ impl Circuit {
         if let Some(message) = self.error.get() {
             return Err(message.into());
         }
-        self.emit(w)
-    }
-
-    // A public compiler can emit the fixed layout with placeholder values.
-    // Only finish() may supply witness streams to a prover.
-    pub(crate) fn emit(self, w: &mut Witness) -> Result<()> {
         assert_eq!(self.first as usize, w.srel.tables.len());
         assert_eq!(self.first_rom as usize, w.srel.shout_roms.len());
         for batch in self.batches.into_inner() {
@@ -344,7 +360,10 @@ pub(super) fn signatures(
         .iter()
         .position(|t| t.name == "votor_quorum")
         .ok_or("missing quorum")? as u16;
-    let c = Circuit::new(w);
+    let c = Circuit {
+        registry_rom: true,
+        ..Circuit::new(w)
+    };
     let ed = ed::prove(&c, claim.slot, leaders)?;
     for (i, leader) in leaders.iter().enumerate() {
         let root = Port(ed, i as u32, 514);

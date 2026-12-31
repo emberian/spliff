@@ -92,7 +92,7 @@ impl FusedTableEngine for MetalAmxEngine {
         weights: &[i16],
         r: &[spliff_core::E4],
     ) -> Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
-        qwen4::project(self, qwen4::Weights::Rows(weights), r)
+        qwen4::project(&self.device, weights, r)
     }
 
     #[cfg(target_os = "macos")]
@@ -103,7 +103,7 @@ impl FusedTableEngine for MetalAmxEngine {
         cols: usize,
         r: &[spliff_core::E4],
     ) -> Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
-        qwen4::project(self, qwen4::Weights::Cached(name, first, cols), r)
+        qwen4::project_cached(self, name, first, cols, r)
     }
 
     #[cfg(target_os = "macos")]

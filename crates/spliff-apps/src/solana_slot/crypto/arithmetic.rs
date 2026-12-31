@@ -16,7 +16,7 @@ enum Op {
     Pair(i8),
 }
 
-fn put_nat(row: &mut Row<'_>, x: &Nat, width: usize) {
+pub(super) fn put_nat(row: &mut Row<'_>, x: &Nat, width: usize) {
     assert!(x.bits() <= width as u64);
     let mut digits = x.iter_u64_digits();
     for i in (0..width).step_by(64) {
@@ -466,6 +466,18 @@ impl<'a> Field<'a> {
     }
     pub fn from_port(&self, port: Port, x: Nat) -> F<'_> {
         let mut values = self.values.borrow_mut();
+        // Shape-only compilation needs the port and the fixed constant
+        // cache, but no field trace. Use one zero for every scratch value.
+        if self.c.signatures == Signatures::Relation {
+            if values.is_empty() {
+                values.push(Nat::default());
+            }
+            return F {
+                f: self,
+                index: 0,
+                port,
+            };
+        }
         let index = values.len();
         values.push(x);
         F {
@@ -528,9 +540,6 @@ impl<'a> Field<'a> {
 impl<'a> F<'a> {
     pub fn val(self) -> Nat {
         self.f.values.borrow()[self.index].clone()
-    }
-    pub fn write(self, row: &mut Row<'_>) {
-        put_nat(row, &self.f.values.borrow()[self.index], 8 * self.f.n);
     }
     pub fn bytes(self) -> Vec<u8> {
         le(&self.f.values.borrow()[self.index], self.f.n)

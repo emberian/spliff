@@ -421,14 +421,15 @@ pub(crate) fn prove(
         pads[shape.masks() - 1]
     };
     let mut timer = spliff_verify::profile::Span::new("range_weights");
-    let high = if codes.is_none() {
+    let dense_weights = codes.is_none() || resident.is_some();
+    let mut high = if dense_weights {
         eq_e4(&linear.point[6..])
     } else {
         Vec::new()
     };
     let low = eq_e4(&linear.point[..6]);
     let tau_lo = eq_e4(&v.tau[3..9]);
-    let tau_hi = if codes.is_none() {
+    let mut tau_hi = if dense_weights {
         eq_e4(&v.tau[9..])
     } else {
         Vec::new()
@@ -446,6 +447,12 @@ pub(crate) fn prove(
         None | Some(Err(crate::ProveError::Unsupported)) => None,
         _ => return None,
     };
+    // A prepared kernel owns its weights. A streamed CPU fallback
+    // evaluates them from the point, so neither needs these two arrays.
+    if codes.is_some() && resident.is_some() {
+        high = Vec::new();
+        tau_hi = Vec::new();
+    }
     let mut recovered = zeroize::Zeroizing::new(Vec::new());
     let digits = if device_range.is_none() && digits.is_empty() && codes.is_none() {
         recovered.resize(shape.size * 64, 0);
@@ -518,7 +525,7 @@ pub(crate) fn prove(
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
     if let Some(device) = engine
-        .filter(|_| codes.is_none() && !leaf && (resident.is_none() || device_range.is_some()))
+        .filter(|_| !leaf && (device_range.is_some() || (codes.is_none() && resident.is_none())))
     {
         let input = crate::stage1::Radix4Tail {
             digits,
@@ -704,8 +711,10 @@ mod tests {
                 target = target.add(w.scale(signed60(code as i128 - 43690)));
             }
             linear.target = target;
-            let codes: Vec<[u16; 64]> = digits.chunks_exact(512).map(|ring|
-                core::array::from_fn(|i| code(&ring[8*i..8*i+8]) as u16)).collect();
+            let codes: Vec<[u16; 64]> = digits
+                .chunks_exact(512)
+                .map(|ring| core::array::from_fn(|i| code(&ring[8 * i..8 * i + 8]) as u16))
+                .collect();
             let run = |privacy, compact| {
                 let mut tr = tr.clone();
                 let mut sink = E4Sink::default();

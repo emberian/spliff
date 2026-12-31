@@ -13,6 +13,31 @@ Both one-core verifiers accepted both original receipts. Each rejected
 every mutation. Wasm linear memory reached 2.24 GiB and 2.26 GiB,
 respectively, including the verification key and the mutation trials.
 
+## Linked B4 relations
+
+These are fresh encodings of the same captures with the public starting
+digest and explicit certificate target. The sizes above refer to the
+original proof format and measurements.
+
+| Slot | Tables | Link descriptors | Link bytes | Relation bytes | Statement bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 482658242 | 41 | 328,610 | 9,041,708 | 31,760,688 | 11,537 |
+| 482653434 | 42 | 390,302 | 10,732,225 | 36,403,120 | 8,281 |
+
+For 482658242 the original measurement recorded 84,641,148 relation
+bytes. The checkout immediately before this change already produced
+53,743,668 bytes with 1,488,595 descriptors. Grouping interleaved copies
+and pins into strided runs reduced the link payload from 31,728,110 to
+9,041,708 bytes. The remaining 22,718,980 bytes include matrices,
+schedules, memories and ROMs. Link bytes are the difference between
+canonical encodings with and without the bindings.
+
+A separate matrix per eight validators would use 121 tables and
+42,114,611 bytes for 482658242. Instead, each group of four votes selects
+one of 16 precomputed points. All 161 groups share one lookup table.
+The group index is fixed, and each selection uses the public rank bits.
+The key includes every subset and is independent of the signer bitmap.
+
 ## What the proof covers
 
 | Slot | FEC signatures | FastFinal target | Signers | Journal records | Source → destination | Amount in base units |
@@ -30,7 +55,8 @@ and the BLS12-381 aggregation and pairing check. On the bank side, the
 original key fixed the initial lattice, account identities and hash tree
 shapes. Current keys take the initial lattice digest as a public input.
 Every non-guest change uses all 32 BLAKE3 XOF output blocks per live
-image. The 32 Twist lanes check 32 coordinates at each of 32 addresses.
+image. The current journal batches six pairs of account images per
+lattice update and links all 1,024 coordinates across groups.
 The VM consumes the resulting lattice and executes the selected transfer
 in 38 sBPFv3 instructions. The resulting bank hash must match the signed
 footer.
@@ -94,6 +120,7 @@ both block directories and the three shred files. Install the Rust
 set -eu
 export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 export RAYON_NUM_THREADS=16 SPLIFF_FOLDED_TIMINGS=1
+export MALLOC_ARENA_MAX=6 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=131072
 cargo build --locked -j16 --release -p spliff-cli --bin spliff
 CARGO_PROFILE_RELEASE_LTO=fat \
 RUSTFLAGS="-C target-feature=+simd128 -C opt-level=3 -C lto=fat -C codegen-units=1 -C embed-bitcode=yes -C strip=symbols" \

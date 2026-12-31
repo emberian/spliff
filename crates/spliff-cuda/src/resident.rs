@@ -1104,6 +1104,10 @@ impl ResidentFold for State<'_> {
         self.privacy == PrivacyMode::ZkStructuralZeroSkip
     }
 
+    fn retain_b4_yg(&mut self) {
+        self.w0.select_yg(&mut self.gpu, self.layout.ygz_total);
+    }
+
     fn retain_w0(&mut self, source: W0Source) {
         let len = match source {
             W0Source::C => self.layout.c_total,

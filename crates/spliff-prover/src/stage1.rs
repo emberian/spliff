@@ -523,10 +523,13 @@ pub trait ResidentFold {
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>, ProveError> {
         Err(ProveError::Unsupported)
     }
-    /// Can this resident session use both retained trees to encode B4 W0?
+    /// Can this session encode B4 W0 using its retained trees?
     fn supports_b4_w0(&self) -> bool {
         false
     }
+
+    /// Keep the Y and G planes for B4, including the fresh Gram pads.
+    fn retain_b4_yg(&mut self) {}
 
     /// Select the source of the next sequence of tree batches. A device
     /// may retain these digits until the coefficient challenges are known.
@@ -712,6 +715,16 @@ pub trait DigitsHandle {
     /// One product per logical block. The row stride is key.len() / S1_RANK,
     /// which may exceed the block width passed to resident_digits.
     fn blocks(&self, key: &[[u64; 128]]) -> Result<Vec<BlockSpectrum>, ProveError>;
+
+    /// An optional logical-to-physical map lets identical zero blocks
+    /// share a single inverse transform as well as the frequency dot.
+    fn indexed_blocks(
+        &self,
+        key: &[[u64; 128]],
+    ) -> Result<(Vec<BlockSpectrum>, Option<&[usize]>), ProveError> {
+        Ok((self.blocks(key)?, None))
+    }
+
     fn partials(
         &self,
         weights: &[spliff_core::E4],

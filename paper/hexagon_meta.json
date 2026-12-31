@@ -10,6 +10,23 @@
   "texlive_engine": "pdflatex",
   "sections": 8,
   "appendices": 2,
+  "pages": 24,
+  "keywords": [
+    "interactive proofs",
+    "folding schemes",
+    "lattice-based cryptography",
+    "Module-SIS",
+    "Module-LWE",
+    "zero-knowledge proofs",
+    "post-quantum cryptography",
+    "Boolean circuits",
+    "Lean 4",
+    "machine-checked proof",
+    "zkVM",
+    "verifiable computation"
+  ],
+  "attribution": "Predominantly AI-generated work directed and co-authored by Ember Arlynx.",
+  "concept_doi": "10.5281/zenodo.25770422",
   "bundle_files": [
     "main.tex",
     "main.bbl",
@@ -28,10 +45,13 @@
     "data/cuda.tex",
     "data/facts.tex",
     "data/fleet.tex",
-    "data/peers.tex",
+    "data/graph.tex",
+    "data/profiles.tex",
     "data/rv64im.tex",
     "data/standalone.tex",
     "data/verifier.tex",
     "data/width.tex"
-  ]
+  ],
+  "bundle_bytes": 64685,
+  "bundle_sha256": "a43f74c5150219939a3825a590a0172ea222a7634d1dbef8aeda70ab3fe542d9"
 }

@@ -1,7 +1,7 @@
 //! FIPS 204 ML-DSA-44 for 32-byte messages and the empty context.
 //! The public key and message determine ExpandA, NTT(t1) and mu in
 //! verification-key preprocessing. No signature values are pinned.
-use super::*;
+use super::{sponge::*, *};
 use ml_dsa::{Keypair, MlDsa44, Signer, SigningKey};
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
@@ -24,7 +24,6 @@ const MAX_Z: i64 = (1 << 17) - 78 - 1;
 const PUBLIC: usize = 1312 + 32;
 const PITCH: usize = PUBLIC + 2420;
 type Poly = [i64; 256];
-type State = [u64; 25];
 
 // Encode an integer scalar as signed byte digits. All callers
 // have |scalar| < 2^39, including the shifted quotient weights.
@@ -68,27 +67,6 @@ fn pin(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
             u64::from_le_bytes(data),
         ));
     }
-}
-
-fn padded(tail: &[u8]) -> [u8; 136] {
-    let mut block = [0; 136];
-    block[..tail.len()].copy_from_slice(tail);
-    block[tail.len()] = 31;
-    block[135] |= 128;
-    block
-}
-fn shake(states: &mut Vec<State>, message: &[u8]) -> State {
-    let blocks = message.chunks_exact(136);
-    let last = padded(blocks.remainder());
-    let mut s = [0; 25];
-    for chunk in blocks.chain([last.as_slice()]) {
-        for (lane, b) in s.iter_mut().zip(chunk.chunks_exact(8)) {
-            *lane ^= u64::from_le_bytes(b.try_into().unwrap());
-        }
-        states.push(s);
-        keccak::f1600(&mut s);
-    }
-    s
 }
 
 fn unpack(bytes: &[u8], i: usize, bits: usize) -> i64 {
@@ -227,25 +205,6 @@ fn record(sig: &[u8], params: &Parameters) -> Result<Record> {
 const KECCAK: u16 = 0;
 const OUT: u32 = 2;
 const INPUT: u32 = OUT + 1600;
-const RATE: u32 = 1088;
-const BLOCK: u32 = 2 + RATE;
-const XOR: u32 = BLOCK + RATE;
-fn absorb() -> TableSpec {
-    let mut t = table("shake256_absorb", 2 * RATE);
-    t.num_wires += 2 * RATE;
-    for j in 0..RATE {
-        let (a, b, dst) = (2 + j, BLOCK + j, XOR + j);
-        let carry = dst + RATE;
-        t.forward_schedule.push(BitSliceOp::SkipAdd {
-            dst_lo: dst,
-            dst_hi: carry,
-            inputs: [a, a, b, b, 0, 0, 0],
-        });
-        linear(&mut t, [(a, 1), (b, 1), (carry, -2), (dst, -1)]);
-    }
-    t
-}
-
 const SEED: u32 = 2 + 8 * PUBLIC as u32;
 const DIGEST: u32 = SEED + 256;
 const HINTS: u32 = DIGEST + 256;
@@ -394,13 +353,9 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
         },
     );
     let (challenge, clock) = challenge(&mut w, &records, public.to_vec());
-    let absorption = record_rows(
-        &mut w,
-        absorb(),
-        7 * n,
-        None,
-        &records,
-        move |records, i, row| {
+    let mut links = vec![];
+    let absorption = absorb(&mut links, |t| {
+        record_rows(&mut w, t, 7 * n, None, &records, move |records, i, row| {
             let rec = &records[i / 7];
             let j = i % 7;
             let last;
@@ -415,9 +370,8 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
                 row.put(lane ^ u64::from_le_bytes(b.try_into().unwrap()), 64);
             }
             row.bytes(bytes);
-        },
-    );
-    let mut links = vec![];
+        })
+    });
     let ntt = ntt::attach(&mut w, &records, &params, &mut links);
     sample::attach(&mut w, &records, &params, ntt, &mut links);
     // Keep the message, mu and mixed public keys record-specific. A

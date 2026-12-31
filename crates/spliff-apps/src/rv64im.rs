@@ -52,6 +52,9 @@ fn image(guest: &str) -> Result<&'static [u8]> {
 
 #[derive(Clone, Copy)]
 struct Decoded {
+    // The ROM is immutable. Normalize and validate the encoding once
+    // even when the same instruction retires millions of times.
+    tag: u32,
     op: u32,
     rd: usize,
     a: usize,
@@ -77,14 +80,17 @@ fn decode(i: u32) -> Decoded {
         _ => s(i >> 20, 12),
     };
     let reg = |n: u32| ((i >> n) & 31) as usize;
+    let f = i >> 12 & 7;
+    let high = i >> 25;
     Decoded {
+        tag: relation::opcode_fields(op, f, high),
         op,
         rd: if matches!(op, 0x23 | 0x63) { 0 } else { reg(7) },
         a: reg(15),
         b: reg(20),
         imm,
-        f: i >> 12 & 7,
-        high: i >> 25,
+        f,
+        high,
     }
 }
 
@@ -218,6 +224,7 @@ fn interpret(
             }
         }
         let &Decoded {
+            tag,
             op,
             rd,
             a,
@@ -226,7 +233,7 @@ fn interpret(
             f,
             high,
         } = rom.get(idx).ok_or("PC outside image")?;
-        if relation::opcode(rom[idx]) == 0 && op != 0x73 {
+        if tag == 0 && op != 0x73 {
             return Err(format!("illegal instruction at {pc:x}").into());
         }
         let (x, y) = (state.regs[a], state.regs[b]);

@@ -70,6 +70,7 @@ pub(super) fn report(slot: u64, target: u64) {
         "  slot={slot} certificate_target={target} certificate={scope} same_slot_finality={}",
         slot == target
     );
+    println!("  One single-frame guest checks a selected net change with signer privileges assumed.");
 }
 
 #[cfg(test)]

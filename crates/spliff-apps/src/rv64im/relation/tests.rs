@@ -996,6 +996,125 @@ fn signed_branch_jumps_and_subword_memory() -> Result<()> {
 }
 
 #[test]
+fn register_shift_costs() {
+    // Include the result and exclude the two live-in registers. The old
+    // (hints, links) were (400, 5), (392, 5), (458, 7) for SLL/SRL/SRA.
+    for (op, hints, products, wires, fill) in [(0x33, 148, 2, 276, 18), (0x3b, 82, 1, 114, 16)] {
+        for (top, f) in [(0, 1), (0, 5), (32, 5)] {
+            let (t, links, slot) = isolated(decode(rtype(op, f, top, 3, 1, 2)));
+            assert_eq!((t.num_hints - 128, links.len()), (hints, products));
+            assert_eq!(
+                t.num_wires - slot.z,
+                wires + if top == 32 { fill } else { 0 }
+            );
+            assert_eq!(t.onehot_chunks.len(), 2);
+            assert_eq!(t.onehot_chunks[0].log_width, 4);
+            assert_eq!(t.onehot_chunks[1].log_width, products as u8);
+        }
+    }
+}
+
+#[test]
+fn register_shifts_all_counts() {
+    for op in [0x33, 0x3b] {
+        for (top, f) in [(0, 1), (0, 5), (32, 5)] {
+            let d = decode(rtype(op, f, top, 3, 1, 2));
+            let shift = shift::Shift::new(opcode(d)).unwrap();
+            let (t, links, slot) = isolated(d);
+            assert!(links.iter().all(|l| matches!(
+                l,
+                WireLink::Product {
+                    a_bits: 32,
+                    b_bits: 16,
+                    ..
+                }
+            )));
+            for x in [
+                0,
+                1,
+                1 << 31,
+                i64::MIN as u64,
+                u64::MAX,
+                0x0123_4567_89ab_cdef,
+                0xfedc_ba98_7654_3210,
+            ] {
+                for y in (0..64).chain([u64::MAX]) {
+                    let s = y as u32;
+                    let z = match opcode(d) {
+                        0xb3 => x.wrapping_shl(s),
+                        0x2b3 => x.wrapping_shr(s),
+                        0x6b3 => (x as i64).wrapping_shr(s) as u64,
+                        0xbb => (x as i32).wrapping_shl(s) as u64,
+                        0x2bb => (x as u32).wrapping_shr(s) as i32 as u64,
+                        0x6bb => (x as i32).wrapping_shr(s) as u64,
+                        _ => unreachable!(),
+                    };
+                    let mut buf = [0; 5];
+                    let mut r = Row {
+                        data: &mut buf,
+                        pos: 0,
+                    };
+                    r.put(x, 64);
+                    r.put(y, 64);
+                    r.put(z & (u64::MAX >> (64 - slot.width)), slot.width as usize);
+                    shift.write(&mut r, x, y);
+                    assert_eq!(r.pos, t.num_hints as usize);
+                    let h: Vec<_> = (0..r.pos)
+                        .map(|i| buf[i / 64] >> (i % 64) & 1 != 0)
+                        .collect();
+                    let mut row = t.checked_row(&[], &h).unwrap();
+                    assert!(products_valid(&links, 0, &row));
+                    for (i, wire) in slot.result.unwrap().into_iter().enumerate() {
+                        assert_eq!(row[wire as usize], z >> i & 1 != 0);
+                    }
+                    // With x=0, a different valid digit gives the same products
+                    // and result. Only its equations against y can reject it.
+                    if x == 0 {
+                        for chunk in &t.onehot_chunks {
+                            let start = chunk.base_wire as usize;
+                            let range = start..start + (1 << chunk.log_width);
+                            row[range.clone()].rotate_left(1);
+                            assert!(!t.check_assignment(&row));
+                            row[range].rotate_right(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn register_shift_rejects_tampering() -> Result<()> {
+    // SRA of -2^31 by 17 uses both a partial and a whole group of sign fill.
+    let code = program(&[0x800000b7, 0x01100113, rtype(0x33, 5, 32, 3, 1, 2), 0x73]);
+    let (w, vk, mut proof) = accepted("sra", &code, 3);
+    let z = ((-1i64 << 31) >> 17) as u64;
+    let forged = substituted("sra", &code, 3, z ^ 1)?;
+    assert!(!vk.verify(&forged.statement, &proof));
+    *proof.last_mut().unwrap() ^= 1;
+    assert!(!vk.verify(&w.statement, &proof));
+    assert!(matches!(
+        prove(&forged.srel, &forged.statement, &forged.streams()),
+        Err(ProveError::InvalidRow)
+    ));
+
+    // Changing bit 31 of the rotated low limb as well makes the mux
+    // consistent with the wrong result. The product link must still fail.
+    let Site { id, row, slot } = sites(&code, 3)[2];
+    let bit = hint(&w.srel.tables[id], slot.aux) + 16 + 4 + 31;
+    let changed = Patched::hints(forged.streams[id].as_ref(), row as u64, bit, &[true]);
+    let mut streams = forged.streams();
+    streams[id] = &changed;
+    locally_valid(&forged, &streams);
+    assert!(matches!(
+        prove(&forged.srel, &forged.statement, &streams),
+        Err(ProveError::Sumcheck)
+    ));
+    Ok(())
+}
+
+#[test]
 fn shift_counts_and_m_routing() -> Result<()> {
     let mut words = vec![0x89abc0b7, 0xdef08093];
     for op in [0x33, 0x3b] {

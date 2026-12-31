@@ -57,6 +57,20 @@ fn and_relation() -> SrelBundle {
 
 const SECRET: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// The public bits, then the trailer that states the row count of each table.
+fn counted(s: &SrelBundle, public: &[u8], payload: &[u8], rows: &[u64]) -> Vec<u8> {
+    let mut stmt = public.to_vec();
+    stmt.extend(b"SPLIFF-APP\x01");
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend((payload.len() as u64).to_le_bytes());
+    stmt.extend(payload);
+    for n in rows {
+        stmt.extend(n.to_le_bytes());
+    }
+    stmt
+}
+
 #[test]
 fn direct_receipt_is_masked_and_fresh_for_the_same_witness() {
     let s = and_relation();
@@ -64,7 +78,7 @@ fn direct_receipt_is_masked_and_fresh_for_the_same_witness() {
     let engine = CpuEngine::new();
     let profile = TerminalProfile::default();
     let n = 32u64;
-    let stmt = vec![0xaa; n as usize / 8];
+    let stmt = counted(&s, &vec![0xaa; n as usize / 8], &[], &[n]);
     let prove = || {
         try_prove_hiding(
             &engine,
@@ -105,7 +119,7 @@ fn direct_receipt_is_masked_and_fresh_for_the_same_witness() {
 fn folded_candidates(columns: u8, profile: TerminalProfile) {
     let vk = VerifierKey::from_srel(and_relation());
     let engine = CpuEngine::new();
-    let stmt = [0b10];
+    let stmt = counted(&vk.srel, &[0b10], &[], &[2]);
     let prove = |secret| {
         let w = Witness { rows: 2, secret };
         let receipt = if columns == 3 {
@@ -219,9 +233,10 @@ fn hiding_routes_uniform_columns_to_a_single_terminal_column() {
 fn folded_link_pads() {
     let vk = VerifierKey::from_srel(lookup_relation());
     let profile = TerminalProfile::ZeroAbortZk;
+    let stmt = counted(&vk.srel, &[], &[], &[1]);
     let prove = || {
-        let bytes = prove_folded_standalone(&vk, &[], &[&Lookup(6)], profile).unwrap();
-        assert!(vk.verify_hiding(&[], &bytes, profile));
+        let bytes = prove_folded_standalone(&vk, &stmt, &[&Lookup(6)], profile).unwrap();
+        assert!(vk.verify_hiding(&stmt, &bytes, profile));
         let p = SpliffProof::from_bytes(&bytes).unwrap();
         assert_eq!(p.columns, 3);
         p
@@ -230,7 +245,7 @@ fn folded_link_pads() {
     let b = prove();
     assert_ne!(a.sumcheck_rounds[0], b.sumcheck_rounds[0]);
     a.sumcheck_rounds[0] = b.sumcheck_rounds[0];
-    assert!(!vk.verify_hiding(&[], &a.to_bytes(), profile));
+    assert!(!vk.verify_hiding(&stmt, &a.to_bytes(), profile));
 }
 
 /// One row reads a 16-entry ROM at a private two-digit address and
@@ -326,13 +341,14 @@ fn direct_linked_receipt_hides_a_one_row_rom_read() {
     let vk = VerifierKey::from_srel(s.clone());
     let engine = CpuEngine::new();
     let profile = TerminalProfile::default();
+    let stmt = counted(&s, &[], &[], &[1]);
     let mut lengths = vec![];
     for addr in [5usize, 14] {
         let prove = || {
             try_prove_hiding(
                 &engine,
                 &s,
-                &[],
+                &stmt,
                 &[&Lookup(addr)],
                 PrivacyMode::ZkConstantTime,
                 profile,
@@ -342,10 +358,10 @@ fn direct_linked_receipt_hides_a_one_row_rom_read() {
         let (first, second) = (prove(), prove());
         for receipt in [&first, &second] {
             assert!(vk.masks_transcript(receipt));
-            assert!(vk.verify_hiding(&[], receipt, profile));
+            assert!(vk.verify_hiding(&stmt, receipt, profile));
         }
-        let a = link_messages(&vk, &[], &first);
-        let b = link_messages(&vk, &[], &second);
+        let a = link_messages(&vk, &stmt, &first);
+        let b = link_messages(&vk, &stmt, &second);
         let entry = E4::from_scalar(rom_entry(addr) as u64);
         assert!(a[0] != entry && b[0] != entry);
         assert!(!a.contains(&entry) && !b.contains(&entry));
@@ -383,17 +399,18 @@ fn direct_linked_receipt_hides_a_one_row_rom_read() {
 fn every_link_message_of_a_direct_receipt_is_bound() {
     let s = lookup_relation();
     let vk = VerifierKey::from_srel(s.clone());
+    let stmt = counted(&s, &[], &[], &[1]);
     let receipt = try_prove_hiding(
         &CpuEngine::new(),
         &s,
-        &[],
+        &stmt,
         &[&Lookup(9)],
         PrivacyMode::ZkConstantTime,
         TerminalProfile::default(),
     )
     .unwrap();
-    assert!(vk.verify(&[], &receipt));
-    let count = link_messages(&vk, &[], &receipt).len();
+    assert!(vk.verify(&stmt, &receipt));
+    let count = link_messages(&vk, &stmt, &receipt).len();
     let parsed = SpliffProof::from_bytes(&receipt).unwrap();
     for i in 0..count {
         let mut bad = parsed.clone();
@@ -405,14 +422,14 @@ fn every_link_message_of_a_direct_receipt_is_bound() {
         };
         let limb = &mut slot.0[4 * (i % 2)];
         *limb = spliff_core::field::add60(*limb, 1);
-        assert!(!vk.verify(&[], &bad.to_bytes()), "link message {i} is free");
+        assert!(!vk.verify(&stmt, &bad.to_bytes()), "link message {i} is free");
     }
     // A receipt for another address does not verify under a statement it
     // was not made for, and the format tag alone decides nothing else.
-    assert!(!vk.verify(b"other", &receipt));
+    assert!(!vk.verify(&counted(&s, &[], b"other", &[1]), &receipt));
     let mut folded_header = spliff_core::PROOF_MAGIC.to_vec();
     folded_header.extend([0; 64]);
     folded_header.extend([TerminalProfile::default() as u8, 4]);
     assert!(vk.masks_transcript(&folded_header));
-    assert!(!vk.verify_hiding(&[], &folded_header, TerminalProfile::default()));
+    assert!(!vk.verify_hiding(&stmt, &folded_header, TerminalProfile::default()));
 }

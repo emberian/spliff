@@ -417,7 +417,12 @@ fn prove_routed(
     if counts.iter().any(|&c| c == 0) {
         return Err(ProveError::Layout);
     }
-    let fold = || {
+    let fold_or_b4 = || {
+        // Keep the test-only public-tie checks on the same column
+        // schedule as the application, including for a relabelled claim.
+        let b4 = engine.accelerated_b4()
+            && spliff_verify::b4_folded::bundle_eligible(srel, &counts)
+            && (counts[0] >= 1024 || srel.has_link_protocol() || counts.len() > 1);
         folded::prove_with_width(
             Some(engine),
             &vk,
@@ -426,21 +431,9 @@ fn prove_routed(
             privacy,
             profile,
             false,
-            false,
+            b4,
             claimed,
         )
-    };
-    let fold_or_b4 = || {
-        if claimed.is_none()
-            && engine.accelerated_b4()
-            && spliff_verify::b4_folded::bundle_eligible(srel, &counts)
-            && (counts[0] >= 1024 || srel.has_link_protocol() || counts.len() > 1)
-        {
-            return prove_b4_standalone_with_engine(
-                engine, &vk, statement, streams, privacy, profile,
-            );
-        }
-        fold()
     };
     if srel.has_uniform_columns() {
         return fold_or_b4();

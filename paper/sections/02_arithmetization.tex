@@ -6,7 +6,7 @@ The same principle handles carries and table reads with sparse integer rows.
 
 \subsection{A Two-Column Circuit and Batched Relation}
 
-Consider $K=2$ parallel executions of a circuit combining a Boolean \textsc{and}/\textsc{xor} gate on independent input bits $(a,b)$ with an independently chosen address into a four-entry public read-only memory (ROM) $\mathcal T=(9,4,6,2)$:
+Consider $K=2$ parallel executions of a circuit combining a Boolean \textsc{and}/\textsc{xor} gate on independent input bits $(a,b)$ with an independently chosen address into a four-entry public read-only memory (ROM) $\mathcal T=(9,4,6,2)$.
 \begin{center}
 \fontsize{7.0}{8.5}\selectfont\setlength{\tabcolsep}{1.6pt}
 \begin{tabular}{@{}lcccl@{}}
@@ -27,7 +27,7 @@ $(Ow)_1$ & $6$ & $9$ & $9e_0+4e_1+6e_2+2e_3$ & $= U_{1,c}$\\
 Each column stores $M=7$ coordinates $w=(a,b,z,\allowbreak e_0,\dots,e_3)\tp$, where $z=a\land b$ and $(e_0,\dots,e_3)$ is a one-hot indicator (with no relation decoding $(a,b)$ as the ROM address).
 A shared expansion matrix $L\in\Z^{8\times 7}$ copies the seven stored coordinates and inserts the virtual parity $x=a+b-2z$ after $z$, giving $N=8$ virtual wires $v=Lw=(a,b,z,x,\allowbreak e_0,\dots,e_3)\tp$.
 Two linear port rows $O_0=(0,0,0,\allowbreak 1,1,1,1)$ and $O_1=(0,0,0,\allowbreak 9,4,6,2)$ enforce one-hotness and the ROM read against the target matrix $U=\bigl(\begin{smallmatrix}1&1\\6&9\end{smallmatrix}\bigr)$.
-Column $0$ at $(a,b)=(1,1)$ and address $2$ yields $v_0=(1,1,1,0,\allowbreak 0,0,1,0)\tp$ with $v_0\tp v_0=\one\tp v_0=4$ and $Ow_0=(1,6)\tp$; column $1$ at $(a,b)=(1,0)$ and address $0$ yields $v_1=(1,0,0,1,\allowbreak 1,0,0,0)\tp$ with $v_1\tp v_1=\one\tp v_1=3$ and $Ow_1=(1,9)\tp$.
+Column $0$ at $(a,b)=(1,1)$ and address $2$ yields $v_0=(1,1,1,0,\allowbreak 0,0,1,0)\tp$ with $v_0\tp v_0=\one\tp v_0=4$ and $Ow_0=(1,6)\tp$. Column $1$ at $(a,b)=(1,0)$ and address $0$ yields $v_1=(1,0,0,1,\allowbreak 1,0,0,0)\tp$ with $v_1\tp v_1=\one\tp v_1=3$ and $Ow_1=(1,9)\tp$.
 We denote this two-column instance by $\mathsf{Ex}$.
 
 In general, fix a table layout and public targets for $K$ columns.
@@ -56,9 +56,9 @@ In particular, \code{compileDagWithPorts_sat_iff} allows overlapping one-hot sel
 Integer bitness supports exact arithmetic at bit, popcount, word, and byte granularities while presenting \eqref{eq:relation} unchanged to the prover.
 
 \paragraph{Bit gates, skip adders, and popcounts.}
-For certified bits $a$ and $b$ (or $a,b,c$), requiring $s-2z\in\B$ on $s=a+b$ (or $s=a+b+c$) forces $z=\lfloor s/2\rfloor\in\B$ because $s\in[0,3]$ has a unique quotient and remainder on division by two; in $\mathsf{Ex}$, $a+b-2z\in\B$ certifies both $z=a\land b$ and $x=a\oplus b$.
+For certified bits $a$ and $b$ (or $a,b,c$), requiring $s-2z\in\B$ on $s=a+b$ (or $s=a+b+c$) forces $z=\lfloor s/2\rfloor\in\B$ because $s\in[0,3]$ has a unique quotient and remainder on division by two. In $\mathsf{Ex}$, $a+b-2z\in\B$ certifies both $z=a\land b$ and $x=a\oplus b$.
 For multi-operand bit column $j$, a five-input skip adder combines five input bits with two lower carries, $p_j=\sum_{\ell=1}^5 b_{\ell j}+l_{j-1}+h_{j-2}$ and $y_j=p_j-2l_j-4h_j$ (missing carries zero).
-Storing $(l_j,h_j)$ and testing only $l_j,y_j\in\B$ forces $h_j\in\B$ by induction: $p_j\in[0,7]$ implies $4h_j=p_j-2l_j-y_j\in[-3,7]$, whose only multiples of $4$ are $0$ and $4$.
+Storing $(l_j,h_j)$ and testing only $l_j,y_j\in\B$ forces $h_j\in\B$ by induction. Indeed $p_j\in[0,7]$ implies $4h_j=p_j-2l_j-y_j\in[-3,7]$, whose only multiples of $4$ are $0$ and $4$.
 More generally, because binary positional representation on $[0,2^w-1]$ is injective, counting $1\le k\le 31$ certified bits $b_1,\dots,b_k\in\B$ requires $w=\lfloor\log_2 k\rfloor+1\le 5$ stored output bits $y_0,\dots,y_{w-1}\in\B$ and one exact linear port $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ with no quadratic \textsc{and} gates (\code{SsaFusion.multi_xor_witness}).
 
 \paragraph{Weighted-word decomposition and bilinear permutation rows.}
@@ -85,7 +85,7 @@ Setting $c_0=0$, there exist intermediate bit carries $c_1,\dots,c_7\in\B$ satis
  \qquad 0\le i<8,
 \end{equation}
 with $c_8=\mathrm{out}$ if and only if $[a]+[b]=[s]+2^{64}\mathrm{out}$.
-Because $a_i+b_i+c_i\in[0,511]$, successive divisions by $256$ fix every intermediate byte and carry uniquely, and weighting \eqref{eq:byte} by $256^i$ telescopes internal carries (\cref{tab:bytes} in \cref{app:secondary}); subtraction applies \eqref{eq:byte} to $[s]+[b]=[a]+2^{64}c_8$.
+Because $a_i+b_i+c_i\in[0,511]$, successive divisions by $256$ fix every intermediate byte and carry uniquely, and weighting \eqref{eq:byte} by $256^i$ telescopes internal carries (\cref{tab:bytes} in \cref{app:secondary}). Subtraction applies \eqref{eq:byte} to $[s]+[b]=[a]+2^{64}c_8$.
 Whereas zk8~\cite{zk8} proves circuits of byte-valued gates, here a 64-bit addition uses eight linear carry equations after byte range checks.
 
 \paragraph{Single static assignment (SSA).}
@@ -103,7 +103,7 @@ A writer link identifies the preceding write supplying a read on a small memory 
 
 \subsection{One-Hot Addressing, Linear ROM Reads, and Cycle Coverage}
 
-In a finite field of characteristic $p$ with $2^w\ge p+1$, summing $2^w$ indicator bits cannot distinguish $1$ active entry from $1+p$ active entries; over $\Z$, nonnegativity eliminates modular aliasing.
+In a finite field of characteristic $p$ with $2^w\ge p+1$, summing $2^w$ indicator bits cannot distinguish $1$ active entry from $1+p$ active entries. Over $\Z$, nonnegativity eliminates modular aliasing.
 For $N_{\rm rom}=2^w$ certified bits $e=(e_0,\dots,e_{N_{\rm rom}-1})\in\B^{N_{\rm rom}}$ on an active row,
 \begin{equation}\label{eq:pointer}
  \sum_{v<N_{\rm rom}} e_v = 1
@@ -113,11 +113,14 @@ For $N_{\rm rom}=2^w$ certified bits $e=(e_0,\dots,e_{N_{\rm rom}-1})\in\B^{N_{\
 requires zero additional quadratic rows once the indicators have been certified as bits.
 For an inactive row we require $\sum_v e_v=0$, and in a partially active panel adding the virtual bit $\mathit{active}-b\in\B$ pins every wire $b$ on inactive rows to $0$.
 Under a fold with $|\Alpha_{cj}|\le B_\alpha$, any linear port with $\norm{O_r}_1+|u_r|\le 2^w+1$ on binary inputs has folded residual magnitude at most $(2^w+1)KB_\alpha$, independent of table height $N$ ($8{,}522{,}955{,}776<2^{33}<P_{60}/2$ at $w=16,K=1{,}024,B_\alpha=127$).
-For $w=8,K=128,B_\alpha=127$, let $B_V=2(2^8+1)KB_\alpha=8{,}355{,}584$: the quadratic sum estimate $NB_V^2$ stays below $P_{60}/2$ at $8{,}256$ rows and exceeds it at $8{,}257$, where this sufficient signed-lifting bound runs out (\cref{sec:formal}).
+For $w=8,K=128,B_\alpha=127$, let $B_V=2(2^8+1)KB_\alpha=8{,}355{,}584$. The quadratic sum estimate $NB_V^2$ stays below $P_{60}/2$ at $8{,}256$ rows and exceeds it at $8{,}257$, where this sufficient signed-lifting bound runs out (\cref{sec:formal}).
 
 \paragraph{One-chunk Shout ROM reads and Hotwire cycle coverage.}
-Given a public ROM $\mathcal T$ of length $N_{\rm rom}=2^w$ addressed by a single chunk (as in Shout~\cite{twist}; cf.\ Williams and Xi~\cite[Lemma~3.3]{wx} for 2D positive-cone lookups), one-hotness makes both the read and the commitment gather linear: $t=\sum_v \mathcal T_v e_v=\mathcal T_y$ and $\sum_v A_{j,o+v}e_v=A_{j,o+y}$, as shown on $\mathsf{Ex}$ by $O_0w=1$ and $O_1w\in\{6,9\}$.
-Multi-chunk addresses  evaluate the multiway indicator product by index sumcheck, while Twist read/write memory~\cite{twist} accumulates preceding increments.
+Shout~\cite{twist} reads a public table $\mathcal T$ of length $2^w$ with one address chunk. A one-hot vector gives $t=\sum_v\mathcal T_v e_v=\mathcal T_y$.
+The commitment also selects one column, $\sum_v (A_{\rm key})_{j,o+v}e_v=(A_{\rm key})_{j,o+y}$, where $o$ is the first column of this selector.
+In $\mathsf{Ex}$, $O_0w=1$ and $O_1w\in\{6,9\}$.
+Williams and Xi~\cite[Lemma~3.3]{wx} give a two-dimensional positive-cone lookup.
+Multi-chunk addresses evaluate the multiway indicator product by index sumcheck, while Twist read/write memory~\cite{twist} accumulates preceding increments.
 
 In Hotwire's unordered table-linking argument~\cite{hotwire}, which separates execution-order linking from cycle coverage, the coverage component requires $T\le 2^b$ cycle indices $t_0,\dots,t_{T-1}\in[0,2^b)$ (with bit $i$ written $t_{j,i}$) to permute $\{0,\dots,T-1\}$.
 Defining $\eqw(r,j)=\prod_{i<b}(j_i r_i+(1-j_i)(1-r_i))$ for arbitrary $r\in\E^b$, permutation coverage is equivalent to the all-point identity
@@ -125,7 +128,7 @@ Defining $\eqw(r,j)=\prod_{i<b}(j_i r_i+(1-j_i)(1-r_i))$ for arbitrary $r\in\E^b
  \sum_{j<T} \eqw(r,t_j) = \sum_{u<T} \eqw(r,u)
  \qquad\text{for all }r\in\E^b,
 \end{equation}
-since evaluating at each Boolean corner $r\in\B^b$ forces every $u<T$ to appear at least once while length $T$ forbids duplicates; the verifier evaluates the right-hand side in $O(b)$ field operations via a prefix recurrence.
+since evaluating at each Boolean corner $r\in\B^b$ forces every $u<T$ to appear at least once while length $T$ forbids duplicates. The verifier evaluates the right-hand side in $O(b)$ field operations via a prefix recurrence.
 
 A fixed list with incorrect coverage gives a nonzero multilinear difference.
 The polynomial identity test at a single uniform random point thus misses it with probability at most $b/|\E|$ (\code{hotwire_cycle_random_point}).
@@ -134,9 +137,9 @@ The polynomial identity test at a single uniform random point thus misses it wit
 
 When a pre-fold link sumcheck over $\E$ (or its subfield $\E_4$) ends before $\Alpha$ is drawn, let $h$ be the equality vector at its challenge point restricted to the true $N$ rows, so the batched linear functional on stored coordinates is $\ell=L\tp h$ (with public offset $h\tp d_c$ and column weights $\eta_c$).
 Fix any linear functional $\ell$ on the $M$ stored coordinates after batching requested forms.
-One partial $z_c=\ell\tp w_c\in\E$ per column suffices to update this functional under scalar integer folds: $\ell\tp(W\Alpha)_{:,j}=\sum_{c<K}\Alpha_{cj}z_c$.
-For ring shifts the query family is larger: Lu, Yuan, and Ren~\cite{lu} give a converse for direct coefficient packing with exact linear updates.
-In $R_{60}$ of degree $64$, the constant coefficients $[X^0](X^s w)$ for $0\le s<k\le 64$ recover $w_0,-w_{63},\dots,-w_{65-k}$ (empty after $w_0$ at $k=1$); distinguishing their $p^k$ values requires at least $k$ base-field coordinates even with a nonlinear decoder (compared with eight base-field coordinates for one $\E$ partial, or four for $\E_4$).
+One partial $z_c=\ell\tp w_c\in\E$ per column suffices to update this functional under scalar integer folds since $\ell\tp(W\Alpha)_{:,j}=\sum_{c<K}\Alpha_{cj}z_c$.
+For ring shifts the query family is larger. Lu, Yuan, and Ren~\cite{lu} give a converse for direct coefficient packing with exact linear updates.
+In $R_{60}$ of degree $64$, the constant coefficients $[X^0](X^s w)$ for $0\le s<k\le 64$ recover $w_0,-w_{63},\dots,-w_{65-k}$ (empty after $w_0$ at $k=1$). Distinguishing their $p^k$ values requires at least $k$ base-field coordinates even with a nonlinear decoder (compared with eight base-field coordinates for one $\E$ partial, or four for $\E_4$).
 
 The binary \code{.srel} relation encodes the forward schedule, sparse constraints and links.
 The verifier key binds these bytes.

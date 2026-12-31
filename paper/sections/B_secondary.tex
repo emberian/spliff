@@ -1,11 +1,10 @@
+\clearpage
 \section{Parameters and Additional Measurements}\label{app:secondary}
 \suppressfloats[t]
 
-This appendix records the byte-carry addition table, live \code{TerminalProfile} parameters, Stage-1 B4 rank and radius bounds, shared-SSA $<100$~bits/instruction RV64IM guest measurements, Stage-1 diagnostic breakdowns, and the sBPFv3 settlement check.
+\subsection{Byte Carry and Commitment Parameters}
 
-\subsection{Byte-Carry Example, Terminal Profiles, and Stage-1 Radii}
-
-\Cref{tab:bytes} traces \eqref{eq:byte} on \texttt{0x01FF} $+$ \texttt{0x0102} $=$ \texttt{0x0301} over $[0,255]$.
+In \cref{tab:bytes} each byte sum fixes a carry bit. The carry out of byte zero changes the high byte from $2$ to $3$.
 
 \begin{table}[tb]
 \caption{Byte-carry addition of \texttt{0x01FF} and \texttt{0x0102} under \eqref{eq:byte} ($a_i,b_i,s_i\in[0,255]$). Bytes $i=2,\dots,7$ are zero.}\label{tab:bytes}
@@ -19,61 +18,66 @@ $i$ & $a_i$ & $b_i$ & $c_i$ & $s_i$ & $c_{i+1}$ & Both sides\\\midrule
 \end{tabular*}
 \end{table}
 
-\Cref{tab:profiles} lists the five \code{TerminalProfile} parameter tuples in \code{spliff-core/src/codec.rs} and \code{spliff-verify/src/terminal.rs}.
-Every v0.3.0 receipt opens a single terminal column.
-For $r>0$ direct sumcheck rounds, \code{CompactZk} and \code{ZeroAbortZk} prepend $12$ tie-mask rings and $r+1$ Libra pad rings before their Gaussian secret rings, whereas tags 3 and 4 draw $78$ centered 18-bit salt rings (incorporating the $12$ tie-mask rings) plus $r+1$ pad rings; folded leaves (\code{columns} $\in\{3,5\}$) use $r=0$ and Rice parameter $k=26$ across tags 1--4.
-Tag~4 (\code{StatisticalLhlZk72}) keeps a distinct retained wire tag and transcript byte while selecting the identical rank-26, 78-ring parameter tuple as tag~3 (\code{StatisticalLhlZk}); tag~5 (\code{CoSpliffZk}) is accepted only by \code{verify_co_spliff} on direct unlinked single tables.
+\Cref{tab:profiles} gives the terminal profiles in \code{codec.rs} and \code{terminal.rs}.
+The bank counts extra rings in the single opened column. At zero rounds it contains the secret and, for tags 1, 2 and 5, twelve rings for tie masks.
+For $r>0$ sumcheck rounds add $r+1$ pad rings.
+Tags 3 and 4 incorporate the masks in the salt and have different transcript bytes.
+The operator cutoff bounds the challenge operator norm.
+Rice coding writes $k$ low bits and a unary quotient per encoded integer. Folded receipts use $k=\factFoldRice{}$ for tags 1--4. Tag 5 selects the three-party direct verifier.
+For tag 2 each of the \factFoldZeroRings{} rings has 64 coefficients, so the folded response alone needs at least \factFoldZeroBytes{} bytes including the unary stop bits.
 
 \begin{table}[tb]
-\caption{[Implementation] Live \texttt{SPLF60} v2 \texttt{TerminalProfile} parameters (1-column terminal opening; folded \texttt{columns} $\in\{3,5\}$ use Rice $k=26$ for tags 1--4).}\label{tab:profiles}
+\caption{Terminal parameters for \texttt{SPLF60} v2. Secret and bank widths count rings. The displayed Rice parameter $k$ is for direct receipts.}\label{tab:profiles}
 \centering\fontsize{7.1}{8.7}\selectfont\setlength{\tabcolsep}{1.6pt}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
 \toprule
 Profile tag & Rank & Secret & Bank ($r{=}0$) & $k$ (dir.) & Op cut\\\midrule
-1 \texttt{CompactZk} & 22 & 24 & 36 & 24 & 80\\
-2 \texttt{ZeroAbortZk} & 24 & 26 & 38 & 25 & 160\\
-3 \texttt{StatisticalLhlZk} & 26 & 78 & 78 & 26 & 160\\
-4 \texttt{StatisticalLhlZk72} & 26 & 78 & 78 & 26 & 160\\
-5 \texttt{CoSpliffZk} (3p) & 26 & 109 & 121 & 30 & 24\\
+\dataset{profiles}
 \bottomrule
 \end{tabular*}
 \end{table}
 
-\Cref{tab:b4rank} lists both the deployed rank-6 Stage-1 B4 unconditioned radii (\code{b4_rank6_unconditioned_radii}, $M=2^{20},K=1{,}024,\tau=18,R=768$, $\bc=130\cdot127\cdot1{,}024=16{,}906{,}240$) and the dense-$R=256$ conditional consistency-radius calculation ($37\bc<\bu=1{,}016\bc<Q_{B4}/2$, $M=65{,}536$, $\bc=8{,}323{,}072$ at $K=256$ and $33{,}292{,}288$ at $K=1{,}024$) alongside candidate ranks (the proof leaves rank selection open).
+\Cref{tab:b4rank} separates the deployed bounds from a conditional calculation for dense projections.
+With $M=2^{20}$, the next multiple of $127\cdot1{,}024$ above $2^{14}\sqrt M$ is
+\[
+ \bc=130\cdot127\cdot1{,}024=16{,}906{,}240.
+\]
+This gives $\bs=4{,}397{,}262{,}305{,}280$ and $\bu=17{,}176{,}739{,}840$.
+The last two rows take $M=65{,}536$ and condition on the lower bound for a fixed nonzero vector under 256 dense rows. Their candidate ranks illustrate storage cost. Each block stores two 32-bit residues per entry in each of $\kappa$ rows of length $65{,}536$.
 
 \begin{table}[tb]
-\caption{[Proved margins / Candidate ranks] Deployed rank-6 Stage-1 B4 unconditioned radii ($M=2^{20}$) and dense-$R=256$ conditional consistency margins ($M=65{,}536$; key size in MiB/block at $0.5\kappa$).}\label{tab:b4rank}
+\caption{Stage 1 B4 radii in multiples of $\bc$. The derived key size is $0.5\kappa$ MiB per block.}\label{tab:b4rank}
 \centering\fontsize{7.1}{8.7}\selectfont\setlength{\tabcolsep}{1.6pt}
-\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
 \toprule
-Regime ($K$) & $\bc$ & $\bs$ or $\bs'$ & $\bu$ & $\kappa$ & Key\\\midrule
-Dep.\ ($1{,}024$) & $1.69{\times}10^7$ & $4.40{\times}10^{12}$ & $1.72{\times}10^{10}$ & $6$ & $3.0$\\
-Cond.\ ($256$) & $8.32{\times}10^6$ & $37\bc$ & $1{,}016\bc$ & $7{\to}4$ & $3.5{\to}2.0$\\
-Cond.\ ($1{,}024$) & $3.33{\times}10^7$ & $37\bc$ & $1{,}016\bc$ & $8{\to}5$ & $4.0{\to}2.5$\\
+Case & $K$ & $\bc$ & Cons. & Uniq. & $\kappa$ & MiB\\\midrule
+Deployed & 1,024 & 16,906,240 & 260,097 & 1,016 & \factBfourRank{} & 3.0\\
+Dense & 256 & 8,323,072 & 37 & 1,016 & 4--7 & 2--3.5\\
+Dense & 1,024 & 33,292,288 & 37 & 1,016 & 5--8 & 2.5--4\\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-\subsection{Shared-SSA RV64IM and Stage-1 Diagnostic Measurements}
+\subsection{Processor Receipts and Prover Costs}
 
-\Cref{tab:rv64im} reports standalone \factRvThreads{}-thread AMD EPYC Milan measurements on the shared-SSA RV64IM relations, where block-leader retirement tables, Shout constant windows, small-page writer links (recording the deterministic public access schedule in the key), paged Twist RAM, and inline product-link multiplication keep all eight guests below $100$ active committed bits per instruction (\factRvMinBitsInsn{}--\factRvMaxBitsInsn{}~b/i, rejecting all $25/25$ bit mutations per receipt).
+\Cref{tab:rv64im} lists the executions in \code{rv64im_ssa.csv}. Active bits count committed wires before padding. Allocating whole panels raises one row above 100 bits per instruction. The loop row specializes Fibonacci. The same binary uses \factRvGeneral{} active bits per instruction with the general compiler (\code{rv64im_ssa.md}). The state rollup uses a fixed \factRollupWires{}-wire relation replicated over 1,024 blocks and reports nominal guest instructions. The other guests use the execution-dependent relations of \cref{sec:arith}.
+The six-thread AMD EPYC Milan runs had one-minute loads of \factLoadMin{}--\factLoadMax{}. Proving excludes preparation. Verification uses the median of three warm calls on one pinned core.
 
 \begin{table*}[t]
-\caption{[Measured---Standalone RV64IM] Shared-SSA RV64IM guest receipts on \factRvThreads{} AMD EPYC Milan threads (\texttt{ZeroAbortZk}, \texttt{columns = 3}, explicit folding arity $K\in\{128,1{,}024\}$, 1 run per row; 1-core verification median of 3 calls pinned to CPU~24).}\label{tab:rv64im}
+\caption{Measured \texttt{ZeroAbortZk} receipts with \texttt{columns = 3}, one run per row. Active and padded counts are bits per instruction. MHz denotes millions of guest instructions proved per second. RSS is peak resident memory.}\label{tab:rv64im}
 \smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
 \toprule
-Guest & Instructions & $K$ & Bits/insn & Prove (ms) & Prove (MHz) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
+Guest & Instructions & $K$ & Active & Padded & Prove (ms) & MHz & KiB & Verify (ms) & RSS (MiB)\\\midrule
 \dataset{rv64im}
 \bottomrule
 \end{tabular*}
 \end{table*}
 
-\Cref{tab:cuda} isolates Stage-1 device intervals on an RTX 3080 across explicit arities $K\in\{128,256,1{,}024\}$ for $65{,}536$ compact-cone instances of SHA-256 ($20{,}272$ wires), BLAKE3 ($15{,}472$), SIMON-128~\cite{simoncipher} ($8{,}832$), and Keccak-$f[1600]$ ($40{,}000$), excluding PM60 opening.
-Widening $K$ from $128$ to $1{,}024$ lowers SHA-256 Stage-1 time from $97.95$~ms to \factCudaStageOneMS{}~ms (\factCudaStageOneRate{}~M instances/s); matched B4 kernels at $K=1{,}024$ gave \factTiled{}~ms (tiled) versus \factImma{}~ms (INT8 IMMA), while M2 Max Metal Stage~1 takes \factMetalStageOne{}~ms.
+\Cref{tab:cuda} isolates Stage 1 before the PM60 opening. Increasing $K$ reduces the number of panels. The SIMON row uses SIMON-128~\cite{simoncipher}. Keccak here counts 40,000 compact wires. The standalone relation in \cref{tab:standalone} uses \factKeccakStandalone{} wires.
 
 \begin{table*}[t]
-\caption{[Measured---Stage-1 diagnostic breakdown] RTX 3080 Stage-1 panel-reduction intervals for 65,536 compact-cone instances across explicit folding arities $K\in\{128,256,1{,}024\}$ (ms, 1 run/cell; excludes PM60 opening). Device intervals, panel counts, and rates (M instances/s) are at $K=1{,}024$.}\label{tab:cuda}
+\caption{Measured RTX 3080 panel reduction for 65,536 instances (ms, one run per cell). Device intervals, panel counts and rates in millions of instances per second use $K=1{,}024$.}\label{tab:cuda}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
 \toprule
@@ -85,11 +89,13 @@ Kernel & Wires & 128 & 256 & 1,024 & Trace & Binary & B4 & Fold & Digest & Panel
 \end{tabular*}
 \end{table*}
 
-\Cref{tab:apps} records three-worker M2 Max CPU Stage-1 reductions ($K=128$, excluding PM60 opening) for SLH-DSA-SHA2-128s~\cite{slh}, leanXMSS, ML-DSA-44~\cite{fips204}, and the earlier per-instruction RV64IM snapshot (where SHA-256 spanned $160$ retirement wires, $90{,}044$ RAM rows of width $228$, and $4{,}743{,}624$ byte-operation rows of width $74$, totaling $514.3$~bits/retirement before the compact rewrite in \cref{tab:rv64im}).
-Separately ([Measured]), Sinter~\cite{sinter} compiles Lean \code{PM60} and \code{Slot8} multiplications to $79$ and $5{,}880$ sBPFv3 instructions, verifying a four-row SHA-256-transcript opening on-chain in \factSplice{} compute units ($66{,}521$ executed instructions plus $1{,}401$ syscall units).
+\Cref{tab:apps} gives the corresponding CPU work for signature verification, including SLH-DSA~\cite{slh} and ML-DSA~\cite{fips204}. The units are signatures, each of which requires several tables.
+
+\paragraph{Local settlement.}
+Sinter~\cite{sinter} translates the Lean verifier to sBPFv3, the Solana virtual machine instruction set. A four-row opening with a SHA-256 transcript consumed \factSplice{} compute units in each of two local executors, Agave and Trjitt.
 
 \begin{table*}[t]
-\caption{[Measured---Stage-1 diagnostic breakdown] M2 Max three-worker CPU Stage-1 table reductions at arity $K=128$ (1 run each; excludes input preparation and PM60 opening). Units are signatures above the rule and retirements below it.}\label{tab:apps}
+\caption{Measured M2 Max CPU reductions at $K=128$ with three workers, one run each. The interval excludes input preparation and PM60 opening.}\label{tab:apps}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
 \toprule

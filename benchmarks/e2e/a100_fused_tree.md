@@ -45,11 +45,12 @@ tests check its transfer sizes and every range round.
 All 12 receipts passed `verify` and `verify_hiding` and rejected 25 of 25
 single-bit changes each. For each workload, the statement and relation
 files matched byte for byte across all runs. Proofs use fresh randomness.
-The example uses `ZkStructuralZeroSkip`. Separately, all 45 CUDA library
-tests passed on the integrated build, including the GPU tests normally
-marked ignored. They compared the fused tree output bit for bit with the
-CPU transform and dot products in both `ZkStructuralZeroSkip` and
-`ZkConstantTime`.
+The example uses `ZkStructuralZeroSkip`. The integrated builds passed
+45/45 CUDA library tests and then 46/46 after a test for retained W0
+coefficients was added. Both runs included the GPU tests normally marked
+ignored. They compared the fused tree output bit for bit with CPU
+transforms and dot products in `ZkStructuralZeroSkip` and `ZkConstantTime`.
+A separate rebuild with updated pinned uploads passed all 12 focused tests.
 
 ## Reproduction
 

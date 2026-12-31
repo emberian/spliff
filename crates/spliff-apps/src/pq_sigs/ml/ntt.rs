@@ -90,9 +90,12 @@ impl Key {
 const POLY: u32 = 23 * 256;
 const OUTPUT: u32 = 2 + POLY;
 
-// Reduce each public bit weight modulo Q before forming the integer sum.
-// Even five 23-bit inputs contribute <115 Q. Seven quotient bits suffice,
-// and no term needs a shift wider than the .srel format permits.
+// Each reduced bit weight lies in [0, Q), so N inputs sum to less
+// than 23*N*Q. This takes 7 quotient bits for the key and 9 for radix 16.
+const fn quotient_bits(n: usize) -> u32 {
+    (23 * n).next_power_of_two().ilog2()
+}
+
 fn dot<const N: usize>(inputs: [(i64, i64); N]) -> i64 {
     let mut sum = 0;
     for (value, k) in inputs {
@@ -102,14 +105,14 @@ fn dot<const N: usize>(inputs: [(i64, i64); N]) -> i64 {
     }
     sum
 }
-fn constrain_dot<const N: usize>(t: &mut TableSpec, inputs: [(u32, i64); N], out: u32, q: u32) {
-    let mut terms = Vec::new();
+fn dot_constraint<const N: usize>(inputs: [(u32, i64); N], out: u32, q: u32) -> SparseRow {
+    let mut terms = Vec::with_capacity(N * 23 * 3 + 64);
     for (base, k) in inputs {
         for j in 0..23 {
             weight(&mut terms, base + j, (k << j) % Q);
         }
     }
-    t.constraints.push(reduce(terms, out, q, 7));
+    reduce(terms, out, q, quotient_bits(N))
 }
 fn reduce(mut terms: Vec<(u32, i8, u8)>, out: u32, q: u32, width: u32) -> SparseRow {
     for j in 0..23 {
@@ -121,77 +124,81 @@ fn reduce(mut terms: Vec<(u32, i8, u8)>, out: u32, q: u32, width: u32) -> Sparse
     SparseRow::weighted(terms)
 }
 
-// Output i evaluates at 1753^(2*BitRev8(i)+1). Consecutive outputs
-// evaluate at x and -x, sharing their even and odd integer sums. Lift
-// each 6-bit limb separately so all 256 terms fit a single reduction.
-// Each half is < 128*(63+63+63+31)*Q. Bias only the difference by
-// 2^15 Q, leaving both quotients unsigned and strictly below 2^16.
-const _: () = assert!(128 * (3 * 63 + 31) < 1 << 15);
-const BIAS: i64 = Q << 15;
-static LIFTS: [[i64; 4]; 512] = {
-    let mut powers = [[0; 4]; 512];
-    let (mut i, mut x) = (0, 1i64);
-    while i < 512 {
-        powers[i] = [x, (x << 6) % Q, (x << 12) % Q, (x << 18) % Q];
-        x = x * 1753 % Q;
-        i += 1;
+const MID: u32 = OUTPUT + POLY;
+const DIV_BITS: u32 = quotient_bits(16);
+const AUX: u32 = MID + POLY;
+const STAGE_AUX: u32 = (DIV_BITS + 8) * 256;
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Columns,
+    Rows,
+}
+
+impl Stage {
+    // For i = 16*h + l, x = 1753^(2*BitRev8(i)+1) has x^16 independent
+    // of l. First evaluate each column at x^16, then row h at x:
+    // A(x) = sum_j x^j * sum_k a[16*k+j] * (x^16)^k.
+    fn inputs(self, i: usize) -> [(usize, i64); 16] {
+        let root = 2 * (i as u8).reverse_bits() as usize + 1;
+        let (base, stride) = match self {
+            Self::Columns => (i % 16, 16),
+            Self::Rows => (i / 16 * 16, 1),
+        };
+        from_fn(|j| {
+            let exponent = root * stride * j;
+            // ZETAS holds the first 256 powers in bit-reversed order.
+            let k = ZETAS[(exponent as u8).reverse_bits() as usize];
+            (
+                base + stride * j,
+                if exponent & 256 == 0 { k } else { Q - k },
+            )
+        })
     }
-    powers
-};
+
+    fn sums(self, a: &Poly) -> Poly {
+        from_fn(|i| dot(self.inputs(i).map(|(j, k)| (a[j], k))))
+    }
+}
 
 fn transform() -> TableSpec {
-    let mut t = table("ntt256", 2 * POLY + (16 + 8) * 256);
-    t.constraints = (0..256u32)
-        .into_par_iter()
-        .map(|i| {
-            let root = 2 * ((i as u8 & !1).reverse_bits() as usize) + 1;
-            let mut terms = Vec::with_capacity(256 * 23 * 4 + 96);
-            for j in 0..256 {
-                let sign = if i & j as u32 & 1 == 0 { 1 } else { -1 };
-                let factors = &LIFTS[(root * j) & 511];
-                for bit in 0..23 {
-                    let k = sign * factors[bit / 6];
-                    weight(&mut terms, 2 + (23 * j + bit) as u32, k << (bit % 6));
-                }
-            }
-            if i & 1 != 0 {
-                weight(&mut terms, 1, BIAS);
-            }
-            reduce(terms, OUTPUT + 23 * i, OUTPUT + POLY + 16 * i, 16)
-        })
-        .collect();
-    // Exclude a second quotient with r + Q in the 23-bit overlap.
-    for i in 0..256 {
-        coeff::canonical(&mut t, OUTPUT + 23 * i, OUTPUT + POLY + 16 * 256 + 8 * i);
+    let mut t = table("ntt256", AUX + 2 * STAGE_AUX - 2);
+    for (stage, src, dst, aux) in [
+        (Stage::Columns, 2, MID, AUX),
+        (Stage::Rows, MID, OUTPUT, AUX + STAGE_AUX),
+    ] {
+        t.constraints
+            .par_extend((0..256u32).into_par_iter().map(|i| {
+                let inputs = stage
+                    .inputs(i as usize)
+                    .map(|(j, k)| (src + 23 * j as u32, k));
+                dot_constraint(inputs, dst + 23 * i, aux + DIV_BITS * i)
+            }));
+        // Exclude an alternative quotient with r + Q in the 23-bit overlap.
+        for i in 0..256 {
+            coeff::canonical(&mut t, dst + 23 * i, aux + DIV_BITS * 256 + 8 * i);
+        }
     }
     t
 }
 
 pub(super) fn write_transform(row: &mut Row, a: &Poly) {
-    for &x in a {
-        row.put(x as u64, 23);
-    }
-    let mut sums = [0; 256];
-    for (i, pair) in sums.chunks_exact_mut(2).enumerate() {
-        let root = 2 * ((2 * i) as u8).reverse_bits() as usize + 1;
-        let mut halves = [0i64; 2];
-        for (j, &v) in a.iter().enumerate() {
-            let [k0, k1, k2, k3] = LIFTS[(root * j) & 511];
-            halves[j & 1] +=
-                k0 * (v & 63) + k1 * ((v >> 6) & 63) + k2 * ((v >> 12) & 63) + k3 * (v >> 18);
+    let columns = Stage::Columns.sums(a);
+    let mid = columns.map(|x| x % Q);
+    let rows = Stage::Rows.sums(&mid);
+    let output = rows.map(|x| x % Q);
+    for poly in [a, &output, &mid] {
+        for &x in poly {
+            row.put(x as u64, 23);
         }
-        let [even, odd] = halves;
-        pair[0] = even + odd;
-        pair[1] = BIAS + even - odd;
     }
-    for x in sums {
-        row.put((x % Q) as u64, 23);
-    }
-    for x in sums {
-        row.put((x / Q) as u64, 16);
-    }
-    for x in sums {
-        row.put(coeff::slack(x % Q) as u64, 8);
+    for (sums, residues) in [(&columns, &mid), (&rows, &output)] {
+        for &x in sums {
+            row.put((x / Q) as u64, DIV_BITS as usize);
+        }
+        for &x in residues {
+            row.put(coeff::slack(x) as u64, 8);
+        }
     }
 }
 
@@ -200,12 +207,11 @@ fn fixed(key: &Key) -> TableSpec {
     let mut t = table("ntt_product", QUOT - 2 + 7 * 1024);
     for i in 0..1024 {
         let terms = key.factors(i);
-        constrain_dot(
-            &mut t,
+        t.constraints.push(dot_constraint(
             from_fn::<_, 5, _>(|j| (2 + j as u32 * POLY + 23 * (i % 256) as u32, terms[j])),
             2 + 5 * POLY + 23 * i as u32,
             QUOT + 7 * i as u32,
-        );
+        ));
     }
     t
 }
@@ -379,4 +385,45 @@ pub(super) fn attach(
         }
     }
     ntt
+}
+
+#[test]
+fn radix16_transform() {
+    let t = transform();
+    let terms: usize = t.constraints.iter().map(|r| r.coefficients().len()).sum();
+    eprintln!("ntt256: {} wires, {terms} terms", t.num_wires);
+    assert!(t.num_wires < 38_000 && terms < 780_000);
+    assert!(t.constraints.iter().all(|r| r.folded_headroom_ok(1024)));
+    let rings = (t.num_wires as usize).div_ceil(spliff_core::field::PM60_D);
+    assert!(spliff_verify::b4_folded::panel_pack(rings, 4).unwrap() >= 3);
+
+    let a = from_fn(|i| (Q - 1 - 32749 * i as i64).rem_euclid(Q));
+    let row = super::tests::rebuild(&t, |r| write_transform(r, &a));
+    for (bits, expected) in row[OUTPUT as usize..MID as usize]
+        .chunks_exact(23)
+        .zip(forward(a))
+    {
+        let value = bits.iter().rev().fold(0, |v, &b| 2 * v + i64::from(b));
+        assert_eq!(value, expected);
+    }
+
+    // A(X) = X^16 - psi^16 gives a first column sum of exactly Q.
+    // Replace MID[0]=0 by Q, decrement its quotient and compensate all
+    // 16 second-stage quotients. Only the MID range check should fail.
+    let mut a = [0; 256];
+    a[0] = Q - ZETAS[8];
+    a[16] = 1;
+    let mut row = super::tests::rebuild(&t, |r| write_transform(r, &a));
+    for j in 0..23 {
+        row[MID as usize + j] = (Q >> j) & 1 != 0;
+    }
+    row[AUX as usize] = false;
+    row[(AUX + 256 * DIV_BITS) as usize..][..8].fill(false);
+    for i in 0..16 {
+        row[(AUX + STAGE_AUX + i * DIV_BITS) as usize] = true;
+    }
+    assert!(!t.check_assignment(&row));
+    let mut without_range = t;
+    without_range.constraints.remove(256);
+    assert!(without_range.check_assignment(&row));
 }

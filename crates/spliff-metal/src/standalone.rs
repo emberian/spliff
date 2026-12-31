@@ -643,6 +643,17 @@ fn public_words_ignore_padding_and_cross_byte_boundaries() {
 }
 
 #[cfg(test)]
+fn bind_public_rows(stmt: &mut Vec<u8>, s: &SrelBundle, counts: &[usize]) {
+    stmt.extend(b"SPLIFF-APP\x01");
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for &n in counts {
+        stmt.extend((n as u64).to_le_bytes());
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn standalone_shared_rounds() {
     use crate::MetalAmxEngine;
@@ -699,6 +710,7 @@ fn standalone_shared_rounds() {
         for r in 0..n {
             stmt[r / 8] |= ((r & 1) as u8) << (r % 8);
         }
+        bind_public_rows(&mut stmt, &s, &[n]);
         let (l, shape) = layout(&s, n, &stmt).unwrap();
         let fl = FoldedLayout::for_schedule(&s, &l, Some(&shape)).unwrap();
         assert_eq!(fl.z_digits, 1);
@@ -847,13 +859,7 @@ fn linked_pm60_tables_cross_key_and_public_word_boundaries() {
     };
     let mut stmt = vec![255; 13];
     stmt[12] = 1;
-    // Multiple public tables bind their row counts in the app trailer.
-    stmt.extend(b"SPLIFF-APP\x01");
-    stmt.extend((s.name.len() as u32).to_le_bytes());
-    stmt.extend(s.name.as_bytes());
-    for n in [0u64, 33, 64] {
-        stmt.extend(n.to_le_bytes());
-    }
+    bind_public_rows(&mut stmt, &s, &[33, 64]);
     let layout = Layout::for_folded(&s, vec![33, 64], &stmt, false).unwrap();
     let fl = FoldedLayout::new(&s, &layout).unwrap();
     let engine = crate::MetalAmxEngine::try_new().unwrap();

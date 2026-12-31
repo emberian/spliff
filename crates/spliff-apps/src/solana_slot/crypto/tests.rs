@@ -1,6 +1,5 @@
 use super::*;
 use rayon::prelude::*;
-use spliff_verify::links::fold::Layout;
 
 fn hex<const N: usize>(s: &str) -> [u8; N] {
     assert_eq!(s.len(), 2 * N);
@@ -434,16 +433,67 @@ fn roms_hold(row: &[bool], shout_roms: &[spliff_core::ShoutRomSpec], links: &[Wi
     })
 }
 
+#[test]
+fn standalone_certificate_equations() -> Result<()> {
+    let w = standalone::bls12_381_quorum(standalone::CERTIFICATE)?;
+    let mut rows = crate::pq_sigs::evaluate_rows(&w);
+    let mut products = vec![vec![]; rows.len()];
+    let mut reads = vec![vec![]; rows.len()];
+    let links = &w.srel.hotwire.as_ref().unwrap().bindings;
+    for link in links.iter().copied().flat_map(instances) {
+        match link {
+            WireLink::Product { table, .. } => products[table as usize].push(link),
+            WireLink::Rom(id, ..) => {
+                let reader = w.srel.shout_roms[id as usize].reader_table;
+                reads[reader as usize].push(link);
+            }
+            _ => assert!(holds(&rows, link), "{link:?}"),
+        }
+    }
+    for (i, table) in rows.iter().enumerate() {
+        assert!(table
+            .par_iter()
+            .all(|row| products_hold(row, &products[i])
+                && roms_hold(row, &w.srel.shout_roms, &reads[i])));
+    }
+    let id = w
+        .srel
+        .tables
+        .iter()
+        .position(|t| t.name == "votor_certificate")
+        .unwrap();
+    let bytes: Vec<_> = rows[id][0][2..]
+        .chunks_exact(8)
+        .map(|bits| bits.iter().rev().fold(0u8, |x, &b| x * 2 + u8::from(b)))
+        .collect();
+    let cert = fixture_cert();
+    assert_eq!(bytes[..43], cert.message());
+    assert_eq!(bytes[43..139], cert.sig);
+    assert!(reference(&cert, &bytes[..43], &bytes[139..]));
+    // A changed sign flag passes the local domain checks but breaks the
+    // link to the constrained upper-half bit of the G2 y coordinate.
+    rows[id][0][2 + 43 * 8 + 5] ^= true;
+    assert!(w.srel.tables[id].check_assignment(&rows[id][0]));
+    assert!(links
+        .iter()
+        .copied()
+        .flat_map(instances)
+        .any(|link| matches!(link, WireLink::Copy(..)) && !holds(&rows, link)));
+    Ok(())
+}
+
 fn check_crypto(w: &Witness, slot: u64) {
     let streams = w.streams();
     let counts: Vec<_> = streams.iter().map(|s| s.total_rows() as usize).collect();
-    let layout = Layout::new(&w.srel, counts.clone(), &w.statement).expect("linked layout");
-    spliff_verify::folded::FoldedLayout::new(&w.srel, &layout).expect("folded layout");
+    let (layout, shapes) =
+        spliff_verify::b4_folded::bundle_layout(&w.srel, counts.clone(), &w.statement, false)
+            .expect("linked B4 layout");
+    spliff_verify::folded::FoldedLayout::with_shapes(&w.srel, &layout, Some(&shapes), 0)
+        .expect("folded B4 layout");
     assert_eq!(SrelBundle::decode(&w.srel.encode()).as_ref(), Some(&w.srel));
     let table_id = |name: &str| w.srel.tables.iter().position(|t| t.name == name).unwrap();
     let ed = table_id("ed25519_leader");
     let cert = table_id("votor_certificate");
-    let agg = table_id("votor_bls_agg");
     let quorum = table_id("votor_quorum");
     let sha = w
         .srel
@@ -452,7 +502,7 @@ fn check_crypto(w: &Witness, slot: u64) {
         .rposition(|t| t.name == "sha256-weighted")
         .unwrap();
     assert_eq!(counts[ed], if slot == 482653434 { 24 } else { 58 });
-    assert_eq!(counts[agg], 644);
+    assert_eq!(counts[table_id("votor_bls_agg")], 644 / 4);
     let mut needed: Vec<Vec<usize>> = counts.iter().map(|&n| vec![0; n]).collect();
     let mut edges = vec![];
     let mut products = vec![vec![]; counts.len()];
@@ -701,6 +751,158 @@ fn reference(cert: &Cert, msg: &[u8], aggregate: &[u8]) -> bool {
 }
 
 #[test]
+fn bls_quorum_rejects_low_stake() -> Result<()> {
+    let voters = registry();
+    let mut low = [false; 644];
+    low[643] = true;
+    for (selected, valid) in [(fixture_cert().selected, true), (low, false)] {
+        let mut w = Witness::new("vote", &[]);
+        quorum(&mut w, &selected, &voters)?;
+        let t = &w.srel.tables[0];
+        let mut hints = vec![0; t.num_hints as usize];
+        w.streams[0].fill_batch(0, 1, &mut [0; 21], &mut hints);
+        let bits: Vec<_> = hints.iter().map(|&x| x != 0).collect();
+        assert_eq!(t.check_forward_satisfies_matrix(&selected, &bits), valid);
+    }
+    Ok(())
+}
+
+fn check_bls_groups(c: &Circuit, selected: &[bool; 644], quorum: u16) {
+    let batches = c.batches.borrow();
+    let edges = c.edges.borrow();
+    for (i, votes) in selected.chunks(8).enumerate() {
+        let id = c.table_id(&format!("votor_bls_agg_{i}"));
+        let batch = &batches[(id - c.first) as usize];
+        let t = &batch.spec;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(t.onehot_chunks.len(), 1);
+        let chunk = t.onehot_chunks[0];
+        assert_eq!(chunk.log_width as usize, votes.len());
+        assert_eq!(t.constraints.len(), 24 + votes.len());
+        assert!(t
+            .constraints
+            .iter()
+            .all(|r| r.is_linear() && r.folded_headroom_ok(1024)));
+        assert!(t
+            .forward_schedule
+            .iter()
+            .all(|op| matches!(op, BitSliceOp::Hint { .. })));
+        let mut row = checked_arithmetic(batch, 0, &[]);
+        let rank = 2 + 768;
+        assert_eq!(&row[rank..rank + votes.len()], votes);
+        assert!(edges.contains(&WireLink::Copy(
+            Port(quorum, 0, 2 + 8 * i as u32),
+            Port(id, 0, rank as u32),
+            votes.len() as u16,
+        )));
+        // Change either coordinate, a rank bit or the one-hot selection.
+        for bit in [2, 386, rank, chunk.base_wire as usize] {
+            row[bit] ^= true;
+            assert!(!t.check_assignment(&row));
+            row[bit] ^= true;
+        }
+    }
+}
+
+#[test]
+fn slot_registry_rom_binds_every_group_and_rank() -> Result<()> {
+    let cert = fixture_cert();
+    let msg = cert.message();
+    let voters = registry();
+    let xmd = sha::Xmd::new(&mut vec![], &msg);
+    let c = Circuit {
+        registry_rom: true,
+        ..Circuit::new(&Witness::new("slot", &[]))
+    };
+    let vote = bls::prove(&c, &cert, &msg, &voters, u16::MAX, &xmd, u16::MAX - 1)?;
+    assert!(c.error.get().is_none());
+    assert!(field_edges(&c, "votor_", 384));
+    let batches = c.batches.borrow();
+    assert!(reference(
+        &cert,
+        &msg,
+        &batches[vote.0 as usize].public[139..187]
+    ));
+    let id = c.table_id("votor_bls_agg");
+    let batch = &batches[id as usize];
+    let edges = c.edges.borrow();
+    let reads: Vec<_> = edges
+        .iter()
+        .copied()
+        .filter(|link| matches!(link, WireLink::Rom(..)))
+        .collect();
+    assert_eq!(reads.len(), 24);
+    assert_eq!(batch.len(), 161);
+    let roms = c.roms.borrow();
+    assert_eq!(roms.len(), 1);
+    assert_eq!(roms[0].reader_table, id);
+    for (i, votes) in cert.selected.chunks_exact(4).enumerate() {
+        let mut row = checked_arithmetic(batch, i, &[]);
+        assert_eq!(&row[770..774], votes);
+        assert!(edges.contains(&WireLink::Copy(
+            Port(u16::MAX, 0, 2 + 4 * i as u32),
+            Port(id, i as u32, 770),
+            4,
+        )));
+        assert!(edges.contains(&WireLink::Pin(Port(id, i as u32, 774), 8, i as u64)));
+        assert!(roms_hold(&row, &roms, &reads));
+        for bit in [2, 386] {
+            row[bit] ^= true;
+            assert!(!roms_hold(&row, &roms, &reads));
+            row[bit] ^= true;
+        }
+        for bit in 770..782 {
+            row[bit] ^= true;
+            assert!(!batch.spec.check_assignment(&row));
+            row[bit] ^= true;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bls_unitary_root_equation() -> Result<()> {
+    use ark_bls12_381::{Bls12_381, Fq12, G1Affine, G2Affine};
+    use ark_ec::{pairing::Pairing, AffineRepr};
+    use ark_ff::{Field as _, Zero};
+
+    let cert = fixture_cert();
+    let msg = cert.message();
+    let xmd = sha::Xmd::new(&mut vec![], &msg);
+    let c = Circuit::new(&Witness::new("vote", &[]));
+    let vote = bls::prove(&c, &cert, &msg, &registry(), u16::MAX, &xmd, u16::MAX - 1)?;
+    assert!(reference(
+        &cert,
+        &msg,
+        &c.batches.borrow()[vote.0 as usize].public[139..187]
+    ));
+    assert_eq!(c.error.get(), None);
+    assert!(field_edges(&c, "votor_", 384));
+    {
+        // The last twelve canonical Fp hints are c, in tower order.
+        // A low bit flip still encodes a valid field element but must
+        // break its links to the unitary and Frobenius computations.
+        let mut batches = c.batches.borrow_mut();
+        let batch = &mut batches[c.table_id("votor_fp_canonical") as usize];
+        let first = batch.len() - 12;
+        let word = first * batch.stride();
+        batch.rows[word] ^= 1;
+        checked_arithmetic(batch, first, &[]);
+    }
+    assert!(!field_edges(&c, "votor_", 384));
+
+    let single = Bls12_381::miller_loop(G1Affine::generator(), G2Affine::generator());
+    assert!(!Bls12_381::final_exponentiation(single).unwrap().is_zero());
+    for (value, valid) in [(single.0, false), (Fq12::zero(), false), (Fq12::ONE, true)] {
+        let c = Circuit::new(&Witness::new("bls", &[]));
+        bls::check_miller(&c, value);
+        assert_eq!(c.error.get().is_none(), valid);
+        assert_eq!(field_edges(&c, "bls_", 384), valid);
+    }
+    Ok(())
+}
+
+#[test]
 fn recomputed_pairing_equation() -> Result<()> {
     // FastFinal for 482658242 from its successor. The high sign bit
     // changes the signature to another valid subgroup point. Switching
@@ -732,15 +934,41 @@ fn recomputed_pairing_equation() -> Result<()> {
             &c.batches.borrow()[vote.0 as usize].public[139..187],
         );
         assert_eq!(native, case == 0);
-        assert_eq!(
-            field_edges(&c, "votor_fp_", 384),
-            case == 0,
-            "fixture {case}"
-        );
-        if let Some(prev) = expected.take() {
-            assert!(prev == *c.edges.borrow(), "wiring depends on case {case}");
+        assert_eq!(c.error.get().is_none(), native);
+        assert_eq!(field_edges(&c, "votor_", 384), native, "fixture {case}");
+        if case == 0 {
+            check_bls_groups(&c, &cert.selected, u16::MAX);
+            // Follow the last compressed byte to the aggregate x residue.
+            // Changing that residue must break the fixed arithmetic links.
+            let Port(t, r, w) = c
+                .edges
+                .borrow()
+                .iter()
+                .find_map(|&edge| match edge {
+                    WireLink::Copy(a, b, 8) if a == at(vote, 186 * 8) => Some(b),
+                    _ => None,
+                })
+                .unwrap();
+            {
+                let mut batches = c.batches.borrow_mut();
+                let batch = &mut batches[t as usize];
+                let index = r as usize * batch.stride() + (w - 2) as usize / 64;
+                batch.rows[index] ^= 1;
+            }
+            assert!(!field_edges(&c, "votor_", 384));
         }
-        expected = Some(c.edges.into_inner());
+        let tables: Vec<_> = c
+            .batches
+            .into_inner()
+            .into_iter()
+            .map(|b| (b.len(), b.spec))
+            .collect();
+        let shape = (tables, c.edges.into_inner());
+        if let Some(prev) = &expected {
+            assert!(*prev == shape, "matrix or wiring depends on case {case}");
+        } else {
+            expected = Some(shape);
+        }
     }
     Ok(())
 }

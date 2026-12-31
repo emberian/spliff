@@ -254,22 +254,30 @@ pub(crate) fn checked_ring(ring: [i32; PM60_D], bias: i32) -> Option<[i16; PM60_
 /// Finish independent spectra and write contiguous planes. The zero
 /// suffix of each plane represents the absent blocks of a ragged level.
 #[cfg(not(target_family = "wasm"))]
-fn spectrum_level(blocks: Vec<crate::stage1::BlockSpectrum>, stride: usize) -> Vec<[i32; PM60_D]> {
+fn spectrum_level(
+    blocks: Vec<crate::stage1::BlockSpectrum>,
+    map: Option<&[usize]>,
+    stride: usize,
+) -> Vec<[i32; PM60_D]> {
     let images: Vec<_> = blocks
         .into_par_iter()
         .map(|row| row.map(PcsKey::finish_frequency_dot))
         .collect();
-    let mut out = vec![[0; PM60_D]; PCS_GAMMA * stride];
-    out.par_chunks_exact_mut(stride)
-        .enumerate()
-        .for_each(|(plane, dst)| {
-            let shift = 15 * (plane % PCS_DIGITS);
-            for (row, image) in dst.iter_mut().zip(&images) {
-                *row = image[plane / PCS_DIGITS]
-                    .map(|x| ((x >> shift) & 32767) as i32 - DIGIT_SHIFT as i32);
+    let live = map.map_or(images.len(), |ids| ids.len());
+    // Compact trees use the exact (possibly odd) number of blocks.
+    (0..PCS_GAMMA * stride)
+        .into_par_iter()
+        .map(|i| {
+            let j = i % stride;
+            if j >= live {
+                return [0; PM60_D];
             }
-        });
-    out
+            let image = &images[map.map_or(j, |ids| ids[j])];
+            let plane = i / stride;
+            let shift = 15 * (plane % PCS_DIGITS);
+            image[plane / PCS_DIGITS].map(|x| ((x >> shift) & 32767) as i32 - DIGIT_SHIFT as i32)
+        })
+        .collect()
 }
 
 type Levels = Vec<Vec<[i32; PM60_D]>>;
@@ -1659,6 +1667,29 @@ mod tests {
             }
             sum
         })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn indexed_spectra_match_dense_levels() {
+        let ids = [0usize, 1, 0, 0, 2];
+        let rows: Vec<crate::stage1::BlockSpectrum> = (0..3)
+            .map(|i| {
+                core::array::from_fn(|r| {
+                    core::array::from_fn(|c| ((i + 7) * (13 * r + c + 1)) as u64)
+                })
+            })
+            .collect();
+        for stride in [5, 8] {
+            let mut expected = vec![[0; PM60_D]; PCS_GAMMA * stride];
+            for (j, &i) in ids.iter().enumerate() {
+                let image = rows[i].map(PcsKey::finish_frequency_dot);
+                put_image(&mut expected, stride, j, &image);
+            }
+            assert_eq!(spectrum_level(rows.clone(), Some(&ids), stride), expected);
+            let dense = ids.iter().map(|&i| rows[i]).collect();
+            assert_eq!(spectrum_level(dense, None, stride), expected);
+        }
     }
 
     #[test]

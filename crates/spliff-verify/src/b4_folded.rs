@@ -30,7 +30,9 @@ pub const AUX: usize = 6;
 pub const RINGS: usize = b4::IMAGE / PM60_D;
 pub const CHUNKS: usize = B4_N / PM60_D;
 pub const MAX_WIDTH: usize = 131_072;
-const MAX_PACK: usize = 32;
+// Preserve the original unlinked receipt geometry. Linked selector
+// tables can fit many more narrow panels into the same bounded stack.
+pub(super) const SINGLE_PACK: usize = 32;
 const MAX_STACK: usize = 1 << 20;
 const MAX_K: usize = 1024;
 const LIMIT: i128 = 1 << 14;
@@ -70,12 +72,7 @@ pub fn panel_pack(wire_rings: usize, panels: usize) -> Option<usize> {
     }
     let stride = wire_rings.div_ceil(CHUNKS) * B4_N;
     let capacity = 1 << (MAX_STACK / stride).ilog2();
-    Some(
-        panels
-            .checked_next_power_of_two()?
-            .min(MAX_PACK)
-            .min(capacity),
-    )
+    Some(panels.checked_next_power_of_two()?.min(capacity))
 }
 
 pub fn eligible(s: &SrelBundle, n: usize) -> bool {
@@ -185,7 +182,10 @@ fn shapes(s: &SrelBundle, l: &Layout) -> Option<Vec<Shape>> {
         let panels = n.div_ceil(l.k);
         let pp = panels.checked_next_power_of_two()?;
         let wr = width.div_ceil(PM60_D);
-        let pack = panel_pack(wr, panels)?;
+        let mut pack = panel_pack(wr, panels)?;
+        if s.tables.len() == 1 && !s.has_link_protocol() {
+            pack = pack.min(SINGLE_PACK);
+        }
         let groups = pp / pack;
         let c_len = groups.checked_mul(l.k * rings * C_DIGITS)?;
         lens.push(pp.checked_mul(wr.next_power_of_two() * TAU)?);
@@ -682,6 +682,20 @@ mod tests {
     fn b4_folded_no_wrap() {
         let (lo, hi) = residual_bounds();
         assert!(lo.max(hi) < i128::from(P60 / 2));
+    }
+
+    #[test]
+    fn narrow_linked_stacks_keep_the_legacy_unlinked_layout() {
+        assert_eq!(panel_pack(4, 187), Some(256));
+        assert_eq!(panel_pack(250, 46), Some(64));
+        assert_eq!(panel_pack(1024, 77), Some(16));
+        assert_eq!(panel_pack(1, 1 << 18), Some(4096));
+        let s = rank_relation();
+        let (l, shape) = layout(&s, 65536, &[]).unwrap();
+        assert_eq!(shape.pack, SINGLE_PACK);
+        assert_eq!(shape.groups, 2);
+        let fl = FoldedLayout::for_schedule(&s, &l, Some(&shape)).unwrap();
+        assert_eq!(fl.b4_geometry(0).unwrap().1, SINGLE_PACK);
     }
 
     #[test]

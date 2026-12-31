@@ -92,7 +92,10 @@ kernel void qwen_margins(device const long* raw [[buffer(0)]],device const uchar
     long d=1l<<min(shift,24u);
     long limit=long(as_type<int>(s.z))-long(i<winner);
     long bound=limit*d+(d>>1)-long(d>1 && limit>=0);
+    // Check ordering separately since a negative difference below LONG_MIN
+    // would wrap to an apparently valid nonnegative margin.
     ulong margin=ulong(bound)-ulong(raw[i]);
-    if(shift>24 || margin>>63) atomic_store_explicit(invalid,1u,memory_order_relaxed);
+    if(shift>24 || raw[i]>bound || margin>>63)
+        atomic_store_explicit(invalid,1u,memory_order_relaxed);
     margins[j]=margin;
 }

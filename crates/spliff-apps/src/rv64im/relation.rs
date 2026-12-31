@@ -13,8 +13,12 @@ mod tests;
 
 // Normalized opcode, funct3, subtract/arithmetic-shift and M flags.
 // Tag zero excludes padding, ECALL and unsupported encodings.
+#[inline]
 pub(super) fn opcode(d: Decoded) -> u32 {
-    let Decoded { op, f, high, .. } = d;
+    d.tag
+}
+
+pub(super) fn opcode_fields(op: u32, f: u32, high: u32) -> u32 {
     let tag = op | (f << 7);
     match op {
         0x37 | 0x17 | 0x6f => op,

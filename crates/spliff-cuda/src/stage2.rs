@@ -404,6 +404,7 @@ mod tests {
         let width = Layer::new(shape).unwrap().r_blk;
         let c = fl.w0_c_levels[0].0.offset;
         let z = fl.w0_z_levels[0].0.offset;
+        let yg = fl.w0_ygz_levels[0].0.offset;
         let row = |i: usize| std::array::from_fn(|k| ((i * 37 + k * 79) % 32768) as i32 - 16384);
         let read = |i: usize| {
             let live = fl
@@ -427,7 +428,9 @@ mod tests {
             narrow: true,
             read: &read,
         };
-        let inputs = source.gather(&[(c, fl.c_total), (z, fl.z_total)]).unwrap();
+        let inputs = source
+            .gather(&[(c, fl.c_total), (z, fl.z_total), (yg, fl.ygz_total)])
+            .unwrap();
         let memory = Allocation::new(&engine, inputs.len() * 128).unwrap();
         let upload = |values: &[i16]| {
             memory
@@ -443,6 +446,7 @@ mod tests {
         upload(inputs.as_flattened());
         let check = |i: usize| {
             assert!(i.wrapping_sub(c) >= fl.c_total && i.wrapping_sub(z) >= fl.z_total);
+            assert!(i.wrapping_sub(yg) >= fl.ygz_total);
             read(i)
         };
         let from_cache = || {
@@ -456,6 +460,7 @@ mod tests {
                 &fl,
                 memory.ptr,
                 memory.ptr + (fl.c_total * 128) as u64,
+                Some(memory.ptr + ((fl.c_total + fl.z_total) * 128) as u64),
             )
         };
         let reference = engine

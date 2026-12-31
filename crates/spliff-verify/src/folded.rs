@@ -177,10 +177,11 @@ impl FoldedLayout {
         let wr = *self.w_rings.get(t)?;
         let pack = *self.c_pack.get(t)?;
         let panels = *self.p_cnt.get(t)?;
+        let full = b4_folded::panel_pack(wr, panels)?;
         (self.k.is_power_of_two()
             && self.k <= 1024
             && self.z_digits == 1
-            && b4_folded::panel_pack(wr, panels) == Some(pack))
+            && (pack == full || (self.n.len() == 1 && pack == full.min(b4_folded::SINGLE_PACK))))
         .then_some((wr, pack, panels))
     }
 

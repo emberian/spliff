@@ -68,7 +68,7 @@ struct Options {
     input: PathBuf,
     prompt: Option<Vec<u32>>,
     steps: usize,
-    cuda: bool,
+    engine: &'static str,
     profile: TerminalProfile,
     tamper: bool,
     forward: bool,
@@ -81,7 +81,7 @@ struct Options {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut seen = HashSet::new();
     let (mut input, mut prompt, mut steps) = (None, None, 1usize);
-    let (mut cuda, mut tamper, mut forward) = (false, false, false);
+    let (mut engine, mut tamper, mut forward) = ("cpu", false, false);
     let (mut verify, mut statement, mut out) = (None, None, None);
     let mut profile = TerminalProfile::ZeroAbortZk;
     while let Some(flag) = args.next() {
@@ -94,10 +94,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--prompt" => prompt = Some(execution::parse_prompt(&value()?)?),
             "--tokens" => steps = value()?.parse()?,
             "--engine" => {
-                cuda = match value()?.as_str() {
-                    "cpu" => false,
-                    "cuda" => true,
-                    _ => return Err("qwen4-full expects --engine cpu or cuda".into()),
+                engine = match value()?.as_str() {
+                    "cpu" => "cpu",
+                    "cuda" => "cuda",
+                    "metal" => "metal",
+                    _ => return Err("qwen4-full expects --engine cpu, cuda or metal".into()),
                 }
             }
             "--profile" => profile = parse_profile(&value()?)?,
@@ -146,7 +147,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
         input: input.ok_or("missing --input GGUF_DIRECTORY")?,
         prompt,
         steps,
-        cuda,
+        engine,
         profile,
         tamper,
         forward,
@@ -184,7 +185,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut outputs = Outputs::open(None, opt.statement, opt.out)?;
     let paths = spliff_apps::unsloth_gguf::co_inference_inputs(&opt.input)?;
     outputs.protect_inputs(&paths.each_ref().map(|p| p.exists().then_some(p.as_path())))?;
-    let model = FullQwen4IntModel::open(&opt.input)?.with_dense_cache(!opt.cuda);
+    let model = FullQwen4IntModel::open(&opt.input)?.with_dense_cache(opt.engine == "cpu");
     if !opt.forward {
         if opt.steps > spliff_apps::qwen4_full::CONTEXT {
             return Err("rollout exceeds context".into());
@@ -193,23 +194,25 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let mut cpu = CpuBackend;
     #[cfg(not(target_family = "wasm"))]
-    let gpu = opt
-        .cuda
-        .then(spliff_cuda::CudaAmpereEngine::try_new)
-        .transpose()?;
-    #[cfg(not(target_family = "wasm"))]
-    let mut gpu_ref = gpu.as_ref();
-    #[cfg(not(target_family = "wasm"))]
-    let (backend, engine): (&mut dyn FullBackend, Option<&dyn FusedTableEngine>) =
-        match gpu_ref.as_mut() {
-            Some(b) => (b, Some(gpu.as_ref().unwrap())),
-            None => (&mut cpu, None),
-        };
-    #[cfg(target_family = "wasm")]
-    let (backend, engine): (&mut dyn FullBackend, Option<&dyn FusedTableEngine>) = if opt.cuda {
-        return Err("CUDA unavailable".into());
-    } else {
-        (&mut cpu, None)
+    let (cuda, mut cuda_ref);
+    #[cfg(target_os = "macos")]
+    let (metal, mut metal_ref);
+    let (backend, engine): (&mut dyn FullBackend, Option<&dyn FusedTableEngine>) = match opt.engine
+    {
+        "cpu" => (&mut cpu, None),
+        #[cfg(not(target_family = "wasm"))]
+        "cuda" => {
+            cuda = spliff_cuda::CudaAmpereEngine::try_new()?;
+            cuda_ref = &cuda;
+            (&mut cuda_ref, Some(&cuda))
+        }
+        #[cfg(target_os = "macos")]
+        "metal" => {
+            metal = spliff_metal::MetalAmxEngine::try_new()?;
+            metal_ref = &metal;
+            (&mut metal_ref, Some(&metal))
+        }
+        name => return Err(format!("{name} unavailable").into()),
     };
     let init = start.elapsed();
     let begin = Instant::now();
@@ -253,7 +256,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     timed.stage("done");
     let elapsed = begin.elapsed();
     let mut report = json!({"mode":if opt.forward {"forward"} else if opt.check_trace {"check-trace"} else {"prove"},
-        "engine":if opt.cuda {"cuda"} else {"cpu"}, "prompt":prompt,"generated":generated,
+        "engine":opt.engine, "prompt":prompt,"generated":generated,
         "init_ms":ms(init),"forward_ms":ms(elapsed),"forward_components_ms":timed.stages,
         "matvec_calls":timed.launches,"cached_calls":timed.hits,"causal_calls":timed.causal_calls});
     if let Some(generation) = generation {
@@ -312,7 +315,8 @@ mod tests {
         let ok = opts("--prompt 9419,1814 --tokens 2 --out run.spliff --engine cuda").unwrap();
         assert_eq!(ok.prompt.unwrap(), [9419, 1814]);
         assert_eq!(ok.statement.unwrap(), PathBuf::from("run.spliff.stmt"));
-        assert!(ok.cuda);
+        assert_eq!(ok.engine, "cuda");
+        assert_eq!(opts("--prompt 1 --engine metal").unwrap().engine, "metal");
         assert!(opts("--verify receipt --statement file --tamper").is_ok());
     }
 }
