@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-apps"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "rayon",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "rayon",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-cpu"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "cc",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-cuda"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "spliff-apps",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-metal"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rayon",
  "spliff-apps",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-prover"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-verify"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "cpufeatures 0.3.2",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "spliff-vulkan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ash",
  "blake3",

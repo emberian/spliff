@@ -1,4 +1,4 @@
-# SPLIFF · v0.3.0
+# SPLIFF · v0.3.1
 
 [Core paper (PDF)](paper/main.pdf) · [LaTeX](paper/main.tex) · [Lean proofs](lean/SpliffCore.lean) · [Rust workspace](Cargo.toml) · [All versions on Zenodo](https://doi.org/10.5281/zenodo.25770422)
 

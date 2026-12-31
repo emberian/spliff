@@ -1,4 +1,4 @@
-"""Rebuild the v0.3.0 tables and submission metadata from recorded benchmark CSVs."""
+"""Rebuild the v0.3.1 tables and submission metadata from recorded benchmark CSVs."""
 
 import csv
 import hashlib
@@ -17,7 +17,7 @@ root = here.parent
 CUDA = "crates/spliff-cuda/measurements/"
 COMPOSITE = "benchmarks/composite/"
 E2E = "benchmarks/e2e/"
-V = "v0.3.0"
+V = "v0.3.1"
 
 
 def check(ok, why):
@@ -738,7 +738,7 @@ REPO = "https://github.com/emberian/spliff"
 
 def description(abstract):
     return (
-        f"<p><strong>SPLIFF {V}, 30 December 2026</strong></p><p>{escape(abstract)}</p>"
+        f"<p><strong>SPLIFF {V}, 31 December 2026</strong></p><p>{escape(abstract)}</p>"
         f"<p>Project repository at <code>{REPO}</code>. All versions at https://doi.org/{DOI}.</p>"
         f"<p>{ATTRIBUTION}</p>"
     )
@@ -750,7 +750,7 @@ def archive_bytes(files):
     with ZipFile(result, "w") as archive:
         for name, content in files.items():
             archive.writestr(
-                ZipInfo(name, date_time=(2026, 12, 30, 0, 0, 0)), content, compress_type=ZIP_DEFLATED
+                ZipInfo(name, date_time=(2026, 12, 31, 0, 0, 0)), content, compress_type=ZIP_DEFLATED
             )
     return result.getvalue()
 
@@ -769,7 +769,7 @@ def metadata(out, pages=None, source_dir=here):
     meta = {
         "title": title,
         "version": V,
-        "date": "2026-12-30",
+        "date": "2026-12-31",
         "subject": "cs.CC",
         "cross_subjects": "cs.CR, cs.LO, cs.PF",
         "msc": "94A60, 68Q25, 03B35, 11T71",

@@ -1,4 +1,4 @@
-"""Check the v0.3.0 manuscript, recorded measurements, live Rust constants and Lean proofs.
+"""Check the v0.3.1 manuscript, recorded measurements, live Rust constants and Lean proofs.
 
 --audit also re-emits relations, checks live Rust receipts in Lean and tests axiom rejection.
 --audit --lean-only runs those gates and the theorem audit independently of benchmark tables.

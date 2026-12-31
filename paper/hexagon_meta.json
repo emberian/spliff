@@ -1,7 +1,7 @@
 {
   "title": "SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits",
-  "version": "v0.3.0",
-  "date": "2026-12-30",
+  "version": "v0.3.1",
+  "date": "2026-12-31",
   "subject": "cs.CC",
   "cross_subjects": "cs.CR, cs.LO, cs.PF",
   "msc": "94A60, 68Q25, 03B35, 11T71",
@@ -52,6 +52,6 @@
     "data/verifier.tex",
     "data/width.tex"
   ],
-  "bundle_bytes": 67748,
-  "bundle_sha256": "31bf921f38bfeddd79bb56f7324d558af72c1943a12a6b4d5c6bf25857ad530a"
+  "bundle_bytes": 67749,
+  "bundle_sha256": "b404aa26de7dde0ad596ef508d4aab59c69dbac186772519479f9812c545233a"
 }

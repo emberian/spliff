@@ -1,4 +1,4 @@
-"""Compile SPLIFF v0.3.0 cleanly out-of-tree, verify the Hexagon bundle, and audit paper/ hygiene.
+"""Compile SPLIFF v0.3.1 cleanly out-of-tree, verify the Hexagon bundle, and audit paper/ hygiene.
 
 Run with `PYTHONDONTWRITEBYTECODE=1 python3 -B check_release.py` from `paper/`.
 
@@ -96,7 +96,7 @@ def bundle(output, files):
         require(archive.namelist() == list(files) and archive.testzip() is None, output.name)
 
 
-artifacts = ("spliff-v0.3.0-hexagon.zip", "spliff-v0.3.0-lean.zip")
+artifacts = ("spliff-v0.3.1-hexagon.zip", "spliff-v0.3.1-lean.zip")
 main_tex = (base / "main.tex").read_text()
 section_files = [name + ".tex" for name in re.findall(r"\\input\{(sections/\w+)\}", main_tex)]
 require(len(section_files) == len(SECTIONS) + len(APPENDICES), section_files)
@@ -192,7 +192,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
         "8 Implementation and End-to-End Evaluation",
     ):
         require(re.search(re.escape(heading).replace(r"\ ", r"\s+"), flow), ("heading", heading))
-    require("v0.3.0" in pages[0] and "Abstract" in pages[0], "first page")
+    require("v0.3.1" in pages[0] and "Abstract" in pages[0], "first page")
 
     # Compare existing records with this independent build. Regeneration is explicit.
     rendered = measurements.render()
@@ -207,7 +207,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     # 2. Verify Hexagon metadata and the standalone bundle rebuild using main.bbl (without running BibTeX):
     meta_json = json.loads((base / "hexagon_meta.json").read_text())
     for k, v in [
-        ("version", "v0.3.0"),
+        ("version", "v0.3.1"),
         ("subject", "cs.CC"),
         ("cross_subjects", "cs.CR, cs.LO, cs.PF"),
         ("msc", "94A60, 68Q25, 03B35, 11T71"),
@@ -304,7 +304,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
     ]
     supplement = {f.relative_to(root).as_posix(): f.read_bytes() for f in sources_lean}
     supplement["README.txt"] = (
-        b"SPLIFF v0.3.0 proof supplement, Lean 4.37.1\n\n"
+        b"SPLIFF v0.3.1 proof supplement, Lean 4.37.1\n\n"
         b"From the lean directory run lake build PositiveConeGram SpliffCore.\n"
         b"Appendix A indexes declarations by namespace and source module.\n"
         b"The two roots audit the transitive axioms of all theorem constants.\n"
