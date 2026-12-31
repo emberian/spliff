@@ -29,5 +29,5 @@ zeroize = "1"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 spliff-metal = { workspace = true, features = ["spliff-apps"] }
 spliff-cuda = { workspace = true, features = ["spliff-apps"] }
-spliff-vulkan = { workspace = true }
+spliff-vulkan = { workspace = true, features = ["spliff-apps"] }
 rayon.workspace = true

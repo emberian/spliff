@@ -554,6 +554,20 @@ impl<'a> PackedWitness<'a> {
             let nt = fl.n[t];
             let wr = fl.w_rings[t];
             let mut packed = Zeroizing::new(vec![0u64; Self::table_words(fl, t, wr)?]);
+            // Identity hints are already evaluated. When a resident engine
+            // declined them, avoid expanding them into a second device trace.
+            let trace = crate::stage1::Trace {
+                spec,
+                layout: l,
+                table: t,
+                statement,
+                public: pub_bit_off,
+            };
+            if trace.try_packed(stream, 0, &mut packed[..nt * wr])? {
+                debug_assert_eq!(pt, 0);
+                tables.push(std::mem::take(&mut *packed));
+                continue;
+            }
             let mut next = 0usize;
             engine
                 .trace_table(spec, stream, privacy, &mut |rows, pack, words| {
@@ -2138,6 +2152,29 @@ fn prove_with_ports(
             last = now;
         }
     };
+    // Projection uses every word of the physical trace. Pin each immutable
+    // identity hint matrix once and supply that exact view to both the
+    // resident engine and the host, even if the original stream is stateful.
+    let pinned;
+    let views;
+    let streams = if projection.is_some() && engine.is_some() {
+        pinned = s
+            .tables
+            .iter()
+            .zip(streams)
+            .zip(&fl.n)
+            .map(|((spec, &stream), &n)| crate::stage1::PackedHints::capture(spec, stream, n))
+            .collect::<Vec<_>>();
+        views = pinned
+            .iter()
+            .zip(streams)
+            .map(|(view, &stream)| view.as_ref().map_or(stream, |v| v as &dyn TableInputStream))
+            .collect::<Vec<_>>();
+        &views[..]
+    } else {
+        pinned = Vec::new();
+        streams
+    };
     let mut resident = match engine {
         Some(eng) => match if use_b4 {
             eng.resident_b4_fold(s, &fl, streams, statement, privacy)
@@ -2157,6 +2194,13 @@ fn prove_with_ports(
         let mut tables = Zeroizing::new(Vec::with_capacity(s.tables.len()));
         let mut maps = Vec::new();
         for t in 0..s.tables.len() {
+            if let Some(Some(input)) = pinned.get(t) {
+                let wr = fl.w_rings[t];
+                let mut words = vec![0; PackedWitness::table_words(&fl, t, wr)?];
+                input.link_rows(&mut words[..fl.n[t] * wr]);
+                tables.push(words);
+                continue;
+            }
             // Projected columns are drawn after C, and can reference
             // words absent from the public Hotwire descriptors. Gather
             // the full physical row before that challenge in this case.
@@ -2165,11 +2209,13 @@ fn prove_with_ports(
             } else {
                 link_indices(s, t)
             };
-            let mut map = vec![usize::MAX; fl.w_rings[t]];
-            for (slot, &i) in indices.iter().enumerate() {
-                map[i as usize] = slot;
+            if projection.is_none() {
+                let mut map = vec![usize::MAX; fl.w_rings[t]];
+                for (slot, &i) in indices.iter().enumerate() {
+                    map[i as usize] = slot;
+                }
+                maps.push(map);
             }
-            maps.push(map);
             let words = if indices.is_empty() {
                 Vec::new()
             } else {
@@ -2185,7 +2231,7 @@ fn prove_with_ports(
             l: &l,
             fl: &fl,
             tables: std::mem::take(&mut *tables),
-            link_map: Some(maps),
+            link_map: projection.is_none().then_some(maps),
         }
         .check_hotwire()?
     } else if let Some(eng) = engine.filter(|e| {
@@ -2209,7 +2255,8 @@ fn prove_with_ports(
             Err(err) => return Err(err),
         }
     } else {
-        routes.event("trace", "host", if engine.is_some() { "cpu" } else { "no_engine" });
+        let reason = if engine.is_some() { "cpu" } else { "no_engine" };
+        routes.event("trace", "host", reason);
         PackedWitness::build(s, &l, &fl, streams, statement)?
     };
     if timing {
@@ -2659,7 +2706,11 @@ fn prove_with_ports(
         pcs_key, shape_w0, &get_w0, profile, privacy, engine, cached, routes,
     )?;
     let host_reason = routes::w0_host_reason(
-        use_b4, s.tables.len(), privacy, fl.w0_total, w0.resident.is_some(),
+        use_b4,
+        s.tables.len(),
+        privacy,
+        fl.w0_total,
+        w0.resident.is_some(),
     );
     let device = w0.resident.as_deref().filter(|_| host_reason.is_none());
     let z_layout = || W0Z {
@@ -3336,22 +3387,22 @@ fn prove_with_ports(
             });
             routes.event("linear_sumcheck", "host", reason);
             host_linear(
-            &fl,
-            s,
-            ops,
-            &get_w0,
-            privacy,
-            &b4_rows,
-            pm_rows,
-            &z_planes,
-            pending_w0,
-            Projection::new(&j_mat, &eta_j),
-            j_weights,
-            &mut r_0,
-            |grid, point| {
-                let msg = grid.message(w0_claim).ok_or(ProveError::Sumcheck)?;
-                step(msg, &mut w0_claim, point).ok_or(ProveError::Sumcheck)
-            },
+                &fl,
+                s,
+                ops,
+                &get_w0,
+                privacy,
+                &b4_rows,
+                pm_rows,
+                &z_planes,
+                pending_w0,
+                Projection::new(&j_mat, &eta_j),
+                j_weights,
+                &mut r_0,
+                |grid, point| {
+                    let msg = grid.message(w0_claim).ok_or(ProveError::Sumcheck)?;
+                    step(msg, &mut w0_claim, point).ok_or(ProveError::Sumcheck)
+                },
             )?
         }
         Some(result) => {

@@ -1,5 +1,5 @@
-//! One proof-local allocation of biased codes and their signed radix-four
-//! expansion. The prover owns the transcript and the small output vectors.
+//! All resident passes share one proof-local array of 16-bit codes.
+//! Each consumer unpacks its signed radix-four digits in registers.
 use crate::{
     pm60,
     runtime::{output, Buffer, Job, Kernel, Pool},
@@ -7,24 +7,30 @@ use crate::{
 use rayon::prelude::*;
 use spliff_core::E4;
 use spliff_prover::{
-    stage1::{BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind, W0Gram, W0Linear},
+    stage1::{
+        BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind, W0Gram,
+        W0Linear,
+    },
     ProveError,
 };
 use spliff_verify::pcs::layers::MAX_BLOCKS;
 
 type Proof<T> = Result<T, ProveError>;
 
+// Packed indices use at most 2^31 coefficient slots. Histogram atomics
+// and low-fold pairs include two extra slots for zero and padding.
+const MAX_LOGICAL_RINGS: usize = 1 << 25;
+
 struct Digits<'a> {
     job: Job<'a>,
     codes: Buffer,
-    bytes: Buffer,
+    ids: Buffer,
     width: usize,
     narrow: bool,
     live: Vec<bool>,
     // Complete zero blocks share one image. A ragged block always has
     // its own literal zero extension, independent of the logical bias.
-    map: Vec<u32>,
-    unique: usize,
+    map: Vec<usize>,
 }
 
 fn words(values: &[E4]) -> &[u32] {
@@ -56,24 +62,34 @@ pub(super) fn prepare<'a>(
 fn allocate(job: &Job<'_>, source: DigitSource<'_>, width: usize) -> Proof<Buffer> {
     if !job.skip_zeros
         || !matches!(width, 1024 | 2048 | 4096 | 8192)
-        || !(1..=1 << 24).contains(&source.rings)
+        || !(1..=MAX_LOGICAL_RINGS).contains(&source.rings)
         || source.rings > width / 8 * MAX_BLOCKS
     {
         return Err(ProveError::Unsupported);
     }
-    job.try_buffer(source.rings * 32).ok_or(ProveError::Unsupported)
+    // Missing coefficients in the final block are eight literal zero
+    // digits (0xaaaa), distinct from either representation of logical zero.
+    let words = source.rings.next_multiple_of(width / 8) * 32;
+    let mut codes = job.try_buffer(words).ok_or(ProveError::Unsupported)?;
+    let end = source.rings * 32;
+    codes.cleared_range(end, words - end).fill(0xaaaa_aaaa);
+    Ok(codes)
 }
 
-fn fill_host(source: DigitSource<'_>, codes: &mut Buffer, live: &mut [bool], first: usize) -> Proof<()> {
+fn fill_host(
+    source: DigitSource<'_>,
+    codes: &mut Buffer,
+    live: &mut [bool],
+    first: usize,
+) -> Proof<()> {
     let bias = if source.narrow { 16384 } else { 32768 };
     let zero = if source.narrow { 0xc000 } else { 0x8000 };
     // Write the checked reader directly into MTLStorageModeShared. The
     // code of zero includes the unsigned top plane on a narrow layer.
     let dst = codes.cleared_range(first * 32, live.len() * 32);
     // SAFETY: exactly 128 bytes per ring, u32 alignment suffices for u16.
-    let rows = unsafe {
-        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<[u16; 64]>(), live.len())
-    };
+    let rows =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<[u16; 64]>(), live.len()) };
     rows.par_iter_mut()
         .zip(live)
         .enumerate()
@@ -102,7 +118,7 @@ fn encode<'a>(
         .chunks(width / 8)
         .enumerate()
         .map(|(i, group)| {
-            let slot = ids.len() as u32;
+            let slot = ids.len();
             if group.len() == width / 8 && !group.contains(&true) {
                 if let Some(shared) = zero {
                     return shared;
@@ -113,37 +129,15 @@ fn encode<'a>(
             slot
         })
         .collect();
-    let unique = ids.len();
-    let bytes = job
-        .try_buffer(unique * width * 16)
-        .ok_or(ProveError::Unsupported)?;
-    let blocks = job.upload(&ids);
-    let count = job.upload(&[(source.rings * 64) as u32]);
-    let mut cmd = job.commands(&_pool);
-    // SAFETY: one output ulong per coefficient. The last block is padded by the shader.
-    unsafe {
-        cmd.dispatch(
-            Kernel::digit_encode,
-            &[&codes, &blocks, &bytes, &count],
-            [width / 16, unique, 1],
-        );
-    }
-    let ms = cmd.commit().wait();
-    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
-        eprintln!(
-            "metal digit_encode rings={} width={width} unique={unique} gpu_ms={ms:.3}",
-            source.rings
-        );
-    }
+    let ids = job.upload(&ids);
     Ok(Box::new(Digits {
         job,
         codes,
-        bytes,
+        ids,
         width,
         narrow: source.narrow,
         live,
         map,
-        unique,
     }))
 }
 
@@ -164,24 +158,31 @@ impl DigitsHandle for Digits<'_> {
         if out.len() != self.live.len() * 512 {
             return Err(ProveError::Layout);
         }
-        let size = self.width * 64;
-        // SAFETY: the encoding command has completed and no pass mutates the digits.
-        let src = unsafe {
-            let raw = self.bytes.read(self.bytes.len());
-            std::slice::from_raw_parts(raw.as_ptr().cast::<i8>(), raw.len() * 4)
-        };
-        for (dst, &i) in out.chunks_mut(size).zip(&self.map) {
-            dst.copy_from_slice(&src[i as usize * size..][..dst.len()]);
-        }
+        // SAFETY: the caller's ordered codes are immutable, and any
+        // retained W0 source has completed its encoding command.
+        let codes = unsafe { self.codes.read(self.live.len() * 32) };
+        out.par_chunks_exact_mut(16)
+            .zip(codes.par_iter())
+            .for_each(|(dst, &word)| {
+                for (i, v) in dst.iter_mut().enumerate() {
+                    *v = ((word >> (2 * i)) & 3) as i8 - 2;
+                }
+            });
         Ok(())
     }
 
     fn blocks(&self, key: &[[u64; 128]]) -> Proof<Vec<BlockSpectrum>> {
-        let rows = pm60::resident(&self.job, key, &self.bytes, self.width, self.unique)?;
-        if rows.len() == self.map.len() {
-            return Ok(rows);
-        }
-        Ok(self.map.iter().map(|&i| rows[i as usize]).collect())
+        let (rows, map) = self.indexed_blocks(key)?;
+        Ok(match map {
+            Some(ids) => ids.iter().map(|&i| rows[i]).collect(),
+            None => rows,
+        })
+    }
+
+    fn indexed_blocks(&self, key: &[[u64; 128]]) -> Proof<(Vec<BlockSpectrum>, Option<&[usize]>)> {
+        let rows = pm60::resident(&self.job, key, &self.codes, self.width, &self.ids)?;
+        let map = (rows.len() != self.map.len()).then_some(self.map.as_slice());
+        Ok((rows, map))
     }
 
     fn upper_blocks(&self, key: &[[u64; 128]], rings: &[[i32; 64]]) -> Proof<Vec<BlockSpectrum>> {
@@ -200,10 +201,10 @@ impl DigitsHandle for Digits<'_> {
             unsafe { d.shared(w.as_ptr().cast_mut(), w.len()) }.unwrap_or_else(|| d.upload(w));
         let stripes = self.width / 128;
         let sums = d
-            .try_buffer(self.unique * stripes * 256 * 4)
+            .try_buffer(self.ids.len() * stripes * 256 * 4)
             .ok_or(ProveError::Unsupported)?;
         let count = d.upload(&[stripes as u32]);
-        let map = d.upload(&self.map);
+        let map = d.upload(&self.map.iter().map(|&i| i as u32).collect::<Vec<_>>());
         let blocks = self.map.len();
         // Eight partial rows fill one 16 KiB page. Only the live rows
         // are returned, including repeated blocks in original order.
@@ -215,8 +216,8 @@ impl DigitsHandle for Digits<'_> {
                 let mut cmd = d.commands(pool);
                 cmd.dispatch(
                     Kernel::digit_partial,
-                    &[&self.bytes, &weight, &sums],
-                    [stripes, self.unique, 1],
+                    &[&self.codes, &weight, &sums, &self.ids],
+                    [stripes, self.ids.len(), 1],
                 );
                 cmd.dispatch(
                     Kernel::digit_partial_sum,
@@ -251,7 +252,6 @@ impl DigitsHandle for Digits<'_> {
         };
         let packed = d.buffer(coins.len() * 512);
         let count = d.upload(&[coins.len() as u32]);
-        let map = d.upload(&self.map);
         let partial = d.try_buffer(n * splits).ok_or(ProveError::Unsupported)?;
         let parts = d.upload(&[splits as u32]);
         let bad = d.upload(&[0]);
@@ -263,7 +263,7 @@ impl DigitsHandle for Digits<'_> {
                 cmd.dispatch(Kernel::digit_coins, &[&c, &packed], [coins.len() * 8, 1, 1]);
                 cmd.dispatch(
                     Kernel::digit_fold,
-                    &[&self.bytes, &packed, &map, &count, &partial],
+                    &[&self.codes, &packed, &count, &partial],
                     [self.width / 8, splits, 1],
                 );
                 cmd.dispatch(
@@ -281,7 +281,17 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn range(&self, weights: Radix4Weights<'_>) -> Proof<Box<dyn DigitRange + '_>> {
-        range::prepare(self, weights)
+        range::prepare(self, weights, None)
+    }
+
+    fn range_from_points(
+        &self,
+        linear: &spliff_verify::pcs::layers::Linear<'_>,
+        low: &[E4],
+        tau_lo: &[E4],
+        tau_point: &[E4],
+    ) -> Proof<Box<dyn DigitRange + '_>> {
+        range::from_points(self, linear, low, tau_lo, tau_point)
     }
 }
 

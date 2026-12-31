@@ -38,7 +38,7 @@ struct PmShape {
 // packed binary W used by Gram and Bin1. Pad absent panels with zero.
 kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* words [[buffer(1)]],
         constant ulong* roots [[buffer(2)]],device ulong* out [[buffer(3)]],
-        device uchar* nonzero [[buffer(4)]],
+        device uchar* nonzero [[buffer(4)]],device const uint* ids [[buffer(5)]],
         uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint i=pos.y*s.rings+pos.x;
     ulong a,b;
@@ -48,6 +48,16 @@ kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* w
         uint off=2*((p*s.k+col%s.k)*s.wr+ring%s.wr);
         a=p<s.panels ? (words[off]>>lane)&1:0;
         b=p<s.panels ? (words[off+1]>>lane)&1:0;
+    } else if(s.bytes==0) {
+        // Each code holds eight biased radix-four digits. Stay in the
+        // original ring order and decode just the two inputs per lane.
+        uint ring=ids[s.first+pos.y]*s.rings+pos.x;
+        device const ushort* codes=reinterpret_cast<device const ushort*>(words)+ring*8;
+        uint shift=2*(lane%8);
+        int x=int((codes[lane/8]>>shift)&3)-2;
+        int y=int((codes[4+lane/8]>>shift)&3)-2;
+        a=ulong(x)+(x<0 ? PM:0ul);
+        b=ulong(y)+(y<0 ? PM:0ul);
     } else {
         int x, y;
         ulong base=64ul*(s.first*s.rings+i);

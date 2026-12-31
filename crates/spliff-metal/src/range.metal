@@ -3,7 +3,10 @@
 struct F { ulong v[4]; };
 struct Pair { F l,eq; };
 struct Row { F l,w,eq; };
-struct Layer { uint data, physical, rings, active, zero, pads; };
+struct Layer {
+    uint data, physical, rings, active, zero, pads, pitch;
+    uint highWidth, tauOffset, tauWidth;
+};
 struct Round { uint stride, pairs; };
 
 inline F operator+(F x,F y) {
@@ -70,8 +73,17 @@ kernel void range_pack(device const char* digits [[buffer(0)]],device ushort* co
 }
 
 kernel void range_scale(constant Layer& s [[buffer(0)]],device F* hi [[buffer(1)]],
-        constant F& scale [[buffer(2)]],uint i [[thread_position_in_grid]]) {
-    if(i<s.data) hi[i]=hi[i]*scale;
+        device const F* factors [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    F scale=factors[0];
+    if(!s.highWidth) {
+        if(i<s.data) hi[i]=hi[i]*scale;
+        return;
+    }
+    // Variables are least significant first. Padding can add a tau bit.
+    device const F* h=factors+1;
+    device const F* t=h+s.tauOffset;
+    if(i<s.data) hi[i]=(h[i%s.highWidth]*h[s.highWidth+i/s.highWidth])*scale;
+    hi[s.rings+i]=t[i%s.tauWidth]*t[s.tauWidth+i/s.tauWidth];
 }
 
 // Slots 0 and 1 stand for logical zeros and literal padding respectively.
@@ -196,8 +208,11 @@ kernel void range_low(constant Layer& s [[buffer(0)]],device const F* params [[b
 }
 
 inline F digit(constant Layer& s,device const ushort* codes,device const F* lut,
-               device const F* w,uint slot,uint r,uint k,uint step) {
-    return step==1 ? lut[code(s,codes,r,k)]:w[slot*32+k/2];
+               device const F* w,device const F* fixed,uint slot,uint r,uint k,uint step) {
+    if(step==1) return lut[code(s,codes,r,k)];
+    if(step==2 && s.pitch==16)
+        return lerp4(lut[code(s,codes,r,k)],lut[code(s,codes,r,k+1)],fixed[5]);
+    return w[slot*s.pitch+(k*s.pitch)/64];
 }
 
 // In coefficient rounds keep just W, at most 32 E4s per live ring.
@@ -217,8 +232,8 @@ kernel void range_grid(constant Layer& s [[buffer(0)]],device const ushort* code
         if(step<64) {
             uint slot=i/(32/step),k=(2*i*step)%64,r=indices[slot];
             Pair a=weight(s,hi,low,extra,r,k),b=weight(s,hi,low,extra,r,k+step);
-            x=Row{a.l,digit(s,codes,lut,w,slot,r,k,step),a.eq};
-            y=Row{b.l,digit(s,codes,lut,w,slot,r,k+step,step),b.eq};
+            x=Row{a.l,digit(s,codes,lut,w,fixed,slot,r,k,step),a.eq};
+            y=Row{b.l,digit(s,codes,lut,w,fixed,slot,r,k+step,step),b.eq};
         } else {
             uint j=i*2*(step/64);
             x=rows[j]; y=rows[j+step/64];
@@ -263,8 +278,8 @@ kernel void range_bind(constant Layer& s [[buffer(0)]],device const ushort* code
     F x=fixed[4];
     if(step<64) {
         uint slot=i/(32/step),k=(2*i*step)%64,r=indices[slot];
-        F a=digit(s,codes,lut,w,slot,r,k,step),b=digit(s,codes,lut,w,slot,r,k+step,step);
-        w[slot*32+k/2]=lerp4(a,b,x);
+        F a=digit(s,codes,lut,w,fixed,slot,r,k,step),b=digit(s,codes,lut,w,fixed,slot,r,k+step,step);
+        w[slot*s.pitch+(k*s.pitch)/64]=lerp4(a,b,x);
     } else {
         uint j=i*2*(step/64);
         Row a=rows[j],b=rows[j+step/64];
@@ -278,5 +293,5 @@ kernel void range_restore(constant Layer& s [[buffer(0)]],device const uint* slo
         uint i [[thread_position_in_grid]]) {
     if(i>=s.rings) return;
     F l=i<s.data ? hi[i]*low[0]:(i<s.physical ? low[128+64*(i-s.data)]:F{});
-    rows[i]=Row{l,w[slots[i]*32],hi[s.rings+i]*low[64]};
+    rows[i]=Row{l,w[slots[i]*s.pitch],hi[s.rings+i]*low[64]};
 }

@@ -87,7 +87,7 @@ pub(crate) fn cached<'a>(
         gpu.clear(end..flags);
         gpu.barrier();
         gpu.stamp(1);
-        let groups = (n as u32).div_ceil(2);
+        let groups = (n as u32).div_ceil(4);
         let y = groups.div_ceil(65535);
         gpu.dispatch(
             device::DIGIT_ENCODE,
@@ -106,6 +106,7 @@ pub(crate) fn cached<'a>(
     Ok(Box::new(Digits {
         engine,
         shards,
+        index: Default::default(),
         width: width as u32,
         narrow: true,
         capacity,

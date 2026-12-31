@@ -38,17 +38,18 @@ void main() {
     // Four independent waves, one ring each. No workgroup barriers.
     uint lane=gl_SubgroupInvocationID;
     uint ring=4u*(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)+gl_SubgroupID;
-    // In tree mode basis gives the signed digit width. Radix-four
-    // commitments arrive as native bytes, C and Z trees as i16.
+    // Tree stripes use signed bytes or i16. Resident radix-four digits
+    // have two biased bits each, with four packed words per digit ring.
     uint bits=p.mode==2u ? 8u : p.basis;
     uint lo,hi;
     if(p.mode==2u) {
         // The map selects one representative of repeated zero blocks.
         // Only the end of the last block has literal zero digits.
         uint r=a[p.digits+ring/p.basis]*p.basis+ring%p.basis;
-        uint src=r*16+lane/4;
-        lo=r<p.rings ? retained[src] : 0u;
-        hi=r<p.rings ? retained[src+8] : 0u;
+        uint src=r*4+lane/16;
+        int pos=int(2*(lane%16));
+        lo=r<p.rings ? bitfieldExtract(retained[src],pos,2)-2u : 0u;
+        hi=r<p.rings ? bitfieldExtract(retained[src+2],pos,2)-2u : 0u;
     } else {
         uint src=p.digits+ring*(2u*bits)+((lane*bits)>>5);
         lo=a[src];
@@ -61,7 +62,7 @@ void main() {
         if(zero) return;
     }
     uint dst=p.dst/8u+ring*32u+lane;
-    int shift=int((lane*bits)&31u);
+    int shift=p.mode==2u ? 0 : int((lane*bits)&31u);
     uint64_t x=signed60(int64_t(bitfieldExtract(int(lo),shift,int(bits))));
     uint64_t y=signed60(int64_t(bitfieldExtract(int(hi),shift,int(bits))));
     freq[dst]=forwardSpectrum(x,y,false);

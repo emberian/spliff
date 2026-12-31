@@ -1,6 +1,6 @@
 #include "radix4.glsl"
 layout(std430,binding=0) buffer Words { uint words[]; };
-layout(std430,binding=2) readonly buffer SignedBytes { uint d[]; };
+layout(std430,binding=2) readonly buffer PackedDigits { uint d[]; };
 
 // Offsets in E4s, except HIST which indexes u32 atomics. The upload
 // above 32 MiB can be reused after preparing each shard.
@@ -17,8 +17,7 @@ uint extra() { return p.n*4; }
 uint boundAt(uint s,uint k) { return extra()+4+s*16+k/4; }
 uint pattern(uint s,uint k) {
     if(s<2) return s==0 ? p.digits : 0xaaaau;
-    uint i=2*(64*original(s)+k);
-    return four(d[i])|(four(d[i+1])<<8);
+    return bitfieldExtract(d[32*original(s)+k/2],int(16*(k&1)),16);
 }
 F valueAt(uint s,uint k,uint width) {
     if(width==64) return a[BOUND+pattern(s,k)];

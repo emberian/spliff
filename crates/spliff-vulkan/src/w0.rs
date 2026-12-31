@@ -29,6 +29,34 @@ const FLAGS: u32 = SPECTRUM + TILE * BLOCK as u32 * 256;
 const OUT: u32 = FLAGS + TILE * BLOCK as u32;
 const _: () = assert!(OUT + 64 * S1_RANK as u32 * 256 <= device::ARENA_WORDS);
 
+/// The next tree level contains signed radix digits. Reuse the checked
+/// tree batch with the key uploaded only on the first stripe.
+pub(super) fn upper(
+    engine: &VulkanRdnaEngine,
+    key: &[[u64; 128]],
+    rings: &[[i32; 64]],
+) -> Proof<Vec<BlockSpectrum>> {
+    if key.len() != KEY || rings.is_empty() || !rings.len().is_multiple_of(BLOCK) {
+        return Err(Unsupported);
+    }
+    let mut gpu = Lease::new(&engine.gpu, PrivacyMode::ZkStructuralZeroSkip).map_err(failure)?;
+    let mut cache = Cache::default();
+    let mut result = Vec::with_capacity(rings.len() / BLOCK);
+    let mut stripe = vec![[0i16; 64]; rings.len().min(STRIPE)];
+    for (j, chunk) in rings.chunks(STRIPE).enumerate() {
+        let packed = &mut stripe[..chunk.len()];
+        for (to, &from) in packed
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(chunk.as_flattened())
+        {
+            *to = i16::try_from(from).map_err(|_| Unsupported)?;
+        }
+        result.extend(cache.batch(&mut gpu, (j == 0).then_some(key), packed)?);
+    }
+    Ok(result)
+}
+
 /// Commit the signed bytes of each non-leaf radix-four level directly.
 /// The prepared key stays in the arena across stripes. Zero-extend only
 /// the partial block at the end, never a logical zero's biased encoding.

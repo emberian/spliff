@@ -137,7 +137,9 @@ fn factored_weights_match_dense_shards() {
         let expected = spliff_verify::tensor_bin1::eq_e4(&point);
         let weights = Weights::point(&point).unwrap();
         assert_eq!(weights.len(), expected.len());
-        let Weights::Product(lo, hi) = weights else { unreachable!() };
+        let Weights::Product(lo, hi) = weights else {
+            unreachable!()
+        };
         for (i, &value) in expected.iter().enumerate() {
             assert_eq!(lo[i % lo.len()].mul(hi[i / lo.len()]), value);
         }
@@ -147,7 +149,10 @@ fn factored_weights_match_dense_shards() {
         unreachable!()
     };
     assert_eq!(lo.len() + hi.len(), 12_288);
-    assert_eq!(workspace_words(1 << 20, (1 << 20) + 2) * 4, (640 << 20) + 1152);
+    assert_eq!(
+        workspace_words(1 << 20, (1 << 20) + 2) * 4,
+        (640 << 20) + 1152
+    );
 }
 
 pub(super) fn prepare<'a>(
@@ -396,14 +401,7 @@ fn batched_shard_rounds_match_dense() {
                 }
             },
         };
-        let storage = {
-            let gpu = Lease::new(&engine.gpu, MODE).unwrap();
-            (0..rings)
-                .step_by(CAPACITY)
-                .map(|i| gpu.alloc(CAPACITY.min(rings - i) * 128).unwrap())
-                .collect()
-        };
-        let handle = upload_shards(&engine, source, WIDTH, CAPACITY, storage).unwrap();
+        let handle = upload_sharded(&engine, source, WIDTH, CAPACITY).unwrap();
         let mut digits = vec![0; rings * 512];
         handle.download(&mut digits).unwrap();
         for factored in [false, true] {

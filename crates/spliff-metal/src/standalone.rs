@@ -493,12 +493,20 @@ impl ResidentFold for State<'_> {
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Proof<Vec<[[u64; 128]; spliff_prover::stage1::S1_RANK]>> {
+        let projection_only = std::mem::take(&mut self.projection_only);
         if let Some((buffer, first)) = self.w0.stripe(key.is_some(), digits)? {
             return pm60::tree_buffer(
-                &self.d, &mut self.pcs, key, buffer, first, digits.len() / spliff_verify::pcs::PCS_BLOCK,
+                &self.d,
+                &mut self.pcs,
+                key,
+                buffer,
+                first,
+                digits.len() / spliff_verify::pcs::PCS_BLOCK,
             );
         }
-        if std::mem::take(&mut self.projection_only) {
+        // PM60's Z pass only exists for retention. Decline it at the
+        // first batch if this proof cannot keep the signed source.
+        if projection_only {
             return Err(ProveError::Unsupported);
         }
         pm60::tree(&self.d, &mut self.pcs, key, digits)

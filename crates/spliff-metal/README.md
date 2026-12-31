@@ -127,14 +127,29 @@ C and Z trees use signed 16-bit digits.
 
 In `ZkStructuralZeroSkip`, `resident_digits` accepts non-leaf radix-four
 blocks of 1,024, 2,048, 4,096 or 8,192 rings. The host checks the source
-reader and writes biased 16-bit codes into shared storage. Metal expands
-them once. Complete logical zero blocks share one image. The last block
-has literal zero padding. The PM60 transform reads this same expansion
+reader and writes biased 16-bit codes into shared storage. Complete
+logical zero blocks share one image. The last block has literal zero
+padding. The PM60 transform extracts signed digits from the shared codes
 for W₀ and later layer commitments, respecting the full frequency key
 stride even for shorter blocks. When the next tree level uses full-width
 blocks, `upper_blocks` reads its signed 32-bit rows directly. Transform
 scratch holds at most 128 MiB of spectra.
 
+* A proof can retain the signed C, Y/G and Z stripes in shared buffers.
+  The tree transform reads each stripe at its final source offset. For B4,
+  Metal checks the 15-bit bound and writes each retained bottom level
+  directly into W₀'s code buffer. The host supplies the remaining levels,
+  low digits and fresh pads. A missing Y/G stripe uses the checked reader.
+  For PM60 the same cache contracts C and Z with the 64 coefficient
+  weights, omitting the final block padding.
+* The B4 `gram` and `linear` hooks read logical codes, so shared zero
+  blocks keep their original offsets. Gram binds rows independently
+  within each panel before binding panels. Linear binds six coefficient
+  bits before combining the matrix and tensor weights by ring. Each
+  round returns two E4 evaluations to the host transcript. Unsupported
+  layouts are declined before the first challenge. The prover selects
+  these hooks for eligible single-table proofs. Linked layouts can
+  retain their trees independently of that selection.
 * `DigitRange` builds two 256-entry marginals on the GPU. The prover
   evaluates the first two small grids and owns all transcript challenges.
   Metal evaluates the third grid from the histogram, binds the code lookup

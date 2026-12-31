@@ -78,6 +78,31 @@ fn resident_digit_passes() {
             }
         }
         let spectra = handle.blocks(key.freqs_for_width(width).0).unwrap();
+        let (unique, ids) = handle.indexed_blocks(key.freqs_for_width(width).0).unwrap();
+        assert_eq!(ids.unwrap(), &[0, 0, 1, 2]);
+        assert_eq!(unique.len(), 3);
+        assert_eq!(unique[2], spectra[3]);
+        if width == 2048 {
+            let mut upper: Vec<_> = (0..width).map(read).collect();
+            let actual = handle.upper_blocks(key.prepared_freqs(), &upper).unwrap();
+            let slots: Vec<_> = upper
+                .iter()
+                .map(|row| {
+                    let mut v = row.map(|x| signed60(x.into()));
+                    spliff_core::field::transform_ring60(&mut v, false);
+                    v
+                })
+                .collect();
+            assert_eq!(
+                actual[0].map(PcsKey::finish_frequency_dot),
+                key.commit_block_coeff_dense(&slots)
+            );
+            upper[0][0] = 32768;
+            assert!(matches!(
+                handle.upper_blocks(key.prepared_freqs(), &upper),
+                Err(ProveError::Unsupported)
+            ));
+        }
         let weights: Vec<_> = (0..width).map(elem).collect();
         let partials = handle.partials(&weights).unwrap();
         let coins: Vec<[i8; 64]> = (0..4)
@@ -131,10 +156,12 @@ fn factored_range_crosses_power_of_two() {
     let source = DigitSource {
         rings: 1024 + 2,
         narrow: true,
-        read: &|i| if i % 7 == 0 {
-            [0; 64]
-        } else {
-            std::array::from_fn(|k| ((i * 64 + k) as i16 >> 1) as i32)
+        read: &|i| {
+            if i % 7 == 0 {
+                [0; 64]
+            } else {
+                std::array::from_fn(|k| ((i * 64 + k) as i16 >> 1) as i32)
+            }
         },
     };
     let handle = gpu.resident_digits(source, 2048, MODE).unwrap();
@@ -157,7 +184,9 @@ pub(crate) fn check_range(
     let data = rings - 2;
     let n = rings.next_power_of_two();
     let bits = n.ilog2() as usize;
-    let point: Vec<_> = (0..6 + data.next_power_of_two().ilog2() as usize).map(elem).collect();
+    let point: Vec<_> = (0..6 + data.next_power_of_two().ilog2() as usize)
+        .map(elem)
+        .collect();
     let tau: Vec<_> = (0..bits).map(|i| elem(i + 100)).collect();
     let linear = Linear {
         shape: Shape {
@@ -295,4 +324,23 @@ fn digit_errors() {
         handle.fold(&[[2; 64]; 129], &mut vec![[0; 64]; 1024]),
         Err(ProveError::Response)
     ));
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn representative_indices_cross_shards() {
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let source = DigitSource {
+        rings: 1027,
+        narrow: true,
+        read: &|i| if i < 1024 { [0; 64] } else { [17; 64] },
+    };
+    // Each shard has its own representative. The last block is ragged.
+    let handle = crate::digits::upload_sharded(&engine, source, 1024, 512).unwrap();
+    let key = PcsKey::universal();
+    let (unique, ids) = handle.indexed_blocks(key.prepared_freqs()).unwrap();
+    assert_eq!(ids.unwrap(), [0, 0, 0, 0, 1, 1, 1, 1, 2]);
+    assert_eq!(unique.len(), 3);
+    assert_eq!(unique[0], unique[1]);
+    assert_ne!(unique[0], unique[2]);
 }

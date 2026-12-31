@@ -71,6 +71,9 @@ inline void w0_pair(device const W0Pair* src,constant W0Round& s,uint i,
     a=src[j];
     b=(s.width&1) && i%stride==stride-1 ? W0Pair{}:src[j+1];
 }
+inline bool w0_zero(F x) {
+    return !(x.v[0]|x.v[1]|x.v[2]|x.v[3]);
+}
 kernel void w0_grid(device const W0Pair* src [[buffer(0)]],constant W0Round& s [[buffer(1)]],
         device F* partial [[buffer(2)]],uint id [[thread_position_in_grid]],
         uint n [[threads_per_grid]]) {
@@ -78,6 +81,9 @@ kernel void w0_grid(device const W0Pair* src [[buffer(0)]],constant W0Round& s [
     for(uint i=id;i<s.count;i+=n) {
         W0Pair a,b;
         w0_pair(src,s,i,a,b);
+        // A zero factor throughout this line contributes nothing at
+        // either evaluation. Both endpoints still participate in binding.
+        if((w0_zero(a.a) && w0_zero(b.a)) || (w0_zero(a.b) && w0_zero(b.b))) continue;
         zero=zero+a.a*a.b;
         two=two+(b.a+b.a-a.a)*(b.b+b.b-a.b);
     }
@@ -94,6 +100,10 @@ kernel void w0_bind(device const W0Pair* src [[buffer(0)]],constant W0Round& s [
     if(i>=s.count) return;
     W0Pair a,b;
     w0_pair(src,s,i,a,b);
+    if(w0_zero(a.a) && w0_zero(a.b) && w0_zero(b.a) && w0_zero(b.b)) {
+        dst[i]=W0Pair{};
+        return;
+    }
     dst[i]=W0Pair{lerp4(a.a,b.a,x),lerp4(a.b,b.b,x)};
 }
 

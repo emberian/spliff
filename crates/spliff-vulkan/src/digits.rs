@@ -1,5 +1,6 @@
-//! Proof-local, signed radix-four digits. Shards begin on whole logical
-//! blocks, so every pass uses the same addresses, including the ragged end.
+//! Each logical ring stores 64 biased u16 codes in 32 words. Arithmetic
+//! still counts eight 64-digit rings per logical ring. Only the byte-oriented
+//! fold and the download ABI expand the codes into signed bytes.
 use crate::{
     device::{self, Lease, Storage, ARENA_WORDS},
     radix4,
@@ -25,6 +26,8 @@ const MAX_SHARD: usize = 1 << 20;
 const MODE: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 const PRODUCT: u32 = S1_RANK as u32 * 256;
 const MAX_LOGICAL_RINGS: usize = 1 << 25;
+const CODE_WORDS: usize = 32;
+const _: () = assert!(MAX_SHARD * CODE_WORDS <= ARENA_WORDS as usize);
 
 struct Shard<'a> {
     bytes: Storage<'a>,
@@ -37,6 +40,7 @@ struct Shard<'a> {
 struct Digits<'a> {
     engine: &'a VulkanRdnaEngine,
     shards: Vec<Shard<'a>>,
+    index: std::sync::OnceLock<Vec<usize>>,
     width: u32,
     narrow: bool,
     capacity: usize,
@@ -69,7 +73,7 @@ fn allocate<'a>(
     let storage = (0..rings)
         .step_by(capacity)
         .map(|i| {
-            gpu.alloc((rings - i).min(capacity) * 128)
+            gpu.alloc((rings - i).min(capacity) * CODE_WORDS)
                 .map_err(|_| Unsupported)
         })
         .collect::<Proof<Vec<_>>>()?;
@@ -121,16 +125,6 @@ pub(super) fn upload_sharded<'a>(
     limit: usize,
 ) -> Proof<Box<dyn DigitsHandle + 'a>> {
     let (capacity, storage) = allocate(engine, source.rings, width, limit)?;
-    upload_shards(engine, source, width, capacity, storage)
-}
-
-fn upload_shards<'a>(
-    engine: &'a VulkanRdnaEngine,
-    source: DigitSource<'_>,
-    width: usize,
-    capacity: usize,
-    storage: Vec<Storage<'a>>,
-) -> Proof<Box<dyn DigitsHandle + 'a>> {
     // The reader uses Rayon and can re-enter an engine. Do not hold the
     // queue while reading and validating the signed coefficients.
     // Materialize only one shard, even when the full layer spans millions
@@ -158,7 +152,7 @@ fn upload_shards<'a>(
                     chunk.len() as u32 * 64,
                     0,
                 ],
-                chunk.len().div_ceil(2) as u32,
+                chunk.len().div_ceil(4) as u32,
                 1,
             );
             gpu.finish(0..0).map_err(failure)?;
@@ -169,6 +163,7 @@ fn upload_shards<'a>(
     Ok(Box::new(Digits {
         engine,
         shards,
+        index: Default::default(),
         width: width as u32,
         narrow: source.narrow,
         capacity,
@@ -195,15 +190,14 @@ impl DigitsHandle for Digits<'_> {
         }
         let mut gpu = Lease::new(&self.engine.gpu, MODE).map_err(failure)?;
         for (shard, dst) in self.shards.iter().zip(out.chunks_mut(self.capacity * 512)) {
-            for (i, chunk) in dst.chunks_mut(ARENA_WORDS as usize * 4).enumerate() {
-                let start = i as u32 * ARENA_WORDS;
-                let n = (chunk.len() / 4) as u32;
-                gpu.begin(0..0, 0..0).map_err(failure)?;
-                gpu.stamp(1);
-                gpu.load(&shard.bytes, start..start + n, 0);
-                gpu.finish(0..n).map_err(failure)?;
-                for (d, w) in chunk.chunks_exact_mut(4).zip(gpu.read(0..n)) {
-                    d.copy_from_slice(&w.to_le_bytes().map(|x| x as i8));
+            let n = (dst.len() / 16) as u32;
+            gpu.begin(0..0, 0..0).map_err(failure)?;
+            gpu.stamp(1);
+            gpu.load(&shard.bytes, 0..n, 0);
+            gpu.finish(0..n).map_err(failure)?;
+            for (chunk, &word) in dst.chunks_exact_mut(16).zip(gpu.read(0..n)) {
+                for (i, d) in chunk.iter_mut().enumerate() {
+                    *d = ((word >> (2 * i)) & 3) as i8 - 2;
                 }
             }
         }
@@ -211,6 +205,18 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn blocks(&self, key: &[[u64; 128]]) -> Proof<Vec<BlockSpectrum>> {
+        let (rows, map) = self.indexed_blocks(key)?;
+        Ok(match map {
+            None => rows,
+            Some(ids) => ids.iter().map(|&i| rows[i]).collect(),
+        })
+    }
+
+    fn upper_blocks(&self, key: &[[u64; 128]], rings: &[[i32; 64]]) -> Proof<Vec<BlockSpectrum>> {
+        w0::upper(self.engine, key, rings)
+    }
+
+    fn indexed_blocks(&self, key: &[[u64; 128]]) -> Proof<(Vec<BlockSpectrum>, Option<&[usize]>)> {
         let stride = key.len() / S1_RANK;
         if key.len() != stride * S1_RANK
             || !matches!(stride, 2048 | 4096 | 8192)
@@ -226,11 +232,11 @@ impl DigitsHandle for Digits<'_> {
         let flags = spec + TILE * 256;
         let partial = flags + TILE;
         let out = partial + (TILE / 256) * PRODUCT;
-        let mut result = Vec::new();
+        let count: usize = self.shards.iter().map(|s| s.ids.len()).sum();
+        let mut result = Vec::with_capacity(count);
         for (j, shard) in self.shards.iter().enumerate() {
             gpu.bind_aux(Some(&shard.bytes));
             gpu.upload(ids, &shard.ids);
-            let mut unique = Vec::with_capacity(shard.ids.len());
             for (page, batch) in shard.ids.chunks(512).enumerate() {
                 let end = ids + shard.ids.len() as u32;
                 let upload = match (j, page) {
@@ -282,11 +288,25 @@ impl DigitsHandle for Digits<'_> {
                 }
                 let range = out..out + batch.len() as u32 * PRODUCT;
                 gpu.finish(range.clone()).map_err(failure)?;
-                unique.extend(w0::spectra(gpu.read(range)));
+                result.extend(w0::spectra(gpu.read(range)));
             }
-            result.extend(shard.map.iter().map(|&i| unique[i]));
         }
-        Ok(result)
+        // A representative's index is relative to its shard. Return the
+        // global ordering without duplicating a 12 KiB spectrum per repeat.
+        let index = (count < self.live.len().div_ceil(self.width as usize / 8)).then(|| {
+            self.index
+                .get_or_init(|| {
+                    let mut base = 0;
+                    let mut map = Vec::new();
+                    for shard in &self.shards {
+                        map.extend(shard.map.iter().map(|&i| base + i));
+                        base += shard.ids.len();
+                    }
+                    map
+                })
+                .as_slice()
+        });
+        Ok((result, index))
     }
 
     fn partials(&self, weights: &[E4]) -> Proof<Vec<[E4; 64]>> {

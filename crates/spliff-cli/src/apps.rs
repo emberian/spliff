@@ -87,7 +87,10 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              SLOT --input SOLCAP_DIR --full-trace FILE
              Prove a selected net change against the captured bank hash.
   zkml       qwen4-full --input GGUF_DIRECTORY --prompt ID[,ID...] --tokens N
-             [--engine cpu|cuda|metal] [--statement FILE --out FILE] [--tamper]
+             [--engine cpu|cuda|metal|vulkan|cpu+cuda|cpu+metal|cpu+vulkan]
+             [--statement FILE --out FILE] [--tamper]
+             With cpu+GPU the GPU runs generation and the composite schedules
+             proving on that same device and the host.
              Generate and prove greedy Qwen4 Q20 tokens. Use --forward-only
              for generation without a receipt or --check-trace to validate
              the generated witness without sealing. Reports JSON timings.

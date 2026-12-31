@@ -7,6 +7,9 @@ const CODES: usize = 65536;
 const GROUPS: usize = 8192;
 // Bound the duration of individual dispatches on the display GPU.
 const WINDOW: usize = 1 << 20;
+// A grid's windows update the same partials in order. Keep dispatches
+// short on the display GPU, but don't round-trip to the CPU per window.
+const WINDOWS_PER_COMMAND: usize = 4;
 const HIST_WORDS: usize = (CODES + 128 * 128) * 24;
 
 struct Round {
@@ -38,17 +41,23 @@ struct Range<'a> {
     rounds: Vec<Round>,
     windows: Vec<Buffer>,
     rings: usize,
+    compact: bool,
 }
 
-fn physical_rings(w: &Radix4Weights<'_>) -> Proof<usize> {
-    let rings = w.tau_hi.len();
+// The low-index halves replace the dense high and tau_hi slices when
+// these outer factors are supplied. The points may have different lengths.
+type Outer<'a> = Option<(&'a [E4], &'a [E4])>;
+
+fn physical_rings(w: &Radix4Weights<'_>, outer: Outer<'_>) -> Proof<usize> {
+    let rings = w.tau_hi.len() * outer.map_or(1, |(_, t)| t.len());
+    let high = w.high.len() * outer.map_or(1, |(h, _)| h.len());
     let data = w.linear.shape.data;
     let pads = w.linear.pads.len();
     if !rings.is_power_of_two()
-        || !(128..=1 << 24).contains(&rings)
+        || !(128..=MAX_LOGICAL_RINGS).contains(&rings)
         || w.low.len() != 64
         || w.tau_lo.len() != 64
-        || !(data..=rings).contains(&w.high.len())
+        || !(data..=rings).contains(&high)
         || pads > 64
         || data + pads > rings
     {
@@ -78,7 +87,7 @@ pub(crate) fn radix4_tail(
         tau_lo: input.tau_lo,
     };
     let supplied = input.digits.len() / 512;
-    let count = supplied.max(physical_rings(&weights)?);
+    let count = supplied.max(physical_rings(&weights, None)?);
     if !input.digits.len().is_multiple_of(512) || count > input.tau_hi.len() || count == 0 {
         return Err(ProveError::Unsupported);
     }
@@ -106,15 +115,50 @@ pub(crate) fn radix4_tail(
     if flags.contains(&2) {
         return Err(ProveError::InvalidRow);
     }
-    let range = build(d, &codes, flags.iter().map(|&v| v != 0), weights, false)?;
+    let range = build(
+        d,
+        &codes,
+        flags.iter().map(|&v| v != 0),
+        weights,
+        None,
+        false,
+    )?;
     range.tail(&input.table, &input.factors, bind)
+}
+
+pub(super) fn from_points<'a>(
+    digits: &'a Digits<'_>,
+    linear: &spliff_verify::pcs::layers::Linear<'_>,
+    low: &[E4],
+    tau_lo: &[E4],
+    tau_point: &[E4],
+) -> Proof<Box<dyn DigitRange + 'a>> {
+    use spliff_verify::tensor_bin1::eq_e4;
+    let point = linear.point.get(6..).ok_or(ProveError::Layout)?;
+    if point.len() > tau_point.len() || tau_point.len() > MAX_LOGICAL_RINGS.ilog2() as usize {
+        return Err(ProveError::Unsupported);
+    }
+    let (a, b) = point.split_at(point.len() / 2);
+    let (c, d) = tau_point.split_at(tau_point.len() / 2);
+    prepare(
+        digits,
+        Radix4Weights {
+            linear,
+            low,
+            tau_lo,
+            high: &eq_e4(a),
+            tau_hi: &eq_e4(c),
+        },
+        Some((&eq_e4(b), &eq_e4(d))),
+    )
 }
 
 pub(super) fn prepare<'a>(
     digits: &'a Digits<'_>,
     weights: Radix4Weights<'_>,
+    outer: Outer<'_>,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
-    if physical_rings(&weights)? != digits.live.len()
+    if physical_rings(&weights, outer)? != digits.live.len()
         || weights.linear.shape.narrow != digits.narrow
     {
         return Err(ProveError::Unsupported);
@@ -124,6 +168,7 @@ pub(super) fn prepare<'a>(
         &digits.codes,
         digits.live.iter().copied(),
         weights,
+        outer,
         true,
     )
 }
@@ -133,6 +178,7 @@ fn build<'a>(
     codes: &'a Buffer,
     live: impl ExactSizeIterator<Item = bool>,
     weights: Radix4Weights<'_>,
+    outer: Outer<'_>,
     prefix: bool,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
     let Radix4Weights {
@@ -142,7 +188,7 @@ fn build<'a>(
         tau_hi,
         tau_lo,
     } = weights;
-    let rings = tau_hi.len();
+    let rings = tau_hi.len() * outer.map_or(1, |(_, t)| t.len());
     let physical = live.len();
     let data = linear.shape.data;
     let pads = linear.pads.len();
@@ -162,6 +208,10 @@ fn build<'a>(
             active += 1;
         }
     }
+    // The first low fold has 32 E4s per live ring. On the factored
+    // path evaluate it from the code lookup instead, retaining only 16.
+    let compact = outer.is_some() || rings > 1 << 24;
+    let pitch = if compact { 16 } else { 32 };
     let shape = d.upload(&[
         data as u32,
         (data + pads) as u32,
@@ -169,17 +219,31 @@ fn build<'a>(
         active as u32,
         zero_code(linear.shape.narrow),
         pads as u32,
+        pitch as u32,
+        outer.map_or(0, |_| high.len() as u32),
+        outer.map_or(0, |(h, _)| (high.len() + h.len()) as u32),
+        outer.map_or(0, |_| tau_hi.len() as u32),
     ]);
-    // The input weights are borrowed only for prepare. Retain the two
-    // high factors separately, avoiding a 64-fold expansion on the host.
     let mut hi = alloc(16 * rings)?;
-    hi.write(words(&high[..data]));
-    hi.write_at(8 * rings, words(tau_hi));
+    // The shader writes the two tensor products directly into their final
+    // buffer. Only the dense ABI receives already expanded E4 vectors.
+    let scale = if let Some((h, t)) = outer {
+        let mut factors = alloc((1 + high.len() + h.len() + tau_hi.len() + t.len()) * 8)?;
+        let mut offset = 0;
+        for values in [std::slice::from_ref(&linear.scale), high, h, tau_hi, t] {
+            factors.write_at(offset, words(values));
+            offset += values.len() * 8;
+        }
+        factors
+    } else {
+        hi.write(words(&high[..data]));
+        hi.write_at(8 * rings, words(tau_hi));
+        d.upload(words(&[linear.scale]))
+    };
     let mut coeff = alloc((2 + pads) * 64 * 8)?;
     coeff.write(words(low));
     coeff.write_at(64 * 8, words(tau_lo));
     coeff.write_at(128 * 8, words(linear.pads.as_flattened()));
-    let scale = d.upload(words(&[linear.scale]));
     let mut hist = alloc(HIST_WORDS)?;
     hist.cleared(HIST_WORDS);
     let extra = alloc(4 * 8)?;
@@ -209,7 +273,7 @@ fn build<'a>(
         );
         cmd.dispatch(Kernel::range_reduce, &[&tile, &extra, &groups], [1, 4, 1]);
         for (j, start) in (0..active * 64).step_by(4 * WINDOW).enumerate() {
-            if j != 0 {
+            if j != 0 && j.is_multiple_of(WINDOWS_PER_COMMAND) {
                 ms += cmd.commit().wait();
                 cmd = d.commands(&pool);
             }
@@ -236,7 +300,7 @@ fn build<'a>(
     }
     ms += cmd.commit().wait();
     if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
-        eprintln!("metal range_prefix rings={rings} active={active} gpu_ms={ms:.3}");
+        eprintln!("metal range_prefix rings={rings} active={active} pitch={pitch} gpu_ms={ms:.3}");
     }
 
     // Reserve all later passes before exposing quads to the transcript.
@@ -271,14 +335,15 @@ fn build<'a>(
         quads,
         tile,
         params: alloc((256 + 18) * 8)?,
-        fixed: alloc(5 * 8)?,
+        fixed: alloc(6 * 8)?,
         grid: alloc(6 * 8)?,
         lut: alloc(CODES * 8)?,
-        w: alloc(active * 32 * 8)?,
+        w: alloc(active * pitch * 8)?,
         rows: alloc(rings * 3 * 8)?,
         rounds,
         windows,
         rings,
+        compact,
     }))
 }
 
@@ -299,7 +364,7 @@ impl DigitRange for Range<'_> {
         let d = self.job;
         self.params.write(words(table));
         self.params.write_at(256 * 8, words(factors.as_flattened()));
-        let mut fixed = [E4::ZERO; 5];
+        let mut fixed = [E4::ZERO; 6];
         let mut ms = 0.;
         // Bind the previous challenge and produce the next grid in one
         // command. A final bind yields W at the transcript point.
@@ -311,11 +376,12 @@ impl DigitRange for Range<'_> {
             unsafe {
                 if i != 0 {
                     let prev = &self.rounds[i - 1];
-                    if prev.stride != 0 {
+                    if prev.stride != 0 && !(self.compact && prev.stride == 1) {
                         // Binding costs much less per pair than a grid,
-                        // but a dense first round can still have 2^29 pairs.
+                        // but a dense first round can still have over 2^30 pairs.
                         for start in (0..prev.pairs).step_by(8 * WINDOW) {
-                            if start != 0 {
+                            if start != 0 && start.is_multiple_of(8 * WINDOW * WINDOWS_PER_COMMAND)
+                            {
                                 ms += cmd.commit().wait();
                                 cmd = d.commands(&pool);
                             }
@@ -386,7 +452,7 @@ impl DigitRange for Range<'_> {
                     );
                 } else {
                     for j in 0..next.pairs.div_ceil(WINDOW) {
-                        if j != 0 {
+                        if j != 0 && j.is_multiple_of(WINDOWS_PER_COMMAND) {
                             ms += cmd.commit().wait();
                             cmd = d.commands(&pool);
                         }
@@ -425,6 +491,9 @@ impl DigitRange for Range<'_> {
                 fixed[..4].copy_from_slice(&next);
             } else {
                 fixed[4] = next[0];
+                if i == 1 {
+                    fixed[5] = next[0];
+                }
             }
             self.fixed.write(words(&fixed));
         }

@@ -1,6 +1,6 @@
 use std::{env, fs, io, path::PathBuf, process::Command};
 
-const KERNELS: [&str; 38] = [
+const KERNELS: &[&str] = &[
     "trace_bitslice",
     "trace_window",
     "trace_sha256",
@@ -30,6 +30,7 @@ const KERNELS: [&str; 38] = [
     "digit_bins",
     "digit_grid",
     "digit_bind",
+    "qwen4",
     "w0_unpack",
     "w0_gram",
     "w0_grid",

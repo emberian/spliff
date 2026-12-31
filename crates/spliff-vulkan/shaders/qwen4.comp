@@ -1,0 +1,137 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "field.glsl"
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Matrix { uint packedW[]; };
+layout(push_constant) uniform Params { uint op,cols,rows,src,dst,aux; } p;
+shared uint64_t tmp[128];
+int weight(uint i) { return bitfieldExtract(int(packedW[i/2]),int((i&1)*16),16); }
+void put(uint at,uint64_t v) {
+    uvec2 q=unpackUint2x32(v);
+    a[at]=q.x;
+    a[at+1]=q.y;
+}
+uint64_t get64(uint at) { return packUint2x32(uvec2(a[at],a[at+1])); }
+int64_t wave(int64_t v) {
+    for(uint i=16;i>0;i>>=1)
+        v+=int64_t(packUint2x32(subgroupShuffleXor(unpackUint2x32(uint64_t(v)),i)));
+    return v;
+}
+// Split each product at bit 32 before reduction. One signed dot can
+// exceed i64. Round the complete Q40 sum exactly once, ties away from zero.
+void madd(inout int64_t lo,inout int64_t hi,int x,int y) {
+    int64_t v=int64_t(x)*y;
+    lo+=int64_t(uint(v));
+    hi+=v>>32;
+}
+int rounded(int64_t lo,int64_t hi) {
+    hi+=lo>>32;
+    int64_t x=hi*4096+((int64_t(uint(lo))+524288-int64_t(hi<0))>>20);
+    return int(clamp(x,-2147483648l,2147483647l));
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x,t=gl_LocalInvocationID.x,n=p.rows;
+    uint lane=gl_SubgroupInvocationID,r=4*gl_WorkGroupID.x+gl_SubgroupID;
+    if(p.op==0) {
+        if(r>=n) return;
+        int64_t dotp=0;
+        for(uint j=lane;j<p.cols;j+=32)
+            dotp+=int64_t(weight(r*p.cols+j))*int(a[p.src+j]);
+        dotp=wave(dotp);
+        if(lane==0) put(p.dst+2*r,uint64_t(dotp));
+    } else if(p.op==1) {
+        // 256 signed i16 products per half fit within 56 signed bits.
+        if(i>=p.cols*4) return;
+        uint b=gl_WorkGroupID.y;
+        int64_t lo=0,hi=0;
+        for(uint j=b*256;j<min(n,b*256+256);j++) {
+            int w=weight(j*p.cols+i%p.cols);
+            uint ofs=p.src+8*j+2*(i/p.cols);
+            lo+=int64_t(a[ofs])*w;
+            hi+=int64_t(a[ofs+1])*w;
+        }
+        int64_t v=lo+((hi&0xfffffffl)<<32)+(hi>>28)*399;
+        put(p.aux+2*(b*p.cols*4+i),red60(uint64_t(v+int64_t(P))));
+    } else if(p.op==2) {
+        if(i>=p.cols*4) return;
+        uint64_t v=0;
+        for(uint b=0;b<(n+255)/256;b++) v=add60(v,get64(p.aux+2*(b*p.cols*4+i)));
+        put(p.dst+8*(i%p.cols)+2*(i/p.cols),v);
+    } else if(p.op==3) {
+        if(i>=n-1) return;
+        uint j=i+uint(i>=p.cols), shift=a[2*n+j];
+        int64_t d=1l<<min(shift,24u), limit=int64_t(int(p.aux))-int64_t(j<p.cols);
+        int64_t bound=limit*d+(d>>1)-int64_t(d>1 && limit>=0);
+        put(p.dst+2*i,shift>24 ? ~0ul : uint64_t(bound)-get64(2*j));
+    } else if(p.op==4) {
+        uint64_t best=0;
+        for(uint j=t;j<n;j+=128)
+            best=max(best,(uint64_t(a[j]^0x80000000u)<<32)|uint64_t(~j));
+        tmp[t]=best;
+        barrier();
+        for(uint d=64;d>0;d/=2) {
+            if(t<d) tmp[t]=max(tmp[t],tmp[t+d]);
+            barrier();
+        }
+        if(t==0) a[p.dst]=~uint(tmp[0]);
+    } else {
+        bool delta=p.cols!=0;
+        uint stride=delta ? 6176:1024;
+        uint dim=delta ? 128:256;
+        uint h=gl_WorkGroupID.y;
+        if(p.op==5) {
+            if(r>=n) return;
+            uint q=delta ? h%16:h, key=delta ? q:h/8;
+            uint row=(delta ? 2048:4096)+r*stride;
+            int64_t lo=0,hi=0;
+            for(uint j=lane;j<dim;j+=32)
+                madd(lo,hi,int(a[q*dim+j]),int(a[row+key*dim+j]));
+            int v=rounded(wave(lo),wave(hi));
+            if(lane==0) {
+                if(delta) {
+                    lo=0; hi=0;
+                    madd(lo,hi,v,int(a[row+6144+h]));
+                    v=rounded(lo,hi);
+                } else v=int((int64_t(v)+8-int64_t(v<0))>>4);
+                a[p.aux+h*n+r]=uint(v);
+            }
+        } else if(p.op==6) {
+            uint base=p.aux+h*n;
+            int peak=int(a[base]);
+            for(uint j=t;j<n;j+=128) peak=max(peak,int(a[base+j]));
+            tmp[t]=uint(peak)^0x80000000u;
+            barrier();
+            for(uint d=64;d>0;d/=2) {
+                if(t<d) tmp[t]=max(tmp[t],tmp[t+d]);
+                barrier();
+            }
+            uint m=uint(tmp[0])^0x80000000u;
+            barrier();
+            uint64_t sum=0;
+            for(uint j=t;j<n;j+=128) {
+                uint x=m-a[base+j], k=x>>14, f=x&16383u;
+                uint e=0;
+                if(k<1024) e=uint(((16384ul-f)*a[p.src+k]+uint64_t(f)*a[p.src+k+1]+8192ul)>>14);
+                a[base+j]=e;
+                sum+=e;
+            }
+            tmp[t]=sum;
+            barrier();
+            for(uint d=64;d>0;d/=2) {
+                if(t<d) tmp[t]+=tmp[t+d];
+                barrier();
+            }
+            for(uint j=t;j<n;j+=128)
+                a[base+j]=uint(((uint64_t(a[base+j])<<20)+tmp[0]/2)/tmp[0]);
+        } else {
+            uint offset=delta ? 4096+h*128 : 4608+(h/8)*256;
+            int64_t lo=0,hi=0;
+            for(uint j=0;j<n;j++) madd(lo,hi,int(a[p.aux+h*n+j]),int(a[offset+stride*j+i]));
+            a[p.dst+h*dim+i]=uint(rounded(lo,hi));
+        }
+    }
+}

@@ -29,6 +29,10 @@ use trace::Program;
 pub struct VulkanRdnaEngine {
     gpu: Mutex<Gpu>,
     device_name: String,
+    #[cfg(feature = "spliff-apps")]
+    index: usize,
+    #[cfg(feature = "spliff-apps")]
+    linear: Mutex<Option<device::qwen4::Linear>>,
 }
 
 impl VulkanRdnaEngine {
@@ -48,6 +52,10 @@ impl VulkanRdnaEngine {
         Ok(Self {
             device_name: gpu.name.clone(),
             gpu: Mutex::new(gpu),
+            #[cfg(feature = "spliff-apps")]
+            index,
+            #[cfg(feature = "spliff-apps")]
+            linear: Mutex::new(None),
         })
     }
 
@@ -127,6 +135,41 @@ impl VulkanRdnaEngine {
 }
 
 impl FusedTableEngine for VulkanRdnaEngine {
+    #[cfg(feature = "spliff-apps")]
+    fn project_i16(
+        &self,
+        w: &[i16],
+        r: &[spliff_core::E4],
+    ) -> resident::Proof<Vec<spliff_core::E4>> {
+        let cols = w
+            .len()
+            .checked_div(r.len())
+            .ok_or(spliff_prover::ProveError::Layout)?;
+        self.projection(cols, r, Some(w), None)
+    }
+
+    #[cfg(feature = "spliff-apps")]
+    fn project_cached_i16(
+        &self,
+        name: &str,
+        first: usize,
+        cols: usize,
+        r: &[spliff_core::E4],
+    ) -> resident::Proof<Vec<spliff_core::E4>> {
+        self.projection(cols, r, None, Some((name, first)))
+    }
+
+    #[cfg(feature = "spliff-apps")]
+    fn dominance_raw(
+        &self,
+        raw: &[i64],
+        shifts: &[u8],
+        winner: usize,
+        score: i32,
+    ) -> resident::Proof<Vec<i64>> {
+        self.margins(raw, shifts, winner, score)
+    }
+
     fn accelerated_b4(&self) -> bool {
         true
     }

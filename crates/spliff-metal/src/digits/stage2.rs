@@ -2,7 +2,7 @@
 //! and shape checks precede the first message of either sumcheck.
 use super::*;
 use crate::standalone::FOLD_TAU as TAU;
-use spliff_prover::stage1::{TensorBin1, W0Z, BIN1_R};
+use spliff_prover::stage1::{TensorBin1, BIN1_R, W0Z};
 
 const PAIR: usize = 16; // u32 words per [E4; 2]
 const GROUPS: usize = 8192;
@@ -41,7 +41,9 @@ impl Rounds {
         }
         Ok(Self {
             steps,
-            tile: job.try_buffer(max_groups * PAIR).ok_or(ProveError::Unsupported)?,
+            tile: job
+                .try_buffer(max_groups * PAIR)
+                .ok_or(ProveError::Unsupported)?,
             grid: job.buffer(PAIR),
             challenge: job.buffer(8),
         })
@@ -177,13 +179,18 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
     let pool = Pool::new();
     // SAFETY: the read-only form data remains live until the command completes.
     let offsets = unsafe { job.input(&forms) }.ok_or(ProveError::Unsupported)?;
-    let shape = job.upload(&[z.start * 64, z.panel * 64, z.plane * 64, wires, rows].map(|v| v as u32));
+    let shape =
+        job.upload(&[z.start * 64, z.panel * 64, z.plane * 64, wires, rows].map(|v| v as u32));
     let mut weights = job.buffer((2 * TAU + 1) * 8);
     weights.write(words(input.lambda));
     weights.write_at(TAU * 8, words(input.mu));
     weights.write_at(2 * TAU * 8, words(&[input.diag]));
-    let a = job.try_buffer(panels * rows * PAIR).ok_or(ProveError::Unsupported)?;
-    let b = job.try_buffer(panels * rows.div_ceil(2) * PAIR).ok_or(ProveError::Unsupported)?;
+    let a = job
+        .try_buffer(panels * rows * PAIR)
+        .ok_or(ProveError::Unsupported)?;
+    let b = job
+        .try_buffer(panels * rows.div_ceil(2) * PAIR)
+        .ok_or(ProveError::Unsupported)?;
     let mut rounds = Rounds::new(job, &[(panels, rows), (1, panels)])?;
     let mut cmd = job.commands(&pool);
     // SAFETY: the Z plane bounds cover all TAU columns. Each virtual
@@ -208,7 +215,11 @@ pub(super) fn gram(d: &Digits<'_>, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) ->
     Ok(unsafe { fields(result, 2) }.try_into().unwrap())
 }
 
-pub(super) fn adjoint(d: &Digits<'_>, shifted: &[[E4; 256]], u: &[E4; 64]) -> Proof<Vec<[E4; 256]>> {
+pub(super) fn adjoint(
+    d: &Digits<'_>,
+    shifted: &[[E4; 256]],
+    u: &[E4; 64],
+) -> Proof<Vec<[E4; 256]>> {
     let n = shifted.len();
     if !d.job.skip_zeros || !d.narrow || !(1..=4096).contains(&n) {
         return Err(ProveError::Unsupported);
@@ -223,7 +234,7 @@ pub(super) fn adjoint(d: &Digits<'_>, shifted: &[[E4; 256]], u: &[E4; 64]) -> Pr
         let src = job.input(shifted).ok_or(ProveError::Unsupported)?;
         output(job, &mut out, n, "b4_adjoint", |dst, pool| {
             let mut cmd = job.commands(pool);
-            cmd.dispatch(Kernel::b4_adjoint, &[&src, &weights, dst], [2*n, 1, 1]);
+            cmd.dispatch(Kernel::b4_adjoint, &[&src, &weights, dst], [2 * n, 1, 1]);
             Ok(cmd.commit().wait())
         })?;
     }
@@ -239,7 +250,11 @@ fn projection(j: &TensorBin1, plane: usize) -> Proof<Option<TensorBin1>> {
         || j.s1.len() != BIN1_R << j.l1
         || j.s2.len() != BIN1_R << j.l2
         || j.b3.len() != BIN1_R << j.l3
-        || j.s1.iter().chain(&j.s2).chain(&j.b3).any(|&v| !(-1..=1).contains(&v))
+        || j.s1
+            .iter()
+            .chain(&j.s2)
+            .chain(&j.b3)
+            .any(|&v| !(-1..=1).contains(&v))
     {
         return Err(ProveError::Unsupported);
     }
@@ -255,7 +270,11 @@ fn projection(j: &TensorBin1, plane: usize) -> Proof<Option<TensorBin1>> {
     let mut b3 = Vec::with_capacity(BIN1_R << l3);
     for k in 0..BIN1_R {
         for i in 0..1 << l3 {
-            let a = if fuse_all { j.s1[(k << j.l1) + (i >> (j.l2 + j.l3))] } else { 1 };
+            let a = if fuse_all {
+                j.s1[(k << j.l1) + (i >> (j.l2 + j.l3))]
+            } else {
+                1
+            };
             let b = j.s2[(k << j.l2) + (i >> j.l3) % (1 << j.l2)];
             b3.push(a * b * j.b3[(k << j.l3) + i % (1 << j.l3)]);
         }
@@ -264,7 +283,11 @@ fn projection(j: &TensorBin1, plane: usize) -> Proof<Option<TensorBin1>> {
         l1,
         l2: 0,
         l3,
-        s1: if fuse_all { vec![1; BIN1_R] } else { j.s1.clone() },
+        s1: if fuse_all {
+            vec![1; BIN1_R]
+        } else {
+            j.s1.clone()
+        },
         s2: vec![1; BIN1_R],
         b3,
     }))
@@ -279,7 +302,11 @@ struct Matrix {
     batches: usize,
 }
 
-pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+pub(super) fn linear(
+    d: &Digits<'_>,
+    input: &W0Linear<'_>,
+    bind: &mut W0Bind<'_>,
+) -> Proof<[E4; 2]> {
     let (z, rings) = (input.z, input.rings);
     check_z(d, z, rings)?;
     let fused = projection(input.j, z.plane)?;
@@ -301,7 +328,10 @@ pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>
         for chunk in m.blocks.chunks(32768) {
             let count = chunk.len();
             let batches = count.div_ceil(batch);
-            if columns + cols * batches > 1 << 18 || blocks + count > 1 << 21 || cols * count > rings {
+            if columns + cols * batches > 1 << 18
+                || blocks + count > 1 << 21
+                || cols * count > rings
+            {
                 return Err(ProveError::Unsupported);
             }
             // One scatter per chunk, ordered across overlapping matrices.
@@ -319,7 +349,7 @@ pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>
             // SAFETY: m.base belongs to the caller throughout both phases.
             let basis = unsafe { job.input(m.base) }.ok_or(ProveError::Unsupported)?;
             matrices.push(Matrix {
-                shape: job.upload(&[columns,cols,count,batch].map(|x| x as u32)),
+                shape: job.upload(&[columns, cols, count, batch].map(|x| x as u32)),
                 basis,
                 blocks: weights,
                 cols,
@@ -335,14 +365,23 @@ pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>
     if count > 1 << 18 {
         return Err(ProveError::Unsupported);
     }
-    let shape = job.upload(&[z.start as u32,z.plane as u32, columns as u32, 1 << j.l1,1 << j.l2,1 << j.l3]);
+    let shape = job.upload(&[
+        z.start as u32,
+        z.plane as u32,
+        columns as u32,
+        1 << j.l1,
+        1 << j.l2,
+        1 << j.l3,
+    ]);
     // SAFETY: the sign vectors and weights remain immutable until both
     // commands and their autorelease pool are released.
     let (s1, s2, b3, eta) = unsafe {
-        (job.input(&j.s1).ok_or(ProveError::Unsupported)?,
-         job.input(&j.s2).ok_or(ProveError::Unsupported)?,
-         job.input(&j.b3).ok_or(ProveError::Unsupported)?,
-         job.input(input.eta).ok_or(ProveError::Unsupported)?)
+        (
+            job.input(&j.s1).ok_or(ProveError::Unsupported)?,
+            job.input(&j.s2).ok_or(ProveError::Unsupported)?,
+            job.input(&j.b3).ok_or(ProveError::Unsupported)?,
+            job.input(input.eta).ok_or(ProveError::Unsupported)?,
+        )
     };
     let beta = job.upload(words(input.beta));
     let mut eq = alloc(64 * 8)?;
@@ -360,11 +399,19 @@ pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>
             cmd.dispatch(
                 Kernel::w0_matrix,
                 &[&d.codes, &m.basis, &m.blocks, &m.shape, &a],
-                [(64*m.cols).div_ceil(128), m.batches, 1],
+                [(64 * m.cols).div_ceil(128), m.batches, 1],
             );
         }
-        cmd.dispatch(Kernel::w0_z, &[&d.codes,&shape,&beta,&b], [z.plane.div_ceil(2),1,1]);
-        cmd.dispatch(Kernel::w0_projection, &[&shape,&s1,&s2,&b3,&eta,&b,&a], [tensor/2,1,1]);
+        cmd.dispatch(
+            Kernel::w0_z,
+            &[&d.codes, &shape, &beta, &b],
+            [z.plane.div_ceil(2), 1, 1],
+        );
+        cmd.dispatch(
+            Kernel::w0_projection,
+            &[&shape, &s1, &s2, &b3, &eta, &b, &a],
+            [tensor / 2, 1, 1],
+        );
     }
     cmd.commit().wait();
     let mut point = Vec::with_capacity(6);
@@ -378,11 +425,19 @@ pub(super) fn linear(d: &Digits<'_>, input: &W0Linear<'_>, bind: &mut W0Bind<'_>
     // SAFETY: every ring is initialized before scatter. Within one
     // dispatch each destination is unique. Z is bounded by check_z.
     unsafe {
-        cmd.dispatch(Kernel::w0_contract, &[&d.codes,&eq,&b], [rings,1,1]);
+        cmd.dispatch(Kernel::w0_contract, &[&d.codes, &eq, &b], [rings, 1, 1]);
         for m in &matrices {
-            cmd.dispatch(Kernel::w0_scatter, &[&b,terms,&m.blocks,&m.shape], [(m.cols*m.count).div_ceil(128),1,1]);
+            cmd.dispatch(
+                Kernel::w0_scatter,
+                &[&b, terms, &m.blocks, &m.shape],
+                [(m.cols * m.count).div_ceil(128), 1, 1],
+            );
         }
-        cmd.dispatch(Kernel::w0_complete, &[&shape,&s1,&s2,&beta,terms,&b], [z.plane,1,1]);
+        cmd.dispatch(
+            Kernel::w0_complete,
+            &[&shape, &s1, &s2, &beta, terms, &b],
+            [z.plane, 1, 1],
+        );
     }
     cmd.commit().wait();
     let result = outer.run(job, [&b, &a], bind)?;

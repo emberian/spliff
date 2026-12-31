@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod device;
 use super::*;
 use serde_json::json;
 use spliff_apps::{
@@ -98,7 +100,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options> {
                     "cpu" => "cpu",
                     "cuda" => "cuda",
                     "metal" => "metal",
-                    _ => return Err("qwen4-full expects --engine cpu, cuda or metal".into()),
+                    "vulkan" => "vulkan",
+                    "cpu+cuda" => "cpu+cuda",
+                    "cpu+metal" => "cpu+metal",
+                    "cpu+vulkan" => "cpu+vulkan",
+                    _ => return Err("qwen4-full expects cpu, cuda, metal, vulkan or cpu+GPU".into()),
                 }
             }
             "--profile" => profile = parse_profile(&value()?)?,
@@ -194,23 +200,29 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let mut cpu = CpuBackend;
     #[cfg(not(target_family = "wasm"))]
-    let (cuda, mut cuda_ref);
+    let (cuda, mut cuda_ref, vulkan, mut vulkan_ref);
     #[cfg(target_os = "macos")]
     let (metal, mut metal_ref);
     let (backend, engine): (&mut dyn FullBackend, Option<&dyn FusedTableEngine>) = match opt.engine
     {
         "cpu" => (&mut cpu, None),
         #[cfg(not(target_family = "wasm"))]
-        "cuda" => {
-            cuda = spliff_cuda::CudaAmpereEngine::try_new()?;
-            cuda_ref = &cuda;
-            (&mut cuda_ref, Some(&cuda))
+        "vulkan" | "cpu+vulkan" => {
+            vulkan = device::Route::new(spliff_vulkan::VulkanRdnaEngine::try_new()?, opt.engine, 3)?;
+            vulkan_ref = vulkan.forward();
+            (&mut vulkan_ref, Some(vulkan.proof()))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        "cuda" | "cpu+cuda" => {
+            cuda = device::Route::new(spliff_cuda::CudaAmpereEngine::try_new()?, opt.engine, 1)?;
+            cuda_ref = cuda.forward();
+            (&mut cuda_ref, Some(cuda.proof()))
         }
         #[cfg(target_os = "macos")]
-        "metal" => {
-            metal = spliff_metal::MetalAmxEngine::try_new()?;
-            metal_ref = &metal;
-            (&mut metal_ref, Some(&metal))
+        "metal" | "cpu+metal" => {
+            metal = device::Route::new(spliff_metal::MetalAmxEngine::try_new()?, opt.engine, 4)?;
+            metal_ref = metal.forward();
+            (&mut metal_ref, Some(metal.proof()))
         }
         name => return Err(format!("{name} unavailable").into()),
     };
@@ -305,6 +317,8 @@ mod tests {
             "--prompt 0 --tokens 0",
             "--trace layer.q8",
             "--prompt 1 --engine auto",
+            "--prompt 1 --engine cpu+cpu",
+            "--prompt 1 --engine cpu+cuda+vulkan",
             "--verify receipt",
             "--verify receipt --statement file --out receipt",
             "--prompt 1 --prompt 2",
@@ -316,6 +330,11 @@ mod tests {
         assert_eq!(ok.prompt.unwrap(), [9419, 1814]);
         assert_eq!(ok.statement.unwrap(), PathBuf::from("run.spliff.stmt"));
         assert_eq!(ok.engine, "cuda");
+        for engine in ["cpu+cuda", "cpu+vulkan", "cpu+metal"] {
+            let parsed = opts(&format!("--prompt 1 --engine {engine}")).unwrap();
+            assert_eq!(parsed.engine, engine);
+        }
+        assert_eq!(opts("--prompt 1 --engine vulkan").unwrap().engine, "vulkan");
         assert_eq!(opts("--prompt 1 --engine metal").unwrap().engine, "metal");
         assert!(opts("--verify receipt --statement file --tamper").is_ok());
     }

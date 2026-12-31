@@ -15,7 +15,7 @@ void main() {
     // cannot overflow either signed accumulator.
     i64vec4 lo=i64vec4(0),hi=i64vec4(0);
     for(uint r=t/64;r<p.width && start+r<p.rings;r+=2) {
-        int x=bitfieldExtract(int(digits[(start+r)*16+k/4]),int((k%4)*8),8);
+        int x=int(bitfieldExtract(digits[(start+r)*4+k/16],int((k%16)*2),2))-2;
         for(uint j=0;j<4;j++) {
             lo[j]+=int64_t(a[r*8+2*j])*x;
             hi[j]+=int64_t(a[r*8+2*j+1])*x;

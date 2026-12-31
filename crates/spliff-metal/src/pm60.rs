@@ -14,7 +14,8 @@ use spliff_verify::pcs::{PcsKey, PCS_BLOCK};
 type Spectrum = [u64; 128];
 type Image = [Spectrum; S1_RANK];
 type Proof<T> = Result<T, ProveError>;
-enum Input {
+enum Input<'a> {
+    Packed(usize, &'a Buffer),
     Columns([usize; 6]),
     Signed16(usize),
     Signed8(usize),
@@ -79,19 +80,29 @@ impl Plan {
         d: &Job<'_>,
         data: &Buffer,
         count: usize,
-        input: Input,
+        input: Input<'_>,
     ) -> Proof<&[Image]> {
         if count > self.limit || count == 0 {
             return Err(ProveError::Layout);
         }
         let pool = Pool::new();
         let parts = self.rings.div_ceil(128);
+        let mut ids = data;
         let ([first, k, wr, pack, np, offset], required, bytes) = match input {
             Input::Columns(layout) => {
                 let [_, k, wr, _, np, _] = layout;
                 (layout, np * k * wr * 2, 0)
             }
-            Input::Signed16(first) => ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 32, 2),
+            Input::Packed(first, blocks) => {
+                if first + count > blocks.len() {
+                    return Err(ProveError::Layout);
+                }
+                ids = blocks;
+                ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 4, 0)
+            }
+            Input::Signed16(first) => {
+                ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 32, 2)
+            }
             Input::Signed8(first) => ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 16, 1),
             Input::Signed32(first) => {
                 ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 64, 4)
@@ -115,17 +126,24 @@ impl Plan {
             offset as u32,
         ]);
         let mut cmd = d.commands(&pool);
-        // SAFETY: callers provide either exactly count*rings signed rows
-        // or a checked window into W. The encoder orders all three passes.
+        // SAFETY: callers provide signed rows, a checked window into W,
+        // or checked indices into a full-block-padded packed buffer.
+        // Only packed mode consumes ids. The encoder orders all passes.
         unsafe {
             cmd.dispatch(
                 Kernel::pm60_forward,
-                &[&dims, data, &self.tw, &self.spectra, &self.nonzero],
+                &[&dims, data, &self.tw, &self.spectra, &self.nonzero, ids],
                 [self.rings, count, 1],
             );
             cmd.dispatch(
                 Kernel::pm60_dot,
-                &[&dims, &self.spectra, &self.key, &self.partial, &self.nonzero],
+                &[
+                    &dims,
+                    &self.spectra,
+                    &self.key,
+                    &self.partial,
+                    &self.nonzero,
+                ],
                 [S1_RANK, count.div_ceil(4), parts],
             );
             cmd.dispatch(
@@ -160,8 +178,25 @@ pub(super) fn tree(
     let _pool = Pool::new();
     // SAFETY: each signed ring has no padding. The synchronous dispatch
     // releases the read-only mapping before the caller reuses its stripe.
-    let data = unsafe { d.input(digits) }.ok_or(ProveError::Unsupported)?;
-    tree_buffer(d, plan, key, &data, 0, digits.len() / PCS_BLOCK)
+    let blocks = digits.len() / PCS_BLOCK;
+    let shared = unsafe { d.shared(digits.as_ptr().cast_mut().cast(), digits.len() * 32) };
+    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
+        eprintln!(
+            "metal pm60_input blocks={blocks} shared={}",
+            shared.is_some()
+        );
+    }
+    let data = match shared {
+        Some(data) => data,
+        None => {
+            let mut data = d
+                .try_buffer(digits.len() * 32)
+                .ok_or(ProveError::Unsupported)?;
+            data.write_rings(0, digits);
+            data
+        }
+    };
+    tree_buffer(d, plan, key, &data, 0, blocks)
 }
 
 /// A retained stripe is already in its final source allocation.
@@ -227,16 +262,28 @@ pub(super) fn radix4(d: &Job<'_>, key: &[Spectrum], digits: &[i8]) -> Proof<Vec<
     Ok(images)
 }
 
-/// The resident layer is already zero-extended and in key order. Use the
-/// full key pitch even for a shorter logical block. No stripe gathering.
+/// Each unique block refers to its original row in padded 16-bit codes.
+/// Keep the full key pitch even for a shorter logical block.
 pub(super) fn resident(
     d: &Job<'_>,
     key: &[Spectrum],
     data: &Buffer,
     width: usize,
-    count: usize,
+    ids: &Buffer,
 ) -> Proof<Vec<Image>> {
-    products(d, key, data, width, count, Input::Signed8)
+    // SAFETY: the immutable representative list was initialized by upload.
+    let blocks = unsafe { ids.read(ids.len()) };
+    if !matches!(width, 1024 | 2048 | 4096 | 8192)
+        || blocks.is_empty()
+        || blocks
+            .iter()
+            .any(|&i| i as usize >= data.len() / (width * 4))
+    {
+        return Err(ProveError::Layout);
+    }
+    products(d, key, data, width, blocks.len(), |first| {
+        Input::Packed(first, ids)
+    })
 }
 
 /// The prover emits the next level in signed coefficient order. Read
@@ -266,13 +313,13 @@ pub(super) fn upper(d: &Job<'_>, key: &[Spectrum], rings: &[[i32; 64]]) -> Proof
     )
 }
 
-fn products(
+fn products<'a>(
     d: &Job<'_>,
     key: &[Spectrum],
     data: &Buffer,
     width: usize,
     count: usize,
-    input: fn(usize) -> Input,
+    input: impl Fn(usize) -> Input<'a>,
 ) -> Proof<Vec<Image>> {
     let pitch = key.len() / S1_RANK;
     if !matches!(pitch, 2048 | 4096 | 8192) || pitch < width || key.len() != pitch * S1_RANK {
@@ -318,10 +365,12 @@ pub(super) fn columns(
         // A wide row uses successive blocks of the same 512-ring key.
         // Keep the host's [block, rank, column] ordering.
         let mut out = vec![[0; 64]; fl.sb_cnt[t] * cols * S1_RANK];
+        // Allocate once per table. Only the final block can be shorter,
+        // so the key pitch and all workspace capacities remain sufficient.
+        let mut plan = Plan::new(d, &spectra, S1_BLOCK, S1_BLOCK.min(wr * pack), cols)?;
         for (block, dst) in out.chunks_exact_mut(cols * S1_RANK).enumerate() {
             let offset = block * S1_BLOCK;
-            let rings = S1_BLOCK.min(wr * pack - offset);
-            let mut plan = Plan::new(d, &spectra, S1_BLOCK, rings, cols)?;
+            plan.rings = S1_BLOCK.min(wr * pack - offset);
             for first in (0..cols).step_by(plan.limit) {
                 let n = plan.limit.min(cols - first);
                 let input = Input::Columns([first, fl.k, wr, pack, np, offset]);
@@ -456,64 +505,75 @@ fn packed_columns_match_cpu_across_stripes() {
 
     // Five 128-column panels, two per key. The third pack includes zero
     // padding and the last stripe starts in the middle of that pack.
-    let (n, wr) = (513, 200);
-    let s = SrelBundle {
-        name: "packed".into(),
-        tables: vec![TableSpec {
-            name: "bits".into(),
-            num_wires: (wr * 64) as u32,
-            public_ties: 0,
-            num_hints: 0,
-            onehot_chunks: vec![],
-            constraints: vec![],
-            forward_schedule: vec![],
-        }],
-        hotwire: None,
-        shout_roms: vec![],
-        twist_memories: vec![],
-    };
-    let l = Layout::new(&s, vec![n], &[]).unwrap();
-    let fl = FoldedLayout::new(&s, &l).unwrap();
-    let pack = fl.c_pack[0];
-    let cols = fl.c_panels(0) * fl.k;
-    assert_eq!((pack, cols), (2, 384));
-    let packed: Vec<u64> = (0..fl.p_cnt[0] * fl.k * wr)
-        .map(|i| {
-            if i < n * wr {
-                (i as u64).wrapping_mul(0x91855f66fdcb4493)
-            } else {
-                0
-            }
-        })
-        .collect();
-    let engine = crate::MetalAmxEngine::try_new().unwrap();
-    let d = engine.device.job(PrivacyMode::ZkConstantTime);
-    let w = d.upload(words(&packed));
-    let key = PcsKey::universal();
-    let coeff: Vec<_> = key
-        .inner
-        .chunks_exact(PCS_BLOCK)
-        .flat_map(|r| r[..S1_BLOCK].iter().copied())
-        .map(|mut x| {
-            transform_ring60(&mut x, true);
-            x
-        })
-        .collect();
-    let got = columns(&d, &fl, &[w], &coeff).unwrap();
-    assert_eq!(got[0].len(), cols * S1_RANK);
-    for col in [0, 127, 128, 255, 256, 327, 328, 383] {
-        let values: Vec<_> = (0..wr * pack)
-            .map(|j| {
-                let p = col / fl.k * pack + j / wr;
-                let at = (p * fl.k + col % fl.k) * wr + j % wr;
-                ntt16::forward_binary(packed.get(at).copied().unwrap_or(0))
+    for (n, wr) in [(513, 200), (65, 1025)] {
+        let s = SrelBundle {
+            name: "packed".into(),
+            tables: vec![TableSpec {
+                name: "bits".into(),
+                num_wires: (wr * 64) as u32,
+                public_ties: 0,
+                num_hints: 0,
+                onehot_chunks: vec![],
+                constraints: vec![],
+                forward_schedule: vec![],
+            }],
+            hotwire: None,
+            shout_roms: vec![],
+            twist_memories: vec![],
+        };
+        let l = Layout::new(&s, vec![n], &[]).unwrap();
+        let fl = FoldedLayout::new(&s, &l).unwrap();
+        let pack = fl.c_pack[0];
+        let cols = fl.c_panels(0) * fl.k;
+        if wr == 200 {
+            assert_eq!((pack, cols), (2, 384));
+        } else {
+            assert_eq!(fl.sb_cnt[0], 3);
+        }
+        let packed: Vec<u64> = (0..fl.p_cnt[0] * fl.k * wr)
+            .map(|i| {
+                if i < n * wr {
+                    (i as u64).wrapping_mul(0x91855f66fdcb4493)
+                } else {
+                    0
+                }
             })
             .collect();
-        for rank in 0..S1_RANK {
-            let keys = &key.prepared_freqs()[rank * PCS_BLOCK..][..values.len()];
-            let mut want = ntt16::dot(std::iter::once((keys, values.as_slice())));
-            transform_ring60(&mut want, true);
-            assert_eq!(got[0][rank * cols + col], want);
+        let engine = crate::MetalAmxEngine::try_new().unwrap();
+        let d = engine.device.job(PrivacyMode::ZkConstantTime);
+        let w = d.upload(words(&packed));
+        let key = PcsKey::universal();
+        let coeff: Vec<_> = key
+            .inner
+            .chunks_exact(PCS_BLOCK)
+            .flat_map(|r| r[..S1_BLOCK].iter().copied())
+            .map(|mut x| {
+                transform_ring60(&mut x, true);
+                x
+            })
+            .collect();
+        let got = columns(&d, &fl, &[w], &coeff).unwrap();
+        assert_eq!(got[0].len(), cols * S1_RANK * fl.sb_cnt[0]);
+        for (block, dst) in got[0].chunks_exact(cols * S1_RANK).enumerate() {
+            let start = block * S1_BLOCK;
+            for col in [0, 63, 64, 65, 127, 128, 255, 256, 327, 328, 383]
+                .into_iter()
+                .filter(|&c| c < cols)
+            {
+                let values: Vec<_> = (start..(start + S1_BLOCK).min(wr * pack))
+                    .map(|j| {
+                        let p = col / fl.k * pack + j / wr;
+                        let at = (p * fl.k + col % fl.k) * wr + j % wr;
+                        ntt16::forward_binary(packed.get(at).copied().unwrap_or(0))
+                    })
+                    .collect();
+                for rank in 0..S1_RANK {
+                    let keys = &key.prepared_freqs()[rank * PCS_BLOCK..][..values.len()];
+                    let mut want = ntt16::dot(std::iter::once((keys, values.as_slice())));
+                    transform_ring60(&mut want, true);
+                    assert_eq!(dst[rank * cols + col], want);
+                }
+            }
         }
     }
 }

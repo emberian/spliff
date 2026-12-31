@@ -43,12 +43,16 @@ impl Cache {
         self.active = None;
         // Re-selecting a source must never reuse a previous tree's digits.
         self.sources[index] = None;
-        if !job.skip_zeros || !(1..=1 << 24).contains(&len) {
+        if !job.skip_zeros || !(1..=MAX_LOGICAL_RINGS).contains(&len) {
             return;
         }
         let _pool = Pool::new();
         if let Some(data) = job.try_buffer(len.next_multiple_of(PCS_BLOCK) * 32) {
-            self.sources[index] = Some(Source { data, len, written: 0 });
+            self.sources[index] = Some(Source {
+                data,
+                len,
+                written: 0,
+            });
             self.active = Some(index);
         }
     }
@@ -77,7 +81,10 @@ impl Cache {
 
     pub fn detach(self, job: Job<'_>) -> Option<Box<dyn W0Contraction + '_>> {
         self.sources.iter().any(Option::is_some).then(|| {
-            Box::new(Pending { job, sources: self.sources }) as Box<dyn W0Contraction>
+            Box::new(Pending {
+                job,
+                sources: self.sources,
+            }) as Box<dyn W0Contraction>
         })
     }
 }
@@ -111,12 +118,16 @@ impl W0Contraction for Pending<'_> {
             (YG, &fl.w0_ygz_levels, fl.ygz_total),
         ] {
             let retained = sources[i].as_ref().filter(|s| s.complete() && s.len == len);
-            if (i != YG && retained.is_none())
-                || (retained.is_some() && levels.first().map(|v| v.1) != Some(len))
+            if levels.is_empty()
+                || (i != YG && retained.is_none())
+                || (retained.is_some() && levels[0].1 != len)
             {
                 return Err(ProveError::Unsupported);
             }
             for (level, &(seg, n, _, _)) in levels.iter().enumerate() {
+                if n != seg.len {
+                    return Err(ProveError::Unsupported);
+                }
                 spans.push((seg.offset, n, retained.filter(|_| level == 0)));
             }
         }
@@ -132,7 +143,9 @@ impl W0Contraction for Pending<'_> {
                 return Err(ProveError::Unsupported);
             }
             // Alignment gaps are logical zeros, not literal zero digits.
-            codes.cleared_range(end * 32, (first - end) * 32).fill(0xc000c000);
+            codes
+                .cleared_range(end * 32, (first - end) * 32)
+                .fill(0xc000c000);
             end = first + n;
             if let Some(src) = src {
                 cached.push((first, src, job.upload(&[first as u32])));
@@ -140,16 +153,24 @@ impl W0Contraction for Pending<'_> {
                 fill_host(source, &mut codes, &mut live[first..end], first)?;
             }
         }
-        codes.cleared_range(end * 32, (fl.w0_total - end) * 32).fill(0xc000c000);
+        codes
+            .cleared_range(end * 32, (fl.w0_total - end) * 32)
+            .fill(0xc000c000);
         fill_host(source, &mut codes, &mut live[fl.w0_total..], fl.w0_total)?;
 
-        let flags = job.try_buffer(source.rings).ok_or(ProveError::Unsupported)?;
+        let flags = job
+            .try_buffer(source.rings)
+            .ok_or(ProveError::Unsupported)?;
         let mut cmd = job.commands(&pool);
         for (_, src, offset) in &cached {
             // SAFETY: each checked span has a complete signed allocation.
             // The SIMD group writes 64 codes and one flag per live ring.
             unsafe {
-                cmd.dispatch(Kernel::w0_codes, &[&src.data,&codes,&flags,offset], [src.len,1,1]);
+                cmd.dispatch(
+                    Kernel::w0_codes,
+                    &[&src.data, &codes, &flags, offset],
+                    [src.len, 1, 1],
+                );
             }
         }
         cmd.commit().wait();
@@ -185,7 +206,7 @@ impl W0Contraction for Pending<'_> {
             unsafe {
                 output(job, dst, src.len, "w0_signed", |out, pool| {
                     let mut cmd = job.commands(pool);
-                    cmd.dispatch(Kernel::w0_signed, &[&src.data,&w,out], [src.len,1,1]);
+                    cmd.dispatch(Kernel::w0_signed, &[&src.data, &w, out], [src.len, 1, 1]);
                     Ok(cmd.commit().wait())
                 })?;
             }
@@ -202,36 +223,41 @@ fn signed_w0_contraction() {
     let mut cache = Cache::default();
     let weights = std::array::from_fn(|c| {
         let x = (c as u64).wrapping_mul(0x9e3779b97f4a7c15) % P60;
-        E4([P60-1, x, P60-1-x, x>>27])
+        E4([P60 - 1, x, P60 - 1 - x, x >> 27])
     });
-    let ring = |i: usize| std::array::from_fn(|k| match i % 5 {
-        0 => i16::MIN,
-        1 => i16::MAX,
-        2 => 0,
-        _ => (i*419 + k*7919) as i16,
-    });
-    let lengths = [PCS_BLOCK+1,2*PCS_BLOCK+7];
+    let ring = |i: usize| {
+        std::array::from_fn(|k| match i % 5 {
+            0 => i16::MIN,
+            1 => i16::MAX,
+            2 => 0,
+            _ => (i * 419 + k * 7919) as i16,
+        })
+    };
+    let lengths = [PCS_BLOCK + 1, 2 * PCS_BLOCK + 7];
     for (idx, len) in lengths.into_iter().enumerate() {
-        cache.begin(&job,idx,len);
+        cache.begin(&job, idx, len);
         for first in (0..len).step_by(PCS_BLOCK) {
-            let rows: Vec<_> = (first..first+PCS_BLOCK).map(ring).collect();
-            assert!(matches!(cache.stripe(first!=0,&rows), Err(ProveError::Layout)));
-            let (_,block) = cache.stripe(first==0,&rows).unwrap().unwrap();
-            assert_eq!(block,first/PCS_BLOCK);
+            let rows: Vec<_> = (first..first + PCS_BLOCK).map(ring).collect();
+            assert!(matches!(
+                cache.stripe(first != 0, &rows),
+                Err(ProveError::Layout)
+            ));
+            let (_, block) = cache.stripe(first == 0, &rows).unwrap().unwrap();
+            assert_eq!(block, first / PCS_BLOCK);
         }
     }
     let result = cache.detach(job).unwrap().contract(&weights).unwrap();
     for (values, n) in [result.c, result.z].into_iter().zip(lengths) {
-        assert_eq!(values.len(),n);
+        assert_eq!(values.len(), n);
         for (i, v) in values.into_iter().enumerate() {
-            let expected = weights.iter().zip(ring(i)).fold(E4::ZERO, |acc,(w,x)| {
+            let expected = weights.iter().zip(ring(i)).fold(E4::ZERO, |acc, (w, x)| {
                 acc.add(w.scale(signed60(i128::from(x))))
             });
-            assert_eq!(v,expected,"ring {i}");
+            assert_eq!(v, expected, "ring {i}");
         }
     }
     let dense = engine.device.job(PrivacyMode::ZkConstantTime);
     let mut cache = Cache::default();
-    cache.begin(&dense,C,PCS_BLOCK);
+    cache.begin(&dense, C, PCS_BLOCK);
     assert!(cache.detach(dense).is_none());
 }

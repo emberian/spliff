@@ -1,32 +1,17 @@
-// Each checked i16 has been biased into a 16-bit code. In narrow mode
-// the top two bits are 2 or 3, so subtracting two gives the binary plane.
-kernel void digit_encode(device const ushort* codes [[buffer(0)]],
-        device const uint* blocks [[buffer(1)]], device ulong* digits [[buffer(2)]],
-        constant uint& n [[buffer(3)]], uint2 pos [[thread_position_in_grid]],
-        uint2 grid [[threads_per_grid]]) {
-    uint i=blocks[pos.y]*grid.x+pos.x;
-    ulong v=0;
-    if (i<n) {
-        uint x=codes[i];
-        #pragma unroll
-        for(uint j=0;j<8;j++) v|=ulong((((x>>(2*j))&3)-2)&255)<<(8*j);
-    }
-    digits[pos.y*grid.x+pos.x]=v;
-}
-
 // 15-bit pieces keep even 8192 signed products below 2^29. Distribute
 // each block over stripes so a few large blocks can occupy the device.
-kernel void digit_partial(device const char* digits [[buffer(0)]],
+kernel void digit_partial(device const ushort* codes [[buffer(0)]],
         device const ulong* weights [[buffer(1)]], device int4* sums [[buffer(2)]],
-        uint2 pos [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+        device const uint* ids [[buffer(3)]],uint2 pos [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
         uint t [[thread_index_in_threadgroup]]) {
     uint limb=t/64,k=t%64;
-    uint start=pos.x*128, first=pos.y*grid.x*128+start;
+    uint start=pos.x*128, first=ids[pos.y]*grid.x*128+start;
     int4 sum=0;
     for(uint j=0;j<128;j++) {
         ulong x=weights[4*(start+j)+limb];
         int4 pieces=int4(int(x),int(x>>15),int(x>>30),int(x>>45))&32767;
-        sum+=pieces*int(digits[ulong(first+j)*64+k]);
+        uint code=codes[(first+j)*8+k/8];
+        sum+=pieces*(int((code>>(2*(k%8)))&3)-2);
     }
     sums[(pos.y*grid.x+pos.x)*256+4*k+limb]=sum;
 }
@@ -55,9 +40,9 @@ kernel void digit_coins(device const char* coins [[buffer(0)]],
 // Each SIMD group multiplies eight consecutive rings by the full coin
 // matrix. Inputs are exact in half. Even the absolute sum of all terms
 // is at most 65536*64*4 = 2^24, so every float accumulator is exact.
-kernel void digit_fold(device const char4* digits [[buffer(0)]],
-        device const half* coins [[buffer(1)]], device const uint* map [[buffer(2)]],
-        constant uint& count [[buffer(3)]], device float* partial [[buffer(4)]],
+kernel void digit_fold(device const ushort* codes [[buffer(0)]],
+        device const half* coins [[buffer(1)]],
+        constant uint& count [[buffer(2)]], device float* partial [[buffer(3)]],
         uint2 pos [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
         uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half4 tile[128];
@@ -65,8 +50,13 @@ kernel void digit_fold(device const char4* digits [[buffer(0)]],
     #pragma unroll
     for(uint k=0;k<8;k++) sum[k]=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for(uint b=pos.y;b<count;b+=grid.y) {
-        uint first=(map[b]*grid.x+pos.x)*128;
-        for(uint j=lane;j<128;j+=32) tile[j]=half4(digits[first+j]);
+        // Each original block has its own coin, including repeats.
+        uint first=(b*grid.x+pos.x)*64;
+        for(uint j=lane;j<64;j+=32) {
+            uint x=codes[first+j];
+            tile[2*j]=half4(int4((uint4(x)>>uint4(0,2,4,6))&3u)-2);
+            tile[2*j+1]=half4(int4((uint4(x)>>uint4(8,10,12,14))&3u)-2);
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for(uint j=0;j<64;j+=8) {
             simdgroup_half8x8 d;

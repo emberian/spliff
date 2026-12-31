@@ -290,6 +290,90 @@ fn tensor_high_coordinate_and_single_plane() {
 
 #[test]
 #[ignore = "requires Vulkan hardware"]
+fn retained_multi_b4() {
+    use spliff_core::srel::{HotwireLinkSpec, Port, WireLink};
+    use spliff_prover::stage1::{DigitSource, DigitsHandle, ResidentFold};
+
+    // Fail if W0 is rebuilt from the host, even when the proof would verify.
+    // Recursive layers have no retained sources and still use ordinary uploads.
+    struct Retained(VulkanRdnaEngine);
+    impl FusedTableEngine for Retained {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn resident_b4_fold<'a>(
+            &'a self,
+            s: &'a SrelBundle,
+            fl: &'a FoldedLayout,
+            streams: &[&dyn TableInputStream],
+            stmt: &[u8],
+            privacy: PrivacyMode,
+        ) -> Result<Box<dyn ResidentFold + 'a>, ProveError> {
+            let state = self.0.resident_b4_fold(s, fl, streams, stmt, privacy).unwrap();
+            assert!(state.supports_b4_w0());
+            Ok(state)
+        }
+        fn resident_digits(
+            &self,
+            source: DigitSource<'_>,
+            width: usize,
+            privacy: PrivacyMode,
+        ) -> Result<Box<dyn DigitsHandle + '_>, ProveError> {
+            assert!(!source.narrow, "multi-table W0 retention declined");
+            self.0.resident_digits(source, width, privacy)
+        }
+        fn prove_table_fused(
+            &self,
+            _: u16,
+            _: &TableSpec,
+            _: &dyn TableInputStream,
+            _: &[u8; 32],
+            _: PrivacyMode,
+        ) -> FoldedTableState {
+            unreachable!()
+        }
+    }
+
+    let engine = Retained(VulkanRdnaEngine::try_new().unwrap());
+    let rows = [17, 65, 65];
+    let (mut s, _) = instance(rows[0]);
+    for width in [513, 129] {
+        let mut t = s.tables[0].clone();
+        t.num_wires = width;
+        t.forward_schedule
+            .extend((65..width).map(|dst| Not { dst, a: 0 }));
+        s.tables.push(t);
+    }
+    // Public Copy extents must cover each table through its final row.
+    s.hotwire = Some(HotwireLinkSpec {
+        regions: vec![],
+        bindings: vec![
+            WireLink::Copy(Port(0, 16, 2), Port(1, 64, 2), 1),
+            WireLink::Copy(Port(2, 64, 2), Port(1, 64, 2), 1),
+        ],
+        virtual_reads: vec![],
+    });
+    let stmt = statement(&s, &rows);
+    let vk = VerifierKey::from_srel(s);
+    let profile = TerminalProfile::CompactZk;
+    let inputs = rows.map(Inputs);
+    let mut receipt = spliff_prover::prove_b4_standalone_with_engine(
+        &engine,
+        &vk,
+        &stmt,
+        &[&inputs[0], &inputs[1], &inputs[2]],
+        PrivacyMode::ZkStructuralZeroSkip,
+        profile,
+    )
+    .unwrap();
+    assert!(vk.verify_hiding(&stmt, &receipt, profile));
+    let middle = receipt.len() / 2;
+    receipt[middle] ^= 1;
+    assert!(!vk.verify_hiding(&stmt, &receipt, profile));
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
 fn wide_multi_table_fold() {
     // 64 panels of the first table exceed the entire arena as i16 Z.
     // The second table changes the pitch and ends in a partial panel.

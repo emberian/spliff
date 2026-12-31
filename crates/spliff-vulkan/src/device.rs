@@ -1,6 +1,8 @@
 //! One queue, one command pool, one arena. The enclosing mutex serializes submissions.
 //! All offsets exposed to the kernels and callers are in u32 words.
 mod profile;
+#[cfg(feature = "spliff-apps")]
+pub(super) mod qwen4;
 mod shards;
 pub(crate) use shards::ShardSets;
 use ash::{vk, Device, Entry, Instance};
@@ -530,6 +532,7 @@ impl Gpu {
                         | DIGIT_BINS
                         | DIGIT_GRID
                         | DIGIT_BIND
+                        | QWEN4
                         | W0_GRAM
                         | W0_GRID
                         | W0_BIND

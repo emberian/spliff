@@ -2,11 +2,17 @@
 #extension GL_EXT_integer_dot_product : require
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { int a[]; };
-layout(std430,binding=1) readonly buffer Digits { int digits[]; };
+layout(std430,binding=1) readonly buffer Digits { uint digits[]; };
 layout(push_constant) uniform Params {
     uint pass,blocks,width,rings,packedCoins,partial,splits,accumulate;
 } p;
 shared int tile[128];
+
+// Materialize the four signed bytes for this packed dot in LDS only.
+int expand4(uint v) {
+    uint x=(v&3u)|((v&12u)<<6)|((v&48u)<<12)|((v&192u)<<18);
+    return int((x^0x02020202u)|(((x&0x02020202u)^0x02020202u)*126u));
+}
 
 void main() {
     uint i=gl_GlobalInvocationID.x;
@@ -35,7 +41,7 @@ void main() {
     int sum[4]=int[4](0,0,0,0);
     for(uint b=gl_WorkGroupID.y;b<p.blocks;b+=p.splits) {
         uint r=b*p.width+first+t/16;
-        tile[t]=r<p.rings ? digits[r*16+t%16] : 0;
+        tile[t]=r<p.rings ? expand4(digits[r*4+(t%16)/4]>>(8*(t%4))) : 0;
         barrier();
         for(uint j=0;j<16;j++) {
             int c=a[p.packedCoins+b*128+((k-4*j)&127)];

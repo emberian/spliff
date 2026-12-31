@@ -70,16 +70,26 @@ uses one through K = 128 and two balanced radix-181 planes above it.
 The host checks the wider response range before encoding.
 
 A full-width PCS batch takes up to 64 blocks. The device transforms 16
-blocks at a time so the spectrum occupies at most 32 MiB. It retains
-signed C and Z digits when memory permits. The trace releases its queue
-before the host sumchecks. The delayed W0 contraction reuses the digits after
-the coefficient challenges arrive.
+blocks at a time so the spectrum occupies at most 32 MiB. When memory
+permits, PM60 retains signed C and Z digits for the delayed W0 contraction.
+Structural B4 reuses the bottom C, Y/G and Z stripes in W0, including
+the Gram pads. The host supplies the remaining tree levels, low digits
+and fresh pads. The device fills alignment gaps, checks the narrow range
+and returns two bits per ring for validity and zero skipping.
+
+For narrow B4, the digit handle evaluates the Gram and linear sumchecks
+and the B4 adjoint. Gram folds rows within each panel before folding the
+panels. Linear folds six coefficient variables, then combines the matrix
+and tensor weights in logical ring order. Both send the evaluations at
+0 and 2 to the host transcript each round. Unsupported layouts decline
+before the first challenge. The prover controls which layouts reach the
+handle and currently routes multi-table sumchecks to the host.
 
 One wave transforms a 64-coefficient ring into 128 frequencies using
 register shuffles. Each 128-bit accumulator holds 256 canonical products.
 In structural mode, `resident_digits` uploads checked i16 coefficients
-and expands each into eight signed radix-four bytes on the GPU. The
-same proof-local buffers feed commitments, range proofs, block partials
+and packs each coefficient's eight radix-four digits into a 16-bit
+code on the GPU. The same buffers feed commitments, range proofs, block partials
 and the negacyclic fold. Logical blocks have 1,024 to 8,192 digit rings.
 Complete blocks of logical zeros share an image and a partial. The last
 short block has literal zero padding. The fold uses every block's own

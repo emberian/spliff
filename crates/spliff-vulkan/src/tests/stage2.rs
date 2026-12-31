@@ -190,7 +190,14 @@ fn resident_rounds_match_dense() {
 #[test]
 #[ignore = "requires Vulkan hardware"]
 fn retained_w0_matches_checked_upload() {
-    use super::standalone::{instance, Inputs};
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    for tables in [1, 2] {
+        check_retained(&engine, tables);
+    }
+}
+
+fn check_retained(engine: &VulkanRdnaEngine, tables: usize) {
+    use super::standalone::{instance, statement, Inputs};
     use spliff_verify::{
         b4_folded,
         pcs::{
@@ -198,20 +205,36 @@ fn retained_w0_matches_checked_upload() {
             PcsKey, PCS_BLOCK,
         },
     };
-    let engine = VulkanRdnaEngine::try_new().unwrap();
     let mode = PrivacyMode::ZkStructuralZeroSkip;
-    let n = 128;
-    let (bundle, stmt) = instance(n);
-    let (l, b4) = b4_folded::layout(&bundle, n, &stmt).unwrap();
-    let fl = FoldedLayout::for_schedule(&bundle, &l, Some(&b4)).unwrap();
+    // Make all three single-table trees large enough to take the
+    // full-width device path, without requiring an application fixture.
+    let n = 512;
+    let (mut bundle, _) = instance(n);
+    if tables == 2 {
+        bundle.tables.push(bundle.tables[0].clone());
+    }
+    let wide = &mut bundle.tables[0];
+    wide.num_wires = 16385;
+    wide.forward_schedule
+        .extend((65..wide.num_wires).map(|dst| Not { dst, a: 0 }));
+    let rows = vec![n; tables];
+    let stmt = statement(&bundle, &rows);
+    let (l, b4) = b4_folded::bundle_layout(&bundle, rows, &stmt, false).unwrap();
+    let fl = FoldedLayout::with_shapes(&bundle, &l, Some(&b4), 0).unwrap();
+    if tables == 1 {
+        for levels in [&fl.w0_c_levels, &fl.w0_ygz_levels, &fl.w0_z_levels] {
+            assert_eq!(levels[0].2, PCS_BLOCK);
+        }
+    }
+    let stream = Inputs(n);
+    let streams = vec![&stream as &dyn TableInputStream; tables];
     let shape = Shape::new(fl.w0_total, true).unwrap();
     let width = Layer::new(shape).unwrap().r_blk;
     let c = fl.w0_c_levels[0].0.offset;
     let z = fl.w0_z_levels[0].0.offset;
     let yg = fl.w0_ygz_levels[0].0.offset;
-    let read = |i: usize| {
-        let live = fl
-            .w0_c_levels
+    let live = |i: usize| {
+        fl.w0_c_levels
             .iter()
             .chain(&fl.w0_ygz_levels)
             .chain(&fl.w0_z_levels)
@@ -219,8 +242,10 @@ fn retained_w0_matches_checked_upload() {
             || [fl.w0_c_ulo, fl.w0_ygz_ulo, fl.w0_z_ulo]
                 .iter()
                 .any(|s| i.wrapping_sub(s.offset) < s.len)
-            || i >= fl.w0_total;
-        if !live || i.wrapping_sub(c) < width / 4 {
+            || i >= fl.w0_total
+    };
+    let read = |i: usize| {
+        if !live(i) || i.wrapping_sub(c) < width / 4 {
             [0; 64]
         } else {
             std::array::from_fn(|k| ((i * 37 + k * 79) % 32768) as i32 - 16384)
@@ -234,7 +259,7 @@ fn retained_w0_matches_checked_upload() {
     let key = PcsKey::universal();
     let from_cache = |invalid: bool, retain_yg: bool| {
         let mut state = engine
-            .resident_b4_fold(&bundle, &fl, &[&Inputs(n)], &stmt, mode)
+            .resident_b4_fold(&bundle, &fl, &streams, &stmt, mode)
             .unwrap();
         assert!(state.supports_b4_w0());
         for (start, len, src) in [
@@ -262,6 +287,7 @@ fn retained_w0_matches_checked_upload() {
             }
         }
         let checked = |i: usize| {
+            assert!(live(i), "reader visited an alignment gap");
             assert!(i.wrapping_sub(c) >= fl.c_total && i.wrapping_sub(z) >= fl.z_total);
             assert!(!retain_yg || i.wrapping_sub(yg) >= fl.ygz_total);
             read(i)
@@ -278,11 +304,33 @@ fn retained_w0_matches_checked_upload() {
     let reference = engine.resident_digits(source, width, mode).unwrap();
     let mut expected = vec![0; shape.size * 64];
     reference.download(&mut expected).unwrap();
+    // Check the codec independently of both GPU paths, including
+    // every zero gap, fresh pad and unsigned top digit.
+    for (i, ring) in expected.chunks_exact(512).enumerate() {
+        for (x, digits) in read(i).into_iter().zip(ring.chunks_exact(8)) {
+            let code: [i8; 8] = std::array::from_fn(|k| {
+                let raw = ((x + 16384) >> (2 * k)) & 3;
+                if k == 7 {
+                    raw as i8
+                } else {
+                    raw as i8 - 2
+                }
+            });
+            assert_eq!(digits, code, "ring {i}");
+        }
+    }
+    let weights: Vec<_> = (0..width)
+        .map(|i| E4::from_scalar((i + 1) as u64))
+        .collect();
+    let partials = reference.partials(&weights).unwrap();
     for retain_yg in [true, false] {
         let cached = from_cache(false, retain_yg).unwrap();
         let mut actual = vec![0; expected.len()];
         cached.download(&mut actual).unwrap();
         assert!(actual == expected);
+        // A wrong liveness bit can merge a nonzero block into the
+        // shared zero slot even when its downloaded bytes are correct.
+        assert!(cached.partials(&weights).unwrap() == partials);
     }
     assert!(matches!(
         from_cache(true, true),

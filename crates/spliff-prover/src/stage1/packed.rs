@@ -1,6 +1,9 @@
 //! Row-major hint import for identity schedules.
-use super::*;
-use crate::TableInputStream;
+use super::{check_planes, Trace};
+use crate::{binary::transpose, ProveError, TableInputStream};
+use rayon::prelude::*;
+use spliff_core::{BitSliceOp, TableSpec};
+use zeroize::Zeroizing;
 
 /// Row stride in u64s when hints map directly to wires after the two
 /// constants. This checks only the schedule; selectors, gates and links
@@ -20,7 +23,7 @@ pub fn packed_hint_stride(spec: &TableSpec) -> Option<usize> {
 /// The caller supplies the validated active row count, before K padding.
 pub fn packed_hints<'a>(
     spec: &TableSpec,
-    stream: &'a dyn crate::TableInputStream,
+    stream: &'a dyn TableInputStream,
     rows: usize,
 ) -> Option<&'a [u64]> {
     let data = stream.packed_words()?;
@@ -147,9 +150,128 @@ impl Trace<'_> {
                 input.planes(start, len, |i, bits| wp[i + 2] = bits);
                 check_planes(self.spec, self.layout, self.table, wp, live, parallel)?;
                 input.write(start, rows);
-                Ok(())
+                Ok::<(), ProveError>(())
             },
         )?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spliff_core::{srel::SparseRow, OneHotChunkSpec, SrelBundle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn spec(n: u32) -> TableSpec {
+        TableSpec {
+            name: "packed".into(),
+            num_wires: n + 2,
+            public_ties: 0,
+            num_hints: n,
+            onehot_chunks: vec![],
+            constraints: vec![],
+            forward_schedule: (0..n)
+                .map(|hint_idx| BitSliceOp::Hint {
+                    dst: hint_idx + 2,
+                    hint_idx,
+                })
+                .collect(),
+        }
+    }
+
+    struct Once(Vec<u64>, AtomicBool);
+    impl TableInputStream for Once {
+        fn total_rows(&self) -> u64 {
+            131
+        }
+        fn packed_words(&self) -> Option<&[u64]> {
+            assert!(!self.1.swap(true, Ordering::Relaxed));
+            Some(&self.0)
+        }
+        fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {
+            panic!("the view must retain the original packed input")
+        }
+    }
+
+    #[test]
+    fn frozen_hints_match_wire_words_and_unaligned_batches() {
+        for n in [1usize, 62, 63, 64, 65, 126, 127, 128, 129] {
+            let pitch = n.div_ceil(64);
+            let wr = (n + 2).div_ceil(64);
+            let data = (0..131 * pitch)
+                .map(|i| (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15))
+                .collect();
+            let source = Once(data, AtomicBool::new(false));
+            let spec = spec(n as u32);
+            let view = PackedHints::capture(&spec, &source, 131).unwrap();
+            assert_eq!(packed_hints(&spec, &view, 131), Some(source.0.as_slice()));
+            assert!(packed_hints(&spec, &view, 132).is_none());
+            let mut words = vec![u64::MAX; 131 * wr];
+            view.link_rows(&mut words);
+            let mut planes = vec![u32::MAX; 4 * n];
+            view.fill_batch(13, 97, &mut [], &mut planes);
+            for (r, row) in words.chunks_exact(wr).enumerate() {
+                let mut expected = vec![0; wr];
+                expected[0] = 2;
+                for i in 0..n {
+                    let bit = source.0[r * pitch + i / 64] >> (i % 64) & 1;
+                    expected[(i + 2) / 64] |= bit << ((i + 2) % 64);
+                    if (13..110).contains(&r) {
+                        let word = planes[4 * i + (r - 13) / 32];
+                        assert_eq!((word >> ((r - 13) % 32)) & 1, bit as u32);
+                    }
+                }
+                assert_eq!(row, expected);
+            }
+            assert!(planes.chunks_exact(4).all(|row| row[3] <= 1));
+        }
+    }
+
+    #[test]
+    fn packed_import_requires_identity_and_checks_live_constraints() {
+        let mut table = spec(65);
+        table.forward_schedule.swap(0, 1);
+        assert!(packed_hint_stride(&table).is_none());
+        table.forward_schedule.swap(0, 1);
+        table.public_ties = 1;
+        assert!(packed_hint_stride(&table).is_none());
+        table.public_ties = 0;
+        let chunk = OneHotChunkSpec {
+            base_wire: 63,
+            log_width: 2,
+        };
+        table.onehot_chunks.push(chunk);
+        table.constraints.push(SparseRow::product(vec![(4, 1)], 2, 3));
+        let bundle = SrelBundle {
+            name: "packed".into(),
+            tables: vec![table],
+            shout_roms: vec![],
+            twist_memories: vec![],
+            hotwire: None,
+        };
+        let mut layout = crate::links::test_layout(&bundle, &[131], &[]);
+        layout.windows.push((0, chunk, 1));
+        let trace = Trace {
+            spec: &bundle.tables[0],
+            layout: &layout,
+            table: 0,
+            statement: &[],
+            public: 0,
+        };
+        let good = 7u64 | (1 << 61);
+        for change in [0, 4, 1 << 61, 1 << 62, 3 << 61] {
+            let mut data = [good, u64::MAX - 1].repeat(131);
+            data[260] ^= change;
+            let source = Once(data, AtomicBool::new(false));
+            let mut dst = vec![0; 130 * 2];
+            let result = trace.evaluate(&source, 1, &mut dst);
+            if change == 0 {
+                result.unwrap();
+                assert_eq!(dst, [(good << 2) | 2, 0].repeat(130));
+            } else {
+                assert!(matches!(result, Err(ProveError::InvalidRow)));
+            }
+        }
     }
 }

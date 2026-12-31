@@ -111,7 +111,6 @@ kernels! {
     pm60_forward => 32,
     pm60_dot => 128,
     pm60_reduce => 128,
-    digit_encode => 128,
     digit_partial => 256,
     digit_partial_sum => 256,
     digit_coins => 128,
