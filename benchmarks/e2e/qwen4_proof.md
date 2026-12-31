@@ -7,6 +7,10 @@ pages of the original GGUF shards. It can run in a separate process from
 the prover. The [native and Wasm entry points](../../crates/spliff-apps/examples/qwen4_proof.rs)
 share the same Rust checker.
 
+The [one-token comparison](qwen4_quotients.md) measures the current
+signed quotient layout against the earlier circuit on the same input.
+The two-token packet below uses the earlier layout and its matching readers.
+
 ## What is public
 
 The statement is a 32-byte model root followed by two arrays of little-endian

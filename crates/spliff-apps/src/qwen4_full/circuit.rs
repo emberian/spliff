@@ -35,6 +35,7 @@ fn lit(n: i64) -> V {
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 enum Kind {
     Word(u8, bool),
+    Rounded(u8),
     Product(u8, u8),
     Rom(u8),
 }
@@ -53,6 +54,7 @@ struct Builder {
     links: Vec<WireLink>,
     slabs: Vec<Slab>,
     cursors: BTreeMap<Kind, usize>,
+    narrowed: BTreeMap<u32, V>,
     ports: Vec<(usize, usize)>,
     terms: Vec<(u32, i64)>,
     ends: Vec<(usize, i64)>,
@@ -75,6 +77,7 @@ impl Builder {
             links: vec![],
             slabs: vec![],
             cursors: BTreeMap::new(),
+            narrowed: BTreeMap::new(),
             ports: vec![],
             terms: vec![],
             ends: vec![],
@@ -158,6 +161,26 @@ impl Builder {
         self.append(i, [n])[0]
     }
 
+    fn matrix_input(&mut self, x: V) -> V {
+        if x.id == CONST {
+            // Authenticated literals go directly into Fold::rhs. CONST is a
+            // sentinel shared by every literal, never a cache key.
+            if i32::try_from(x.n).is_err() {
+                self.fail("matrix literal outside i32");
+            }
+            return x;
+        }
+        if self.ports[x.id as usize / N].1 <= 32 {
+            return x;
+        }
+        if let Some(&v) = self.narrowed.get(&x.id) {
+            return v;
+        }
+        let v = self.linear(&[(x, 1)], 0, 32, false);
+        self.narrowed.insert(x.id, v);
+        v
+    }
+
     fn sign(&mut self, x: V) -> V {
         if x.id == CONST {
             return lit(-i64::from(x.n < 0));
@@ -209,9 +232,9 @@ impl Builder {
         y
     }
 
-    // (x+A)(y+B) = xy + Bx + Ay + AB. The product link is unsigned.
-    // All operands are range checked by their encoding on this very row.
-    fn product(&mut self, x: V, y: V, a: u8, b: u8) -> V {
+    // The hotwire link checks an unsigned product. Return all three ports
+    // so the caller can substitute the result directly into its consumer.
+    fn product_row(&mut self, x: i64, y: i64, a: u8, b: u8) -> [V; 3] {
         assert!(a + b <= 58);
         let (i, new) = self.slab(
             Kind::Product(a, b),
@@ -230,12 +253,22 @@ impl Builder {
                 b_bits: b,
             });
         }
+        self.append(i, [x, y, x.wrapping_mul(y)])
+    }
+
+    // (x+A)(y+B) = xy + Bx + Ay + AB. Constrain each biased input
+    // independently, then subtract the three correction terms in place.
+    fn product_terms(&mut self, x: V, y: V, a: u8, b: u8) -> ([(V, i64); 3], i64) {
         let (l, r) = (1i64 << (a - 1), 1i64 << (b - 1));
-        let (u, v) = (x.n + l, y.n + r);
-        let [xx, yy, p] = self.append(i, [u, v, u.wrapping_mul(v)]);
+        let [xx, yy, p] = self.product_row(x.n + l, y.n + r, a, b);
         self.eq([(xx, 1), (x, -1)], l);
         self.eq([(yy, 1), (y, -1)], r);
-        self.linear(&[(p, 1), (x, -r), (y, -l)], -l * r, a + b, false)
+        ([(p, 1), (x, -r), (y, -l)], -l * r)
+    }
+
+    fn product(&mut self, x: V, y: V, a: u8, b: u8) -> V {
+        let (terms, offset) = self.product_terms(x, y, a, b);
+        self.linear(&terms, offset, a + b, false)
     }
 
     fn finish(mut self) -> Result<Compiled> {
@@ -390,7 +423,89 @@ impl Compiled {
 use super::fixed::{self, Lut, SCALE};
 const Q: i64 = SCALE as i64;
 
+// For d = 2^s > 1, write raw = d*y + r + [y < 0] with signed s-bit r.
+// The error belongs to [-d/2,d/2) for positive y and (-d/2,d/2] for
+// negative y. At y = 0 both endpoints must be open, so exclude r = -d/2.
+// The MSB port of y already opens -[y < 0]. No raw word is needed.
+#[derive(Clone, Copy)]
+struct Rounded {
+    y: V,
+    r: V,
+    sign: V,
+}
+
+impl Rounded {
+    fn terms(self, shift: u8) -> [(V, i64); 3] {
+        [(self.y, 1 << shift), (self.r, 1), (self.sign, -1)]
+    }
+}
+
 impl Builder {
+    fn rounded(&mut self, raw: i64, shift: u8) -> Rounded {
+        if shift == 0 {
+            return Rounded {
+                y: self.word(raw, 32, false),
+                r: lit(0),
+                sign: lit(0),
+            };
+        }
+        assert!(shift <= 28);
+        let d = 1i64 << shift;
+        let y = (raw + d / 2 - i64::from(raw < 0)) >> shift;
+        let r = raw - y * d - i64::from(y < 0);
+        let (i, new) = self.slab(Kind::Rounded(shift), &[(32, false), (shift, false)], 0);
+        if new {
+            // popcount(y) + popcount(low bits of r) - msb(r) is in 0..=59
+            // except at the forbidden pair, where it is -1. Six local bits
+            // suffice. All-zero padding satisfies this row too.
+            let count = self.spec.num_wires;
+            let slab = &mut self.slabs[i];
+            let start = slab.fields[0].0 as u32;
+            let mut terms: Vec<_> = (start..count - 1).map(|w| (w, 1)).collect();
+            terms.push((count - 1, -1));
+            terms.extend((0..6).map(|j| (count + j, -(1i8 << j))));
+            self.spec.constraints.push(SparseRow::linear(terms));
+            // This count is read only on its own row, never by the projection.
+            slab.fields
+                .push((count as usize, 6, Zeroizing::new(Vec::new())));
+            self.spec.num_wires += 6;
+        }
+        if self.proving {
+            let ones = (y as u32).count_ones() + (r & (d / 2 - 1)).count_ones();
+            self.slabs[i].fields[2]
+                .2
+                .push(i64::from(ones) - i64::from(r < 0));
+        }
+        let [y, r] = self.append(i, [y, r]);
+        Rounded {
+            y,
+            r,
+            sign: self.sign(y),
+        }
+    }
+
+    // Substitute the same decomposition into a local affine numerator.
+    fn round_linear(&mut self, terms: &[(V, i64)], offset: i64, shift: u8) -> V {
+        let raw = terms.iter().fold(i128::from(offset), |n, (x, k)| {
+            n + i128::from(x.n) * i128::from(*k)
+        });
+        // All callers have |raw| <= 2^59. Reject an out-of-range hint
+        // before narrowing or adding the rounding offset.
+        if raw.unsigned_abs() > 1 << 59 {
+            self.fail("Qwen4 rounding numerator outside bounds");
+            return lit(0);
+        }
+        let z = self.rounded(raw as i64, shift);
+        self.eq(
+            terms
+                .iter()
+                .copied()
+                .chain(z.terms(shift).map(|(v, k)| (v, -k))),
+            -offset,
+        );
+        z.y
+    }
+
     // Floor after a half-unit offset. The correction is the signed one-bit
     // MSB (-1 for negatives), so both half-way cases round away from zero.
     fn round(&mut self, x: V, d: i64) -> V {
@@ -411,7 +526,7 @@ impl Builder {
     }
 
     fn mul(&mut self, x: V, y: V) -> V {
-        let p = if x.id == CONST || y.id == CONST {
+        if x.id == CONST || y.id == CONST {
             let (x, y) = if y.id == CONST { (x, y) } else { (y, x) };
             if y.n == Q {
                 return x;
@@ -426,17 +541,51 @@ impl Builder {
             } else {
                 x
             };
-            self.linear(&[(x, y.n)], 0, 59, false)
-        } else if self.ports[y.id as usize / N].1 <= 23 {
-            // HC post-gamma channels can exceed 256. A sigmoid's range
-            // leaves room for the full signed Q20 input on the other side.
-            self.product(x, y, 32, 23)
+            return self.round_linear(&[(x, y.n)], 0, 20);
+        }
+        // HC post-gamma channels can exceed 256. A sigmoid's range leaves
+        // room for a full signed Q20 input on the other side.
+        let (x, y, a, b) = if self.ports[y.id as usize / N].1 <= 23 {
+            (x, y, 32, 23)
         } else if self.ports[x.id as usize / N].1 <= 23 {
-            self.product(y, x, 32, 23)
+            (y, x, 32, 23)
         } else {
-            self.product(x, y, 29, 29)
+            (x, y, 29, 29)
         };
-        self.round(p, Q)
+        let (terms, offset) = self.product_terms(x, y, a, b);
+        self.round_linear(&terms, offset, 20)
+    }
+
+    fn accumulate_expert(&mut self, output: &mut [V], weight: V, down: &[V]) {
+        // The weight is nonnegative (unsigned product input) and at most
+        // one. Its product with a signed i32 therefore rounds into i32.
+        self.linear(&[(weight, -1)], Q, 21, true);
+        for (sum, &d) in output.iter_mut().zip(down) {
+            let bias = 1i64 << 31;
+            let [x, p, prod] = self.product_row(d.n + bias, weight.n, 32, 21);
+            self.eq([(x, 1), (d, -1)], bias);
+            self.eq([(p, 1), (weight, -1)], 0);
+            // The sign of d gives the tie correction even at p=0, since
+            // (Q/2 - 1) / Q and (Q/2) / Q both floor to zero. Substitute
+            // the weighted quotient directly into the next running sum.
+            // Each partial sum still has to fit i32 before the next add.
+            let sign = self.sign(d);
+            let t = d.n * weight.n + Q / 2 + sign.n;
+            let rem = self.word(t & (Q - 1), 20, true);
+            let next = self.word(sum.n + (t >> 20), 32, false);
+            self.eq(
+                [
+                    (prod, 1),
+                    (p, -bias),
+                    (sign, 1),
+                    (*sum, Q),
+                    (next, -Q),
+                    (rem, -1),
+                ],
+                -Q / 2,
+            );
+            *sum = next;
+        }
     }
 
     fn relu(&mut self, x: V) -> V {
@@ -445,11 +594,10 @@ impl Builder {
         self.linear(&[(x, 1), (neg, 1)], 0, 34, false)
     }
 
-    // Split the *same* signed field at bit 30. The sign-extended high
-    // slice and p - 2^30 high reconstruct the sum without PM60 wrap.
-    fn high(&mut self, x: V) -> V {
+    // A high slice shares its sign bit and all its wires with the source.
+    fn high(&mut self, x: V, shift: usize) -> V {
         let (wire, bits) = self.ports[x.id as usize / N];
-        let port = (wire + 30, bits - 30);
+        let port = (wire + shift, bits - shift);
         let j = self
             .ports
             .iter()
@@ -460,12 +608,12 @@ impl Builder {
             });
         V {
             id: (j * N + x.id as usize % N) as u32,
-            n: x.n >> 30,
+            n: x.n >> shift,
         }
     }
     fn sum_parts(&mut self, products: &[V], offset: i64) -> (V, V) {
         assert!(products.len() <= 8192);
-        let high: Vec<_> = products.iter().map(|&p| self.high(p)).collect();
+        let high: Vec<_> = products.iter().map(|&p| self.high(p, 30)).collect();
         let low = products.iter().map(|p| p.n & ((1 << 30) - 1)).sum::<i64>() + offset;
         let carry = self.word(low >> 30, 15, true);
         let rem = self.word(low & ((1 << 30) - 1), 30, true);
@@ -501,8 +649,10 @@ impl Builder {
             && b.iter().map(|y| y.n.unsigned_abs()).sum::<u64>() < 1 << 28
         {
             let terms: Vec<_> = a.iter().zip(b).map(|(&v, w)| (v, w.n)).collect();
-            let sum = self.linear(&terms, 0, 59, false);
-            return self.round(sum, Q);
+            return self.round_linear(&terms, 0, 20);
+        }
+        if a.len() == 1 {
+            return self.mul(a[0], b[0]);
         }
         let p: Vec<_> = a
             .iter()
@@ -615,19 +765,20 @@ impl Builder {
         }
         x.iter()
             .map(|&v| {
-                let p = self.product(v, a[0], 29, 23);
-                let q = self.product(v, a[1], 29, 23);
-                let carry = self.word(p.n >> 22, 30, false);
-                let lo = self.word(p.n & ((1 << 22) - 1), 22, true);
-                self.eq([(p, 1), (carry, -(1 << 22)), (lo, -1)], 0);
-                let hi = self.linear(&[(q, 1), (carry, 1)], 0, 36, false);
-                let raw = self.linear(&[(lo, 1), (hi, 1 << 22)], 0, 58, false);
-                let sign = self.sign(raw);
-                let t = raw.n + (1 << 27) + sign.n;
-                let r = self.word(t & ((1 << 28) - 1), 28, true);
-                let y = self.word(t >> 28, 32, false);
-                self.eq([(raw, 1), (sign, 1), (r, -1), (y, -(1 << 28))], -(1 << 27));
-                y
+                // s = a0 + 2^22 a1. Use (v + 2^28) for both unsigned
+                // products. Its bias contributes exactly 2^6 s to the
+                // high limb and nothing to the low 22 bits.
+                let [u, lo, p] = self.product_row(v.n + (1 << 28), a[0].n, 29, 22);
+                let [w, upper, q] = self.product_row(v.n + (1 << 28), a[1].n, 29, 22);
+                self.eq([(u, 1), (v, -1)], 1 << 28);
+                self.eq([(w, 1), (u, -1)], 0);
+                self.eq([(lo, 1), (a[0], -1)], 0);
+                self.eq([(upper, 1), (a[1], -1)], 0);
+                let carry = self.high(p, 22);
+                let hi = self.linear(&[(q, 1), (carry, 1), (s, -64)], 0, 36, false);
+                // Bound the upper limb before scaling. The difference
+                // from the reconstructed numerator is < 2^57 + 2^59 + 2^27.
+                self.round_linear(&[(p, 1), (carry, -(1 << 22)), (hi, 1 << 22)], 0, 28)
             })
             .collect()
     }
@@ -644,21 +795,26 @@ fn weighted(terms: &mut Vec<(u32, i8, u8)>, wire: u32, k: i64) {
 }
 
 impl Builder {
-    fn abs(&mut self, x: V) -> (V, V) {
+    // x = |x| - 2 [x < 0] |x|. The product row itself supplies
+    // both the magnitude and the negative part for SiLU/softplus.
+    fn abs(&mut self, x: V) -> (V, V, V) {
         let s = self.sign(x);
-        let neg = self.product(s, x, 2, 34);
-        (self.linear(&[(x, 1), (neg, 2)], 0, 33, true), s)
+        let [a, bit, neg] = self.product_row(x.n.abs(), -s.n, 33, 1);
+        self.eq([(s, 1), (bit, 1)], 0);
+        self.eq([(a, 1), (neg, -2), (x, -1)], 0);
+        (a, s, neg)
     }
 
     // Returns the indicator of x >= n, where x is a short nonnegative word.
     fn at_least(&mut self, x: V, n: i64) -> V {
-        let t = self.linear(&[(x, 1)], -n, 35, false);
+        let bits = self.ports[x.id as usize / N].1 as u8;
+        let t = self.linear(&[(x, 1)], -n, bits, false);
         let s = self.sign(t);
         self.linear(&[(s, 1)], 1, 1, true)
     }
 
     fn signed_sqrt(&mut self, x: V) -> V {
-        let (a, sign) = self.abs(x);
+        let (a, sign, _) = self.abs(x);
         let live = self.at_least(a, 1);
         let bigger = self.at_least(a, 2);
         let correction = fixed::EPS as i64 - Q;
@@ -724,18 +880,19 @@ impl Builder {
     }
 
     fn lut(&mut self, kind: Lut, x: V) -> V {
-        let (abs, sign) = self.abs(x);
+        let (abs, sign, neg) = self.abs(x);
         let hi = self.word(abs.n >> 24, 9, true);
         let idx = self.word((abs.n >> 14) & 1023, 10, true);
         let frac = self.word(abs.n & 16383, 14, true);
         self.eq([(abs, 1), (hi, -(1 << 24)), (idx, -16384), (frac, -1)], 0);
         let (lo, slope) = self.lookup(kind, idx);
-        let interp = self.product(frac, slope, 15, 18);
-        let total = self.linear(&[(lo, 16384), (interp, 1)], 0, 39, false);
-        let y = self.round(total, 16384);
+        let ([product, a, b], offset) = self.product_terms(frac, slope, 15, 18);
+        let y = self.round_linear(&[(lo, 16384), product, a, b], offset, 14);
         let tail = self.at_least(hi, 1);
-        let drop = self.product(y, tail, 23, 2);
-        let base = self.linear(&[(y, 1), (drop, -1)], 0, 23, false);
+        let [biased, flag, drop] = self.product_row(y.n + (1 << 22), tail.n, 23, 1);
+        self.eq([(biased, 1), (y, -1)], 1 << 22);
+        self.eq([(flag, 1), (tail, -1)], 0);
+        let base = self.linear(&[(y, 1), (drop, -1), (tail, 1 << 22)], 0, 23, false);
         match kind {
             Lut::Exp => {
                 // The graph uses Exp only on decays and nonpositive scores.
@@ -747,8 +904,7 @@ impl Builder {
                 self.linear(&[(sign, Q), (prod, -2), (base, -1)], Q, 22, true)
             }
             Lut::Silu | Lut::Softplus => {
-                let pos = self.relu(x);
-                self.linear(&[(base, 1), (pos, 1)], 0, 32, false)
+                self.linear(&[(base, 1), (abs, 1), (neg, -1)], 0, 32, false)
             }
         }
     }
@@ -984,6 +1140,99 @@ mod tests {
     }
 
     #[test]
+    fn signed_remainders_and_zero_tie() {
+        for s in 0..=28 {
+            let mut b = Builder::new(true);
+            let d = 1i64 << s;
+            for k in [-19, -2, -1, 0, 1, 2, 19] {
+                for delta in [-1, 0, 1] {
+                    let raw = k * d + d / 2 + delta;
+                    let z = b.rounded(raw, s);
+                    assert_eq!(z.y.n, i64::from(fixed::rescale(raw, s)));
+                    assert_eq!(z.terms(s).iter().map(|(x, c)| x.n * c).sum::<i64>(), raw);
+                }
+            }
+            for y in [i32::MIN, i32::MAX] {
+                assert_eq!(b.rounded(i64::from(y) * d, s).y.n, i64::from(y));
+            }
+            assert!(b.error.is_none());
+            assert!(b.ends.is_empty());
+            if s == 0 {
+                assert_eq!(b.spec.num_wires, 2 + 32);
+                continue;
+            }
+            assert_eq!(b.spec.num_wires, 2 + 32 + u32::from(s) + 6);
+            let check = |bits: u128| {
+                b.spec.constraints[0]
+                    .coefficients()
+                    .map(|(w, k)| k * ((bits >> (w - 2)) & 1) as i64)
+                    .sum::<i64>()
+            };
+            assert_eq!(check(0), 0);
+            // Check the emitted row with every possible slack at y=0, r=-d/2.
+            for count in 0..64u128 {
+                assert_ne!(check((1 + 2 * count) << (31 + s)), 0);
+            }
+            let fields = &b.slabs[0].fields;
+            for i in 0..b.slabs[0].next {
+                let y = fields[0].2[i] as u32;
+                let r = fields[1].2[i] & (d - 1);
+                let count = fields[2].2[i];
+                assert!((0..64).contains(&count));
+                assert_eq!(
+                    check(u128::from(y) | ((r as u128) << 32) | ((count as u128) << (32 + s))),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_inputs_reuse_ports_and_distinguish_literals() {
+        let mut b = Builder::new(true);
+        let x = b.word(i32::MIN.into(), 32, false);
+        for _ in 0..20 {
+            assert_eq!(b.matrix_input(x).id, x.id);
+        }
+        for n in [-1, 0, 1] {
+            let v = b.matrix_input(lit(n));
+            assert_eq!((v.id, v.n), (CONST, n));
+        }
+        assert!(b.ends.is_empty());
+        let wide = b.word(7, 39, false);
+        let narrowed = b.matrix_input(wide);
+        assert_ne!(narrowed.id, wide.id);
+        assert_eq!(b.matrix_input(wide).id, narrowed.id);
+        assert_eq!(b.ends.len(), 1);
+        assert!(b.error.is_none());
+        let overflow = b.word(1 << 31, 39, false);
+        b.matrix_input(overflow);
+        assert!(b.error.is_some());
+    }
+
+    #[test]
+    fn expert_rounds_before_accumulating() {
+        let mut b = Builder::new(true);
+        let mut sums = [lit(0); 4];
+        let mut want = [0i32; 4];
+        for w in [0, SCALE / 2, SCALE / 2, SCALE] {
+            let values = [-3, -1, 1, 3];
+            let down = values.map(|n| b.word(i64::from(n), 32, false));
+            let p = b.word(i64::from(w), 21, true);
+            b.accumulate_expert(&mut sums, p, &down);
+            for i in 0..4 {
+                want[i] += fixed::mul(values[i], w);
+                assert_eq!(sums[i].n, i64::from(want[i]));
+            }
+        }
+        assert!(b.error.is_none());
+        // A later expert cannot hide an overflowing partial sum.
+        let mut sum = [lit(i32::MAX.into())];
+        b.accumulate_expert(&mut sum, lit(Q), &[lit(1)]);
+        assert!(b.error.is_some());
+    }
+
+    #[test]
     fn nonlinear_rows() -> Result<()> {
         build(true, &mut Boundary::fresh()?)?;
         Ok(())
@@ -1021,7 +1270,7 @@ pub(super) type Fetch<'a> = dyn Fn(&str, usize) -> Result<Vec<u8>> + 'a;
 type Key = (String, usize, usize);
 
 enum Output {
-    Raw(Vec<V>),
+    Rounded(Vec<Rounded>),
     // The winning dot and all losing slacks. No losing logit is opened.
     Argmax {
         winner: usize,
@@ -1107,6 +1356,14 @@ impl Graph<V> for Program<'_> {
         lit(x.into())
     }
     fn add(&self, x: V, y: V) -> V {
+        // Reuse a bounded term at the start of a sum.
+        if x.id == CONST
+            && x.n == 0
+            && y.id != CONST
+            && self.b.borrow().ports[y.id as usize / N].1 <= 32
+        {
+            return y;
+        }
         self.b.borrow_mut().linear(&[(x, 1), (y, 1)], 0, 32, false)
     }
     fn sub(&self, x: V, y: V) -> V {
@@ -1114,6 +1371,9 @@ impl Graph<V> for Program<'_> {
     }
     fn mul(&self, x: V, y: V) -> V {
         self.b.borrow_mut().mul(x, y)
+    }
+    fn accumulate_expert(&self, output: &mut [V], weight: V, down: &[V]) {
+        self.b.borrow_mut().accumulate_expert(output, weight, down);
     }
     fn div_int(&self, x: V, n: i32) -> V {
         self.b.borrow_mut().round(x, n.into())
@@ -1136,7 +1396,7 @@ impl Graph<V> for Program<'_> {
     fn softmax(&self, x: &[V]) -> Vec<V> {
         let p = self.b.borrow_mut().softmax(x);
         #[cfg(test)]
-        if x.len() == 2 {
+        if matches!(x.len(), 1 | 2) {
             mutations::mark("attention score", x[0]);
             mutations::mark("softmax weight", p[0]);
         }
@@ -1183,6 +1443,9 @@ impl Graph<V> for Program<'_> {
     fn linear(&self, name: &str, first: usize, n: usize, x: &[V]) -> Result<Vec<V>> {
         let mut b = self.b.borrow_mut();
         let mut jobs = self.matrices.borrow_mut();
+        if x.is_empty() || x.len() > 8192 {
+            return Err(format!("bad matrix input width for {name}").into());
+        }
         let key = (name.to_owned(), first, n);
         let head = name == "output.weight";
         let trace = if b.proving {
@@ -1232,6 +1495,9 @@ impl Graph<V> for Program<'_> {
                 })
             }
         };
+        if job.calls.first().is_some_and(|(v, _)| v.len() != x.len()) {
+            return Err(format!("inconsistent matrix input width for {name}").into());
+        }
         if b.proving && trace.is_none() && !head {
             matvec(&job.weights, x, &mut raw);
         }
@@ -1252,20 +1518,26 @@ impl Graph<V> for Program<'_> {
             }
             self.logits(&mut b, &raw, &job.shifts)?
         } else {
-            let words: Vec<_> = raw.into_iter().map(|v| b.word(v, 59, false)).collect();
-            let y = words
-                .iter()
+            let rounded: Vec<_> = raw
+                .into_iter()
                 .zip(&job.shifts)
-                .map(|(&v, &s)| b.round(v, 1 << s))
+                .map(|(v, &s)| b.rounded(v, s))
                 .collect();
-            (y, Output::Raw(words))
+            #[cfg(test)]
+            if name.ends_with(".ffn_down_exps.weight") {
+                if let Some(z) = rounded.iter().find(|z| z.r.id != CONST) {
+                    mutations::mark("down quotient", z.y);
+                    mutations::mark("down remainder", z.r);
+                }
+            }
+            let y = rounded.iter().map(|z| z.y).collect();
+            (y, Output::Rounded(rounded))
         };
-        // 8192 * 32768 * 2^29 <= 2^57. Even a signed 59-bit
-        // accumulator cannot differ by a nonzero field multiple.
-        let bounded = x
-            .iter()
-            .map(|&x| b.linear(&[(x, 1)], 0, 30, false))
-            .collect();
+        // At most 8192 * 2^15 * 2^31 = 2^59, including both signed minima.
+        // A reconstruction has magnitude <= 2^55 + 2^23 (shift <= 24).
+        // Even the head's 58-bit slack plus threshold leaves the difference
+        // strictly below P60, so agreement in the field is integer equality.
+        let bounded = x.iter().map(|&v| b.matrix_input(v)).collect();
         job.calls.push((bounded, out));
         Ok(y)
     }
@@ -1373,9 +1645,12 @@ impl Projection for Ports<'_> {
                     f.add(v, E4::ZERO.sub(alpha.mul(k)));
                 }
                 match y {
-                    Output::Raw(y) => {
-                        for (&v, &k) in y.iter().zip(&r) {
-                            f.add(v, alpha.mul(k));
+                    Output::Rounded(y) => {
+                        for ((&z, &k), &shift) in y.iter().zip(&r).zip(&matrix.shifts) {
+                            let k = alpha.mul(k);
+                            for (v, c) in z.terms(shift) {
+                                f.add(v, k.scale(signed60(c.into())));
+                            }
                         }
                     }
                     Output::Argmax {
@@ -1597,11 +1872,14 @@ impl<'a> Setup<'a> {
     }
 }
 impl Segment<'_> {
-    pub fn geometry(&self) -> (usize, usize) {
-        (
-            self.ports.compiled.rows.pitch * 64 * N,
-            self.ports.columns(),
-        )
+    pub fn log_geometry(&self, i: usize) {
+        let c = &self.ports.compiled;
+        let spec = &c.vk.srel.tables[0];
+        eprintln!(
+            "Qwen4 segment {i}: {} packed bits, {} signed columns, {} wires/row, {} constraints/row, {} wiring equations, {} terms",
+            c.rows.pitch * 64 * N, self.ports.columns(), spec.num_wires,
+            spec.constraints.len(), c.ends.len(), c.terms.len(),
+        );
     }
     pub fn prove(&self, stmt: &[u8], profile: TerminalProfile) -> Result<Vec<u8>> {
         let p = &self.ports;

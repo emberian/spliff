@@ -243,8 +243,7 @@ fn run(
         };
         let s = setup.compile(Some(&values), left.as_mut(), right.as_mut(), None)?;
         if inspect || std::env::var_os("SPLIFF_QWEN_LOG").is_some() {
-            let (bits, ports) = s.geometry();
-            eprintln!("Qwen4 segment {i}: {bits} packed bits, {ports} signed columns");
+            s.log_geometry(i);
         }
         if !inspect {
             let first = receipt.len();
@@ -395,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the two-token GGUF receipt and the public model"]
+    #[ignore = "requires a one- or two-token GGUF receipt and the public model"]
     fn real_port_mutations() -> Result<()> {
         use std::{fs, path::PathBuf};
         let path = PathBuf::from(std::env::var("QWEN_PACKET")?);
@@ -404,7 +403,7 @@ mod tests {
         let stmt = fs::read(path.join("statement"))?;
         let bytes = fs::read(path.join("proof"))?;
         let (ids, out) = tokens(model.root(), &stmt).ok_or("invalid statement")?;
-        assert_eq!((ids.len(), out.len()), (2, 1));
+        assert!(matches!(ids.len(), 1 | 2) && out.len() == 1);
         let (parsed, mut edges) =
             frames(&stmt, &bytes, profile, ids.len(), LAYERS + 1).ok_or("invalid frames")?;
         for (i, names) in [
@@ -415,6 +414,9 @@ mod tests {
                     "convolution",
                     "inverse RMS",
                     "HC mixed",
+                    "expert product",
+                    "down quotient",
+                    "down remainder",
                     "expert mixture",
                 ][..],
             ),
