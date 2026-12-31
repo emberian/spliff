@@ -968,9 +968,9 @@ fn run(
             });
         }
     }
-    let mut st = sess.reduce(
+    let mut st = sess.reduce_rows(
         tr,
-        Work::Rows(&rows),
+        &mut rows,
         claim,
         l.row_bits,
         degree,
@@ -997,7 +997,9 @@ fn run(
             } else if let Factor::Stride(v) = factor {
                 v.eval(&r[..n], &mut strides)
             } else if let Factor::Projected(weights) = factor {
-                if n <= 20 {
+                if sess.proving() {
+                    sess.truth(Query::At(i, j))?
+                } else if n <= 20 {
                     let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
                     F::sum_products(weights.iter().copied().zip(table.iter().copied()))
                 } else {

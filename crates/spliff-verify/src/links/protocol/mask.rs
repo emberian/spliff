@@ -117,6 +117,9 @@ impl<'a> Session<'a> {
     pub fn masked(&self) -> bool {
         !matches!(self.mode, Mode::Clear)
     }
+    pub(super) fn proving(&self) -> bool {
+        matches!(self.mode, Mode::Prove(_))
+    }
     fn dry(&self) -> bool {
         matches!(self.mode, Mode::Dry)
     }
@@ -260,14 +263,53 @@ impl<'a> Session<'a> {
             Work::Rows(..) => b"row",
             Work::Projection(..) => b"projection",
         };
-        let mut st = self.begin(tr, tag, claim, n, d, extra);
+        let st = self.begin(tr, tag, claim, n, d, extra);
+        if !self.dry() {
+            self.io.start(work)?;
+        }
+        self.reduce_started(tr, st, n, d, extra)
+    }
+
+    pub(super) fn reduce_rows(
+        &mut self,
+        tr: &mut Transcript,
+        rows: &mut [super::Term],
+        claim: Aff,
+        n: usize,
+        d: usize,
+        extra: usize,
+    ) -> Option<Reduced> {
+        let st = self.begin(tr, b"row", claim, n, d, extra);
+        if !self.dry() {
+            self.io.start(Work::Rows(rows))?;
+        }
+        // The prover channel now owns the coefficients. Keep the factor
+        // positions for Query::At but let binding retire the full columns.
+        // The verifier still evaluates every coefficient independently.
+        if self.proving() {
+            let empty = alloc::sync::Arc::new(Vec::new());
+            for row in rows.iter_mut().rev() {
+                let Some(super::Factor::Projected(weights)) = row.factors.first_mut() else {
+                    break;
+                };
+                *weights = empty.clone();
+            }
+        }
+        self.reduce_started(tr, st, n, d, extra)
+    }
+
+    fn reduce_started(
+        &mut self,
+        tr: &mut Transcript,
+        mut st: Reduced,
+        n: usize,
+        d: usize,
+        extra: usize,
+    ) -> Option<Reduced> {
         let mut y = core::mem::take(&mut self.grid);
         y.clear();
         if matches!(self.mode, Mode::Prove(_) | Mode::Clear) {
             y.reserve(d.max(extra).checked_add(1)?);
-        }
-        if !self.dry() {
-            self.io.start(work)?;
         }
         for _ in 0..n {
             if self.dry() {

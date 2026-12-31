@@ -1696,7 +1696,7 @@ impl Channel for LinkProver<'_> {
                 }]
             }
             Work::Rows(rows) => {
-                // At most 512 MiB of dense E4 columns after replay.
+                // Budget 512 MiB of replay scratch in addition to the signed projections.
                 self.batches = link_batches::Batches::new(self.pw.l, rows, 1 << 24);
                 if self.batches.is_some() {
                     Vec::new()
@@ -1718,7 +1718,7 @@ impl Channel for LinkProver<'_> {
         claim: Option<E4>,
     ) -> Option<Vec<E4>> {
         if let Some(batches) = self.batches.take() {
-            let result = batches.round(self, d);
+            let result = batches.round(self, d, claim);
             self.batches = Some(batches);
             return result;
         }
