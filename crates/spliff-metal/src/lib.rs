@@ -10,6 +10,8 @@ mod plan;
 #[cfg(target_os = "macos")]
 mod pm60;
 #[cfg(target_os = "macos")]
+mod qwen4;
+#[cfg(target_os = "macos")]
 mod standalone;
 pub use spliff_core::b4::CompactHash;
 #[cfg(target_os = "macos")]
@@ -20,6 +22,8 @@ use spliff_prover::{FoldedTableState, FusedTableEngine, TableInputStream};
 pub struct MetalAmxEngine {
     #[cfg(target_os = "macos")]
     device: runtime::Device,
+    #[cfg(target_os = "macos")]
+    matrices: std::sync::Mutex<qwen4::Cache>,
     #[cfg(not(target_os = "macos"))]
     fallback: spliff_cpu::CpuEngine,
 }
@@ -63,8 +67,10 @@ impl MetalAmxEngine {
                         include_str!("pm60.metal"),
                         include_str!("digits.metal"),
                         include_str!("range.metal"),
+                        include_str!("qwen4.metal"),
                     )
                 ))?,
+                matrices: Default::default(),
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -80,6 +86,37 @@ impl Default for MetalAmxEngine {
 }
 
 impl FusedTableEngine for MetalAmxEngine {
+    #[cfg(target_os = "macos")]
+    fn project_i16(
+        &self,
+        weights: &[i16],
+        r: &[spliff_core::E4],
+    ) -> Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
+        qwen4::project(self, qwen4::Weights::Rows(weights), r)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn project_cached_i16(
+        &self,
+        name: &str,
+        first: usize,
+        cols: usize,
+        r: &[spliff_core::E4],
+    ) -> Result<Vec<spliff_core::E4>, spliff_prover::ProveError> {
+        qwen4::project(self, qwen4::Weights::Cached(name, first, cols), r)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dominance_raw(
+        &self,
+        raw: &[i64],
+        shifts: &[u8],
+        winner: usize,
+        winner_q20: i32,
+    ) -> Result<Vec<i64>, spliff_prover::ProveError> {
+        qwen4::dominance(&self.device, raw, shifts, winner, winner_q20)
+    }
+
     #[cfg(target_os = "macos")]
     fn resident_digits(
         &self,
@@ -98,6 +135,19 @@ impl FusedTableEngine for MetalAmxEngine {
         privacy: PrivacyMode,
     ) -> Result<Vec<spliff_prover::stage1::BlockSpectrum>, spliff_prover::ProveError> {
         pm60::radix4(&self.device.job(privacy), key, digits)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn radix4_tail(
+        &self,
+        input: &spliff_prover::stage1::Radix4Tail<'_>,
+        bind: &mut spliff_prover::stage1::Radix4Bind<'_>,
+    ) -> Result<spliff_core::E4, spliff_prover::ProveError> {
+        digits::radix4_tail(
+            &self.device.job(PrivacyMode::ZkStructuralZeroSkip),
+            input,
+            bind,
+        )
     }
 
     fn accelerated_b4(&self) -> bool {
@@ -279,6 +329,7 @@ fn partial_public_words_and_popcount_at_window_boundary() {
 #[test]
 fn shared_panels_match_scalar_and_neon() {
     use spliff_core::{srel::SparseRow, BitSliceOp::*};
+    use spliff_cpu::composite::PanelWorker;
     use spliff_cpu::CpuEngine;
     struct Stream(u64);
     impl TableInputStream for Stream {
@@ -297,6 +348,8 @@ fn shared_panels_match_scalar_and_neon() {
         }
     }
     let gpu = MetalAmxEngine::try_new().unwrap();
+    assert_eq!(gpu.label(), gpu.name());
+    assert!(std::ptr::addr_eq(gpu.shared_engine().unwrap(), &gpu));
     let mut fleet = spliff_cpu::composite::CompositeEngine::new(0);
     fleet.add(
         MetalAmxEngine::try_new().unwrap(),

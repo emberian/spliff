@@ -1,7 +1,7 @@
 //! The prover consumes the two marginals for its degree-nine and degree-five
 //! prefix. From the third plane onward each callback sees just six E4s.
 use super::*;
-use spliff_prover::stage1::Radix4Bind;
+use spliff_prover::stage1::{Radix4Bind, Radix4Tail};
 
 const CODES: usize = 65536;
 const GROUPS: usize = 8192;
@@ -18,7 +18,8 @@ struct Round {
 }
 
 struct Range<'a> {
-    digits: &'a Digits<'a>,
+    job: &'a Job<'a>,
+    codes: &'a Buffer,
     shape: Buffer,
     hi: Buffer,
     low: Buffer,
@@ -26,7 +27,7 @@ struct Range<'a> {
     slots: Buffer,
     extra: Buffer,
     bins: Buffer,
-    quads: Buffer,
+    quads: Option<Buffer>,
     tile: Buffer,
     params: Buffer,
     fixed: Buffer,
@@ -47,9 +48,100 @@ unsafe fn fields(buf: &Buffer, count: usize) -> &[E4] {
     std::slice::from_raw_parts(ptr, count)
 }
 
+fn physical_rings(w: &Radix4Weights<'_>) -> Proof<usize> {
+    let rings = w.tau_hi.len();
+    let data = w.linear.shape.data;
+    let pads = w.linear.pads.len();
+    if !rings.is_power_of_two()
+        || !(128..=1 << 24).contains(&rings)
+        || w.low.len() != 64
+        || w.tau_lo.len() != 64
+        || !(data..=rings).contains(&w.high.len())
+        || pads > 64
+        || data + pads > rings
+    {
+        return Err(ProveError::Unsupported);
+    }
+    Ok(data + pads)
+}
+
+fn zero_code(narrow: bool) -> u32 {
+    if narrow {
+        0xc000
+    } else {
+        0x8000
+    }
+}
+
+pub(crate) fn radix4_tail(
+    d: &Job<'_>,
+    input: &Radix4Tail<'_>,
+    bind: &mut Radix4Bind<'_>,
+) -> Proof<E4> {
+    let weights = Radix4Weights {
+        linear: input.linear,
+        high: input.high,
+        low: input.low,
+        tau_hi: input.tau_hi,
+        tau_lo: input.tau_lo,
+    };
+    let supplied = input.digits.len() / 512;
+    let count = supplied.max(physical_rings(&weights)?);
+    if !input.digits.len().is_multiple_of(512) || count > input.tau_hi.len() || count == 0 {
+        return Err(ProveError::Unsupported);
+    }
+    let codes = d.try_buffer(count * 32).ok_or(ProveError::Unsupported)?;
+    let flags = d.try_buffer(count).ok_or(ProveError::Unsupported)?;
+    {
+        let pool = Pool::new();
+        // SAFETY: the input contains complete rings of signed bytes. The
+        // read-only mapping and its commands are released before binding.
+        let src = unsafe { d.input(input.digits) }.ok_or(ProveError::Unsupported)?;
+        let info = d.upload(&[supplied as u32, zero_code(input.linear.shape.narrow)]);
+        let mut cmd = d.commands(&pool);
+        // SAFETY: one SIMD group writes 64 codes and one flag per ring.
+        unsafe {
+            cmd.dispatch(
+                Kernel::range_pack,
+                &[&src, &codes, &flags, &info],
+                [count, 1, 1],
+            );
+        }
+        cmd.commit().wait();
+    }
+    // SAFETY: the packing command has finished writing the flags.
+    let flags = unsafe { flags.read(count) };
+    if flags.contains(&2) {
+        return Err(ProveError::InvalidRow);
+    }
+    let range = build(d, &codes, flags.iter().map(|&v| v != 0), weights, false)?;
+    range.tail(&input.table, &input.factors, bind)
+}
+
 pub(super) fn prepare<'a>(
     digits: &'a Digits<'_>,
     weights: Radix4Weights<'_>,
+) -> Proof<Box<dyn DigitRange + 'a>> {
+    if physical_rings(&weights)? != digits.live.len()
+        || weights.linear.shape.narrow != digits.narrow
+    {
+        return Err(ProveError::Unsupported);
+    }
+    build(
+        &digits.job,
+        &digits.codes,
+        digits.live.iter().copied(),
+        weights,
+        true,
+    )
+}
+
+fn build<'a>(
+    d: &'a Job<'_>,
+    codes: &'a Buffer,
+    live: impl ExactSizeIterator<Item = bool>,
+    weights: Radix4Weights<'_>,
+    prefix: bool,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
     let Radix4Weights {
         linear,
@@ -59,22 +151,9 @@ pub(super) fn prepare<'a>(
         tau_lo,
     } = weights;
     let rings = tau_hi.len();
-    let physical = digits.live.len();
+    let physical = live.len();
     let data = linear.shape.data;
     let pads = linear.pads.len();
-    if !rings.is_power_of_two()
-        || !(128..=1 << 24).contains(&rings)
-        || low.len() != 64
-        || tau_lo.len() != 64
-        || !(data..=rings).contains(&high.len())
-        || pads > 64
-        || physical > rings
-        || data.checked_add(pads) != Some(physical)
-        || linear.shape.narrow != digits.narrow
-    {
-        return Err(ProveError::Unsupported);
-    }
-    let d = &digits.job;
     let pool = Pool::new();
     let alloc = |n| d.try_buffer(n).ok_or(ProveError::Unsupported);
     let mut slots = alloc(rings)?;
@@ -84,7 +163,7 @@ pub(super) fn prepare<'a>(
     let mut active = 2;
     let loc = slots.cleared(rings);
     loc[physical..].fill(1);
-    for (r, &live) in digits.live.iter().enumerate() {
+    for (r, live) in live.enumerate() {
         if live || r >= data {
             ids[active] = r as u32;
             loc[r] = active as u32;
@@ -93,10 +172,10 @@ pub(super) fn prepare<'a>(
     }
     let shape = d.upload(&[
         data as u32,
-        physical as u32,
+        (data + pads) as u32,
         rings as u32,
         active as u32,
-        if digits.narrow { 0xc000 } else { 0x8000 },
+        zero_code(linear.shape.narrow),
         pads as u32,
     ]);
     // The input weights are borrowed only for prepare. Retain the two
@@ -113,7 +192,7 @@ pub(super) fn prepare<'a>(
     hist.cleared(HIST_WORDS);
     let extra = alloc(4 * 8)?;
     let bins = alloc(CODES * 16)?;
-    let quads = alloc(512 * 16)?;
+    let quads = prefix.then(|| alloc(512 * 16)).transpose()?;
     let tile = alloc(GROUPS * 6 * 8)?;
     let count = (rings / 32).min(GROUPS);
     let groups = d.upload(&[count as u32]);
@@ -147,7 +226,7 @@ pub(super) fn prepare<'a>(
                 Kernel::range_hist,
                 &[
                     &shape,
-                    &digits.codes,
+                    codes,
                     &indices,
                     &hi,
                     &coeff,
@@ -159,7 +238,9 @@ pub(super) fn prepare<'a>(
             );
         }
         cmd.dispatch(Kernel::range_bins, &[&hist, &bins], [CODES * 8 / 128, 1, 1]);
-        cmd.dispatch(Kernel::range_quads, &[&bins, &quads], [1024, 1, 1]);
+        if let Some(quads) = &quads {
+            cmd.dispatch(Kernel::range_quads, &[&bins, quads], [1024, 1, 1]);
+        }
     }
     ms += cmd.commit().wait();
     if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
@@ -186,7 +267,8 @@ pub(super) fn prepare<'a>(
         stride = (stride * 2).max(1);
     }
     Ok(Box::new(Range {
-        digits,
+        job: d,
+        codes,
         shape,
         hi,
         low: coeff,
@@ -211,7 +293,9 @@ pub(super) fn prepare<'a>(
 impl DigitRange for Range<'_> {
     fn quads(&self) -> &[[E4; 2]] {
         // SAFETY: prepare completed the sole writer.
-        unsafe { fields(&self.quads, 1024).as_chunks::<2>().0 }
+        self.quads
+            .as_ref()
+            .map_or(&[], |buf| unsafe { fields(buf, 1024).as_chunks::<2>().0 })
     }
 
     fn tail(
@@ -220,7 +304,7 @@ impl DigitRange for Range<'_> {
         factors: &[[E4; 3]; 6],
         bind: &mut Radix4Bind<'_>,
     ) -> Proof<E4> {
-        let d = &self.digits.job;
+        let d = self.job;
         self.params.write(words(table));
         self.params.write_at(256 * 8, words(factors.as_flattened()));
         let mut fixed = [E4::ZERO; 5];
@@ -248,7 +332,7 @@ impl DigitRange for Range<'_> {
                                 Kernel::range_bind,
                                 &[
                                     &self.shape,
-                                    &self.digits.codes,
+                                    self.codes,
                                     &self.indices,
                                     &self.lut,
                                     &self.w,
@@ -318,7 +402,7 @@ impl DigitRange for Range<'_> {
                             Kernel::range_grid,
                             &[
                                 &self.shape,
-                                &self.digits.codes,
+                                self.codes,
                                 &self.indices,
                                 &self.hi,
                                 &self.low,

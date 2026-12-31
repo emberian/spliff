@@ -19,7 +19,7 @@ pub(in super::super) struct BlockClaim {
 struct LedgerHash<'a> {
     c: &'a Circuit,
     t: u16,
-    count: u16,
+    count: usize,
     step: u32,
 }
 impl LedgerHash<'_> {
@@ -27,7 +27,7 @@ impl LedgerHash<'_> {
         Self {
             c: self.c,
             t: self.t,
-            count: count.try_into().unwrap(),
+            count,
             step: step.try_into().unwrap(),
         }
     }
@@ -37,7 +37,7 @@ impl LedgerHash<'_> {
             a,
             b,
             bits.try_into().unwrap(),
-            self.count.into(),
+            self.count,
             self.step,
         );
     }
@@ -50,13 +50,17 @@ impl LedgerHash<'_> {
         for (i, bytes) in bytes.chunks(8).enumerate() {
             let mut v = [0; 8];
             v[..bytes.len()].copy_from_slice(bytes);
-            links.push(WireLink::PinStride(
-                at(start, i * 64),
-                bytes.len() as u8 * 8,
-                u64::from_le_bytes(v),
-                self.count,
-                self.step,
-            ));
+            for (row, count) in stride_runs(self.count) {
+                let mut port = at(start, i * 64);
+                port.1 += row * self.step;
+                links.push(WireLink::PinStride(
+                    port,
+                    bytes.len() as u8 * 8,
+                    u64::from_le_bytes(v),
+                    count,
+                    self.step,
+                ));
+            }
         }
     }
     fn input(&self, start: usize, byte: usize) -> Port {
@@ -250,7 +254,13 @@ pub(super) fn bind(
             }
             t
         },
-        &[&claim.slot.to_le_bytes()[..], &claim.bank, &claim.id, &cert.target.to_le_bytes()].concat(),
+        &[
+            &claim.slot.to_le_bytes()[..],
+            &claim.bank,
+            &claim.id,
+            &cert.target.to_le_bytes(),
+        ]
+        .concat(),
     );
     for j in 0..32 {
         c.copy(at(public, 64 + 8 * j), h.input(footer, PAYLOAD + 14 + j), 8);

@@ -171,6 +171,19 @@ pub struct FoldedLayout {
 }
 
 impl FoldedLayout {
+    /// Native B4 kernels address one table inside a shared fold.
+    /// Validate the stack before using its dimensions for device buffers.
+    pub fn b4_geometry(&self, t: usize) -> Option<(usize, usize, usize)> {
+        let wr = *self.w_rings.get(t)?;
+        let pack = *self.c_pack.get(t)?;
+        let panels = *self.p_cnt.get(t)?;
+        (self.k.is_power_of_two()
+            && self.k <= 1024
+            && self.z_digits == 1
+            && b4_folded::panel_pack(wr, panels) == Some(pack))
+        .then_some((wr, pack, panels))
+    }
+
     pub fn c_panels(&self, t: usize) -> usize {
         self.p_cnt[t].div_ceil(self.c_pack[t])
     }
@@ -313,16 +326,26 @@ impl FoldedLayout {
             .collect();
         let (c_pack, c_lens) = if let Some(shapes) = b4 {
             for (t, shape) in shapes.iter().enumerate() {
-                if shape.table != t || shape.width != s.tables[t].num_wires as usize
-                    || !shape.pack.is_power_of_two() || shape.pack > p_pad[t]
-                    || shape.groups != p_pad[t] / shape.pack {
+                if shape.table != t
+                    || shape.width != s.tables[t].num_wires as usize
+                    || !shape.pack.is_power_of_two()
+                    || shape.pack > p_pad[t]
+                    || shape.groups != p_pad[t] / shape.pack
+                {
                     return None;
                 }
             }
-            (shapes.iter().map(|s| s.pack).collect(), shapes.iter().map(|s| s.c_len).collect::<Vec<_>>())
+            (
+                shapes.iter().map(|s| s.pack).collect(),
+                shapes.iter().map(|s| s.c_len).collect::<Vec<_>>(),
+            )
         } else {
             let lens = (0..t_cnt)
-                .map(|t| (S1_GAMMA * k).checked_mul(p_pad[t] / c_pack[t])?.checked_mul(sb_pad[t]))
+                .map(|t| {
+                    (S1_GAMMA * k)
+                        .checked_mul(p_pad[t] / c_pack[t])?
+                        .checked_mul(sb_pad[t])
+                })
                 .collect::<Option<Vec<_>>>()?;
             (c_pack, lens)
         };
@@ -544,7 +567,12 @@ fn panel_dot(wide: &[E4], local: &[E4], count: usize) -> E4 {
 }
 
 // In the final partial pack, only the first count % pack lanes are present.
-fn packed_panel_weights(groups: &[E4], panels: &[E4], pack: usize, count: usize) -> Vec<E4> {
+pub(crate) fn packed_panel_weights(
+    groups: &[E4],
+    panels: &[E4],
+    pack: usize,
+    count: usize,
+) -> Vec<E4> {
     let (lane_bits, group_bits) = panels.split_at(pack.ilog2() as usize);
     let full = count / pack;
     let rem = count % pack;
@@ -1393,9 +1421,10 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         .enumerate()
         .map(|(i, t)| (t.table_idx as usize == i).then(|| usize::try_from(t.active_rows).ok())?)
         .collect::<Option<_>>()?;
-    // The largest table has distinct panel counts for K=128 and
-    // K=1024. Validate *every* count below, including ragged tables.
-    let wide = !is_b4 && WITH_LINKS
+    // A table longer than 512 rows distinguishes K=1024 from every
+    // smaller power of two. Check all panel counts against the schedule.
+    let wide = WITH_LINKS
+        && s.has_link_protocol()
         && p.tables.iter().any(|t| {
             t.active_rows > 512 && u64::from(t.num_panels) == t.active_rows.div_ceil(1024)
         });
@@ -1424,7 +1453,7 @@ impl Schedule {
         ports: usize,
     ) -> Option<Self> {
         let (layout, b4) = if is_b4 {
-            let (l, shape) = b4_folded::bundle_layout(s, rows, statement)?;
+            let (l, shape) = b4_folded::bundle_layout(s, rows, statement, wide)?;
             (l, Some(shape))
         } else if WITH_LINKS {
             (Layout::for_folded(s, rows, statement, wide)?, None)
@@ -1527,7 +1556,9 @@ fn verify_with_ports<const WITH_LINKS: bool>(
     let (uc_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
     let u_c: [Ring60; PCS_RANK] = uc_slice.try_into().ok()?;
-    let domain = if is_b4 {
+    let domain = if is_b4 && wide {
+        b4_folded::WIDE_DOMAIN
+    } else if is_b4 {
         b4_folded::DOMAIN
     } else {
         folded_domain(wide)
@@ -1713,8 +1744,12 @@ fn verify_with_ports<const WITH_LINKS: bool>(
         draw_tree_params(&mut tr, &fl.w0_z_levels)
     };
 
-    let weights = b4.map(|shapes| shapes.iter().map(|shape|
-        b4_folded::Weights::draw(&mut tr, shape.rings())).collect::<Vec<_>>());
+    let weights = b4.map(|shapes| {
+        shapes
+            .iter()
+            .map(|shape| b4_folded::Weights::draw(&mut tr, shape.rings()))
+            .collect::<Vec<_>>()
+    });
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
     let gram_coin = tr.draw_e4(b"folded/gram-ledger");
     let link_coin = tr.draw_e4(b"folded/link-ledger");
@@ -1777,7 +1812,9 @@ fn verify_with_ports<const WITH_LINKS: bool>(
 
     let alpha_bc = alpha_mix(&alpha, &beta_c);
     if let Some(shapes) = b4 {
-        for _ in shapes { g_pow = g_pow.mul(gamma_0); }
+        for _ in shapes {
+            g_pow = g_pow.mul(gamma_0);
+        }
     } else {
         let off_c_base = e4_sum(&alpha_bc)
             .mul(e4_sum(&eta_c))
@@ -1940,22 +1977,22 @@ fn verify_with_ports<const WITH_LINKS: bool>(
     timer.next("bridge");
     if let (Some(shapes), Some(weights)) = (b4, &weights) {
         for (shape, weights) in shapes.iter().zip(weights) {
-        let bridge = weights.eval(
-            vk,
-            shape,
-            fl,
-            &eq_e4(&r_c_p[shape.table]),
-            &alpha_bc,
-            &beta_c,
-            &u_c_vec,
-            &eq0_c,
-            r_c0,
-            r_z0,
-            p_c0,
-            p_z0,
-        );
-        l0_eval = l0_eval.add(g_pow.mul(bridge));
-        g_pow = g_pow.mul(gamma_0);
+            let bridge = weights.eval(
+                vk,
+                shape,
+                fl,
+                &r_c_p[shape.table],
+                &alpha_bc,
+                &beta_c,
+                &u_c_vec,
+                &eq0_c,
+                r_c0,
+                r_z0,
+                p_c0,
+                p_z0,
+            );
+            l0_eval = l0_eval.add(g_pow.mul(bridge));
+            g_pow = g_pow.mul(gamma_0);
         }
     } else {
         // Add the stage-one key weights to the same batch as the tree equations.

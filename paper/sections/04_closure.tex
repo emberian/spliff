@@ -1,28 +1,52 @@
 \section{Polynomial Openings, Small-Radix Commitments, and Zero Knowledge}\label{sec:closure}
 
-In the integer fold, short challenges remove the column index from the Gram sum, so its remaining row sum can be checked over a field.
-Direct constraint matrices use the degree-eight field $\E=\F_p[X]/(X^8-\zeta)$ (\code{Slot8}), whereas link protocols, folded Gram checks, and polynomial-commitment scheme (PCS) rounds use its degree-four subfield $\E_4=\F_p[T]/(T^4-\zeta)$ with $T=X^2$ (packed two per \code{Slot8} wire slot).
-Every standalone format finishes with a single terminal column over $R_{60}=\F_p[X]/(X^{64}+1)$ (\cref{tab:dispatch}).
+A verifier can check a linear form on $Z$ by opening a commitment at the requested weights.
+The Gram check is quadratic, so we first use sumcheck to reduce it to two such forms.
+A polynomial commitment scheme (PCS) binds the prover to a table and authenticates evaluations of its multilinear extension.
+We call the commitment to the top of a tree its root and the final opened column its leaf.
+
+PM60 denotes arithmetic over the 60-bit prime $p$.
+The direct protocol uses $\E$ (\code{Slot8}), and the folded checks use $\E_4$ (\code{E4}).
+In a standalone receipt the verifier reconstructs challenges from the public input and preceding messages by Fiat--Shamir.
+A replay-bound receipt also takes a separately computed digest of the reduction of each panel, a group of columns processed together (\cref{tab:dispatch}).
 
 \begin{table*}[t]
-\caption{Verification dispatch by decoded \texttt{columns} field in \texttt{SPLF60} v2 (\texttt{spliff-core/src/wire.rs}, \texttt{spliff-verify/src/lib.rs}). Standalone modes serialize header byte $\mathtt{columns}+1\in\{2,4,6\}$, all classified as transcript-masking by \texttt{VerifierKey::masks\_transcript}. Ordinary profile tags 1--4 are a separate byte; three-party tag 5 (\texttt{CoSpliffZk}) restricts to \texttt{columns = 1} via \texttt{verify\_co\_spliff}. Public-fixture \texttt{SPLL60} link receipts use a separate magic and parser.}\label{tab:dispatch}
+\caption{Verification paths in \texttt{SPLF60} v2. The wire byte equals the decoded \texttt{columns} field plus one. A separate byte selects a terminal profile (\cref{tab:profiles}).}\label{tab:dispatch}
 \smalltable
-\begin{tabularx}{\textwidth}{@{}c >{\raggedright\arraybackslash}p{.44\textwidth} Y@{}}
+\begin{tabularx}{\textwidth}{@{}c l Y@{}}
 \toprule
-\texttt{columns} & Input, commitments, and checks & Field rounds and terminal opening\\\midrule
-0 & Pinned replay opening when cascade is nonempty; requires an independently supplied \texttt{FoldBinding} (exposes unblinded panel digest). & Replay-bound path, one terminal column.\\
-1 & Standalone direct packed matrix (optionally after masked small link checks); also used by three-party \texttt{CoSpliffZk} (tag 5) on unlinked single tables. & Masked \texttt{Slot8} quadratic rounds, one Whiteout terminal column.\\
-3 & Standalone PM60 folded proof: rank-12 Stage-1 block roots, 768-row $\binlaw^{\otimes 3}$ projection, masked link/Gram checks, hiding radix-4 PCS. & Masked \texttt{E4} Gram and degree-9/5 PCS rounds, one $1{,}152$-ring Whiteout column.\\
-5 & Standalone rank-6 B4 folded proof: split-key two-identity B4-to-$P_{60}$ integer quotient lift ($\le 131{,}072$ wires), 768-row $\binlaw^{\otimes 3}$ projection, hiding radix-4 PCS. & Masked \texttt{E4} Gram, B4 bridge, and degree-9/5 PCS rounds, one $1{,}152$-ring Whiteout column.\\
+\texttt{columns} & Public input to verification & Reduction to one terminal column\\\midrule
+0 & Key, statement and \texttt{FoldBinding} & Replay-bound opening using the supplied panel digest.\\
+1 & Key and statement & Direct matrix over \texttt{Slot8}, with optional links. Three-party tag 5 selects an unlinked table.\\
+3 & Key and statement & PM60 block commitments of rank 12, tensor projection, masked link and Gram checks, radix-4 PCS.\\
+5 & Key and statement & B4 commitments of rank 6, tensor projection, quotient identities and radix-4 PCS (\cref{fig:receipt}).\\
 \bottomrule
 \end{tabularx}
 \end{table*}
+
+\begin{figure*}[t]
+\centering
+\fcolorbox{ink}{sea!3}{\begin{minipage}{.95\textwidth}
+\small
+\textbf{\color{ink}Standalone B4 proof.}
+Both sides initialize the transcript with the verification key digest, profile, mode, statement digest, table identifiers and active row counts.
+Each challenge uses the transcript through the preceding message.
+\begin{enumerate}[label=\textbf{\arabic*.}]
+\item Commit to the B4 block images $C$. Absorb their root. Derive $J$ with 768 three-factor rows and reduce the cross-table links to linear forms.
+\item Commit to the projections $Y$, the triangle of $G$ and the link data. Absorb the root and derive the 18 columns of $\Alpha$ by rejecting byte 255 and subtracting 127 from each remaining byte.
+\item Form $Z=W\Alpha$ and the split quotients for (V4). Bind the response with its own root and commit to the initial digit layer. Check ranges and reduce (V6)--(V7) by masked row sumcheck.
+\item Batch the remaining linear constraints, including the quotient, projection and port equations. At each PCS layer check recomposition and digit vanishing together and pass the resulting linear forms to the next layer.
+\item Bind the terminal opening to the folded transcript. Send the rounded commitment, hints and masked response. The verifier reconstructs the draws, checks the messages and terminal norm, and accepts exactly when all checks and the final opening succeed.
+\end{enumerate}
+\end{minipage}}
+\caption{Non-interactive receipt for \texttt{columns = 5}. The receipt carries roots, link and sumcheck messages, and one terminal opening.}\label{fig:receipt}
+\end{figure*}
 
 \subsection{Exact Quotient Lifting in a Splitting Cyclotomic Ring}
 
 An equality in a large prime field certifies a smaller-modulus congruence once the prover supplies the integer quotient: bounding the signed residual strictly below half the large modulus forces its centered lift to vanish over $\Z$.
 Set $p=P_{60}=2^{60}-399=1{,}152{,}921{,}504{,}606{,}846{,}577$ and $R_{60}=\F_p[X]/(X^{64}+1)$.
-Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative order $8$ modulo $128$, and the independently checked root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials:
+Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative order $8$ modulo $128$, and the root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials:
 \[
  X^{64}+1 = \prod_{j=0}^{7} (X^8 - \zeta^{2j+1}),
  \qquad
@@ -32,6 +56,8 @@ Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative 
 Running sumcheck in $\E$ or $\E_4$ caps nonzero degree-$D$ univariate polynomials at $D$ roots, whereas chain rings $\Z/2^{2k}\Z$ admit $2^k>2$ roots of $X^2=0$ for $k\ge 2$ (cf.\ valuation-drift bounds in Kosters~\cite{kosters}).
 
 \paragraph{Single-row and split-key quotient bridges.}
+For $\mathsf{Ex}$ a key row selecting the first coordinate gives the residue $1$ on $Z$, with quotient zero.
+A row selecting the fourth gives $-2$, whose canonical residue modulo $p_j$ is $p_j-2$ and whose quotient is $-1$.
 For a Stage-1 B4 congruence modulo a prime $p_j\in\{p_1,p_2\}$ with canonical residue $0\le C<p_j$, testing
 \begin{equation}\label{eq:bridge}
  \langle a,z\rangle - C \equiv p_j Q \pmod p
@@ -48,50 +74,87 @@ Both integer residuals remain strictly below $P_{60}/2$, and adding $B$ times th
 \subsection{Row-Only Sumcheck and Linear Checks by Constant Coefficients}
 
 A matrix equality contains $\tau^2$ scalar equalities; contracting both sides with independent field vectors reduces it to one inner product whose summation index is a row.
-Fix $\Vo$ and $G$ before drawing independent mixers $\lambda,\mu\in\F_{\rm sc}\in\{\E,\E_4\}$, and set $a=\Vo\lambda$, $b=\Vo\mu$ padded to $2^m$ rows.
-If $D_G=\Vo\tp\Vo-\Alpha\tp G\Alpha\neq 0$ over $\F_{\rm sc}$, $\Pr[\lambda\tp D_G\mu=0]\le 2/|\F_{\rm sc}|-1/|\F_{\rm sc}|^2$; otherwise (V7) becomes
+Fix $\Vo$ and $G$ before drawing independent mixers $\lambda,\mu\in\F_{\rm sc}^{\tau}$ for $\F_{\rm sc}\in\{\E,\E_4\}$, and set $a=\Vo\lambda$, $b=\Vo\mu$ padded to $2^m$ rows.
+To lift (V7) require both integer sides to have magnitude below $p/2$ entrywise.
+For $N<2^{31}$ and $|\Vo_{ij}|<2^{14}$ the left side is bounded by $N2^{28}<p/2$.
+On the right the same bound follows for a genuine Gram with the same bounded folded wires.
+For an arbitrary header one needs a separate bound on $\Alpha\tp G\Alpha$ or on the signed discrepancy.
+If $D_G=\Vo\tp\Vo-\Alpha\tp G\Alpha\neq 0$ over $\F_{\rm sc}$, $\Pr[\lambda\tp D_G\mu=0]\le 2/|\F_{\rm sc}|-1/|\F_{\rm sc}|^2$. The scalar test is
 \begin{equation}\label{eq:leaf}
  \sum_{u\in\B^m} \widetilde{a}(u)\widetilde{b}(u)
  = \lambda\tp\Alpha\tp G\Alpha\mu ,
 \end{equation}
 which the live folded verifier batches with (V6) via an active-row indicator weight.
 In $\mathsf{Ex}$ ($N=8,m=3$), taking $\lambda=\mu=1$ without masks and pairing adjacent entries of $\Vo=(1,3,3,-2,-2,0,3,0)\tp$ gives $g(X)=23-52X+42X^2$, so $g(0)+g(1)=23+13=36$.
-The wire message is $(g(0),g(2))=(23,87)$, from which the verifier recovers $a=(g(2)-2g(1)+g(0))/2=42$ and updates $S\gets g(0)+r(g(1)-g(0)+(r-1)a)$.
-For a fixed false field claim with exact terminal verification, $m$ quadratic rounds add error at most $2m/|\mathcal{A}|$.
+The wire message is $(g(0),g(2))=(23,87)$, from which the verifier recovers $a=(g(2)-2g(1)+g(0))/2=42$ and updates $s_{\rm claim}\gets g(0)+r(g(1)-g(0)+(r-1)a)$.
+For a fixed false field claim with exact terminal verification, $m$ quadratic rounds add error at most $2m/|\F_{\rm sc}|$.
 At the all-zero corner in $\mathsf{Ex}$, $\Vo_0=1=3\cdot 1-2\cdot 1$ corresponds to the first unit stored-coordinate functional.
 Two dummy rows randomize the terminal multiplicands on the direct path while contributing zero on the Boolean cube, and following Libra~\cite{libra}, each direct round masks its polynomial by $u(1-2X)+vX(X-1)$.
 
 \paragraph{Linear checks by constant coefficients.}
-For any fixed nonzero residual $\delta\in\F_p^d$, a nonzero pivot leaves $d-1$ free weights in its orthogonal hyperplane, so three independent uniform weight vectors $u_0,u_1,u_2\in\F_p^d$ have projection miss probability
+A tie is a random linear combination checked as the constant coefficient of a ring product.
+For any fixed nonzero residual $\delta\in\F_p^f$, a nonzero pivot leaves $f-1$ free weights in its orthogonal hyperplane, so three independent uniform weight vectors $u_0,u_1,u_2\in\F_p^f$ have projection miss probability
 \begin{equation}\label{eq:three}
  \Pr[\forall t<3,\ u_t\tp\delta=0]
- = \frac{(p^{d-1})^3}{(p^d)^3} = p^{-3} < 2^{-179}.
+ = \frac{(p^{f-1})^3}{(p^f)^3} = p^{-3} < 2^{-179}.
 \end{equation}
-The direct endpoint projects $d=24$ base-field coordinates, whereas the folded leaf projects $d=8$; three ties are minimal for $128$-bit security because $p^2<2^{128}<p^3$ (one tie misses with probability $p^{-1}>2^{-60}$).
+The direct endpoint projects $f=24$ base-field coordinates, whereas the folded leaf projects $f=8$; three ties are minimal for $128$-bit security because $p^2<2^{128}<p^3$ (one tie misses with probability $p^{-1}>2^{-60}$).
 As in LaBRADOR~\cite{lab}, defining $a^\star(X)=a_0-\sum_{i=1}^{63}a_i X^{64-i}$ makes $[X^0](a^\star x)=\sum_{i=0}^{63}a_i x_i$ (giving $[X^0](a^\star x)=36$ on $\mathsf{Ex}$'s zero-padded $\Vo$), while adding a uniform ring mask with zero constant coefficient hides all $63$ nonconstant coefficients bijectively.
 
 \subsection{Hiding Small-Radix Polynomial Commitments}
 
-\paragraph{Necessity of per-layer digit bounds.}
-The universal inner PCS key $A_{\rm inner}$ of size $12\times 2048$ over $R_{60}$ (\code{PCS_RANK = 12}, $768$ $\F_p$-equations; up to $8{,}192$ rings across four $2{,}048$-ring stripes on wide upper digit layers) commits to blocks of at least $2{,}048$ rings ($131{,}072$ coordinates).
-By constructive Gaussian elimination over $\F_p$, every linear map with $N>768$ unconstrained coordinates admits a nonzero vector $v\in\ker(A_{\rm inner})$ with $A_{\rm inner}(w+v)=A_{\rm inner}w$.
-Without per-layer range checks, bottom-up quinary-fold extraction bounds grow as $2^{15(L-1)}B_{\rm leaf}$, exceeding $P_{60}/2$ at recursion depth $L\ge 4$ ($B_{\rm leaf}\ge 2^{28}$) so extracted differences wrap modulo $P_{60}$ (\cref{sec:formal}, Ex.~14).
+\paragraph{Motivation for per-layer digit bounds.}
+The shared key has $\factPcsRank{}\times\factPcsWidth{}$ entries over $R_{60}$.
+Tree operations use the first $\factPcsStripe{}$ columns.
+A stripe is one such consecutive group of columns, and wide upper layers use four stripes.
+A stepped layout takes successively shorter prefixes of the same key.
+A quinary fold combines blocks with challenge coefficients in $\{-2,-1,0,1,2\}$.
 
-\paragraph{Signed radix-4 vanishing checks and prefix bucketing.}
-To enforce short extracted witnesses at every layer without bit-decomposition blowup or GKR trees, each logical ring decomposes into eight signed 2-bit radix-4 digit planes $d\in\{-2,-1,0,1\}$.
-In $\mathsf{Ex}$, folded entries $3=-1+4\cdot 1$ and $-2=-2+4\cdot 0$ lie in $\{-2,-1,0,1\}^2$; the initial layer $W_0$ adds a binary check $P_2(d_7)=d_7(d_7-1)=0$ on the top plane so values span $[-16{,}384,16{,}384)$.
-The quartic polynomial $P_4(X)=(X+2)(X+1)X(X-1)$ vanishes in $\E_4$ on a base residue if and only if its centered lift lies in $\{-2,-1,0,1\}$, with zero mod-$P_{60}$ wraparound.
-Fusing the linear evaluation claim with $\beta\sum_{x\in\B^n}\eqw(\tau,x)P_4(W(x))$ over fresh $(\tau,\beta)\in\E_4^n\times\E_4$ certifies both linearity and full-vector digit bounds up to $(n+1)/P_{60}^4<2^{-232}$ ($n\le 64$).
-Adapting Dao and Thaler's Method-of-Four-Russians sumcheck~\cite{small}, Round~$0$ accumulates $\eqw$ weights into $16$ quaternary pair buckets with zero $\E_4\times\E_4$ witness multiplications (collapsing at $t=2$ to eight vanishing pairs and three constants $\{24,120,360\}$, and to a single \textsc{xor} bucket $a_h\neq b_h$ for 1-bit planes).
+A rank-12 image supplies just 768 scalar equations.
+With more unrestricted coordinates the map has a kernel by dimension counting.
+Moreover the natural recomposition bound $2^{15(L-1)}B_{\rm leaf}$ exceeds $p/2$ for $L\ge4$ at $B_{\rm leaf}=2^{28}$.
+Rechecking small digits at each layer keeps the bound independent of depth.
 
-\paragraph{Transcript hiding and bottom-up extraction.}
-Separable zero-sum Libra polynomials mask every sumcheck round ($\det M_3=12$, $\det M_5=34{,}560$).
-On internal layers, adding one committed quadratic pad $q_0 X_0(X_0-1)$ leaves $\B^n$ unchanged, raises Round~$0$ to degree~$9$ while keeping later rounds at degree~$5$, and makes the masked endpoint $\widetilde{w}$ bijectively uniform outside $\{0,1\}$; at the leaf ($\le 24{,}576$ digit rings), an extra variable $(1-x)F(W+xQ)$ hides all $128$-ring column partials without disclosing clear evaluations.
-Checking leftover-hash~\cite{lhl} surplus only on the full eight-slot CRT support ($46{,}344$ bits) would admit $49$ fifteen-bit blinding rings, which falls short on a singleton CRT slot ($5{,}880<6{,}024$ bits; Ex.~15).
-Tree tops therefore append $51$ fifteen-bit zero-weight blinding rings covering all $255$ nonempty CRT slot supports (while leaves use $64$ two-bit rings for Dual-MLWE, $\mathrm{BKZ}=1{,}008$, or $377$ two-bit rings for statistical LHL).
-Skipping identically zero rings in \code{ZkStructuralZeroSkip} yields byte-identical transcripts and receipts on every random tape as dense \code{ZkConstantTime} execution.
-Across $8{,}192$ blocks, signed 2-bit digits shrink the $8\sigma$ quinary fold bound by $1{,}024\times$ to $2^{14}=16{,}384$, giving bottom-up extracted collision norm $\beta_\infty\le 66{,}048<P_{60}/2$ ($\mathrm{BKZ}\in[874.9,1{,}093]$~\cite{chennguyen}, $>200$-bit quantum Core-SVP Module-SIS at rank~$12$) and closing in a single Whiteout column of $1{,}152$ rings before the terminal bank. These comprise $1{,}024$ data rings, $24$ partials, $64$ blinds, $28$ masks and $12$ low-root remainders. The folded terminal bound checks no wraparound. Concrete hardness at this width remains an assumption.
-A separate public-coin homogeneous cone extraction model and two-column quinary hop identity are recorded in \cref{app:statements}.
+\paragraph{Digit ranges.}
+Ignoring the public offset, $\mathsf{Ex}$ gives $3=-1+4\cdot1$ and $-2=-2+4\cdot0$.
+The quartic $P_4(x)=(x+2)(x+1)x(x-1)$ tests membership in $\{-2,-1,0,1\}$.
+The initial layer uses seven such planes and the binary top plane $P_2(d_7)=d_7(d_7-1)=0$.
+Subtracting $5{,}462$ from $\sum_{j<8}4^jd_j$ gives $[-16{,}384,16{,}384)$.
+Eight quaternary planes with offset $+10{,}922$ give $[-32{,}768,32{,}768)$.
+
+\paragraph{One sum for linearity and range.}
+A nonzero table of digit defects gives a nonzero multilinear polynomial.
+Evaluating at a fresh point detects it, and a fresh scalar prevents cancellation with an incorrect linear claim.
+For a digit table $w$ fixed before the draw, add to the linear sum
+\[
+ \beta\sum_{x\in\B^n}\eqw(\rho,x)P_4(w(x)),
+ \qquad(\rho,\beta)\in\E_4^n\times\E_4 .
+\]
+Batching costs at most $(n+1)/p^4$.
+The first round has degree nine and the remaining rounds degree five.
+With fresh uniform challenges, a union bound over the first incorrect round adds $(5n+4)/p^4$ for $n\ge1$.
+Together these give $(6n+5)/P_{60}^4<2^{-231}$ for $n\le64$.
+
+The first round groups equality weights by the ordered pair of digits, using the prefix bucketing method of Dao et al.~\cite{small}.
+There are 16 pairs.
+At evaluation point two, eight pairs vanish and the other values lie in $\{24,120,360\}$.
+
+\paragraph{Masking and extraction.}
+Libra polynomials with zero Boolean sum mask the round messages.
+An extra committed pad $q_0X_0(X_0-1)$ randomizes the endpoint away from the two Boolean points in the first variable.
+This gives the degree-nine first round in \code{Spliff.ZK.quaternary_layer_exact}.
+At the leaf, an extra variable in $(1-x)F(w+xQ)$ masks the partial evaluations for columns of $\factLeafColumn{}$ rings.
+
+A blind is a random entry with coefficient zero in the requested linear form.
+Tree roots use 51 fifteen-bit blinding rings.
+At the leaf 377 two-bit blinding rings are packed into $\factLeafBlind{}$ positions.
+The verifier requires $\factLeafWidth{}$ positions, comprising $\factLeafColumn{}$ data rings, $\factLeafPartial{}$ partials, $\factLeafBlind{}$ packed blinds and $\factLeafMasks{}$ masks.
+Appending $\factLeafLow{}$ low-root remainders gives $\factLeafTotal{}$ rings before the profile bank, the extra rings for secrets and pads.
+
+The two branches of each rewinding step supply the digit planes used by the parent.
+For the full eight-plane range the inner collision bound is $2\cdot32{,}768+512=66{,}048<p/2$.
+The analogous bound for magnitude $16{,}384$ is $33{,}280$.
+\Cref{sec:formal} specifies the evidence required at the leaves and internal nodes.
 
 \subsection{Invertibility of Challenge Differences and Terminal Profiles}
 
@@ -102,22 +165,43 @@ Adapting SHUTTLE's normalized transition and HAETAE-style hint recovery~\cite{sh
 From $b=Az_1-c(2^{18}T_1)$, the carry hint recovers bin $h$ at spacing $2^{k+2}$ and charges $z_2=\ctr_p(2^{k+2}h-b)$ to the squared norm; two forks with common $(2^{k+2}h,T_1)$ and tie nonces bound the rounding correction by $\norm{(c_1-c_2)T_0}_\infty\le 64\cdot 62\cdot 2^{17}=520{,}093{,}696$.
 
 \paragraph{Iterative rejection sampling and statistical hiding.}
-Whiteout~\cite{whiteout} adapts iterative rejection sampling (IRS) to mod-4 labels (generalizing Pretzel and crediting G\"artner): 64 coordinate shifts preserve $z-cx$ and cancel ideal acceptance mass $\rho^{64}\neq 0$ to zero total variation (TV) distance.
-The implementation uses fixed-work Q127 start weights and Q100 step thresholds; for sub-Markov kernels with initial error $\eps_{\rm init}$, step error $\eps_{\rm step}$, and truncation tail $\tau_{\rm tail}$, label-averaged unconditioned drift is at most $\eps_{\rm init}+64\eps_{\rm step}+\tau_{\rm tail}$.
-Profile tag~3 (\code{StatisticalLhlZk}) allocates rank~$26$ and $78$ centered 18-bit salt rings ($12$ tie-mask rings included); profile tag~4 (\code{StatisticalLhlZk72}) preserves a distinct retained wire tag and transcript byte while selecting the identical rank-26, 78-ring parameter tuple as tag~3 (\cref{tab:profiles} in \cref{app:secondary}).
-Across every nonempty CRT slot subset of size $1\le s'\le 8$,
-\[
- H=(8s'(78+26)-12)18,\quad D=8s'(26+3)60+256+8,
-\]
-giving surplus $H-D=1{,}056s'-480\ge 576$ bits ($14{,}760\ge 14{,}184$ at $s'=1$) and key-averaged TV distance below $2^{-128}$ under the slot collision law.
+A shifted response could reveal the witness through the probabilities of its possible values.
+Whiteout~\cite{whiteout} equalizes these weights by iterative rejection sampling along 64 coordinates.
+In the ideal identity the shifts preserve $z-cx$ and a common nonzero factor cancels from the accepted weights.
 
-\subsection{Framed Transcripts and Adaptive Quantum Random-Oracle Bounds}
+Fixed-point arithmetic introduces an initial error and one error per step.
+Q127 and Q100 denote weights and thresholds scaled by $2^{127}$ and $2^{100}$.
+Rejected mass leaves the process, so each transition is sub-Markov (its output mass is at most its input mass).
+Contraction of total variation (TV), half the sum of absolute mass differences, gives the preconditioning drift
+$\eps_{\rm init}+64\eps_{\rm step}+\eps_{\rm tail}$.
+\Cref{sec:formal} separates the rounding term from truncation.
 
-To delimit variable-length labels unambiguously (cf.\ tag and padding separation in Binius64+1~\cite{biniusplus}), each operation encodes the framed record (with label $\mathit{lbl}$ and body $\mathit{data}$)
+\paragraph{Statistical hiding of the root.}
+The leftover hash lemma (LHL)~\cite{lhl} compares the joint law of the key and root with the key paired with a uniform image.
+Under the Chinese remainder theorem (CRT) each support of $u$ slots exposes eight base coordinates per slot.
+The slot collision law bounds the probability of equal images for two inputs according to their difference support.
+Checking only full support would admit 49 fifteen-bit blinds, yet one slot would supply just $5{,}880$ of the required $6{,}024$ bits.
+
+For tags 3 and 4, each of the 78 salt and 26 error rings contributes 18 bits per available coordinate, with twelve coordinates deducted.
+There are 26 image rings and three ties.
+The surplus reserves twice 128 bits for statistical distance and eight bits for the union over 255 nonempty supports.
+For $1\le u\le8$ the budget in bits is
 \[
- [\mathrm{tag}]\parallel\mathrm{le64}(|\mathit{lbl}|)\parallel\mathit{lbl}\parallel\mathrm{le64}(|\mathit{data}|_{\rm dec})\parallel\mathit{data}
+ (8u(78+26)-12)18 \ \ge\ 8u(26+3)60+256+8 .
 \]
-under three distinct 32-byte keyed-BLAKE3 domains.
-Tag-5 squeeze requests set $|\mathit{data}|_{\rm dec}=32$ with an empty body followed by a tag-6 32-byte digest frame, matching \code{spliff-core} byte-for-byte; single frames are prefix-free and finite sequences are injective.
-In the adaptive quantum random-oracle model (QROM) for the cubic-field (\code{Fp3}) public-check game with a binary outer fold and $Q$ oracle queries, false-statement acceptance is at most $\epsilon_{\rm col}+\epsilon_{\rm bind}+2(Q+1)^2 r_{\rm full}$ (\cref{app:statements}), where Chen's sparse one-hot binary hash collapsing advantage equals the absolute value of the one-hot hash gap~\cite{chen}.
-Liu's randomized rotation~\cite{liu} achieves distinguishing gap $g\ge\epsilon_{\rm CCB}/2-(\log_4 C+2)/C$ in at most three expected coherent calls; for the finite dyadic mixture in \cref{app:statements}, we obtain $g\ge\epsilon_{\rm CCB}/2-(k+1)/C$ with $k=\lceil\log_4 C\rceil$.
+The smallest surplus is 576 bits.
+The resulting $2^{-128}$ term concerns the commitment root.
+
+\subsection{Fiat--Shamir Transcripts}
+
+A transcript must distinguish two adjacent strings from their concatenation.
+Each operation records its tag, label length, label, declared payload length and payload in that order, with 64-bit little-endian lengths.
+The three BLAKE3 domains use distinct keys.
+Operation 5 requests 32 bytes with an empty body, and operation 6 records the digest.
+This separates variable-length data and requests~\cite{biniusplus}.
+
+The five-message Gram protocol draws twice.
+In a classical random oracle model (ROM), guessing both query positions turns the prover into an interactive strategy by replaying its other answers.
+For $Q$ positions per tape the reduction incurs a $Q^2$ factor.
+The algebraic opening argument then compares the range, Gram and response views of each root.
+\Cref{sec:formal,app:statements} give the distinct premises of the oracle and opening results.

@@ -235,7 +235,9 @@ impl Columns {
         for (i, &end) in ends.iter().enumerate() {
             doubled[i] = end != start
                 && end - start == start - prev
-                && entries[prev..start].iter().zip(&entries[start..end])
+                && entries[prev..start]
+                    .iter()
+                    .zip(&entries[start..end])
                     .all(|(&(a, x), &(b, y))| a == b && x.checked_mul(2) == Some(y));
             // Only columns evaluated directly need the split 30-bit
             // dot bound. Doubling operates on reduced field elements.

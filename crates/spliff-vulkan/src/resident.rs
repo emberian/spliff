@@ -39,7 +39,7 @@ struct State<'a> {
     b4: bool,
     cache: crate::w0::Cache<'a>,
     trace: Option<Storage<'a>>,
-    split: Option<crate::quotient::Key<'a>>,
+    split: Vec<Option<crate::quotient::Key<'a>>>,
     fl: &'a FoldedLayout,
     tables: Vec<Table>,
 }
@@ -47,7 +47,7 @@ struct State<'a> {
 impl Drop for State<'_> {
     fn drop(&mut self) {
         let mut storages = self.cache.take_storages();
-        if let Some(key) = self.split.take() {
+        for key in self.split.drain(..).flatten() {
             storages.push(key.buffer);
         }
         if let Some(trace) = self.trace.take() {
@@ -111,13 +111,8 @@ pub fn trace<'a>(
         || !s.twist_memories.is_empty()
         || s.hotwire.as_ref().is_some_and(|h| !h.regions.is_empty())
     {
-        let layout = spliff_verify::links::fold::Layout::for_folded(
-            s,
-            fl.n.clone(),
-            statement,
-            !b4 && k == 1024,
-        )
-        .ok_or(Unsupported)?;
+        let layout = spliff_verify::links::fold::Layout::with_arity(s, fl.n.clone(), statement, k)
+            .ok_or(Unsupported)?;
         if !layout.windows.is_empty() {
             return Err(Unsupported);
         }
@@ -173,7 +168,9 @@ pub fn trace<'a>(
         );
     }
     if b4 {
-        shape(fl)?;
+        for t in 0..nt {
+            shape(fl, t)?;
+        }
     }
     let gpu = Lease::new(&engine.gpu, privacy).map_err(failure)?;
     if !gpu.int64 && !b4 {
@@ -183,7 +180,7 @@ pub fn trace<'a>(
     let mut state = State {
         gpu,
         trace: Some(storage),
-        split: None,
+        split: (0..nt).map(|_| None).collect(),
         fl,
         tables,
         engine,
@@ -229,19 +226,14 @@ pub fn trace<'a>(
     Ok(Box::new(state))
 }
 
-fn shape(fl: &FoldedLayout) -> Proof<(u32, u32, u32)> {
+fn shape(fl: &FoldedLayout, t: usize) -> Proof<(u32, u32, u32)> {
     check_k(fl.k)?;
-    let ([wr], [pack], [np]) = (
-        fl.w_rings.as_slice(),
-        fl.c_pack.as_slice(),
-        fl.p_cnt.as_slice(),
-    ) else {
-        return Err(Layout);
-    };
-    if Some(*pack) != spliff_verify::b4_folded::panel_pack(*wr, *np) {
-        return Err(Layout);
-    }
-    Ok((*wr as u32, *pack as u32, *np as u32))
+    let (wr, pack, np) = fl.b4_geometry(t).ok_or(Layout)?;
+    Ok((
+        wr as u32,
+        pack as u32,
+        u32::try_from(np).map_err(|_| Layout)?,
+    ))
 }
 
 pub fn packed(
@@ -250,7 +242,10 @@ pub fn packed(
     words: &[u64],
     privacy: PrivacyMode,
 ) -> Proof<Vec<u32>> {
-    let (wr, _, np) = shape(fl)?;
+    if fl.n.len() != 1 {
+        return Err(Layout);
+    }
+    let (wr, _, np) = shape(fl, 0)?;
     if words.len() != np as usize * fl.k * wr as usize {
         return Err(Layout);
     }
@@ -265,15 +260,21 @@ pub fn packed(
             gpu.store(&storage, (i as u32) << 22, 0..n);
             gpu.finish(0..0).map_err(failure)?;
         }
-        stacked(&mut gpu, fl, 0, 2 * wr)
+        stacked(&mut gpu, fl, 0, 0, 2 * wr)
     })();
     gpu.bind_aux(None);
     gpu.release(storage).map_err(failure)?;
     result
 }
 
-fn stacked(gpu: &mut Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<Vec<u32>> {
-    let (wr, pack, np) = shape(fl)?;
+fn stacked(
+    gpu: &mut Gpu,
+    fl: &FoldedLayout,
+    table: usize,
+    offset: u32,
+    pitch: u32,
+) -> Proof<Vec<u32>> {
+    let (wr, pack, np) = shape(fl, table)?;
     let k = fl.k as u32;
     let rings = wr.div_ceil(4) * pack;
     let mut init = b4::simd_twiddles(panel::ROOTS).to_vec();
@@ -362,25 +363,39 @@ impl ResidentFold for State<'_> {
     }
 
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
-        // B4 manages retention here. The detached cache owns only the allocations.
-        self.retain_w0(W0Source::C);
+        self.b4_table_images(0)
+    }
+
+    fn b4_table_images(&mut self, table: usize) -> Proof<Vec<u32>> {
+        if !self.b4 {
+            return Err(Unsupported);
+        }
+        if table == 0 {
+            self.retain_w0(W0Source::C);
+        }
         self.cache.invalidate();
-        let [t] = self.tables.as_slice() else {
-            return Err(Layout);
-        };
-        let images = stacked(&mut self.gpu, self.fl, t.offset, t.pitch)?;
-        if self.split.is_none() {
-            let (_, pack, panels) = shape(self.fl)?;
+        let t = self.tables.get(table).ok_or(Layout)?;
+        let images = stacked(&mut self.gpu, self.fl, table, t.offset, t.pitch)?;
+        if self.split[table].is_none() {
+            let (_, pack, panels) = shape(self.fl, table)?;
             let key = crate::quotient::Key::prepare(&mut self.gpu, t.width, pack, panels);
             self.gpu.bind_aux(self.trace.as_ref());
-            self.split = key?;
+            self.split[table] = key?;
         }
         Ok(images)
     }
 
     fn b4_contractions(&mut self, z: &[FoldRow]) -> Proof<Vec<[spliff_core::B4Ring; 2]>> {
+        self.b4_table_contractions(0, z)
+    }
+
+    fn b4_table_contractions(
+        &mut self,
+        table: usize,
+        z: &[FoldRow],
+    ) -> Proof<Vec<[spliff_core::B4Ring; 2]>> {
         self.cache.invalidate();
-        let key = self.split.take().ok_or(Unsupported)?;
+        let key = self.split.get_mut(table).ok_or(Layout)?.take().ok_or(Unsupported)?;
         let result = key.contract(&mut self.gpu, z);
         self.gpu.bind_aux(self.trace.as_ref());
         self.gpu.release(key.buffer).map_err(failure)?;

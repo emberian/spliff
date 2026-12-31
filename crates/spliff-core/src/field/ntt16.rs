@@ -17,32 +17,9 @@ const _: () = {
 };
 type Points = [u64; 2 * PM60_D];
 
-// Splitting X^(2N) - w² into X^N ± w uses the same bit-reversed
-// twiddles as transform_ring60, starting here with the cyclic root 1.
-#[inline(always)]
-fn stage<const N: usize, const INVERSE: bool>(a: &mut [u64; 16]) {
-    for i in 0..8 / N {
-        for j in i * 2 * N..i * 2 * N + N {
-            let (x, y) = (a[j], a[j + N]);
-            if INVERSE {
-                // Inputs to successive stages are below P, 2P, 4P.
-                let d = x + N as u64 * P60 - y;
-                a[j] = x + y;
-                a[j + N] = if i == 0 { d } else { INV[i].mul_lazy(d) };
-            } else {
-                // Only the first block has w = 1. Its bound doubles
-                // each time. All other blocks grow by at most 2P.
-                let (t, bias) = if i == 0 {
-                    (y, (4 / N) as u64 * P60)
-                } else {
-                    (FWD[i].mul_lazy(y), 2 * P60)
-                };
-                a[j] = x + t;
-                a[j + N] = x + bias - t;
-            }
-        }
-    }
-}
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+mod slots;
 
 // The outer inverse needs division by eight and has inputs below 8P.
 // All other calls need one fold, valid for every u64.
@@ -63,7 +40,12 @@ pub(super) fn normalize<const DIV8: bool, const N: usize>(values: &mut [u64; N])
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     super::neon::normalize::<DIV8>(values);
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    crate::wasm::normalize_wasm::<DIV8>(values);
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     for v in values {
         *v = if DIV8 {
             super::canon60(div8_lazy(*v))
@@ -71,22 +53,6 @@ pub(super) fn normalize<const DIV8: bool, const N: usize>(values: &mut [u64; N])
             super::reduce_lazy(*v)
         };
     }
-}
-
-#[inline(always)]
-fn forward_slot(x: &mut [u64; 16]) {
-    // The implicit zero half duplicates the input. Feed both copies
-    // directly to the width-four butterflies with roots 1 and ZETA16^4.
-    for j in 0..4 {
-        let (a, b) = (x[j], x[j + 4]);
-        let t = FWD[1].mul_lazy(b);
-        x[j] = a + b;
-        x[j + 4] = a + P60 - b;
-        x[j + 8] = a + t;
-        x[j + 12] = a + 2 * P60 - t;
-    }
-    stage::<2, false>(x);
-    stage::<1, false>(x);
 }
 
 /// Transform 64 binary coefficients straight into the pointwise dot format.
@@ -186,14 +152,9 @@ fn split_slots(pair: &mut [u64; 32], root: Twiddle60) -> [&mut [u64; 16]; 2] {
 #[inline(always)]
 fn finish_split(mut out: Points) -> Spectrum {
     for (pair, root) in out.as_chunks_mut::<32>().0.iter_mut().zip(&FWD[4..]) {
-        let [lo, hi] = split_slots(pair, *root);
-        forward_slot(lo);
-        forward_slot(hi);
+        split_slots(pair, *root);
     }
-    normalize::<false, _>(&mut out);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let out = crate::wasm::pack_spectrum(&out);
-    out
+    evaluate(out)
 }
 
 /// Evaluate each canonical degree-seven slot at the sixteen cyclic roots.
@@ -201,8 +162,13 @@ pub fn forward(a: &Ring60) -> Spectrum {
     let mut out = [0; 2 * PM60_D];
     for (slot, x) in a.chunks_exact(8).zip(out.as_chunks_mut::<16>().0) {
         x[..8].copy_from_slice(slot);
-        forward_slot(x);
     }
+    evaluate(out)
+}
+
+#[inline]
+fn evaluate(mut out: Points) -> Spectrum {
+    slots::transform::<false>(&mut out);
     normalize::<false, _>(&mut out);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let out = crate::wasm::pack_spectrum(&out);
@@ -222,15 +188,13 @@ const FOLD: [Twiddle60; 8] = {
 };
 
 fn inverse(mut f: Points) -> Ring60 {
+    slots::transform::<true>(&mut f);
     let mut out = [0; PM60_D];
     for ((slot, x), w) in out
         .chunks_exact_mut(8)
         .zip(f.as_chunks_mut::<16>().0)
         .zip(FOLD)
     {
-        stage::<1, true>(x);
-        stage::<2, true>(x);
-        stage::<4, true>(x);
         // Fuse the last butterfly, normalization and X^8 = twist:
         // ((a+b) + twist*(a-b))/16 = a/8 + (twist-1)*(a-b)/16.
         // a,b < 8P, hence a + 8P - b < 16P. Both terms are below 2P.
@@ -296,6 +260,10 @@ impl Pointwise {
             if super::x86::avx2() {
                 return x86::avx2(self, row, input);
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if row.len() >= 16 {
+            return neon::add(self, row, input);
         }
         self.scalar(row, input)
     }

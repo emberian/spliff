@@ -4,6 +4,17 @@ use spliff_prover::{folded::prove_folded_standalone, TableInputStream};
 use spliff_verify::VerifierKey;
 use std::time::Instant;
 
+fn statement_for(s: &SrelBundle, n: usize, byte: u8) -> Vec<u8> {
+    assert_eq!(n % 8, 0);
+    let mut statement = vec![byte; n / 8];
+    statement.extend_from_slice(b"SPLIFF-APP\x01");
+    statement.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+    statement.extend_from_slice(s.name.as_bytes());
+    statement.extend_from_slice(&0u64.to_le_bytes());
+    statement.extend_from_slice(&(n as u64).to_le_bytes());
+    statement
+}
+
 struct AndStream(u64);
 impl TableInputStream for AndStream {
     fn total_rows(&self) -> u64 {
@@ -16,6 +27,47 @@ impl TableInputStream for AndStream {
             h[i / 32] |= (((row >> 1) & 1) as u32) << (i % 32);
         }
     }
+}
+
+#[test]
+fn rv64im_linked_b4_ragged_panels() {
+    use spliff_core::{PrivacyMode, SpliffProof};
+    use spliff_prover::prove_b4_standalone_with_engine;
+    let w = spliff_apps::rv64im::execute("fibonacci", 65_536).unwrap();
+    let streams = w.streams();
+    let rows: Vec<_> = streams.iter().map(|s| s.total_rows()).collect();
+    let engine = spliff_cpu::CpuEngine::new();
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let profile = TerminalProfile::CompactZk;
+    let proof = prove_b4_standalone_with_engine(
+        &engine,
+        &vk,
+        &w.statement,
+        &streams,
+        PrivacyMode::ZkStructuralZeroSkip,
+        profile,
+    )
+    .unwrap();
+    let mut parsed = SpliffProof::from_bytes(&proof).unwrap();
+    assert_eq!(parsed.columns, 5);
+    assert!(parsed.tables[0].num_panels > 1);
+    assert_eq!(parsed.tables[1].num_panels, 1);
+    assert_eq!(vk.verify_and_counts(&w.statement, &proof), Some(rows));
+    assert!(!vk.verify_single_table(&w.statement, &proof));
+    assert!(!vk.verify_hiding(&w.statement, &proof, TerminalProfile::ZeroAbortZk));
+    for i in 0..25 {
+        let mut changed = proof.clone();
+        changed[(2 * i + 1) * proof.len() / 50] ^= 1 << (i % 8);
+        assert!(!vk.verify(&w.statement, &changed));
+    }
+    parsed.tables[1].num_panels += 1;
+    assert!(!vk.verify(&w.statement, &parsed.to_bytes()));
+    parsed.tables[1].num_panels -= 1;
+    parsed.tables.swap(0, 1);
+    assert!(!vk.verify(&w.statement, &parsed.to_bytes()));
+    let mut statement = w.statement.clone();
+    statement[0] ^= 1;
+    assert!(!vk.verify(&statement, &proof));
 }
 
 #[test]
@@ -72,7 +124,7 @@ fn bilinear_direct_and_folded() {
     let profile = TerminalProfile::ZeroAbortZk;
     let engine = CpuEngine::new();
     for n in [32, 2008] {
-        let mut stmt = vec![0xaa; n / 8];
+        let mut stmt = statement_for(&s, n, 0xaa);
         let stream = AndStream(n as u64);
         let proof = if n == 32 {
             try_prove_relation(&engine, &s, &stmt, &[&stream], PrivacyMode::ZkConstantTime)
@@ -114,7 +166,7 @@ fn popcount_folded_standalone() {
         hotwire: None,
     };
     let vk = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
-    let stmt = vec![0xaa; 129];
+    let stmt = statement_for(&s, 1032, 0xaa);
     let mut proof = prove_folded_standalone(
         &vk,
         &stmt,
@@ -194,7 +246,7 @@ fn folded_standalone_unlinked_and_sha256_and_rv64im() {
         hotwire: None,
     };
     let n = 2000usize;
-    let stmt = vec![0xaa; n / 8];
+    let stmt = statement_for(&s, n, 0xaa);
     let vk = VerifierKey::from_srel(s);
     let t0 = Instant::now();
     let mut proof = prove_folded_standalone(
@@ -398,7 +450,7 @@ fn b4_rank6_scalar_and_simd() {
     let scalar = CpuEngine::scalar();
 
     for n in [128usize, 256, 512] {
-        let stmt = vec![0xaa; n / 8];
+        let stmt = statement_for(&s, n, 0xaa);
         let (l, shape) = b4_folded::layout(&s, n, &stmt).unwrap();
         assert_eq!(l.k, n);
         assert_eq!(shape.rank(), 6);
@@ -466,7 +518,7 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
     assert!(!uniform.has_link_protocol());
 
     let n = 128usize;
-    let stmt = vec![0xffu8; n / 8];
+    let stmt = statement_for(&uniform, n, 0xff);
     let l = Layout::new(&uniform, vec![n], &stmt).unwrap();
     let fl = FoldedLayout::new(&uniform, &l).unwrap();
     assert!(
@@ -512,7 +564,7 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
 
     // Run the same check with rank-six B4 at K = 256.
     let n256 = 256usize;
-    let stmt256 = vec![0xffu8; n256 / 8];
+    let stmt256 = statement_for(&uniform, n256, 0xff);
     let honest256 = UniformStream {
         rows: n256 as u64,
         tamper_row: None,

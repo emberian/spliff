@@ -935,7 +935,15 @@ impl SrelBundle {
                 _ => {}
             }
         }
-        extent.iter().zip(rows).all(|(&end, &n)| end == 0 || end == n).then_some(())
+        // Tables with public ties cannot append unlinked rows beyond their
+        // fixed Copy/Pin extent; private tables need only cover linked rows.
+        self.tables
+            .iter()
+            .zip(extent.iter().zip(rows))
+            .all(|(t, (&end, &n))| {
+                end == 0 || if t.public_ties > 0 { n == end } else { n >= end }
+            })
+            .then_some(())
     }
 
     /// Enable the zero-sumcheck Off-Diagonal Gram cross-column equality check on this bundle.

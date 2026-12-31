@@ -1,5 +1,7 @@
 //! Run one fresh proving job, or verify an existing fixture in a separate process.
 //! Use --release --features folded-profile and SPLIFF_FOLDED_TIMINGS=1.
+//! For tree signatures set BATCH_DIR to the directory of native signature batches.
+//! The rv64im job runs the SHA-256 guest. Other guests use their own names.
 //! Set RAYON_NUM_THREADS for proving. Use one for the verify command.
 //! SPLIFF_FRESH_POINTS=1 clears public matrix projections between samples.
 use spliff_apps::{hashes, pq_sigs, rv64im, Result};
@@ -32,9 +34,13 @@ fn verify(dir: &Path) -> Result<()> {
     timer.next("prepare_key");
     let vk = VerifierKey::from_srel_with_digest(srel, digest);
     drop(timer);
-    println!("init_vk_ms={:.3}{}", init.elapsed().as_secs_f64() * 1e3, times());
+    println!(
+        "init_vk_ms={:.3}{}",
+        init.elapsed().as_secs_f64() * 1e3,
+        times()
+    );
     let tag = SpliffProof::profile_from_bytes(&proof).ok_or("profile")?;
-    let fresh = env::var_os("SPLIFF_FRESH_POINTS").is_some();
+    let fresh = env::var("SPLIFF_FRESH_POINTS").as_deref() == Ok("1");
     let mut samples = Vec::new();
     for i in 0..11 {
         if fresh && i != 0 {
@@ -52,7 +58,10 @@ fn verify(dir: &Path) -> Result<()> {
     }
     samples.sort_by_key(|s| s.0);
     let (median, stages) = &samples[samples.len() / 2];
-    println!("verify_ms={:.3} fresh_points={fresh}{stages}", median.as_secs_f64() * 1e3);
+    println!(
+        "verify_ms={:.3} fresh_points={fresh}{stages}",
+        median.as_secs_f64() * 1e3
+    );
     for i in 0..25 {
         let j = (proof.len() - 1) * i / 24;
         proof[j] ^= 1 << (i % 8);
@@ -95,14 +104,25 @@ fn main() -> Result<()> {
         }
     }
     let [job, count, mode, tag, dir] = args.as_slice() else {
-        return Err("usage: folded_profile (sha256|keccak|rv64im|ml-dsa-44) COUNT (pm60|b4|wide) (1|2|3|4|layout) DIR | verify DIR".into());
+        return Err(
+            "usage: folded_profile JOB COUNT (pm60|b4|wide) (1|2|3|4|layout) DIR | verify DIR"
+                .into(),
+        );
     };
     let n = count.parse()?;
+    let prepare = Instant::now();
     let w = match job.as_str() {
+        "fibonacci" | "ipv4" | "chacha20" | "mul_chain50" => rv64im::execute(job, n)?,
+        "state_rollup" => rv64im::rollup::execute(rv64im::rollup::Chain::example(n)?)?.witness,
+        "slh-dsa-64" | "leanxmss-blake3" | "leanxmss-sha256" => {
+            let root = env::var_os("BATCH_DIR").ok_or("missing BATCH_DIR")?;
+            pq_sigs::batch(job, Some(Path::new(&root)), Some(n))?
+        }
         "rv64im" => rv64im::execute("sha256", n)?,
         "ml-dsa-44" => pq_sigs::batch(job, None, Some(n))?,
         _ => hashes::batch(hashes::Hash::parse(job)?, n, false)?,
     };
+    println!("prepare_ms={:.3}", prepare.elapsed().as_secs_f64() * 1e3);
     let streams = w.streams();
     let rows = streams.iter().map(|s| s.total_rows() as usize).collect();
     println!(
@@ -114,8 +134,8 @@ fn main() -> Result<()> {
     );
     let (layout, b4) = match mode.as_str() {
         "b4" => {
-            let (l, b) =
-                b4_folded::layout(&w.srel, n, &w.statement).ok_or("ineligible B4 layout")?;
+            let (l, b) = b4_folded::bundle_layout(&w.srel, rows, &w.statement, false)
+                .ok_or("ineligible B4 layout")?;
             (l, Some(b))
         }
         "pm60" | "wide" => (
@@ -125,7 +145,8 @@ fn main() -> Result<()> {
         ),
         _ => return Err("mode".into()),
     };
-    let fl = FoldedLayout::for_schedule(&w.srel, &layout, b4.as_ref()).ok_or("folded layout")?;
+    let fl =
+        FoldedLayout::with_shapes(&w.srel, &layout, b4.as_deref(), 0).ok_or("folded layout")?;
     println!(
         "k={} c={} yg={} z={} w0={} link_pads={} leaf={}",
         fl.k,

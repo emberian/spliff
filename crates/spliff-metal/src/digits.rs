@@ -2,7 +2,7 @@
 //! expansion. The prover owns the transcript and the small output vectors.
 use crate::{
     pm60,
-    runtime::{Buffer, Job, Kernel, Pool},
+    runtime::{output, Buffer, Job, Kernel, Pool},
 };
 use rayon::prelude::*;
 use spliff_core::E4;
@@ -122,35 +122,6 @@ pub(super) fn prepare<'a>(
     }))
 }
 
-// SAFETY: T must have u32 alignment or greater and accept every bit
-// pattern. The closure must wait for all writes before returning.
-unsafe fn output<T>(
-    d: &Job<'_>,
-    out: &mut [T],
-    live: usize,
-    stage: &str,
-    dispatch: impl FnOnce(&Buffer, &Pool) -> f64,
-) -> Proof<()> {
-    let n = std::mem::size_of_val(out) / 4;
-    let written = std::mem::size_of_val(&out[..live]) / 4;
-    let ptr = out.as_mut_ptr().cast::<u32>();
-    let shared = d.shared(ptr, n);
-    let copy = shared.is_none();
-    let dst = match shared {
-        Some(b) => b,
-        None => d.try_buffer(n).ok_or(ProveError::Unsupported)?,
-    };
-    // Drain the autorelease pool before relinquishing borrowed storage.
-    let ms = dispatch(&dst, &Pool::new());
-    if copy {
-        ptr.copy_from_nonoverlapping(dst.read(written).as_ptr(), written);
-    }
-    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
-        eprintln!("metal {stage} shared={} gpu_ms={ms:.3}", !copy);
-    }
-    Ok(())
-}
-
 impl DigitsHandle for Digits<'_> {
     fn download(&self, out: &mut [i8]) -> Proof<()> {
         if out.len() != self.live.len() * 512 {
@@ -174,6 +145,10 @@ impl DigitsHandle for Digits<'_> {
             return Ok(rows);
         }
         Ok(self.map.iter().map(|&i| rows[i as usize]).collect())
+    }
+
+    fn upper_blocks(&self, key: &[[u64; 128]], rings: &[[i32; 64]]) -> Proof<Vec<BlockSpectrum>> {
+        pm60::upper(&self.job, key, rings)
     }
 
     fn partials(&self, weights: &[E4]) -> Proof<Vec<[E4; 64]>> {
@@ -211,7 +186,7 @@ impl DigitsHandle for Digits<'_> {
                     &[&sums, dst, &count, &map],
                     [blocks, 1, 1],
                 );
-                cmd.commit().wait()
+                Ok(cmd.commit().wait())
             })?;
         }
         rows.truncate(blocks);
@@ -259,7 +234,7 @@ impl DigitsHandle for Digits<'_> {
                     &[&partial, dst, &parts, &bad],
                     [n / 128, 1, 1],
                 );
-                cmd.commit().wait()
+                Ok(cmd.commit().wait())
             })?;
             if bad.read(1)[0] != 0 {
                 return Err(ProveError::Response);
@@ -274,5 +249,6 @@ impl DigitsHandle for Digits<'_> {
 }
 
 mod range;
+pub(super) use range::radix4_tail;
 #[cfg(test)]
 mod tests;

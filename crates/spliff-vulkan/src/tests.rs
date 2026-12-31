@@ -618,6 +618,17 @@ impl TableInputStream for FixtureRows<'_> {
     fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], h: &mut [u32]) {
         let stride = n.div_ceil(32);
         let words = self.0.public_ties.div_ceil(32) as usize;
+        // Computed wires can precede the selector wires in an RV table.
+        // Resolve each selector through its actual hint instruction.
+        let mut hints = Vec::new();
+        if !self.0.onehot_chunks.is_empty() {
+            hints.resize(self.0.num_wires as usize, None);
+            for op in &self.0.forward_schedule {
+                if let Hint { dst, hint_idx } = *op {
+                    hints[dst as usize] = Some(hint_idx as usize);
+                }
+            }
+        }
         for i in 0..n {
             let r = start as u32 + i as u32;
             let value = |j: u32| {
@@ -630,11 +641,10 @@ impl TableInputStream for FixtureRows<'_> {
             for j in 0..self.0.num_hints as usize {
                 h[j * stride + i / 32] |= ((value(j as u32 / 32) >> (j % 32)) & 1) << (i % 32);
             }
-            // RV's hints are wired directly, including its one-hot digits.
             for c in &self.0.onehot_chunks {
                 let len = 1u32 << c.log_width;
                 for b in 0..len {
-                    let j = (c.base_wire + b - 2) as usize;
+                    let j = hints[(c.base_wire + b) as usize].expect("selector hint");
                     let x = &mut h[j * stride + i / 32];
                     *x = (*x & !(1 << (i % 32)))
                         | (u32::from(b == value(c.base_wire) % len) << (i % 32));

@@ -1,6 +1,5 @@
-//! Four Russians contraction for the public link opening. Opening::visit
-//! already incorporates the high row challenges and the wire weights. Its
-//! consecutive entries need not be consecutive physical rows of W.
+//! Four Russians contraction for link openings. A shared wire plan handles
+//! independently weighted limbs and irregular bit groups in both layouts.
 use super::*;
 
 /// Only the first 2^n entries are live for n weights. The caller can
@@ -52,7 +51,8 @@ pub(super) fn pack8(bytes: [u8; 8]) -> u8 {
     (u64::from_le_bytes(bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
 }
 
-pub(super) fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
+#[cfg(test)]
+fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
     contract_rows(
         columns.len(),
         weights,
@@ -61,10 +61,26 @@ pub(super) fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
     )
 }
 
-/// The standalone prover stores K consecutive rows of padded u64 words
-/// per panel. Factor the common high-row challenge out of each wire sum.
-/// No expansion of the witness or materialization of M field weights.
+/// Factor the high row challenges out of each panel. Both matrix layouts
+/// reuse one plan per table, including at unaligned panel boundaries.
 pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) -> Vec<F> {
+    panels(op, l, |t, u, i, bits| {
+        let stride = op.weights[t].len().div_ceil(64);
+        word_slice(&tables[t], u * stride * 64 + i, bits)
+    })
+}
+
+pub(super) fn matrix(op: &protocol::Opening, m: &Matrix<'_>) -> Vec<F> {
+    panels(op, m.l, |t, u, i, bits| {
+        word_slice(&m.w[u % m.l.k], m.index(t, u) + i, bits)
+    })
+}
+
+fn panels(
+    op: &protocol::Opening,
+    l: &Layout,
+    read: impl Fn(usize, usize, usize, usize) -> u64 + Sync,
+) -> Vec<F> {
     let mut sums = vec![F::ZERO; l.k];
     for (t, ws) in op.weights.iter().enumerate() {
         let weights: Vec<_> = ws
@@ -76,27 +92,24 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
         if weights.is_empty() {
             continue;
         }
-        let stride = ws.len().div_ceil(64);
+        let plan = Plan::new(&weights);
         let high = eq_table(&op.r[l.k.ilog2() as usize..protocol::row_log(l, t)]);
-        // Amortize subset tables across adjacent panels and bound
-        // each temporary contraction to at most 1024 field elements.
         let batch = (1024 / l.k).max(1);
-        let pitch = l.k * stride;
-        let term = tables[t]
-            .par_chunks(batch * pitch)
+        let count = l.n[t].div_ceil(l.k);
+        let term = high[..count]
+            .par_chunks(batch)
             .enumerate()
-            .map(|(block, panel)| {
-                let count = panel.len() / pitch;
-                let part = contract_rows(
-                    count * l.k,
-                    &weights,
-                    |a, i| bit(panel, a * stride * 64 + i),
-                    |a, i, bits| word_slice(panel, a * stride * 64 + i, bits),
+            .map(|(block, coeff)| {
+                let first = block * batch * l.k;
+                let mut part = vec![F::ZERO; coeff.len() * l.k];
+                plan.apply(
+                    &mut part,
+                    |a, i| read(t, first + a, i, 1) as u8,
+                    |a, i, bits| read(t, first + a, i, bits),
                 );
-                if count == 1 && high[block * batch] == F::ONE {
+                if coeff == [F::ONE] {
                     return part;
                 }
-                let coeff = &high[block * batch..][..count];
                 let mut out = vec![F::ZERO; l.k];
                 for (a, value) in out.iter_mut().enumerate() {
                     *value = F::sum_products(
@@ -123,13 +136,17 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
 pub(crate) fn limb_dot(limbs: &[(usize, usize, F)], read: impl Fn(usize, usize) -> u64) -> F {
     if let &[(i, bits, c)] = limbs {
         let x = read(i, bits);
-        return if c == F::ONE && bits < 60 { F::from_scalar(x) } else { c.scale(x) };
+        return if c == F::ONE && bits < 60 {
+            F::from_scalar(x)
+        } else {
+            c.scale(x)
+        };
     }
     let mut sum = F::ZERO;
     for group in limbs.chunks(16) {
         let mut acc = [0u128; 4];
         for &(i, bits, c) in group {
-            let x = u128::from(read(i,bits));
+            let x = u128::from(read(i, bits));
             for (dst, v) in acc.iter_mut().zip(c.0) {
                 *dst += x * u128::from(v);
             }
@@ -139,45 +156,56 @@ pub(crate) fn limb_dot(limbs: &[(usize, usize, F)], read: impl Fn(usize, usize) 
     sum
 }
 
-pub(crate) fn contract_rows(
-    k: usize,
-    weights: &[(usize, F)],
-    bit: impl Fn(usize, usize) -> u8 + Sync,
-    read: impl Fn(usize, usize, usize) -> u64 + Sync,
-) -> Vec<F> {
+struct Plan {
+    limbs: Vec<(usize, usize, F)>,
+    rest: Vec<(usize, F)>,
+}
+
+impl Plan {
     // Find actual doubling runs after all overlapping ports have been
     // combined. Stop at an independent coin even for adjacent copy limbs.
-    let block = |mut rows: &[(usize, F)]| {
+    fn new(mut rows: &[(usize, F)]) -> Self {
         let mut limbs = Vec::new();
         let mut rest = Vec::new();
         while let Some(&(i, c)) = rows.first() {
             let mut n = 1;
-            while n < rows.len().min(64) && rows[n].0 == i+n
-                && rows[n].1 == rows[n-1].1.add(rows[n-1].1) {
+            while n < rows.len().min(64)
+                && rows[n].0 == i + n
+                && rows[n].1 == rows[n - 1].1.add(rows[n - 1].1)
+            {
                 n += 1;
             }
             if n >= 8 {
-                limbs.push((i,n,c));
+                limbs.push((i, n, c));
             } else {
                 rest.extend_from_slice(&rows[..n]);
             }
             rows = &rows[n..];
         }
-        let mut sums = vec![F::ZERO; k];
+        Self { limbs, rest }
+    }
+    fn apply(
+        &self,
+        sums: &mut [F],
+        bit: impl Fn(usize, usize) -> u8,
+        read: impl Fn(usize, usize, usize) -> u64,
+    ) {
+        let Self { limbs, rest } = self;
+        let k = sums.len();
         if !limbs.is_empty() {
             for (a, dst) in sums.iter_mut().enumerate() {
-                *dst = limb_dot(&limbs, |i,bits| read(a,i,bits));
+                *dst = limb_dot(limbs, |i, bits| read(a, i, bits));
             }
         }
         if k < 16 || rest.len() < 4 {
             for (a, dst) in sums.iter_mut().enumerate() {
-                for &(i, x) in &rest {
-                    if bit(a,i) != 0 {
+                for &(i, x) in rest {
+                    if bit(a, i) != 0 {
                         *dst = dst.add(x);
                     }
                 }
             }
-            return sums;
+            return;
         }
         let mut table = [F::ZERO; 256];
         // Use a smaller table when fewer columns
@@ -186,16 +214,14 @@ pub(crate) fn contract_rows(
         for group in rest.chunks(width) {
             let start = group[0].0;
             if group.iter().enumerate().all(|(j, &(i, _))| i == start + j) {
-                accumulate(&mut table, group, &mut sums, |a| {
+                accumulate(&mut table, group, sums, |a| {
                     read(a, start, group.len()) as u8
                 });
             } else if group.len() == 8 {
                 let ids: [usize; 8] = std::array::from_fn(|i| group[i].0);
-                accumulate(&mut table, group, &mut sums, |a| {
-                    pack8(ids.map(|i| bit(a, i)))
-                });
+                accumulate(&mut table, group, sums, |a| pack8(ids.map(|i| bit(a, i))));
             } else {
-                accumulate(&mut table, group, &mut sums, |a| {
+                accumulate(&mut table, group, sums, |a| {
                     group
                         .iter()
                         .rev()
@@ -203,22 +229,32 @@ pub(crate) fn contract_rows(
                 });
             }
         }
-        sums
-    };
-    if weights.len() <= 256 || k < 16 || rayon::current_num_threads() == 1 {
-        block(weights)
-    } else {
-        weights
-            .par_chunks(
-                weights
-                    .len()
-                    .div_ceil(rayon::current_num_threads())
-                    .next_multiple_of(256),
-            )
-            .map(block)
-            .reduce_with(poly::plus)
-            .unwrap()
     }
+}
+
+pub(crate) fn contract_rows(
+    k: usize,
+    weights: &[(usize, F)],
+    bit: impl Fn(usize, usize) -> u8 + Sync,
+    read: impl Fn(usize, usize, usize) -> u64 + Sync,
+) -> Vec<F> {
+    let plan = Plan::new(weights);
+    let mut sums = vec![F::ZERO; k];
+    // Split by live rows. A worker only revisits a cache-sized tile,
+    // even when the address columns cover hundreds of thousands of rows.
+    if k >= 4096 {
+        sums.par_chunks_mut(1024).enumerate().for_each(|(j, dst)| {
+            let first = j * 1024;
+            plan.apply(
+                dst,
+                |u, i| bit(first + u, i),
+                |u, i, n| read(first + u, i, n),
+            );
+        });
+    } else {
+        plan.apply(&mut sums, bit, read);
+    }
+    sums
 }
 
 #[cfg(test)]
@@ -227,26 +263,43 @@ mod tests {
 
     #[test]
     fn independent_limbs_cross_word_and_reduction_boundaries() {
-        let mut tr = Transcript::new(&[5;32], &[23;32]);
-        let max = F([spliff_core::field::P60-1;4]);
-        let limbs = vec![(0,64,max); 17];
-        assert_eq!(limb_dot(&limbs,|_,_| u64::MAX), max.scale(u64::MAX).scale(17));
+        let mut tr = Transcript::new(&[5; 32], &[23; 32]);
+        let max = F([spliff_core::field::P60 - 1; 4]);
+        let limbs = vec![(0, 64, max); 17];
+        assert_eq!(
+            limb_dot(&limbs, |_, _| u64::MAX),
+            max.scale(u64::MAX).scale(17)
+        );
 
-        let mut weights=Vec::new();
-        for width in [32,32,32,32,32,32,32,32,64,7,1] {
-            let mut w=tr.draw_e4(b"limb");
+        let mut weights = Vec::new();
+        for width in [32, 32, 32, 32, 32, 32, 32, 32, 64, 7, 1] {
+            let mut w = tr.draw_e4(b"limb");
             for _ in 0..width {
-                weights.push((61+weights.len(),w));
-                w=w.add(w);
+                weights.push((61 + weights.len(), w));
+                w = w.add(w);
             }
         }
-        let columns: Vec<_> = (0..257).map(|_| (0..7).map(|_| tr.draw_u64_p60(b"word") | (15<<60)).collect()).collect();
-        let sums=contract(&columns,&weights);
-        for (col,value) in columns.iter().zip(sums) {
-            let expected=weights.iter().fold(F::ZERO,|acc,&(i,w)| {
-                if bit(col,i)!=0 {acc.add(w)} else {acc}
-            });
-            assert_eq!(value,expected);
+        let columns: Vec<_> = (0..257)
+            .map(|_| {
+                (0..7)
+                    .map(|_| tr.draw_u64_p60(b"word") | (15 << 60))
+                    .collect()
+            })
+            .collect();
+        let sums = contract(&columns, &weights);
+        for (col, value) in columns.iter().zip(sums) {
+            let expected =
+                weights.iter().fold(
+                    F::ZERO,
+                    |acc, &(i, w)| {
+                        if bit(col, i) != 0 {
+                            acc.add(w)
+                        } else {
+                            acc
+                        }
+                    },
+                );
+            assert_eq!(value, expected);
         }
     }
 
@@ -314,6 +367,9 @@ mod tests {
             }
         });
         assert_eq!(packed(&op, &l, &tables), expected);
+        let mut m = Matrix::new(&s, &l);
+        m.w = pack(&columns);
+        assert_eq!(matrix(&op, &m), expected);
     }
 
     fn pack(columns: &[Vec<u8>]) -> Vec<Vec<u64>> {

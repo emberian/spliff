@@ -399,34 +399,73 @@ impl Session {
         self.stage_parts(base, [words])
     }
 
-    // The final page of the tree key can carry roots and block indices in the same DMA.
     fn stage_parts<'a>(
+        &mut self,
+        base: DevicePtr,
+        parts: impl IntoIterator<Item = &'a [u32]>,
+    ) -> Result<()> {
+        self.stage_pages(base, parts, None)
+    }
+
+    // At the beginning of a pass both pinned pages are available. Fill
+    // one while the preceding page is in flight. Always finish on page
+    // zero so a subsequent sign or digit upload can use page one.
+    fn stage_bulk(&mut self, base: DevicePtr, parts: &[&[u32]]) -> Result<()> {
+        let words = parts.iter().map(|part| part.len()).sum::<usize>();
+        let pages = words.div_ceil(INPUT_WORDS);
+        self.stage_pages(base, parts.iter().copied(), (pages > 1).then_some(pages))
+    }
+
+    fn stage_pages<'a>(
         &mut self,
         mut base: DevicePtr,
         parts: impl IntoIterator<Item = &'a [u32]>,
+        pages: Option<usize>,
     ) -> Result<()> {
         self.queues[0].reclaim(&self.d, &mut self.times)?;
-        let h = self.queues[0].host;
+        if pages.is_some() {
+            self.queues[1].reclaim(&self.d, &mut self.times)?;
+        }
+        let mut page = (pages.unwrap_or(1) - 1) % 2;
         let mut used = 0;
+        let mut pending = false;
         for mut src in parts {
             while !src.is_empty() {
-                if used == INPUT_WORDS {
-                    unsafe { self.d.upload(self.compute, base, h, used)? };
-                    self.times.stream_syncs += 1;
-                    self.d.sync(self.compute)?;
-                    base += 4 * used as u64;
-                    used = 0;
-                }
+                let h = self.queues[page].host;
                 let n = src.len().min(INPUT_WORDS - used);
-                // SAFETY: the queue owns the entire page and the previous
-                // upload has finished before any part is overwritten.
+                // SAFETY: the previous transfer, if pending, owns the
+                // other page. Every reuse is preceded by a stream wait.
                 unsafe { h.add(used).copy_from_nonoverlapping(src.as_ptr(), n) };
                 used += n;
                 src = &src[n..];
+                if used == INPUT_WORDS {
+                    if pending {
+                        self.times.stream_syncs += 1;
+                        self.d.sync(self.compute)?;
+                    }
+                    unsafe { self.d.upload(self.compute, base, h, used)? };
+                    if pages.is_some() {
+                        page ^= 1;
+                        pending = true;
+                    } else {
+                        self.times.stream_syncs += 1;
+                        self.d.sync(self.compute)?;
+                    }
+                    base += 4 * used as u64;
+                    used = 0;
+                }
             }
         }
         if used != 0 {
-            unsafe { self.d.upload(self.compute, base, h, used)? };
+            if pending {
+                self.times.stream_syncs += 1;
+                self.d.sync(self.compute)?;
+            }
+            debug_assert_eq!(page, 0);
+            unsafe {
+                self.d
+                    .upload(self.compute, base, self.queues[0].host, used)?
+            };
         }
         Ok(())
     }
@@ -455,6 +494,30 @@ impl Session {
             std::slice::from_raw_parts(digits.as_ptr().cast::<i8>(), std::mem::size_of_val(digits))
         };
         self.stage_bytes(base, bytes)
+    }
+
+    // The upper tree already has contiguous planes. Convert directly
+    // into the idle pinned page while the key is uploaded on page zero.
+    fn stage_upper(&mut self, base: DevicePtr, values: &[i32]) -> Result<()> {
+        if !values.len().is_multiple_of(2) || values.len() > 2 * INPUT_WORDS {
+            return Err("invalid upper tree stripe".into());
+        }
+        self.queues[1].reclaim(&self.d, &mut self.times)?;
+        let h = self.queues[1].host;
+        // SAFETY: this exclusive page holds INPUT_WORDS u32s, and the
+        // caller completes the compute-stream readback before reusing it.
+        let dst = unsafe { std::slice::from_raw_parts_mut(h.cast::<i16>(), values.len()) };
+        let mut bits = 0;
+        for (out, &v) in dst.iter_mut().zip(values) {
+            bits |= v.wrapping_add(32768);
+            *out = v as i16;
+        }
+        if bits as u32 >= 65536 {
+            return Err("invalid upper tree digit".into());
+        }
+        unsafe { self.d.upload(self.compute, base, h, values.len() / 2)? };
+        self.times.upload_bytes += 2 * values.len() as u64;
+        Ok(())
     }
 
     fn stage_bytes(&mut self, base: DevicePtr, digits: &[i8]) -> Result<()> {

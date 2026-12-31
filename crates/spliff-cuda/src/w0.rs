@@ -29,6 +29,31 @@ struct Pending<'a> {
 }
 
 impl W0Contraction for Pending<'_> {
+    fn encode<'a>(
+        self: Box<Self>,
+        source: spliff_prover::stage1::DigitSource<'_>,
+        width: usize,
+        layout: &FoldedLayout,
+    ) -> Proof<Box<dyn spliff_prover::stage1::DigitsHandle + 'a>>
+    where
+        Self: 'a,
+    {
+        let [Some(c), Some(z)] = self.cache.sources.each_ref().map(Option::as_ref) else {
+            return Err(ProveError::Unsupported);
+        };
+        if self.privacy != PrivacyMode::ZkStructuralZeroSkip
+            || c.written != c.padded
+            || z.written != z.padded
+            || c.len != layout.c_total
+            || z.len != layout.z_total
+        {
+            return Err(ProveError::Unsupported);
+        }
+        // The readback of the block flags completes both source reads
+        // before dropping the cache and returning the independent handle.
+        radix4::cached(self.engine, source, width, layout, c.ptr, z.ptr)
+    }
+
     fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
         let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
         let _ctx = gpu.d.bind().map_err(failure)?;

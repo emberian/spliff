@@ -58,7 +58,10 @@ fn write_row(col: &mut [u64], mut start: usize, mut bits: &[bool]) {
     while !bits.is_empty() {
         let shift = start % 64;
         let n = bits.len().min(64 - shift);
-        let word = bits[..n].iter().rev().fold(0u64, |x, &b| 2 * x + u64::from(b));
+        let word = bits[..n]
+            .iter()
+            .rev()
+            .fold(0u64, |x, &b| 2 * x + u64::from(b));
         col[start / 64] |= word << shift;
         bits = &bits[n..];
         start += n;
@@ -74,8 +77,8 @@ pub(crate) fn paired_eq(x: &[F], y: &[F]) -> Vec<F> {
     for (j, (&a, &b)) in x.iter().zip(y).enumerate() {
         let lo = F::ONE.sub(a).mul(F::ONE.sub(b));
         let hi = a.mul(b);
-        let (left,right) = out.split_at_mut(1 << j);
-        for (v,w) in left.iter_mut().zip(right) {
+        let (left, right) = out.split_at_mut(1 << j);
+        for (v, w) in left.iter_mut().zip(right) {
             *w = v.mul(hi);
             *v = v.mul(lo);
         }
@@ -86,7 +89,9 @@ pub(crate) fn paired_eq(x: &[F], y: &[F]) -> Vec<F> {
 /// Evaluate a base-field column without materializing a row-sized eq
 /// table. Reuse the same low weights across all blocks, including the tail.
 pub(crate) fn eq_dot(
-    point: &[F], rows: usize, read: impl Fn(usize) -> Option<u64> + Sync,
+    point: &[F],
+    rows: usize,
+    read: impl Fn(usize) -> Option<u64> + Sync,
 ) -> Option<F> {
     let (low, high) = point.split_at(point.len().min(8));
     let weights = eq_table(low);
@@ -109,12 +114,12 @@ pub(crate) fn eq_dot(
     }
     let mut parts = vec![F::ZERO; rows.div_ceil(weights.len())];
     if rows >= 8192 {
-        parts.par_iter_mut().enumerate().try_for_each(|(i,dst)| {
+        parts.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
             *dst = block(i)?;
             Some(())
         })?;
     } else {
-        for (i,dst) in parts.iter_mut().enumerate() {
+        for (i, dst) in parts.iter_mut().enumerate() {
             *dst = block(i)?;
         }
     }
@@ -123,22 +128,32 @@ pub(crate) fn eq_dot(
 
 #[test]
 fn factored_weights_match_literal_tables() {
-    let mut tr=Transcript::new(&[93;32],&[9;32]);
+    let mut tr = Transcript::new(&[93; 32], &[9; 32]);
     for rows in [1usize, 39, 256, 257, 9001] {
-        let bits=rows.next_power_of_two().ilog2();
-        let x: Vec<_>=(0..bits).map(|_| tr.draw_e4(b"x")).collect();
-        let y: Vec<_>=(0..bits).map(|_| tr.draw_e4(b"y")).collect();
-        let weights=eq_table(&x);
-        let pair: Vec<_>=weights.iter().zip(eq_table(&y)).map(|(&a,b)| a.mul(b)).collect();
-        assert_eq!(paired_eq(&x,&y),pair);
-        let read=|u| signed60(-(u as i128));
-        let dot=weights[..rows].iter().enumerate().fold(F::ZERO,|acc,(i,&a)|acc.add(a.scale(read(i))));
-        assert_eq!(eq_dot(&x,rows,|u|Some(read(u))),Some(dot));
-        assert_eq!(eq_dot(&x,rows,|u|(u+1<rows).then(||read(u))),None);
+        let bits = rows.next_power_of_two().ilog2();
+        let x: Vec<_> = (0..bits).map(|_| tr.draw_e4(b"x")).collect();
+        let y: Vec<_> = (0..bits).map(|_| tr.draw_e4(b"y")).collect();
+        let weights = eq_table(&x);
+        let pair: Vec<_> = weights
+            .iter()
+            .zip(eq_table(&y))
+            .map(|(&a, b)| a.mul(b))
+            .collect();
+        assert_eq!(paired_eq(&x, &y), pair);
+        let read = |u| signed60(-(u as i128));
+        let dot = weights[..rows]
+            .iter()
+            .enumerate()
+            .fold(F::ZERO, |acc, (i, &a)| acc.add(a.scale(read(i))));
+        assert_eq!(eq_dot(&x, rows, |u| Some(read(u))), Some(dot));
+        assert_eq!(eq_dot(&x, rows, |u| (u + 1 < rows).then(|| read(u))), None);
     }
 }
 
-pub(crate) fn fill_link_rows<T: Send>(rows: &mut [T], fill: impl Fn((usize, &mut T)) + Send + Sync) {
+pub(crate) fn fill_link_rows<T: Send>(
+    rows: &mut [T],
+    fill: impl Fn((usize, &mut T)) + Send + Sync,
+) {
     if rows.len() >= 16384 && rayon::current_num_threads() > 1 {
         rows.par_iter_mut()
             .enumerate()
@@ -146,6 +161,69 @@ pub(crate) fn fill_link_rows<T: Send>(rows: &mut [T], fill: impl Fn((usize, &mut
             .for_each(fill);
     } else {
         rows.iter_mut().enumerate().for_each(fill);
+    }
+}
+
+/// Validate the time permutation once. A boundary can join any two
+/// regions, so split a state word wherever any input or output has a gap.
+/// All region pairs then share the same word comparisons.
+pub(crate) fn check_hotwire(
+    s: &SrelBundle,
+    l: &Layout,
+    address: impl Fn(usize, usize, &[Chunk]) -> Option<u64>,
+    read: impl Fn(usize, usize, usize, usize) -> u64 + Sync,
+) -> Option<()> {
+    let Some(hw) = &s.hotwire else {
+        return Some(());
+    };
+    let mut order = vec![None; l.total];
+    let width = hw.regions.first().map_or(0, |r| r.2.len());
+    let mut breaks = vec![false; width];
+    for (i, (id, ptr, start, end)) in hw.regions.iter().enumerate() {
+        let t = *id as usize;
+        for u in 0..l.n[t] {
+            let j = usize::try_from(address(t, u, ptr)?).ok()?;
+            if order.get_mut(j)?.replace((i, u)).is_some() {
+                return None;
+            }
+        }
+        for wires in [start, end] {
+            if wires.len() != width {
+                return None;
+            }
+            for (j, pair) in wires.windows(2).enumerate() {
+                breaks[j + 1] |= pair[0].checked_add(1) != Some(pair[1]);
+            }
+        }
+    }
+    if width == 0 {
+        return Some(());
+    }
+    let mut slices = Vec::new();
+    let mut start = 0;
+    for i in 1..=width {
+        if i == width || i - start == 64 || breaks[i] {
+            slices.push((start, i - start));
+            start = i;
+        }
+    }
+    let check = |pair: &[Option<(usize, usize)>]| {
+        let (a, u) = pair[0]?;
+        let (b, v) = pair[1]?;
+        let from = &hw.regions[a];
+        let to = &hw.regions[b];
+        slices
+            .iter()
+            .all(|&(i, bits)| {
+                read(from.0 as usize, u, from.3[i] as usize, bits)
+                    == read(to.0 as usize, v, to.2[i] as usize, bits)
+            })
+            .then_some(())
+    };
+    if order.len() >= 4096 {
+        order.par_windows(2).try_for_each(check)
+    } else {
+        order.windows(2).try_for_each(check)
     }
 }
 
@@ -200,33 +278,6 @@ impl<'a> Matrix<'a> {
         }
         Some(addr)
     }
-    fn check_hotwire(&self) -> Option<()> {
-        if let Some(hw) = &self.s.hotwire {
-            let mut order = vec![None; self.l.total];
-            for (i, (id, ptr, _, _)) in hw.regions.iter().enumerate() {
-                let t = *id as usize;
-                for u in 0..self.l.n[t] {
-                    let j = usize::try_from(self.address(t, u, ptr)?).ok()?;
-                    if order.get_mut(j)?.replace((i, u)).is_some() {
-                        return None;
-                    }
-                }
-            }
-            for pair in order.windows(2) {
-                let (a, u) = pair[0]?;
-                let (b, v) = pair[1]?;
-                let from = &hw.regions[a];
-                let to = &hw.regions[b];
-                if from.3.iter().zip(&to.2).any(|(&i, &j)| {
-                    self.wire_bit(from.0 as usize, u, i as usize)
-                        != self.wire_bit(to.0 as usize, v, j as usize)
-                }) {
-                    return None;
-                }
-            }
-        }
-        Some(())
-    }
     fn fill(
         &mut self,
         backend: Option<&dyn FusedTableEngine>,
@@ -259,7 +310,13 @@ impl<'a> Matrix<'a> {
             self.host_trace(t, *stream, statement, public)?;
             public += self.l.n[t] * spec.public_ties as usize;
         }
-        self.check_hotwire().ok_or(ProveError::InvalidRow)
+        check_hotwire(
+            self.s,
+            self.l,
+            |t, u, ptr| self.address(t, u, ptr),
+            |t, u, w, bits| word_slice(&self.w[u % self.l.k], self.index(t, u) + w, bits),
+        )
+        .ok_or(ProveError::InvalidRow)
     }
 }
 
@@ -315,14 +372,14 @@ impl Channel for Sender<'_> {
                 let t = v.source_table as usize;
                 let ptr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
                 let values = m.memory(v.target_space as usize, *m.l.shifts.get(i)?)?;
-                eq_dot(pt, m.l.n[t], |u| values.get(m.address(t, u, ptr)? as usize).copied())?
+                eq_dot(pt, m.l.n[t], |u| {
+                    values.get(m.address(t, u, ptr)? as usize).copied()
+                })?
             }
             Query::At(i, j) => *self.polys.get(i)?.cols.get(j)?.first()?,
             Query::Partial(op, a) => {
                 if a == 0 {
-                    let mut weights = vec![];
-                    op.visit(m.l, |i, v| weights.push((i, v)));
-                    self.partials = partials::contract(&m.w, &weights);
+                    self.partials = partials::matrix(op, m);
                 }
                 self.partials[a]
             }
@@ -384,7 +441,8 @@ impl Channel for Sender<'_> {
             grid.extend(st.round());
             grid
         } else {
-            self.rounds.evaluate(&mut grid, d, claim, &self.polys, &())?;
+            self.rounds
+                .evaluate(&mut grid, d, claim, &self.polys, &())?;
             grid
         };
         if let Some(wire) = &mut self.messages {
@@ -396,7 +454,14 @@ impl Channel for Sender<'_> {
         if let Some(st) = &mut self.sparse {
             st.bind(x);
         } else {
-            self.polys.par_iter_mut().for_each(|p| p.bind(x));
+            let entries: usize = self.polys.iter().flat_map(|p| &p.cols).map(Vec::len).sum();
+            if entries < 2048 || self.polys.len() == 1 {
+                for p in &mut self.polys {
+                    p.bind(x);
+                }
+            } else {
+                self.polys.par_iter_mut().for_each(|p| p.bind(x));
+            }
         }
     }
 }
@@ -408,15 +473,7 @@ pub fn prove(
     statement: &[u8],
     streams: &[&dyn TableInputStream],
 ) -> Result<Vec<u8>, ProveError> {
-    execute(
-        None,
-        s,
-        statement,
-        streams,
-        PrivacyMode::default(),
-        false,
-    )
-    .map(|v| v.0)
+    execute(None, s, statement, streams, PrivacyMode::default(), false).map(|v| v.0)
 }
 
 pub fn prove_with_engine(

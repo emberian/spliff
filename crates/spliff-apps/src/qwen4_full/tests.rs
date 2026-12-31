@@ -134,6 +134,59 @@ fn sparse_budget_and_tail() -> Result<()> {
 
 #[test]
 #[ignore = "set QWEN4_MODEL to the directory containing UD-Q4_K_M"]
+fn projection_authenticates_partial_pages() -> Result<()> {
+    use spliff_core::{
+        field::{signed60, P60},
+        E4,
+    };
+
+    let model = FullQwen4IntModel::open(Path::new(&std::env::var("QWEN4_MODEL")?))?;
+    let name = "output.weight";
+    let t = model.catalog.tensor(name)?;
+    let first = t.page_rows() - 129;
+    let r: Vec<_> = (0..267u64)
+        .map(|i| E4([i, P60 - 1 - i, 1 << 30, i * 0x123456789abc]))
+        .collect();
+    let mut calls = vec![];
+    let (v, shifts) = model.catalog.project_from(name, first, &r, |s, p| {
+        calls.push(p);
+        model.load(s, p)
+    })?;
+    assert_eq!(calls, [0, 1]);
+    let (matrix, reference) = model.matrix(name, first, r.len())?;
+    assert_eq!(shifts, reference);
+    assert_eq!(v.len(), t.dims[0]);
+    for (j, value) in v.into_iter().enumerate() {
+        let expected = E4(std::array::from_fn(|l| {
+            signed60(
+                matrix
+                    .chunks_exact(t.dims[0])
+                    .zip(&r)
+                    .map(|(row, k)| i128::from(row[j]) * i128::from(k.0[l]))
+                    .sum(),
+            )
+        }));
+        assert_eq!(value, expected);
+    }
+    // Tampering outside the selected rows must also fail authentication.
+    for bad in 0..2 {
+        assert!(model
+            .catalog
+            .project_from(name, first, &r, |s, p| {
+                let mut page = model.load(s, p)?;
+                if p == bad {
+                    let offset = if p == 0 { 0 } else { page.len() - 1 };
+                    page[offset] ^= 1;
+                }
+                Ok(page)
+            })
+            .is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set QWEN4_MODEL to the directory containing UD-Q4_K_M"]
 fn shards_replay_openings_and_draft() -> Result<()> {
     let m = FullQwen4IntModel::open(Path::new(&std::env::var("QWEN4_MODEL")?))?;
     let mut formats = BTreeSet::new();

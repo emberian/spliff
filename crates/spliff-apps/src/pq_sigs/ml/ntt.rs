@@ -324,9 +324,14 @@ pub(super) fn attach(
         }
         repeat_links(&mut links[first..], n, w);
     } else {
-        let product = record_rows(w, mixed(), RUNS * n, None, records, move |records, i, row| {
-            write_mixed(row, &records[i / RUNS], (i % RUNS) * RUN)
-        });
+        let product = record_rows(
+            w,
+            mixed(),
+            RUNS * n,
+            None,
+            records,
+            move |records, i, row| write_mixed(row, &records[i / RUNS], (i % RUNS) * RUN),
+        );
         for d in 0..DOTS {
             for j in 0..5 {
                 links.push(WireLink::Product {

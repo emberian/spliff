@@ -35,7 +35,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             let w = solana_slot::capture_with_trace(&root, slot, trace.as_deref())?;
             w.srel.vk_digest()
         }
-        _ => return Err("supply a trusted --vk-digest HEX or --input SOLCAP_DIR [--full-trace FILE]".into()),
+        _ => {
+            return Err(
+                "supply a trusted --vk-digest HEX or --input SOLCAP_DIR [--full-trace FILE]".into(),
+            )
+        }
     };
     // Reject an untrusted key before allocating the decoded relation.
     let bytes = fs::read(relation)?;
@@ -45,7 +49,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let srel = spliff_core::SrelBundle::decode(&bytes).ok_or("invalid .srel")?;
     drop(bytes);
     let statement = fs::read(statement)?;
-    let expected = CaptureExpectation { slot, pre_lattice_digest, vk_digest };
+    let expected = CaptureExpectation {
+        slot,
+        pre_lattice_digest,
+        vk_digest,
+    };
     let vk = capture_verifier(srel, &statement, expected)?;
     verify(&vk, &statement, &fs::read(receipt)?, None, profile)?;
     report(slot, target);
@@ -53,8 +61,15 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 pub(super) fn report(slot: u64, target: u64) {
-    let scope = if slot == target { "successor" } else { "in-footer" };
-    println!("  slot={slot} certificate_target={target} certificate={scope} same_slot_finality={}", slot == target);
+    let scope = if slot == target {
+        "successor"
+    } else {
+        "in-footer"
+    };
+    println!(
+        "  slot={slot} certificate_target={target} certificate={scope} same_slot_finality={}",
+        slot == target
+    );
 }
 
 #[cfg(test)]
@@ -64,10 +79,14 @@ mod tests {
         let check = |slot: &str, options: &[&str]| {
             let mut args = vec!["solana", "verify", slot, "relation", "statement", "receipt"];
             args.extend_from_slice(options);
-            super::super::run(args.into_iter().map(str::to_owned)).unwrap_err().to_string()
+            super::super::run(args.into_iter().map(str::to_owned))
+                .unwrap_err()
+                .to_string()
         };
         assert!(check("482658242", &[]).contains("--pre-lattice-digest"));
-        assert!(check("482658242", &["--pre-lattice-digest", &"00".repeat(32)]).contains("--vk-digest"));
+        assert!(
+            check("482658242", &["--pre-lattice-digest", &"00".repeat(32)]).contains("--vk-digest")
+        );
         assert!(check("482653434", &["--require-finality"]).contains("does not finalize"));
         assert!(check("482658243", &[]).contains("unsupported slot"));
     }

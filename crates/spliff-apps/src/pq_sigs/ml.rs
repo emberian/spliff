@@ -250,7 +250,11 @@ const SEED: u32 = 2 + 8 * PUBLIC as u32;
 const DIGEST: u32 = SEED + 256;
 const HINTS: u32 = DIGEST + 256;
 const SLACK: u32 = HINTS + 1024;
-fn challenge(w: &mut Witness, records: &Arc<Vec<Record>>, public: Vec<u8>) -> (u16, Vec<OneHotChunkSpec>) {
+fn challenge(
+    w: &mut Witness,
+    records: &Arc<Vec<Record>>,
+    public: Vec<u8>,
+) -> (u16, Vec<OneHotChunkSpec>) {
     let n = public.len() / PUBLIC;
     let bits = n.next_power_of_two().ilog2() as u8;
     let mut t = public_table("challenge", SEED - 2, SLACK + 7 - SEED + 2 * bits as u32);

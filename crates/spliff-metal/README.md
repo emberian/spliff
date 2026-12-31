@@ -119,7 +119,7 @@ For one unlinked table without selectors or memory protocols, PM60 keeps
 W resident through 128 columns, 64 panels and 512 rings per row. The
 device transforms packed binary columns or signed 2,048-ring PCS blocks
 and evaluates twelve rank products. Each key load feeds up to four blocks.
-The CPU finishes the inverse transforms and the upper tree levels.
+The CPU finishes the inverse transforms and the small upper tree levels.
 The `radix4_blocks` hook still accepts full-width stripes of signed bytes.
 C and Z trees use signed 16-bit digits.
 
@@ -131,8 +131,9 @@ reader and writes biased 16-bit codes into shared storage. Metal expands
 them once. Complete logical zero blocks share one image. The last block
 has literal zero padding. The PM60 transform reads this same expansion
 for W₀ and later layer commitments, respecting the full frequency key
-stride even for shorter blocks. Transform scratch holds at most 128 MiB
-of spectra.
+stride even for shorter blocks. When the next tree level uses full-width
+blocks, `upper_blocks` reads its signed 32-bit rows directly. Transform
+scratch holds at most 128 MiB of spectra.
 
 * `DigitRange` builds two 256-entry marginals on the GPU. The prover
   evaluates the first two small grids and owns all transcript challenges.

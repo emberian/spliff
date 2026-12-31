@@ -18,6 +18,9 @@ use spliff_core::{
 };
 
 pub const DOMAIN: &[u8] = b"folded/b4/hiding/v4";
+/// A linked bundle may explicitly request wide columns even if the
+/// automatic packing estimate selected a smaller K. Bind that choice.
+pub const WIDE_DOMAIN: &[u8] = b"folded/b4/hiding/v4/linked/k1024";
 pub const B: i64 = 32768;
 pub const C_BASE: i64 = 2048;
 pub const T_BASE: i64 = 4096;
@@ -67,7 +70,12 @@ pub fn panel_pack(wire_rings: usize, panels: usize) -> Option<usize> {
     }
     let stride = wire_rings.div_ceil(CHUNKS) * B4_N;
     let capacity = 1 << (MAX_STACK / stride).ilog2();
-    Some(panels.checked_next_power_of_two()?.min(MAX_PACK).min(capacity))
+    Some(
+        panels
+            .checked_next_power_of_two()?
+            .min(MAX_PACK)
+            .min(capacity),
+    )
 }
 
 pub fn eligible(s: &SrelBundle, n: usize) -> bool {
@@ -107,7 +115,8 @@ pub fn bundle_eligible(s: &SrelBundle, rows: &[usize]) -> bool {
             eligible(s, rows[0])
         } else {
             s.tables.iter().zip(rows).all(|(spec, &n)| {
-                (1..=262_144).contains(&n) && b4::layout(spec.num_wires as usize).is_some()
+                (1..=folded::MAX_ACTIVE_ROWS).contains(&n)
+                    && b4::layout(spec.num_wires as usize).is_some()
             })
         }
 }
@@ -115,33 +124,50 @@ pub fn bundle_eligible(s: &SrelBundle, rows: &[usize]) -> bool {
 // Estimate the two large digit vectors plus Y and the triangular Gram
 // matrix. A tiny table still costs a full group of K column images.
 // Keep K deterministic and independent of the witness or device.
-fn cost(s: &SrelBundle, rows: &[usize], k: usize) -> usize {
-    let mut rings = 2 * folded::Y_COLUMN_RINGS * k
-        + folded::G_DIGITS * (k * (k + 1) / 2).div_ceil(PM60_D).next_power_of_two();
+fn cost(s: &SrelBundle, rows: &[usize], k: usize) -> u64 {
+    let mut rings = (2 * folded::Y_COLUMN_RINGS * k
+        + folded::G_DIGITS * (k * (k + 1) / 2).div_ceil(PM60_D).next_power_of_two())
+        as u64;
     for (spec, &n) in s.tables.iter().zip(rows) {
         let wr = (spec.num_wires as usize).div_ceil(PM60_D);
         let pp = n.div_ceil(k).next_power_of_two();
         let pack = panel_pack(wr, pp).expect("validated B4 geometry");
-        rings = rings.saturating_add((pp / pack) * RINGS * (k * C_DIGITS + TAU.next_power_of_two() * AUX));
-        rings = rings.saturating_add(pp * wr.next_power_of_two() * TAU);
+        rings +=
+            (pp / pack) as u64 * (RINGS * (k * C_DIGITS + TAU.next_power_of_two() * AUX)) as u64;
+        rings += pp as u64 * (wr.next_power_of_two() * TAU) as u64;
     }
     rings
 }
 
-pub fn bundle_layout(s: &SrelBundle, rows: Vec<usize>, stmt: &[u8]) -> Option<(Layout, Vec<Shape>)> {
+pub fn bundle_layout(
+    s: &SrelBundle,
+    rows: Vec<usize>,
+    stmt: &[u8],
+    wide: bool,
+) -> Option<(Layout, Vec<Shape>)> {
     if !bundle_eligible(s, &rows) {
         return None;
+    }
+    if wide {
+        let l = Layout::for_folded(s, rows, stmt, true)?;
+        let shapes = shapes(s, &l)?;
+        return Some((l, shapes));
     }
     if s.tables.len() == 1 && !s.has_link_protocol() {
         let (l, shape) = layout(s, rows[0], stmt)?;
         return Some((l, vec![shape]));
     }
     let max = rows.iter().max()?.next_power_of_two().min(MAX_K);
-    let mut k = [32, 64, 128, 256, 512, 1024].into_iter()
+    let mut k = [32, 64, 128, 256, 512, 1024]
+        .into_iter()
         .filter(|&k| k <= max && (!s.has_uniform_columns() || k == max))
         .min_by_key(|&k| cost(s, &rows, k))
         .unwrap_or(max);
-    while k > 128 && s.tables.iter().any(|t| t.constraints.iter().any(|g| !g.folded_headroom_ok(k))) {
+    while k > 128
+        && s.tables
+            .iter()
+            .any(|t| t.constraints.iter().any(|g| !g.folded_headroom_ok(k)))
+    {
         k /= 2;
     }
     let l = Layout::with_arity(s, rows, stmt, k)?;
@@ -166,13 +192,28 @@ fn shapes(s: &SrelBundle, l: &Layout) -> Option<Vec<Shape>> {
         lens.push(groups.checked_mul(TAU.next_power_of_two() * rings * AUX)?);
         tables.push((width, pack, groups, c_len));
     }
-    lens.iter().try_fold(0usize, |sum, n| sum.checked_add(n.checked_next_power_of_two()?))?;
+    lens.iter().try_fold(0usize, |sum, n| {
+        sum.checked_add(n.checked_next_power_of_two()?)
+    })?;
     let (segs, total) = pack_aligned(&lens);
     total.checked_next_power_of_two()?;
-    Some(tables.into_iter().enumerate().map(|(table, (width, pack, groups, c_len))| Shape {
-        table, rank, pack, groups, width, c_len,
-        z: segs[2 * table], aux: segs[2 * table + 1], total,
-    }).collect())
+    Some(
+        tables
+            .into_iter()
+            .enumerate()
+            .map(|(table, (width, pack, groups, c_len))| Shape {
+                table,
+                rank,
+                pack,
+                groups,
+                width,
+                c_len,
+                z: segs[2 * table],
+                aux: segs[2 * table + 1],
+                total,
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -375,20 +416,47 @@ fn contract(key: &[[u16; 4]], factors: &[Factor]) -> [E4; 4] {
     sums.map(|s| combine(unsafe { core::mem::transmute(s) }))
 }
 
+#[cfg(target_arch = "x86_64")]
+cpufeatures::new!(has_avx512f, "avx512f");
+#[cfg(target_arch = "x86_64")]
+cpufeatures::new!(has_avx2, "avx2");
+
 #[cfg(not(any(
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 fn contract(key: &[[u16; 4]], factors: &[Factor]) -> [E4; 4] {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime dispatch includes OS support for YMM registers.
-        return unsafe { contract_avx2(key, factors) };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: cpufeatures checks CPU support and OS vector state.
+    unsafe {
+        if has_avx512f::get() {
+            return contract_avx512(key, factors);
+        }
+        if has_avx2::get() {
+            return contract_avx2(key, factors);
+        }
     }
     contract_scalar(key, factors)
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn contract_avx512(key: &[[u16; 4]], factors: &[Factor]) -> [E4; 4] {
+    use core::arch::x86_64::*;
+    let mut sums = [_mm512_setzero_si512(); 4];
+    for (digits, factor) in key.iter().zip(factors) {
+        // SAFETY: the two halves of a Factor are eight contiguous u32s.
+        let w = _mm512_cvtepu32_epi64(unsafe { _mm256_loadu_si256(factor.as_ptr().cast()) });
+        for (sum, &digit) in sums.iter_mut().zip(digits) {
+            let d = _mm512_set1_epi32(i32::from(digit));
+            *sum = _mm512_add_epi64(*sum, _mm512_mul_epu32(w, d));
+        }
+    }
+    // SAFETY: each vector holds four low sums followed by four high sums.
+    sums.map(|s| combine(unsafe { core::mem::transmute(s) }))
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn contract_avx2(key: &[[u16; 4]], factors: &[Factor]) -> [E4; 4] {
     use core::arch::x86_64::*;
@@ -449,7 +517,11 @@ fn key_eval(
                 for (i, &weight) in chunks.iter().enumerate() {
                     let idx = i + chunk;
                     let term = weight.mul(plane[base + idx % CHUNKS]);
-                    sum = if idx < CHUNKS { sum.add(term) } else { sum.sub(term) };
+                    sum = if idx < CHUNKS {
+                        sum.add(term)
+                    } else {
+                        sum.sub(term)
+                    };
                 }
                 sum
             })
@@ -492,11 +564,19 @@ fn key_eval(
         #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
         let values = serial();
         let dots = alloc::sync::Arc::new(values);
-        cache.with(|last| *last = Some(Projection { factors, dots: dots.clone() }));
+        cache.with(|last| {
+            *last = Some(Projection {
+                factors,
+                dots: dots.clone(),
+            })
+        });
         dots
     });
-    E4::sum_products(lane.iter().zip(dots.as_flattened().chunks_exact(stride))
-        .map(|(&weight, row)| (weight, e4_dot(row, &rows))))
+    E4::sum_products(
+        lane.iter()
+            .zip(dots.as_flattened().chunks_exact(stride))
+            .map(|(&weight, row)| (weight, e4_dot(row, &rows))),
+    )
 }
 
 impl Weights {
@@ -505,7 +585,7 @@ impl Weights {
         vk: &VerifierKey,
         shape: &Shape,
         fl: &FoldedLayout,
-        eq_cp: &[E4],
+        r_cp: &[E4],
         alpha_bc: &[E4],
         beta: &[E4; TAU],
         u: &[E4; PM60_D],
@@ -522,7 +602,7 @@ impl Weights {
         let c_stride = fl.k * shape.groups;
         let c_log = c_stride.ilog2() as usize;
         let a = e4_dot(alpha_bc, &eq_e4(&r_c[..fl.log_k]));
-        let group = e4_dot(eq_cp, &eq_e4(&r_c[fl.log_k..c_log]));
+        let group = crate::range::eq_points(r_cp, &r_c[fl.log_k..c_log]);
         let planes = eq_e4(&r_c[c_log..]);
         let c = (0..shape.rings()).fold(E4::ZERO, |v, r| {
             v.add(e4_dot(&self.c(r), &planes[r * C_DIGITS..][..C_DIGITS]))
@@ -533,7 +613,7 @@ impl Weights {
         let lt = TAU.next_power_of_two().ilog2() as usize;
         let log = lt + shape.groups.ilog2() as usize;
         let tau = e4_dot(beta, &eq_e4(&q[..lt])[..TAU]);
-        let q_groups = e4_dot(eq_cp, &eq_e4(&q[lt..log]));
+        let q_groups = crate::range::eq_points(r_cp, &q[lt..log]);
         let planes = eq_e4(&q[log..]);
         let aux = (0..shape.rings()).fold(E4::ZERO, |v, r| {
             v.add(e4_dot(&self.aux(r), &planes[r * AUX..][..AUX]))
@@ -549,12 +629,9 @@ impl Weights {
         let wr = fl.w_pad_rings[t].ilog2() as usize;
         let lp = fl.p_pad[t].ilog2() as usize;
         let z = &r_z[..shape.z.log_align];
-        let panels = eq_e4(&z[wr..wr + lp]);
+        let panels = &z[wr..wr + lp];
         let tau = e4_dot(beta, &eq_e4(&z[wr + lp..])[..TAU]);
-        let mut lane = vec![E4::ZERO; shape.pack];
-        for p in 0..fl.p_cnt[t] {
-            lane[p % shape.pack] = lane[p % shape.pack].add(panels[p].mul(eq_cp[p / shape.pack]));
-        }
+        let lane = crate::folded::packed_panel_weights(r_cp, panels, shape.pack, fl.p_cnt[t]);
         let rings = shape.pack * shape.stride() / B4_N;
         let need = rings.div_ceil(4) * DIGITS;
         #[cfg(feature = "std")]
@@ -564,10 +641,7 @@ impl Weights {
             static CACHE: LazyLock<RwLock<Arc<SplitKey>>> = LazyLock::new(Default::default);
             // Drop the lock before entering Rayon. A worker can also
             // serve another verification that needs a wider key.
-            let mut key = CACHE
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut key = CACHE.read().unwrap_or_else(|e| e.into_inner()).clone();
             if key.len() < need {
                 let grown = split_key(rings);
                 let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
@@ -584,7 +658,16 @@ impl Weights {
                 *vk.b4_coefficients.borrow_mut() = split_key(rings);
             }
             let guard = vk.b4_coefficients.borrow();
-            key_eval(&vk.b4_projection, &guard, self, u, x, &z[..wr], &lane, shape)
+            key_eval(
+                &vk.b4_projection,
+                &guard,
+                self,
+                u,
+                x,
+                &z[..wr],
+                &lane,
+                shape,
+            )
         };
         sum.add(pz.mul(shape.z.prefix_weight(r_z)).mul(tau).mul(az))
     }
@@ -652,6 +735,8 @@ mod tests {
             let (_, shape) = layout(&s, 1025, &[]).unwrap();
             let stride = shape.stride() / B4_N;
             let key = coefficients(shape.pack * stride);
+            let split = split_key(shape.pack * stride);
+            let cache = Default::default();
             let weights = Weights::draw(&mut tr, shape.rings());
             let bits = (width as usize)
                 .div_ceil(PM60_D)
@@ -690,19 +775,12 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(
-                    key_eval(
-                        &Default::default(),
-                        &split_key(shape.pack * stride),
-                        &weights,
-                        &u,
-                        &x,
-                        &point,
-                        &lane,
-                        &shape
-                    ),
-                    expected
-                );
+                let eval = |lane: &[E4]| {
+                    key_eval(&cache, &split, &weights, &u, &x, &point, lane, &shape)
+                };
+                assert_eq!(eval(&lane), expected);
+                // The cached coefficient projection is independent of the lanes.
+                assert_eq!(eval(&lane.map(|w| w.add(w))), expected.add(expected));
             }
         }
     }
@@ -742,4 +820,25 @@ fn bridge_limb_contraction_matches_scalar() {
     // The cache can grow within its last block, or serve a shorter prefix.
     assert_eq!(key, split_key(4));
     assert_eq!(key, split_key(5)[..DIGITS]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn contract_avx512_and_avx2_match_scalar() {
+    let key = vec![[0, 1, 0x8000, u16::MAX]; DIGITS];
+    let factors = vec![[[0, 1, 1 << 31, u32::MAX], [u32::MAX, 7, 3, 2]]; DIGITS];
+    for n in [0, 1, 17, DIGITS] {
+        let (k, f) = (&key[..n], &factors[..n]);
+        let expected = contract_scalar(k, f);
+        assert_eq!(contract(k, f), expected);
+        // SAFETY: check both kernels independently, including AVX2 on AVX-512 hosts.
+        unsafe {
+            if has_avx512f::get() {
+                assert_eq!(contract_avx512(k, f), expected);
+            }
+            if has_avx2::get() {
+                assert_eq!(contract_avx2(k, f), expected);
+            }
+        }
+    }
 }

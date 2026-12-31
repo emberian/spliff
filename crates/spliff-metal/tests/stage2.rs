@@ -110,6 +110,14 @@ impl DigitsHandle for Resident<'_> {
         self.0.blocks(key)
     }
 
+    fn upper_blocks(
+        &self,
+        key: &[[u64; 128]],
+        rings: &[[i32; 64]],
+    ) -> Result<Vec<BlockSpectrum>, ProveError> {
+        self.0.upper_blocks(key, rings)
+    }
+
     fn partials(&self, weights: &[E4]) -> Result<Vec<[E4; 64]>, ProveError> {
         self.0.partials(weights)
     }

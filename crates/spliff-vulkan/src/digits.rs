@@ -70,14 +70,17 @@ pub(super) fn upload<'a>(
     };
     // The reader uses Rayon and can re-enter an engine. Do not hold the
     // queue while reading and validating the signed coefficients.
-    let data = source.coefficients()?;
-    let live: Vec<_> = data.iter().map(|r| *r != [0; 64]).collect();
+    // Materialize only one shard, even when the full layer spans millions
+    // of rings. The final shard may end in a partial block.
+    let mut live = Vec::with_capacity(source.rings);
     let mut shards = Vec::with_capacity(storage.len());
-    let gpu = Lease::new(&engine.gpu, MODE).map_err(failure)?;
-    for (j, (bytes, rows)) in storage.into_iter().zip(data.chunks(capacity)).enumerate() {
+    let mut storage = storage.into_iter();
+    source.stripes(capacity, |first, rows| {
+        let bytes = storage.next().ok_or(Layout)?;
+        live.extend(rows.iter().map(|r| *r != [0; 64]));
         let mut ids = Vec::new();
         let mut zero = None;
-        let map = live[j * capacity..][..rows.len()]
+        let map = live[first..]
             .chunks(width / 8)
             .enumerate()
             .map(|(i, group)| {
@@ -92,6 +95,7 @@ pub(super) fn upload<'a>(
                 slot
             })
             .collect();
+        let gpu = Lease::new(&engine.gpu, MODE).map_err(failure)?;
         gpu.bind_aux(Some(&bytes));
         const BATCH: usize = 1 << 16;
         for (i, chunk) in rows.chunks(BATCH).enumerate() {
@@ -118,7 +122,8 @@ pub(super) fn upload<'a>(
             ids,
             map,
         });
-    }
+        Ok(())
+    })?;
     Ok(Box::new(Digits {
         engine,
         shards,
@@ -159,13 +164,13 @@ impl DigitsHandle for Digits<'_> {
         {
             return Err(Unsupported);
         }
-        // At most 96 MiB of key, 32 MiB of spectra and 1.5 MiB of
-        // reduced stripes. Reuse the frequency scratch between tiles.
+        // Reuse 32 MiB of spectra and one flag per ring between tiles.
         const TILE: u32 = 32768;
         let mut gpu = Lease::new(&self.engine.gpu, MODE).map_err(failure)?;
         let ids = gpu.upload_u64(key.as_flattened());
         let spec = ids + MAX_BLOCKS as u32;
-        let partial = spec + TILE * 256;
+        let flags = spec + TILE * 256;
+        let partial = flags + TILE;
         let out = partial + (TILE / 256) * PRODUCT;
         let mut result = Vec::new();
         for (j, shard) in self.shards.iter().enumerate() {
@@ -187,14 +192,14 @@ impl DigitsHandle for Digits<'_> {
                     let index = ids + page as u32 * 512 + first;
                     gpu.dispatch(
                         device::SPECTRUM,
-                        &[index, self.width, spec, shard.rings, 2],
+                        &[index, self.width, spec, shard.rings, 2, flags],
                         self.width / 4,
                         n,
                     );
                     gpu.barrier();
                     gpu.dispatch(
                         device::DIGIT_DOT,
-                        &[spec, partial, self.width, stride as u32, S1_RANK as u32],
+                        &[spec, partial, self.width, stride as u32, S1_RANK as u32, flags],
                         n * self.width / 256,
                         S1_RANK as u32,
                     );
@@ -207,6 +212,7 @@ impl DigitsHandle for Digits<'_> {
                             self.width,
                             0,
                             S1_RANK as u32,
+                            0,
                         ],
                         n,
                         S1_RANK as u32,

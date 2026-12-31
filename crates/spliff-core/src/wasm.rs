@@ -1,9 +1,37 @@
 //! Pair slots or adjacent NTT evaluations in two SIMD lanes.
 use crate::field::{
-    accumulate, eval8, fold128, ntt16::Spectrum, red128_p60, Ring60, INNER_TILE, PM60_D,
+    accumulate, eval8, fold128, ntt16::Spectrum, red128_p60, Ring60, INNER_TILE, P60, PM60_D,
 };
 use core::arch::wasm32::*;
 use core::num::Wrapping as W;
+
+#[inline]
+pub(crate) fn normalize_wasm<const DIV8: bool>(values: &mut [u64]) {
+    let p = u64x2_splat(P60);
+    let times_399 = |v| {
+        let digits = i32x4_shuffle::<0, 2, 1, 3>(v, v);
+        i64x2_extmul_low_u32x4(digits, u32x4_splat(399))
+    };
+    let (pairs, tail) = values.as_chunks_mut::<2>();
+    debug_assert!(tail.is_empty());
+    for pair in pairs {
+        // SAFETY: each pair contains exactly 16 bytes, with no alignment requirement.
+        let x = unsafe { v128_load(pair.as_ptr().cast()) };
+        let y = if DIV8 {
+            // k = -x mod 8. For x < 8P, x + k*2^60 fits in u64.
+            let k = v128_and(i64x2_sub(i64x2_splat(0), x), u64x2_splat(7));
+            let t = i64x2_add(x, i64x2_shl(k, 60));
+            u64x2_shr(i64x2_sub(t, times_399(k)), 3)
+        } else {
+            let lo = v128_and(x, u64x2_splat((1 << 60) - 1));
+            i64x2_add(lo, times_399(u64x2_shr(x, 60)))
+        };
+        // Both paths yield y < 2P, so the signed comparison is exact.
+        let reduced = i64x2_sub(y, v128_and(p, i64x2_ge(y, p)));
+        // SAFETY: write back to the same complete pair.
+        unsafe { v128_store(pair.as_mut_ptr().cast(), reduced) };
+    }
+}
 
 #[inline(never)]
 fn eval(a: &[u64; 16]) -> [v128; 27] {

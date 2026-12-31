@@ -5,44 +5,61 @@ use spliff_verify::links::fold::visit_v;
 
 #[test]
 fn mixed_grids_match_literal_sums_with_and_without_claim() {
-    let mut tr = Transcript::new(&[18;32], &[37;32]);
-    let n=4096;
+    let mut tr = Transcript::new(&[18; 32], &[37; 32]);
+    let n = 4096;
     let mut cols = vec![
-        LinkColumn::Dense((0..n).map(|_|tr.draw_e4(b"a")).collect()),
-        LinkColumn::Scalar((0..n).map(|i| if i%7<2 {0} else {P60-1}).collect()),
-        LinkColumn::Dense((0..n).map(|_|tr.draw_e4(b"b")).collect()),
+        LinkColumn::Dense((0..n).map(|_| tr.draw_e4(b"a")).collect()),
+        LinkColumn::Scalar(
+            (0..n)
+                .map(|i| if i % 7 < 2 { 0 } else { P60 - 1 })
+                .collect(),
+        ),
+        LinkColumn::Dense((0..n).map(|_| tr.draw_e4(b"b")).collect()),
         LinkColumn::Dense(vec![tr.draw_e4(b"short")]),
     ];
-    let terms = [vec![0,1],vec![0,2],vec![0,1,2],vec![2],vec![3,3]]
-        .map(|cols| LinkPoly{coeff:tr.draw_e4(b"c"),cols});
-    let mut rounds=crate::links::grid::Rounds::default();
+    let terms = [vec![0, 1], vec![0, 2], vec![0, 1, 2], vec![2], vec![3, 3]].map(|cols| LinkPoly {
+        coeff: tr.draw_e4(b"c"),
+        cols,
+    });
+    let mut rounds = crate::links::grid::Rounds::default();
     for _ in 0..2 {
-        let expected:Vec<_>=(0..=3).map(|i| {
-            let mut sum=E4::ZERO;
-            for term in &terms {
-                let pairs=cols[term.cols[0]].len()/2;
-                if pairs==0 {
-                    let v=cols[3].at(0);
-                    sum=sum.add(term.coeff.mul(v).mul(v).mul(E4::ONE.sub(E4::from_scalar(i))));
+        let expected: Vec<_> = (0..=3)
+            .map(|i| {
+                let mut sum = E4::ZERO;
+                for term in &terms {
+                    let pairs = cols[term.cols[0]].len() / 2;
+                    if pairs == 0 {
+                        let v = cols[3].at(0);
+                        sum = sum.add(
+                            term.coeff
+                                .mul(v)
+                                .mul(v)
+                                .mul(E4::ONE.sub(E4::from_scalar(i))),
+                        );
+                    }
+                    for h in 0..pairs {
+                        let product = term.cols.iter().fold(term.coeff, |prod, &j| {
+                            let a = cols[j].at(2 * h);
+                            let b = cols[j].at(2 * h + 1);
+                            prod.mul(a.add(b.sub(a).scale(i)))
+                        });
+                        sum = sum.add(product);
+                    }
                 }
-                for h in 0..pairs {
-                    let product=term.cols.iter().fold(term.coeff,|prod,&j|{
-                        let a=cols[j].at(2*h);
-                        let b=cols[j].at(2*h+1);
-                        prod.mul(a.add(b.sub(a).scale(i)))
-                    });
-                    sum=sum.add(product);
-                }
-            }
-            sum
-        }).collect();
-        for claim in [None,Some(expected[0].add(expected[1]))] {
-            let mut grid=vec![];
-            rounds.evaluate(&mut grid,3,claim,&terms,cols.as_slice()).unwrap();
-            assert_eq!(grid,expected);
+                sum
+            })
+            .collect();
+        for claim in [None, Some(expected[0].add(expected[1]))] {
+            let mut grid = vec![];
+            rounds
+                .evaluate(&mut grid, 3, claim, &terms, cols.as_slice())
+                .unwrap();
+            assert_eq!(grid, expected);
         }
-        let x=tr.draw_e4(b"bind");
-        for col in &mut cols { col.bind(x); }
+        let x = tr.draw_e4(b"bind");
+        for col in &mut cols {
+            col.bind(x);
+        }
     }
 }
 
@@ -326,7 +343,10 @@ fn virtual_planes_match_signed_forms_and_reject_bad_carries() {
         vec![(0, 2), (0, -1)],
         vec![(1, 2), (1, -1)],
     );
-    assert_eq!(virtual_bits(&product, &planes), Some(vec![a, b, a & b, a ^ b]));
+    assert_eq!(
+        virtual_bits(&product, &planes),
+        Some(vec![a, b, a & b, a ^ b])
+    );
     planes[3] ^= 1 << 63;
     planes[4] ^= 1 << 63;
     for row in [&half, &full, &wide, &product] {

@@ -140,17 +140,18 @@ impl Matrix<'_> {
                 fill_link_rows(&mut v[..self.l.n[t]], |(i, dst)| {
                     let base = self.index(t, i);
                     let col = &self.w[i % self.l.k];
-                    *dst = partials::limb_dot(limbs, |w,bits| word_slice(col,base+w,bits));
+                    *dst = partials::limb_dot(limbs, |w, bits| word_slice(col, base + w, bits));
                 });
                 v
             }
             Factor::W(weights) => {
                 let mut v = partials::contract_rows(
-                    self.l.n[t], weights,
-                    |u,i| self.wire_bit(t,u,i),
-                    |u,i,bits| word_slice(&self.w[u % self.l.k],self.index(t,u)+i,bits),
+                    self.l.n[t],
+                    weights,
+                    |u, i| self.wire_bit(t, u, i),
+                    |u, i, bits| word_slice(&self.w[u % self.l.k], self.index(t, u) + i, bits),
                 );
-                v.resize(n,F::ZERO);
+                v.resize(n, F::ZERO);
                 v
             }
         }

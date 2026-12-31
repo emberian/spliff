@@ -4,7 +4,8 @@
 #include "field.glsl"
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
-layout(push_constant) uniform Params { uint src,dst,width,stride,ranks; } p;
+layout(std430,binding=0) readonly buffer Flags { uint nonzero[]; };
+layout(push_constant) uniform Params { uint src,dst,width,stride,ranks,flags; } p;
 
 // Split long dot products at the exact 128-bit accumulator bound.
 // A zero stride joins the reduced stripes of one logical block.
@@ -21,7 +22,9 @@ void main() {
     uint src=p.src/2+b*DOT_CHUNK*128+t;
     uint key=(rank*p.stride+(b%stripes)*DOT_CHUNK)*128+t;
     Wide acc=Wide(0ul,0ul);
-    for(uint j=0;j<DOT_CHUNK;j++)
+    for(uint j=0;j<DOT_CHUNK;j++) {
+        if(nonzero[p.flags+b*DOT_CHUNK+j]==0u) continue;
         mac(acc,a[src+j*128],a[key+j*128]);
+    }
     a[p.dst/2+(b*p.ranks+rank)*128+t]=finish60(acc);
 }

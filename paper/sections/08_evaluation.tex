@@ -1,91 +1,145 @@
 \section{Implementation and End-to-End Evaluation}\label{sec:eval}
 
+\subsection{Greedy Generation with Qwen4-35B-A3B}
+
+The complete token experiment proves the causal integer graph of \code{Qwen4-35B-A3B} from the prompt embedding through all 40 decoder layers to the first maximum among 248,320 logits.
+The authenticated Unsloth \code{UD-Q4_K_M} catalog contains \factGraphTensors{} tensors.
+The main decoder uses \factGraphMain{} of them. The remaining 30 serve the optional drafting head.
+The graph includes recurrent state, attention, normalization, routing, expert arithmetic and the vocabulary head.
+
+The public statement contains the 32-byte model root and two length-prefixed lists of 32-bit token identifiers.
+There are zero public intermediate activations.
+The receipt includes randomized boundary commitments and ordered expert addresses, so the reader can fetch the selected pages from the authenticated GGUF weight files.
+The A100 run maps prompt $[9419]$ to $[11]$.
+\Cref{tab:graph} separates the generation and proof interval from self-verification and reading the sealed packet on another CPU.
+
 \begin{table*}[t]
-\caption{Standalone zero-replay end-to-end proving and verification (\texttt{needs\_replay = false}, unbound \texttt{VerifierKey}; rows marked $^\ddagger$ use \texttt{qwen4::verify} against the authenticated public weight provider). Column $K$ gives explicit folding arity per workload; $n$ gives trial count (medians when $n>1$). Rows marked $^*$ come from earlier v0.3.0 snapshots recording header column tags 4 or 6 prior to single-leaf consolidation (\texttt{columns = 3, 5}).}\label{tab:standalone}
-\fontsize{6.9}{8.4}\selectfont\setlength{\tabcolsep}{1.5pt}\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllccrrrrr@{}}
+\caption{Full Q20 causal graph, one sequence per row on an A100-SXM4-40GB with a one-token prompt. Times are seconds. Total includes the forward pass, weight decoding, transfers, chaining and proof generation. Startup, publication and verification are timed separately. Independent readers use one logical CPU each. A dash denotes an unrecorded reader time. Source \texttt{qwen4\_35b\_full\_graph.csv}.}\label{tab:graph}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rrrrrrrrrrr@{}}
 \toprule
-Workload & Platform / engine & Scheme / Prof. & Cols & $K$ & $n$ & Prove (ms) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
+New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Self-check & Native & Wasm32\\\midrule
+\dataset{graph}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+For the two-ID prompt $[9419,1814]$, the proof binds greedy token $0$, exactly the token selected by \code{llama.cpp}.
+The Q20 and reference winners also agree at all three recorded steps on each of the two prompts in \code{qwen4_full_reference.md}.
+For the first prediction on the two-ID prompt, \code{qwen4_proof.md} records a \factGraphCpuStatement{}-byte statement and a \factGraphCpuBytes{}-byte proof.
+Nine workers on a shared Linux CPU took \factGraphCpuProve{}~s to prove after prediction and native verification took \factGraphCpuVerify{}~s.
+
+\paragraph{Component receipts.}
+The MoE experiments expose the block inputs and outputs.
+Their statements cover expert arithmetic at supplied positions.
+With exact GGUF integer accumulators, layer zero at one position took \factLayerZeroS{}~s on 16 EPYC threads and produced \factLayerZeroKiB{}~KiB.
+The 40-block experiments use synthetic inputs and weights requantized to $[-31,31]$.
+
+On M2 Max the 40-block seal for one input took \factMoEMetalS{}~s including self-verification (\factMoEMetalBytes{} bytes).
+On A100 the median of five openings took \factMoECudaS{}~s (\factMoECudaBytes{} bytes), excluding capture, key construction and self-check.
+The independent native reader took \factMoECudaVerify{}~s on one core.
+These clocks and layouts follow \code{co_inference_m2.md} and \code{colab_gpu_qwen4_35b.md}.
+
+\paragraph{Local checks and reduced fixture.}
+Unsealed checks of 4,096 synthetic inputs produced no proof.
+They ran at \factMoEMetalRate{} inputs/s on M2 Max (four panel workers, a 12-thread pool and Metal) and \factMoECudaRate{} inputs/s on A100 (\factMoEVram{}~GiB sampled device peak).
+
+The separate streaming unit test has width four, one layer, top-two routing and eight token identifiers.
+Over four panels of 1,024 inputs the median of five sessions spent \factFixtureOverhead{}~ms on proof bookkeeping and sealing, excluding the forward pass, \factFixtureSetup{}~ms setup and verification.
+The live buffers held \factFixtureBuf{}~KiB and the receipt occupied \factFixtureKiB{}~KiB (\code{co_inference_4096.csv}).
+
+\subsection{Circuit Receipts}
+
+The Rust prover consumes an encoded relation, a statement and packed inputs.
+A standalone verifier uses the public key and statement.
+The degree-eight arithmetic uses three levels of Karatsuba multiplication, with 27 base products per multiplication~\cite{odagiri}.
+The standalone GPU measurements include proof serialization.
+\Cref{tab:standalone} keeps the times and lengths of each run together.
+
+\begin{table*}[t]
+\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The delegation $^*$ is a folded measurement with decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrr@{}}
+\toprule
+Circuit & Platform & Path & $K$ & Prove (ms) & Size (KiB) & Verify (ms)\\\midrule
 \dataset{standalone}
 \bottomrule
 \end{tabular*}
 \end{table*}
 
+For SHA-256 the matching $\factPcsStripe{}$-ring configuration took \factRtxNarrowMS{}~ms and \factRtxNarrowKiB{}~KiB in the same experiment (\code{rtx3080_standalone_turbo.csv}).
+On RX 6750 XT, moving B4 commitments and non-leaf range work to the GPU changed the AMDVLK time from \factRxHost{} to \factRxDevice{}~ms. RADV took \factRxRadv{}~ms for the GPU path.
+Each driver and configuration supplied one SHA-256 run (\code{RX6750XT.md}).
+
+\paragraph{Applications.}
+The RV64IM measurements in \cref{tab:rv64im} separate active from padded width.
+The Solana relation for slot \factSlot{} covers one selected 38-instruction sBPFv3 transfer. Other journal entries enter as account changes.
+One 16-worker run with load average \factSlotLoad{} took \factSlotProve{}~s to prove, excluding preparation and I/O, with \factSlotRSS{}~GiB peak resident memory.
+The relation occupied \factSlotRelation{}~MB and the receipt \factSlotBytes{} bytes.
+The first timed native verification took \factSlotVerify{}~s on one core.
+
+The two-child direct recursion benchmark used a \factParentKey{}-byte program expanding to a \factParentExpanded{}~MB relation.
+The prover took \factParentProve{}~ms on 16 workers and \factParentMany{}~ms on 48, one run each.
+First-use verification including expansion took \factParentFirst{}~ms natively and \factParentFirstWasm{}~ms in Wasm.
+Warm one-core medians over three calls were \factParentNative{} and \factParentWasm{}~ms respectively (\code{recursion_v03.csv}).
+
+The collaborative experiment ran three parties sequentially in one process on a single core without a network.
+For $K=1{,}024$ the Gram phase took \factGramMS{}~ms.
+For SIMON-128 the parties returned the trace to its owner, who produced the proof alone. This path took \factOwnerMS{}~ms (\code{co_spliff.csv}, five trials).
+
+\subsection{Paired Scheduling and Direct Verification}
+
+\Cref{tab:fleet} separates dynamic replay scheduling from resident standalone proving, in which the accelerator retains the input trace.
+Adding CPU workers to the discrete Radeon lost every replay pair. Adding Vulkan on Ryzen AI 9 won every pair against the CPU alone.
+A further XDNA~2 neural processor increased median paired cost. Enabling a device also reserves a feeder thread.
+For resident B4 on RTX 3080 the two arms split the wins.
+
 \begin{table*}[t]
-\caption{Replay-bound proving for 65,536 SHA-256 compressions at folding arity $K=128$ (512-panel 64,260-wire or 171-panel 20,562-wire layout; \texttt{VK} denotes Vulkan). Total includes Stage~1 panel reduction and PM60 opening, excluding setup, independent replay, and verification. Size is the median of the faster engine; Ratio A/B compares marginal medians, while Paired $\Delta$ gives the median within-pair difference $\operatorname{median}_i(A_i-B_i)$.}\label{tab:fleet}
-\fontsize{7.5}{9.1}\selectfont\setlength{\tabcolsep}{2.2pt}\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrllrrrrrrr@{}}
+\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
+\fontsize{7.7}{9.5}\selectfont\setlength{\tabcolsep}{1.8pt}\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llllrrrrr@{}}
 \toprule
- & & & & & \multicolumn{2}{c}{Total (ms)} & \multicolumn{2}{c}{Stage~1 (ms)} & Size & Ratio & Paired $\Delta$\\
-\cmidrule(lr){6-7}\cmidrule(lr){8-9}
-Host & Panels & $n$ & A & B & A & B & A & B & KiB & A/B & ms\\\midrule
+Path & Platform & A & B & Pairs & A (ms) & B (ms) & Difference & B wins\\\midrule
 \dataset{fleet}
 \bottomrule
 \end{tabular*}
 \end{table*}
 
-We evaluate the Rust workspace across four recorded measurement boundaries: standalone zero-replay proving and verification across CPU, GPU, and TPU devices (\cref{tab:standalone}), replay-bound multi-device SHA-256 scheduling (\cref{tab:fleet}), one-core native and WebAssembly direct verification (\cref{tab:verifier}), and same-silicon peer comparisons on a 48-vCPU AMD EPYC Milan server (\cref{tab:peers}).
-
-\subsection{Architecture and Multi-Device Execution}
-
-Applications supply an encoded \code{.srel} bundle, a public statement, and packed hint streams to a unified prover (\code{FusedTableEngine}) across CPU (AVX2, AVX-512/GFNI/IFMA, and ARM NEON), CUDA (Ampere BMMA and IMMA), Vulkan (RADV and AMDVLK), Metal~4, JAX on Cloud TPU~v5e, and the AMD XDNA~2 NPU.
-Standalone direct (\code{columns = 1}), PM60 folded (\code{columns = 3}), and rank-6 B4 folded (\code{columns = 5}) receipts verify from the relation and statement alone via \code{VerifierKey::verify}, whereas replay-bound composite runs (\code{columns = 0}) pair Stage~1 panel reduction with a replay-checked PM60 opening via \code{with_fold_binding}.
-For $\E=\F_p[X]/(X^8-\zeta)$ multiplication, three Karatsuba levels execute $27$ wide products in \code{spliff-core} (cf.\ bilinear rank bounds in Odagiri~\cite{odagiri}), while $\E_4$ streaming dot products accumulate $64$ nine-product Karatsuba leaves in $\Z/2^{128}\Z$ before reducing once modulo $P_{60}$.
-
-\subsection{Standalone End-to-End Proving Across Devices and Applications}
-
-\Cref{tab:standalone} reports standalone zero-replay (\code{needs_replay = false}) proving and verification with explicit column arity $K$.
-On direct workloads (\code{columns = 1}), single-row shielded transfers and 16-of-24 threshold delegations prove in $10.0$--$112.1$~ms on Core i9-12900.
-For streaming two-sided co-inference over $4{,}096$ tokens ($P=4$ epochs of $K=1{,}024$ on the authenticated reduced GGUF checkpoint), live bit-plane and selector storage remains fixed at \factCoInfBufKiB{}~KiB ($24.8$~MiB process RSS), spending \factCoInfSidecarMS{}~ms in-band and \factCoInfSealMS{}~ms in \code{seal()} (\factCoInfTotalMS{}~ms total, \factCoInfTokPerSec{} proved tokens/s) for a \factCoInfKiB{}~KiB direct hiding receipt verified in \factCoInfNativeMS{}~ms natively and \factCoInfWasmMS{}~ms in Wasm SIMD128.
-
-On standalone folded 65,536-instance hash batches over RTX 3080 ($K=1{,}024$, \code{columns = 5}, wide 8,192-ring adaptive PCS blocks), SHA-256 proves in \factRtxWideShaMS{}~ms (\factRtxWideShaRate{} compressions/s, \factRtxWideShaKiB{}~KiB, \factRtxWideShaVerifyMS{}~ms 1-core verify; \factRtxResBfourMS{}~ms and \factRtxResBfourKiB{}~KiB on 2,048-ring blocks), BLAKE3 in \factRtxWideBlakeMS{}~ms, SIMON-128 in \factRtxWideSimonMS{}~ms, and 24-round Keccak-$f[1600]$ in \factRtxWideKeccakMS{}~ms (\factRtxWideKeccakKiB{}~KiB, \factRtxWideKeccakVerifyMS{}~ms verify), compared with \factRtxResPmsixtyMS{}~ms on resident PM60 SHA-256 ($K=128$, \factRtxResPmsixtyKiB{}~KiB, \factRtxResPmsixtyVerifyMS{}~ms verify).
-On Radeon RX 6750 XT (AMDVLK), moving signed-byte radix-4 commitments and non-leaf range grids onto the GPU proves 65,536-row B4 SHA-256 in $8{,}467.9$~ms ($10{,}831.0$~ms on RADV), down from \factStandaloneShaMS{}~ms in the earlier host-opening snapshot (\factStandaloneShaKiB{}~KiB, \factStandaloneShaVerifyMS{}~ms verify on Core i9 + RX 6750 XT; \factStandaloneRyzenMS{}~ms on 3-core Ryzen AI~9).
-On one Cloud TPU~v5e (\factTpuMxuTops{}~INT8 TOPS, \factTpuHbmGBs{}~GB/s HBM), standalone $K=1{,}024$ B4 SHA-256 ($65{,}536$ rows) proves in \factTpuStandaloneShaMS{}~ms, while $K=256$ replay reduction takes \factTpuReplaySixteenDeviceMS{}~ms device (\factTpuReplaySixteenWallMS{}~ms wall) at $16{,}384$ rows and \factTpuReplaySixtyFourWallMS{}~ms wall at $65{,}536$ rows.
-
-Across application suites on AMD EPYC Milan, shared-SSA RV64IM block compilation keeps all eight guests between \factRvMinBitsInsn{} and \factRvMaxBitsInsn{} active committed bits/instruction ($<100$~b/i throughout; \cref{tab:rv64im} in \cref{app:secondary}), proving $65{,}536$-instruction SHA-256 (\factRvShaBitsInsn{}~b/i, \factRvShaKiB{}~KiB) in \factRvShaProveMS{}~ms on \factRvThreads{} threads (\factRvShaVerifyMS{}~ms 1-core verify) and $15{,}138{,}816$-instruction compiled rollups at \factRvRollupMHz{}~MHz (\factRvRollupProveMS{}~ms, \factRvRollupKiB{}~KiB).
-Two-child direct recursive product verification ($40.8$~M active wires, 43-byte \code{SRPG} key) proves in \factRecDirectTwoMS{}~ms on 16 threads (\factRecDirectTwoKiB{}~KiB, \factRecDirectTwoNativeMS{}~ms native and \factRecDirectTwoWasmMS{}~ms Wasm 1-core verify; split pair \factRecSplitTwoMS{}~ms, \factRecSplitTwoKiB{}~KiB).
-For 40-layer 256-expert \code{Qwen4-35B-A3B} (Unsloth \code{UD-Q4\_K\_M}, 32.36B integer weights), layer-0 proving takes \factUnslothLayerZeroS{}~s (\factUnslothLayerZeroKiB{}~KiB) on 16 EPYC threads; 40-layer $4{,}096$-token local two-sided checks run in \factQwenMtwoLocalS{}~s (\factQwenMtwoTokS{}~tok/s) on Apple M2 Max (4 CPU + Metal) and \factAonehundredLocalS{}~s (\factAonehundredTokS{}~tok/s wall, \factAonehundredCheckTokS{}~tok/s kernel check, $33.2$~GiB VRAM) on one NVIDIA A100-SXM4-40GB; and full 40-layer 1-token linked MoE receipts seal in \factQwenOneTokSealMS{}~ms on M2 Max (\factQwenOneTokKiB{}~KiB, \factQwenOneTokVerifyMS{}~ms verify) and \factAonehundredReceiptMS{}~ms on NVIDIA A100 (\factAonehundredReceiptKiB{}~KiB, \factAonehundredVerifyMS{}~ms 1-core Xeon native and \factAonehundredWasmMS{}~ms Wasm verify).
-A 48-table Solana slot receipt (Ed25519, BLS12-381 FastFinal pairing, BLAKE3 lattice, Twist memory, and sBPFv3 transfer) proves in \factSolanaSlotProveS{}~s (\factSolanaSlotKiB{}~KiB, \factSolanaSlotNativeMS{}~ms 1-core verify).
-In \code{co-SPLIFF} (3 sequential parties on one core), the archived direct transfer took \factCoShieldedMS{}~ms ($15$ online rounds, $31{,}302$~B, \factCoShieldedUS{}~$\mu$s verify), 68-round SIMON128/128 owner-finalized proving took \factCoSimonMS{}~ms (\factCoSimonKiB{}~KiB), and the hidden Gram stage ($N=256$) took \factCoSmallMS{}~ms ($K=128$) and \factCoLargeMS{}~ms ($K=1{,}024$) in one broadcast round.
-
-\subsection{Replay-Bound Multi-Device Scheduling and One-Core Verification}
+\Cref{tab:verifier} reports the four direct profiles of the local v0.3.0 release build.
+The native and WebAssembly (Wasm) drivers read identical transfer receipts with a prepared key.
+The recorded hashes in \code{paper/bench/verification.csv} identify the module and each packet.
 
 \begin{table*}[t]
-\caption{Standalone direct verification of one SPL transfer row (338 wires, 18 equations, \texttt{SPLF60} v2) on one M2 Max core. Native Rust and zero-import Wasm SIMD128 (\factWasmBytes{} B module) verify identical receipt bytes over 200 warm trials after 20 warm-ups, excluding key preparation. Tags 3 and 4 reflect the archived rank-24, 72-ring cohort prior to the rank-26, 78-ring parameter bump (\cref{tab:profiles}).}\label{tab:verifier}
+\caption{One direct SPL transfer on Apple M2 Max. Each driver used one worker without core pinning, 20 warm-ups and 200 timed verifications. Load average at launch was \factVerifyLoad{}. Node \factVerifyNode{} ran the \factVerifyModule{}-byte SIMD128 module with zero imports. Timings in milliseconds, excluding key preparation.}\label{tab:verifier}
 \smalltable\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrr@{}}
 \toprule
-&&&&\multicolumn{2}{c}{Receipt}&\multicolumn{2}{c}{Native (ms)}&\multicolumn{2}{c}{Wasm SIMD128 (ms)}\\
-\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
-Profile & Rank & Base secret & Base $k$ & Bytes & KiB & Median & p95 & Median & p95\\\midrule
+Tag & Profile & Rank & Secret rings & Bytes & Native & Native p95 & Wasm & Wasm p95\\\midrule
 \dataset{verifier}
 \bottomrule
 \end{tabular*}
 \end{table*}
 
+\subsection{Published Benchmarks}
+
+\Cref{tab:peers} groups the measurements by the statement each prover checks.
+Padded trace rows, guest instructions and independent compressions count different operations.
+The SPLIFF hash statement publishes each result. The VM and aggregation rows use the public inputs of the cited systems.
+
 \begin{table*}[t]
-\caption{Same-silicon peer measurements on a shared 48-vCPU AMD EPYC Milan server (24 physical cores, 184 GiB RAM, \texttt{rustc} 1.99.1; 1 trial per cell, 1-core verification pinned to CPU~0). SPLIFF hash trials use folding arity $K=128$ with public per-instance outputs and \texttt{ZeroAbortZk}; Binius64 M4 and Plonky3 omit per-instance digest lists from public inputs. Rows marked $^\dagger$ ran above the 12-busy-vCPU host-contention threshold.}\label{tab:peers}
-\fontsize{6.9}{8.4}\selectfont\setlength{\tabcolsep}{1.5pt}\centering
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllllrrrr@{}}
+\caption{Published costs and hardware. Linked system names identify the benchmark reports. Throughput for guest code counts executed instructions except where the source reports padded rows.}\label{tab:peers}
+\smalltable
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.28\textwidth} Y@{}}
 \toprule
-Workload & System & PQ & ZK & Statement / setup scope & 16t (ms) & 48t (ms) & Size (KiB) & Verify (ms)\\\midrule
-\dataset{peers}
+System and source & Hardware and workload & Reported measurement\\\midrule
+Binary Jolt~\cite[Tables 21--23]{jolt} & M5 Max, 18 threads, RV64IM only & 5.7--24.7 million instructions/s on programs executing at least four million instructions.\\
+Lattice Jolt~\cite{kestrel} & 16-core CPU, 14 RISC-V workloads & Up to 2.65 million cycles/s with Kestrel. Compact mode yields 78--90 kB, fast mode verifies in 4.5--7.5 ms.\\
+\href{https://eprint.iacr.org/2026/1983}{Jolt with Akita} (Table 7) & M4 Max, 16 cores, SHA-256 chain & 75.05 s for $2^{27}$ padded rows, median of three, excluding tracing, preprocessing and setup.\\
+\href{https://github.com/leanEthereum/leanVM}{EF leanVM} & M4 Max CPU, 1,300 leanXMSS signatures & 709 ms proving, 249.3 KiB, 7.575 ms verifying.\\
+\href{https://github.com/a16z/dovetail}{Dovetail} & M5 Max, 18 threads, 256 ML-DSA-44 signatures & 165 ms proving, 106,269 bytes, 23.6 ms verifying on one thread. Medians of 24 cold runs.\\
+\href{https://www.irreducible.com/posts/announcing-binius64}{Binius64} & AWS c7i.8xlarge, multithreaded ECDSA \texttt{ethsign} & 557.73 ms proving after 9.57 ms witness generation, 187.75 KiB, 33.65 ms verifying.\\
+\href{https://plonky3.github.io/Plonky3-recursion/appendix/benchmark.html}{Plonky3} & M4 Pro, 14 cores, 1,000 Keccak hashes & 707 ms for the base proof over KoalaBear, before recursion.\\\midrule
+SPLIFF v0.3.0 & RTX 3080, 65,536 SHA-256 compressions & \factRtxWideRate{} compressions/s for the standalone B4 run in \cref{tab:standalone}.\\
 \bottomrule
-\end{tabular*}
+\end{tabularx}
 \end{table*}
-
-\Cref{tab:fleet} compares single-device and multi-device replay-bound proving of $65{,}536$ SHA-256 compressions ($K=128$).
-Across all $14$ engine groups, the median within-trial difference between total proving and Stage~1 panel reduction ranged from \factOpenMinMS{} to \factOpenMaxMS{}~ms.
-Adding $21$ Core i9 AVX2/VNNI workers to RX 6750 XT Vulkan speeds proving by $1.44\times$ (\factCompactVulkanSoloMS{} to \factCompactVulkanMS{}~ms on $171$ panels), and combining Zen~5 AVX-512, Radeon 890M Vulkan, and the XDNA~2 NPU speeds Ryzen AI~9 CPU proving by $1.80\times$ (\factCompactRyzenCpuMS{} to \factCompactRyzenMS{}~ms).
-On discrete-bandwidth GPUs with slower host links, solo GPU wins (RTX 3080 \factCudaFullMS{} vs.\ \factCudaSharedFullMS{}~ms; M2 Max Metal \factMetalFullMS{} vs.\ \factMetalSharedFullMS{}~ms).
-In the final row isolating XDNA~2 ($5$--$6$ of $171$ panels) against CPU+Vulkan on Ryzen AI~9, the marginal medians (\factNpuMargA{} vs.\ \factNpuMargB{}~ms, ratio $1.10$, difference \factNpuMargDiff{}~ms) straddle a thermal step at Trial~3, whereas the paired within-trial median gain across the five alternating pairs is $+$\factNpuGainOneDec{}~ms (\factNpuGain{}~ms exact, winning \factNpuWins{} of $5$ pairs), as shown side-by-side in the final two columns of \cref{tab:fleet}.
-
-\Cref{tab:verifier} measures 1-core standalone direct verification on Apple M2 Max across $200$ warm trials: \code{CompactZk} (\factDirect{}~B, \factCompactKiB{}~KiB) verifies in \factNative{}~ms natively and \factWasm{}~ms in zero-import Wasm SIMD128 (\factWasmBytes{}~B module); normalized \code{ZeroAbortZk} adds $1.33$~KiB and $0.032$~ms native median time; and archived tags 3 and 4 (\factLhlKiB{}--\factLhlSeventyTwoKiB{}~KiB, $0.880$--$0.886$~ms) differ by $23$~bytes from fresh random mask draws in Rice coding (tag~4 retains a distinct wire identifier for identical parameters to tag~3).
-
-\subsection{Same-Silicon Peer Comparison}
-
-\Cref{tab:peers} compares SPLIFF against seven peer implementations on the same 48-vCPU AMD EPYC Milan host across $231$ verified runs (shared host; $^\dagger$ marks runs exceeding the background contention threshold, and statement coverage and ZK modes differ across rows as labeled).
-On standalone $2^{26}$-bit multilinear PCS openings (48 threads), SPLIFF's raw non-hiding PCS harness finishes in \factPeerPcsSpliffMS{}~ms ($486$~MiB peak RSS, $163.7$~ms commit + $178.8$~ms open, \factPeerPcsSpliffKiB{}~KiB) versus \factPeerPcsAkitaMS{}~ms ($3{,}464$~MiB RSS, $99.2$~ms commit + $898.4$~ms open, \factPeerPcsAkitaKiB{}~KiB) for Akita~\cite{kestrel} ($2.91\times$ faster at 48 threads and $7.1\times$ lower RSS, with $2.95\times$ larger raw opening; on 1 thread Akita leads at $4.48$~s vs.\ $5.45$~s).
-On 65,536-instance hash batches ($K=128$, public outputs and ZK enabled on SPLIFF), SPLIFF produces the smallest receipts in all $18$ original hash groups ($172.1$--$208.7$~KiB vs.\ $469.5$--$514.6$~KiB for transparent Binius64 M4~\cite{binius} and $1{,}558$--$3{,}951$~KiB for transparent Plonky3), while transparent data-parallel Binius64 M4 and Plonky3 prove faster without per-instance public output lists.
-On 65,535-instruction RV64IM guests (common flat ELF), transparent Binary Jolt~\cite{jolt} has the fastest proving and verification ($73.4$--$88.7$~ms, $5.3$--$5.6$~ms verify) and non-post-quantum Jolt Dory~\cite{dory} has the smallest proofs ($73.6$--$79.5$~KiB); SPLIFF's pre-compact snapshot had incomplete virtual-operand VM constraints ($1{,}993$--$8{,}976$~ms), whereas shared-SSA block compilation (\cref{tab:rv64im}) cuts SHA-256 width to \factRvShaBitsInsn{}~b/i (\factRvShaProveMS{}~ms on \factRvThreads{} threads, \factRvShaKiB{}~KiB; $1{,}634.4$~ms at $82.67$~b/i on 8 threads pre-SSA).
-On post-quantum signatures, SPLIFF yields $2.44\times$ smaller single SLH-DSA-SHA2-128s~\cite{slh} proofs than Binary Jolt ($164.66$ vs.\ $401.34$~KiB, comparable 48-thread time) and $1.84\times$ faster 1-core verification than Dovetail on $256$ ML-DSA-44~\cite{fips204} records ($43.10$ vs.\ $79.24$~ms), while native aggregators Dovetail ($469.7$~ms) and Aerie ($328.0$~ms for $256$ Falcon-512 records) prove faster than table- or guest-level circuits.

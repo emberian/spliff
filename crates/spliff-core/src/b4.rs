@@ -152,7 +152,11 @@ fn stages<const INV: bool>(
     mut group: impl FnMut(&mut [u32], &mut [u32], [u32; 2]),
 ) {
     for i in 0..steps.len() {
-        let step = if INV { steps.end - 1 - i } else { steps.start + i };
+        let step = if INV {
+            steps.end - 1 - i
+        } else {
+            steps.start + i
+        };
         let n = 1 << step;
         let half = 128 >> step;
         for (pair, &w) in a.chunks_exact_mut(2 * half).zip(&roots[n..2 * n]) {
@@ -174,7 +178,11 @@ fn scalar<const P: u32, const INV: bool>(
             // Shoup accepts the entire u32 range, including this lazy difference.
             let diff = *x + P - b;
             *x = reduce::<P>(*x + b);
-            *y = if INV { mul_root::<P>(diff, w) } else { reduce::<P>(diff) };
+            *y = if INV {
+                mul_root::<P>(diff, w)
+            } else {
+                reduce::<P>(diff)
+            };
         }
     });
 }

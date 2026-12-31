@@ -46,7 +46,7 @@ impl Twist for Matrix<'_> {
         self.address(t, u, chunks)
     }
     fn twist_word(&self, t: usize, u: usize, w: usize, bits: usize) -> u64 {
-        word_slice(&self.w[u % self.l.k], self.index(t,u)+w,bits)
+        word_slice(&self.w[u % self.l.k], self.index(t, u) + w, bits)
     }
 }
 
@@ -62,23 +62,24 @@ pub(crate) trait Twist: Sync {
         // Old and new bits can be interleaved. Group the signed integer
         // coefficients once, without assuming any particular wire order.
         let mut wires = mem.delta_wires.clone();
-        wires.sort_unstable_by_key(|&(i,_)| i);
+        wires.sort_unstable_by_key(|&(i, _)| i);
         let mut limbs = Vec::new();
-        for group in wires.chunk_by(|&(i,k), &(j,l)| {
-            i.checked_add(1) == Some(j) && k.checked_mul(2) == Some(l)
-        }) {
+        for group in wires
+            .chunk_by(|&(i, k), &(j, l)| i.checked_add(1) == Some(j) && k.checked_mul(2) == Some(l))
+        {
             for limb in group.chunks(64) {
-                let (w,k) = limb[0];
+                let (w, k) = limb[0];
                 if k != 0 {
-                    limbs.push((w as usize,limb.len(),i128::from(k)));
+                    limbs.push((w as usize, limb.len(), i128::from(k)));
                 }
             }
         }
         let mut result = vec![0; layout.n[t]];
-        fill_link_rows(&mut result, |(u,dst)| {
-            let sum = limbs.iter().map(|&(w,bits,c)| {
-                c * i128::from(self.twist_word(t,u,w,bits))
-            }).sum();
+        fill_link_rows(&mut result, |(u, dst)| {
+            let sum = limbs
+                .iter()
+                .map(|&(w, bits, c)| c * i128::from(self.twist_word(t, u, w, bits)))
+                .sum();
             *dst = signed60(sum);
         });
         result
@@ -135,20 +136,24 @@ pub(crate) trait Twist: Sync {
         let t = mem.accessor_table as usize;
         let offsets: Vec<_> = reads.iter().map(|r| r.offset).collect();
         let lanes = reads.len() + 1;
-        let n = 1 << row_log(layout,t);
+        let n = 1 << row_log(layout, t);
         let single = mem.addr_chunks.is_empty() && offsets.iter().all(|&v| v == 0);
-        let events = if single { Vec::new() } else { self.events(id, &offsets)? };
+        let events = if single {
+            Vec::new()
+        } else {
+            self.events(id, &offsets)?
+        };
         let mut values = vec![F::ZERO; layout.n[t].checked_mul(lanes)?];
         for (j, read) in reads.iter().enumerate() {
             // Fold the coefficient into the high equality weights. Each
             // live row requires only one product and no padded write.
-            let (lo,hi) = read.pt.split_at(read.pt.len().min(8));
+            let (lo, hi) = read.pt.split_at(read.pt.len().min(8));
             let low = eq_table(lo);
             let high = eq_table(hi);
-            let stride = low.len()*lanes;
-            let fill = |(i,block): (usize, &mut [F])| {
+            let stride = low.len() * lanes;
+            let fill = |(i, block): (usize, &mut [F])| {
                 let weight = read.coeff.mul(high[i]);
-                for (row,&x) in block.chunks_exact_mut(lanes).zip(&low) {
+                for (row, &x) in block.chunks_exact_mut(lanes).zip(&low) {
                     row[j] = weight.mul(x);
                 }
             };
@@ -158,8 +163,8 @@ pub(crate) trait Twist: Sync {
                 values.chunks_mut(stride).enumerate().for_each(fill);
             }
         }
-        for (row,delta) in values.chunks_exact_mut(lanes).zip(self.deltas(id)) {
-            row[lanes-1] = F::from_scalar(delta);
+        for (row, delta) in values.chunks_exact_mut(lanes).zip(self.deltas(id)) {
+            row[lanes - 1] = F::from_scalar(delta);
         }
         // Width zero goes straight to the time reduction, which reads
         // values in original order and needs no sorted event streams.

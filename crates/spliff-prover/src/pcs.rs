@@ -255,15 +255,20 @@ pub(crate) fn checked_ring(ring: [i32; PM60_D], bias: i32) -> Option<[i16; PM60_
 /// suffix of each plane represents the absent blocks of a ragged level.
 #[cfg(not(target_family = "wasm"))]
 fn spectrum_level(blocks: Vec<crate::stage1::BlockSpectrum>, stride: usize) -> Vec<[i32; PM60_D]> {
-    let images: Vec<_> = blocks.into_par_iter()
-        .map(|row| row.map(PcsKey::finish_frequency_dot)).collect();
+    let images: Vec<_> = blocks
+        .into_par_iter()
+        .map(|row| row.map(PcsKey::finish_frequency_dot))
+        .collect();
     let mut out = vec![[0; PM60_D]; PCS_GAMMA * stride];
-    out.par_chunks_exact_mut(stride).enumerate().for_each(|(plane, dst)| {
-        let shift = 15 * (plane % PCS_DIGITS);
-        for (row, image) in dst.iter_mut().zip(&images) {
-            *row = image[plane / PCS_DIGITS].map(|x| ((x >> shift) & 32767) as i32 - DIGIT_SHIFT as i32);
-        }
-    });
+    out.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(plane, dst)| {
+            let shift = 15 * (plane % PCS_DIGITS);
+            for (row, image) in dst.iter_mut().zip(&images) {
+                *row = image[plane / PCS_DIGITS]
+                    .map(|x| ((x >> shift) & 32767) as i32 - DIGIT_SHIFT as i32);
+            }
+        });
     out
 }
 
@@ -307,9 +312,12 @@ impl PcsTree {
                 return Err(crate::ProveError::Layout);
             }
             if let Some(out) = next.as_deref_mut() {
-                for (j, row) in spectra.into_iter().enumerate() {
-                    let image = row.map(PcsKey::finish_frequency_dot);
-                    put_image(out, stride, first + j, &image);
+                let images: Vec<_> = spectra
+                    .into_par_iter()
+                    .map(|row| row.map(PcsKey::finish_frequency_dot))
+                    .collect();
+                for (j, image) in images.iter().enumerate() {
+                    put_image(out, stride, first + j, image);
                 }
             }
         }

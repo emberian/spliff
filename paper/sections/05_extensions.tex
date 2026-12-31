@@ -1,58 +1,77 @@
 \section{Collaborative Proving, Streaming Co-Inference, and Direct-Receipt Recursion}\label{sec:extensions}
 
-Because $\gram$ folds $K$ columns over $\Z$ before any field round, three protocol extensions follow directly from \cref{sec:fold,sec:closure}: three-party replicated-share proving folds columns with zero inter-party traffic; causal streaming sessions fold token panels online in $O(1)$ live witness RAM while opening precommitted weights once; and a folded parent circuit verifies direct one-column child receipts without bit-level multiplication gates.
+The order of operations in \cref{fig:receipt} determines which data a prover must hold together.
+A column fold is linear, so its inputs may be shared across parties or arrive in successive batches.
+A direct verifier can itself supply integer rows to another batch.
 
-\subsection{Three-Party Collaborative Proving (\texttt{co-SPLIFF})}
+\subsection{Three-Party Proving}
 
-Consider three parties connected by pairwise private channels and authenticated broadcast under at most one passive corruption.
-Under replicated secret sharing (\code{REP3}~\cite{repthree}), party $p\in\{0,1,2\}$ holds components $(V_p,V_{p+1})$ of $V=V_0+V_1+V_2$ (indices modulo $3$), so any bilinear map decomposes into three local cross-sums without length-$N$ Beaver triples.
-
-\paragraph{Local Gram shares, tape-only fold check, and local column folding.}
-Setting $G_p=V_p\tp V_p+V_p\tp V_{p+1}+V_{p+1}\tp V_p$ gives
+Split the $8\times2$ wire matrix $V$ of $\mathsf{Ex}$ as $V_0+V_1+V_2$.
+In replicated secret sharing (REP3)~\cite{repthree}, party $i$ holds $V_i,V_{i+1}$, with indices modulo three.
+Giving each party its square and both orders of its cross term covers every product once.
+For $G_i=V_i\tp V_i+V_i\tp V_{i+1}+V_{i+1}\tp V_i$,
 \begin{equation}\label{eq:rep3gram}
- G_0+G_1+G_2 = V\tp V
- \qquad\text{over }\Z ,
+ \sum_{i=0}^2 G_i=V\tp V .
 \end{equation}
-with each $G_p$ symmetric (splitting $\mathsf{Ex}$'s $8\times 2$ witness matrix across three parties reconstructs $G=\bigl(\begin{smallmatrix}4&1\\1&3\end{smallmatrix}\bigr)$ locally).
-With pairwise PRF masks $m_p=r_{p,p+1}-r_{p-1,p}$ summing to zero, translating the unseen honest-edge coin $r_{1,2}$ bijectively simulates the masked broadcast modulo any $M>0$ against one corrupted party.
-To avoid revealing column Hamming weights on $\diag(G)$, the folded Gram experiment commits to masked shares, draws $\Alpha$, folds $(W_0+W_1+W_2)\Alpha=\sum_p W_p\Alpha$ with zero communication, and broadcasts only the masked difference packet
-\[
- \Alpha\tp(G_p+m_p)\Alpha - G_{Z,p} + c_p = \Alpha\tp m_p\Alpha + c_p ,
-\]
-which depends solely on party $p$'s edge tapes and sums to zero across the three parties.
+In the example this reconstructs the same two diagonal entries and overlap as before.
+Each party folds its own shares locally.
+Pairwise random tapes supply differences of adjacent masks whose sum is zero.
+Subtracting the Gram shares of the folded wires from the folded Gram shares leaves only these masks in the broadcast.
 
-\paragraph{Masked direct receipts.}
-For an unlinked single-table relation (up to $16$ sumcheck rounds), the input owner distributes replicated \textsc{xor} hint shares, gates evaluate by multiplicative depth, and one conversion exchange lifts bits to $\F_p$ via shared mixed-domain bits~\cite{dabits}.
-Under dedicated wire tag~5 (\code{CoSpliffZk}, with rank~$26$, $109$ free secret rings, Rice $k=30$, lift operator cutoff $24$, and a $112{,}000$-byte cap), each row round broadcasts three masked \code{Slot8} evaluations ($192$ bytes per party, omitting $g(1)$ on the wire).
-One honest party's four-limb radix-$2^{15}$ group adds an exactly uniform $\F_p$ pad hiding each opened tie and sumcheck value from the other two parties.
-Each response attempt uses one mask exchange: shared 26-bit uniform masks $u_i\in[0,2^{26})$ undergo an \code{REP3} inner-box test checking $\beta\le u_i+(cW)_i$ and $u_i+(cW)_i<2^{26}-\beta$ at $\beta=128\ge\norm{c}_1$, accepting $2^{26}-256$ masks independently of the binary witness via a 1-to-1 mask bijection.
-In parallel, each party masks its short contribution $s_p$ with a discrete Gaussian of width $\sigma=2^{29}$ ($\sigma\ge 36\cdot 24\norm{s_p}_2$) and runs local rejection sampling, opening $z=z_0+z_1+z_2$ only when all four accept bits equal $1$.
-For a fixed challenge on common unclamped acceptance, the public pads and data admit exact couplings and an honest short response has mass $D(z_p)/M$. Under the Gaussian ratio bound, the probability of any local clamp in an attempt is below $2^{-100}$. The key-averaged TV bounds below $2^{-128}$ use 13-bit salt entropy for the root and 30-bit mask entropy for a rejected image, with the slot collision and rejection hypotheses of \cref{sec:formal}.
+\paragraph{Direct opening.}
+In the tag-5 protocol, co-SPLIFF, the owner shares its input bits and the parties use mixed-domain bits~\cite{dabits} to convert to $\F_p$.
+The response shift could move a uniform mask past the edge of its sampling interval.
+Restricting outputs to the common interior gives every acceptable value one preimage for every shift.
 
-\subsection{Streaming Two-Sided Co-Inference and Expert Bucketing}
+For a binary witness the shift magnitude is bounded by $\norm{c}_1\le128$.
+A uniform 26-bit mask therefore gives $2^{26}-256$ acceptable outputs in $[128,2^{26}-128)$.
+The short secret shares use separate discrete Gaussian masks of width $2^{29}$.
+The parties open the sum only after the box test and all three local tests accept.
+The root salt and the response masks protect different images (\cref{sec:formal}).
 
-Proving $T=PK$ sequential matrix-vector transitions $Y^{(p)}=W X^{(p)}$ ($W\in\Z^{2^m\times n}$, $X^{(p)}\in\Z^{n\times K}$) monolithically would retain $O(T(n+2^m))$ witness coordinates and open the large weight matrix $W$ every epoch.
-Instead, after committing panel $p\in\{0,\dots,P-1\}$ (with speculative draft columns supporting exact prefix rollback before panel sealing), the prover draws $\Alpha_p\in\{-127,\dots,127\}^{K\times 18}$ and spools only the folded integer snapshot $(X^{(p)}\Alpha_p,Y^{(p)}\Alpha_p)$, bounding live raw witness storage by one panel of at most $1{,}024(n+2^m)$ integers independently of $P$.
+\subsection{Streaming Matrix Checks and Integer Inference}
 
-At session close, fresh challenges $(\gamma,r)\in\E_4\times\E_4^m$ accumulate $X^\star(\gamma)=\sum_{p<P}\gamma^p(X^{(p)}\Alpha_p)$ and $Y^\star(\gamma)=\sum_{p<P}\gamma^p(Y^{(p)}\Alpha_p)$ over $\E_4$ and check $18$ scalar equalities using a single linear opening $V=\eqw(r)\tp W$ of the pinned model commitment:
+In $\mathsf{Ex}$ one can apply $L$ before or after combining the two columns.
+The same commutation lets a verifier check an integer weight matrix $\Theta\in\Z^{2^m\times n}$ on a stream of inputs.
+In epoch $j<P$ the prover commits to a panel $A^{(j)}\in\Z^{n\times K}$ and outputs $B^{(j)}$ before drawing $\Alpha_j$.
+It retains the folded pair and releases the $K(n+2^m)$ raw integers.
+The raw panel capacity is independent of $P$.
+
+After the last epoch, use a fresh $\gamma\in\E_4$ to form $A^\star=\sum_{j<P}\gamma^j A^{(j)}\Alpha_j$ and likewise $B^\star$.
+One opening gives the row $v=\eqw(r)\tp\Theta$ at $r\in\E_4^m$.
+The verifier tests the left side of
 \begin{equation}\label{eq:coinf}
- \begin{aligned}
-  &\eqw(r)\tp Y^\star(\gamma) - V\tp X^\star(\gamma)\\
-  &\quad= \sum_{i<2^m}\eqw(r,i)\sum_{p<P}\gamma^p\bigl(Y^{(p)}-W X^{(p)}\bigr)_{i,:}\Alpha_p .
- \end{aligned}
+\begin{aligned}
+ &\eqw(r)\tp B^\star-v A^\star\\
+ &=\sum_{j<P}\gamma^j\eqw(r)\tp
+       (B^{(j)}-\Theta A^{(j)})\Alpha_j .
+\end{aligned}
 \end{equation}
-Provided each raw integer residual has magnitude below $P_{60}$ (products with $\Alpha_p$ and $\gamma^p$ may wrap freely), any causal strategy emitting a false entry in any epoch passes with probability at most $P/255^{18}+(P-1+m)/P_{60}^4$, which is below $2^{-130}$ at $P=K=1{,}024$ ($1{,}048{,}576$ tokens). The separate direct receipt size bounds require the dimensions and profiles in \cref{sec:formal}.
-For sparse Mixture-of-Experts layers ($k=8$ active experts out of $256$ per token in 40-layer \code{Qwen4-35B-A3B}), deterministic tie-broken top-$k$ routing ($256\cdot\mathrm{score}_e - e \ge \mathrm{cut}$) skips all $248$ unselected experts ($96.875\%$) before touching $X$ or $\Alpha_p$, giving identical folded values and hence identical bytes under any deterministic encoder while retaining the single-session error bound without a $256\times$ union factor.
+The first incorrect panel must survive the column combination, the epoch polynomial and the final row evaluation.
 
-\subsection{In-Circuit Verification of Direct Receipts}
+\paragraph{Joining layers.}
+The Qwen4 integer graph uses Q20 fixed point, with scale $2^{20}$.
+A matrix product can be checked by reconstructing the raw dot product from its rounded quotient, remainder and tie bit.
+Integer brackets specify root-mean-square normalization (RMSNorm).
+A quotient row checks the weighted average of values at causally available positions in softmax attention.
 
-Because verifying a one-column direct \code{SPLF60} receipt consists of BLAKE3 transcript hashing, degree-eight sumcheck updates, response norm bounds, and the linear ring opening $[A_{\rm term}\mid I](z,e)=u$, a parent \code{.srel} relation proved via the folded PCS can verify child direct receipts privately.
+In a mixture of experts (MoE), ranking experts by $256\,\mathrm{score}_e-e$ breaks ties by the smaller index.
+Only the eight selected experts contribute to the sum over 256 candidates.
+Skipping zero contributions gives the same folded values and hence the same output under any deterministic encoder.
+Boundary commitments connect one layer's output to the next input.
+The vocabulary head compares the selected logit to each competitor using 58-bit slacks and chooses the first maximum.
 
-\paragraph{Fixed-key 20-bit rows, product-link Karatsuba arithmetic, and 16-point NTT.}
-Each 60-bit slot value of $z$ splits into three 20-bit digits multiplied by centered public key coefficients; \code{Kernel::residue} introduces a unique signed quotient modulo $P_{60}$, and \code{Kernel::zero} checks exact integer identities in radix $2^{23}$ with signed carries and row $\ell_1$ norm at most $2^{42}$ ($2^{42}\cdot 1{,}024\cdot 127<P_{60}/2$, so modular vanishing implies integer vanishing).
-Private 60-bit multiplications decompose into three-limb ($3\times 20$-bit) Karatsuba or six-limb asymmetric unsigned products checked directly by zero-\textsc{and} \code{WireLink::Product} bindings (or modulo $23$ coprime integers exceeding $2^{124}$), signed 32-bit response coordinates square via two-limb product links without 256-way byte tables, and \code{Slot8} multiplications modulo $X^8-\zeta^{2s+1}$ factor through a 16-point cyclic NTT in $16$ base-field products instead of $64$.
-Across fixed-arity trees or flat extension pairs, conditional node extraction composes with additive union-bound error $(\sum_{j<d}K^j)\epsilon_o+K^d\epsilon_l$ (no square-root loss across depth).
+\subsection{A Direct Verifier as a Parent Relation}
 
-\paragraph{Non-binding of decider-only norm-reset accumulation.}
-Deferring the matrix check into an accumulator $[A\mid I]W=U$ by folding $(U_0,W_0)+q(U_1,W_1)$, splitting $W_{\rm fold}=D_0+2hD_1$, checking only $T_0+2hT_1=U_0+qU_1$ and $U_{\rm next}=T_0+q'T_1$, and running one final decider preserves the honest bound $\norm{W}_\infty\le 129\cdot 2^{21}$ ($h=2^{21},\norm{q}_1\le 128$), yet fails to bind: the identity block opens every target $u$ to $(0,u)$, and three honest resets contract any opening below $P_{60}/2$ under $129\cdot 2^{21}$ so the decider accepts unconditionally (\cref{sec:formal}).
-Every extension therefore checks the full fixed-key matrix equation in-circuit.
+A parent relation stores a private child receipt and reconstructs its public verification equations.
+Copy constraints connect the digest, transcript, transform, nonce, operator, sumcheck and opening stages.
+A fixed-key dot product uses three 20-bit limbs per 60-bit operand.
+The parent introduces centered quotients and checks the integer residuals with carries in radix $2^{23}$.
+Private products use product links, including the cross terms of Karatsuba multiplication.
+The direct verification projection is recomputed from the table and the child's transcript.
+
+For a sequence of extensions the step predicate \code{ChainScheme.StepVerify} checks the history ending at a claimed state.
+The concrete history scheme replays verified proof pairs from genesis.
+For a tree of arity $a$ and depth $\ell$, summing per-node error budgets gives
+$(\sum_{j<\ell}a^j)\eps_o+a^\ell\eps_l$ for internal and leaf error bounds $\eps_o,\eps_l$.
+\Cref{sec:formal} distinguishes history validity from extraction of the private openings.

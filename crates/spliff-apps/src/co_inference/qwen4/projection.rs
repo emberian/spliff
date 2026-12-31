@@ -20,10 +20,7 @@ struct Projected {
     r: Vec<E4>,
 }
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn transpose(w: &[i8], r: &[E4], width: usize) -> Vec<E4> {
     use spliff_cpu::freivalds::{input_major, WeightFold};
     let mut columns = vec![0; w.len()];
@@ -85,7 +82,7 @@ fn transpose(w: &[i8], r: &[E4], width: usize) -> Vec<E4> {
 
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(target_os = "macos", target_arch = "aarch64"),
+    target_arch = "aarch64",
     all(target_family = "wasm", target_feature = "simd128")
 )))]
 fn transpose(w: &[i8], r: &[E4], width: usize) -> Vec<E4> {

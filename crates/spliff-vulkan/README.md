@@ -108,9 +108,11 @@ the retained key. The final group may contain fewer live panels. The
 host still checks inverse transforms, CRT, exact division and digit ranges.
 
 The default `ZkStructuralZeroSkip` mode permits witness-dependent timing.
-An empty ring overwrites the entire output spectrum, including reused
-stripes. A wave can skip a zero transpose tile and individual lanes can
-skip zero fold words. `ZkConstantTime` disables these shortcuts.
+The spectrum pass marks empty rings on each tile so the dot products
+can skip them even when reusing scratch space. A wave can skip a zero
+transpose tile and individual lanes can skip zero fold words.
+`ZkConstantTime` disables these shortcuts and uses the host fallback for
+the resident digit passes.
 
 Run standalone application proofs and check 25 mutations per receipt
 with the same verifier used by the CLI. The timer covers proving only.

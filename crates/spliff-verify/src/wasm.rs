@@ -45,6 +45,9 @@ pub extern "C" fn init_vk(addr: usize, len: usize) -> bool {
         #[cfg(not(any(feature = "std", feature = "wasm-folded")))]
         let next = next.map(|mut next| {
             if let Some(old) = key.take() {
+                if let Some(pcs) = old.pcs_key_cell.get() {
+                    pcs.clear_projections();
+                }
                 next.pcs_key_cell = old.pcs_key_cell;
                 next.leaf_freqs = old.leaf_freqs;
                 next.b4_coefficients = old.b4_coefficients;

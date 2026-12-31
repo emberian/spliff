@@ -1,38 +1,51 @@
 \section{Introduction}\label{sec:intro}
 
-A prover for a batch of Boolean circuits must certify each wire and each public output.
-Checking a random weighted sum of Booleanity constraints can require field arithmetic on a large table.
-Applying sumcheck~\cite{lfkn} directly to a table indexed by both wires and executions also introduces a variable for each bit of the execution index.
-We seek a check on every column whose sumcheck ranges only over rows.
+How can one verifier check a batch of circuit executions without summing over the execution index?
+The verifier needs both the correct public outputs and a bit on every Boolean wire.
+A direct application of sumcheck~\cite{lfkn}, the protocol for verifying a sum through successive univariate claims, ranges over both wires and executions.
+Folding executions first saves the column rounds, but a linear combination of bits is generally an integer.
 
-Over the integers, the quadratic form $z(z-1)$ is nonnegative for every $z\in\Z$ and vanishes if and only if $z\in\B$~\cite{lnp}.
-Summing $v_i(v_i-1)$ across a column $v\in\Z^N$ admits no cancellation between coordinates:
+The integer domain supplies a test that survives this change of representation.
+For an integer $z$, the defect $z(z-1)$ is nonnegative and is at least two whenever $z$ is neither zero nor one~\cite{lnp}.
+Consequently, with $\B=\{0,1\}$ and $\one$ the all-ones vector,
 \begin{equation}\label{eq:sphere}
  v\in\B^N \quad\Longleftrightarrow\quad v\tp v=\one\tp v
  \qquad(v\in\Z^N).
 \end{equation}
-Any non-Boolean entry contributes at least $2$ to $v\tp v-\one\tp v$, and adding rows cannot decrease the total defect.
+This lets the prover replace many bit tests by one identity per execution.
 
-Fix dimensions $M,N,K,\tau,R,s\ge 1$.
-A batch arranges $K$ columns of $M$ stored integer witness coordinates into $W\in\Z^{M\times K}$, expands them via a shared sparse matrix $L\in\Z^{N\times M}$ and public offsets $D\in\Z^{N\times K}$ into $N$ virtual wires $V=LW+D$, and enforces $n_{\rm pub}$ exact linear integer port equations $OW=U$ (\cref{sec:arith}).
-On certified input bits $a,b$, requiring $a+b-2z\in\B$ forces $z=a\land b$ and evaluates to $a\oplus b$.
-Multi-bit addition compiles through five-input skip adders, 31-input population-count compressors with zero quadratic gates, weighted-word decompositions, and eight-equation byte carries over $[0,255]$.
-Separately, on certified indicator bits, the integer equation $\sum_v e_v=1$ fixes one address without modular ambiguity, turning one-chunk public ROM reads into linear ports.
-Because folding challenges are short integers rather than ring elements, pre-fold partial evaluations of a batched row linear form require one extension-field element per column.
+Consider two executions of a circuit computing an AND, an XOR and a read from a public table.
+In our running example $\mathsf{Ex}$ the two wire vectors have four and three ones and share one of them.
+Their Gram matrix, the matrix of pairwise inner products, is
+$\bigl(\begin{smallmatrix}4&1\\1&3\end{smallmatrix}\bigr)$.
+The combination with coefficients $3,-2$ has coordinate sum $6$ and squared length $36$.
+The diagonal determines the sum. Recovering the length also needs the overlap.
 
-To verify all $K$ columns after folding without losing the positivity of \eqref{eq:sphere}, the prover commits to each column under a Module-SIS key, answers an $R$-row projection challenge $J$ with entries distributed as differences of fair bits, and sends the integer Gram matrix $G=V\tp V$ before drawing a short integer folding matrix $\Alpha\in S^{K\times\tau}$ over an alphabet $S\subset\Z$ of size $s$ (\cref{sec:fold}), following the commit--project--fold structure of LaBRADOR~\cite{lab}.
-For a binary witness, each entry $G_{c,c'}$ counts shared ones by bitwise \textsc{and} and population count.
-Sending the full symmetric matrix $G$ allows the verifier to check the folded response $V\Alpha$ through the coupled equations
+SPLIFF commits to the executions and fixes their Gram matrix before the verifier chooses the combinations.
+Write $V$ for the matrix of wires and $G$ for the claimed Gram matrix.
+The two identities the verifier needs after folding by $\Alpha$ are
 \begin{equation}\label{eq:pair}
- (V\Alpha)\tp(V\Alpha)=\Alpha\tp G\Alpha,
- \qquad
- \one\tp(V\Alpha)=\diag(G)\tp\Alpha .
+ \begin{aligned}
+ (V\Alpha)\tp(V\Alpha)&=\Alpha\tp G\Alpha,\\
+ \one\tp(V\Alpha)&=\diag(G)\tp\Alpha .
+ \end{aligned}
 \end{equation}
-The off-diagonal terms couple the $\tau$ folded columns so that at $s=255$ and $\tau=18$, the coupled upper bound is below $2^{-142}$, while the diagonal-only upper bound exceeds $2^{-126}$.
-Toggling one fair bit in a projection row clears fixed fractional openings without a central limit theorem.
-The interactive extractor uses at most $K+1$ expected prover calls for $K$ columns.
-The Module-SIS uniqueness reduction uses at most $2(K+1)$ expected calls and enters the error bound linearly.
+For example, changing just the two symmetric overlap entries by one makes the discrepancy the exchange matrix.
+When $0\in S$, checking only the diagonal accepts this discrepancy with probability $(2/s-1/s^2)^\tau$.
+At $s=255,\tau=18$ this is about $2^{-125.90}$. Checking all pairs bounds acceptance for every fixed nonzero symmetric discrepancy by less than $2^{-142}$.
 
-The Gram sumcheck over \eqref{eq:pair} has no column rounds, reducing row summation to linear evaluations opened in the splitting cyclotomic ring $R_{60}=\F_p[X]/(X^{64}+1)\cong\E^8$ at $p=P_{60}=2^{60}-399$ and $\E=\F_{p^8}$ (\cref{sec:closure}).
-Bounded commitment residues lift to exact integer quotients in $\F_p$, three constant-term linear checks bind terminal evaluations with projection miss probability $p^{-3}<2^{-179}$, and a rank-12 hiding small-radix polynomial commitment scheme reduces standalone folded witnesses to a single Whiteout terminal column with mod-4 challenge lifts $|c_i|\le 31$.
-Because column folding occurs over $\Z$ before any field round, the same structure yields three-party replicated-share collaborative proving (\code{co-SPLIFF}), bounded-memory streaming two-sided co-inference, and an in-circuit verifier for direct receipts (\cref{sec:extensions}).
+We combine this test with the commitment and projection method of LaBRADOR~\cite{lab}.
+A projection detects fractional openings, restoring the integrality needed by \eqref{eq:sphere}.
+Resampling one execution at a time then extracts a witness in at most $K+1$ expected calls, with a linear loss for commitment uniqueness (\cref{thm:knowledge}).
+The resulting sumcheck ranges over rows alone.
+\Cref{sec:closure} describes how a polynomial commitment replaces the clear folded response in a receipt, the byte string sent to a non-interactive verifier.
+
+\paragraph{Notation.}
+Columns $c<K$ store $M$ integers each in $W$ and expand to $N$ wires each in $V=LW+D$.
+The port equations $OW=U$ specify linear input and output constraints.
+The commitment matrix $A_{\rm key}$ acts modulo $q$.
+Its image is $C$, and the $R$-row projection $J$ gives $Y$.
+The alphabet $S\subset\Z$ has $s$ elements.
+The $\tau$ columns of $\Alpha\in S^{K\times\tau}$ give $Z=W\Alpha$ and $\Vo=LZ+D\Alpha$.
+We write $p=P_{60}=2^{60}-399$, $\E=\F_{p^8}$ and $\E_4=\F_{p^4}$.
+A tilde denotes multilinear extension from a Boolean cube, and $\eqw(r,u)$ is the interpolation weight of corner $u$ at $r$.

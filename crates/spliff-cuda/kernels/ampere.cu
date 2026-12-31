@@ -1122,6 +1122,32 @@ struct Split {
     }
 };
 
+// Accumulate x*y directly into four 32-bit limbs. The first carry
+// chain adds the low-low and high-high products at offsets 0 and 64.
+// Each cross product starts at bit 32 and carries into the top limb.
+// A split contains at most 256 terms below 2^120, so no top carry.
+struct Dot {
+    U a,b,c,d;
+    D void mac(L x,L y) {
+        U l=U(x), h=U(x>>32), m=U(y), n=U(y>>32);
+        asm("mad.lo.cc.u32  %0,%4,%6,%0;\n\t"
+            "madc.hi.cc.u32 %1,%4,%6,%1;\n\t"
+            "madc.lo.cc.u32 %2,%5,%7,%2;\n\t"
+            "madc.hi.u32    %3,%5,%7,%3;\n\t"
+            "mad.lo.cc.u32  %1,%5,%6,%1;\n\t"
+            "madc.hi.cc.u32 %2,%5,%6,%2;\n\t"
+            "addc.u32       %3,%3,0;\n\t"
+            "mad.lo.cc.u32  %1,%4,%7,%1;\n\t"
+            "madc.hi.cc.u32 %2,%4,%7,%2;\n\t"
+            "addc.u32       %3,%3,0;"
+            : "+r"(a),"+r"(b),"+r"(c),"+r"(d)
+            : "r"(l),"r"(h),"r"(m),"r"(n));
+    }
+    D L reduce() const {
+        return radix4::Wide{a+(L(b)<<32),c+(L(d)<<32)}.reduce();
+    }
+};
+
 // Grid x varies the logical block first so adjacent CTAs reuse the
 // same key columns. Each thread keeps one frequency and all 12 rank
 // accumulators in registers. Only reduced dot products leave the CTA.
@@ -1133,8 +1159,7 @@ D void contract(const void *digits,const L *key,L *out,U rings,U width,U stride,
     U count=min(width,rings-base);
     U step=width/gridDim.y, first=blockIdx.y*step;
     const Split split(reinterpret_cast<const Root *>(key+12*stride*128),t);
-    radix4::Wide sums[12]={};
-    // At most 256 canonical products, strictly less than 2^128.
+    Dot sums[12]={};
 #pragma unroll 1
     for (U j=first;j<min(first+step,count);j++) {
         L offset=L(base+j)*64+i;

@@ -28,6 +28,154 @@ fn pinned_layouts_and_rejection() {
     }
 }
 
+#[test]
+#[ignore = "requires CUDA and compiled PTX"]
+fn fused_tree_matches_cpu_dots_and_upload_sizes() {
+    use spliff_core::field::{add60, mul60, ntt16, slots60};
+
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let mut rng = blake3::Hasher::new().finalize_xof();
+    let mut key = vec![[0u64; 128]; S1_RANK * 2048];
+    for row in &mut key {
+        let mut bytes = [0; 1024];
+        rng.fill(&mut bytes);
+        let (words, _) = bytes.as_chunks::<8>();
+        *row = std::array::from_fn(|i| u64::from_le_bytes(words[i]) % P60);
+    }
+    // A full split of near-maximum products exercises the high carry.
+    key[..TREE_COLUMNS].fill([P60 - 1; 128]);
+    let mut short = vec![[0i16; 64]; 2048];
+    for row in &mut short[..TREE_COLUMNS] {
+        row[0] = -1;
+    }
+    for row in &mut short[TREE_COLUMNS..2048 - 1] {
+        let mut bytes = [0; 128];
+        rng.fill(&mut bytes);
+        *row = std::array::from_fn(|i| i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+    }
+    short[TREE_COLUMNS][..2].copy_from_slice(&[i16::MIN, i16::MAX]);
+    let reference = |rows: &[[i16; 64]]| {
+        let mut sum = [[0; 128]; S1_RANK];
+        for (j, row) in rows.iter().enumerate() {
+            let freq = ntt16::forward(&slots60(&row.map(i64::from)));
+            for (k, dst) in sum.iter_mut().enumerate() {
+                for (i, x) in dst.iter_mut().enumerate() {
+                    *x = add60(*x, mul60(freq[i], key[k * 2048 + j][i]));
+                }
+            }
+        }
+        sum
+    };
+    let expected = reference(&short);
+    let compact: Vec<_> = short[..1999]
+        .iter()
+        .map(|r| r.map(|x| (x & 3) - 2))
+        .collect();
+    let compact_expected = reference(&compact);
+    let bytes: Vec<_> = compact.as_flattened().iter().map(|&v| v as i8).collect();
+    for mode in [
+        PrivacyMode::ZkStructuralZeroSkip,
+        PrivacyMode::ZkConstantTime,
+    ] {
+        let mut result = Vec::new();
+        {
+            let mut session = gpu.session.lock().unwrap();
+            let _ctx = session.d.bind().unwrap();
+            session.touch(mode);
+            let ptr = session.ring;
+            tree_stripe(
+                &mut session,
+                mode,
+                Some(&key),
+                Stripe::Short(ptr, &short),
+                &mut result,
+            )
+            .unwrap();
+            session.scrub().unwrap();
+        }
+        assert_eq!(result, [expected]);
+        let before = gpu.last_times().upload_bytes;
+        let product = gpu.radix4_blocks(&key, &bytes, mode).unwrap();
+        assert_eq!(product, [compact_expected]);
+        let payload = if mode == PrivacyMode::ZkStructuralZeroSkip {
+            bytes.len() / 4
+        } else {
+            bytes.len()
+        };
+        let total = std::mem::size_of_val(&key[..]) + std::mem::size_of_val(&TREE_ROOTS) + payload;
+        assert_eq!(gpu.last_times().upload_bytes - before, total as u64);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA and compiled PTX"]
+fn streamed_range_matches_resident_rounds() {
+    use spliff_prover::stage1::{DigitSource, Radix4Tail, Radix4Weights};
+    use spliff_verify::pcs::layers::{Linear, Shape};
+
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let mode = PrivacyMode::ZkStructuralZeroSkip;
+    let shape = Shape::new(1500, false).unwrap();
+    let source = DigitSource {
+        rings: shape.size / 8,
+        narrow: false,
+        read: &|i| {
+            if i % 7 == 0 {
+                [0; 64]
+            } else {
+                std::array::from_fn(|k| (i * 64 + k) as i16 as i32)
+            }
+        },
+    };
+    let handle = gpu.resident_digits(source, 2048, mode).unwrap();
+    let mut digits = vec![0; shape.size * 64];
+    handle.download(&mut digits).unwrap();
+    let f = |i: usize| E4([i as u64 + 1, 2, P60 - 3, 5]);
+    let linear = Linear::new(shape, &[E4::ONE; 17], f(9), E4::ZERO);
+    let low: [_; 64] = std::array::from_fn(f);
+    let high: Vec<_> = (0..2048).map(f).collect();
+    let weights = || Radix4Weights {
+        linear: &linear,
+        high: &high,
+        low: &low,
+        tau_hi: &high,
+        tau_lo: &low,
+    };
+    let input = Radix4Tail {
+        digits: &digits,
+        linear: &linear,
+        high: &high,
+        low: &low,
+        tau_hi: &high,
+        tau_lo: &low,
+        table: std::array::from_fn(f),
+        factors: std::array::from_fn(|i| [f(i), f(i + 1), f(i + 2)]),
+    };
+    let run = |resident: bool| {
+        let mut rounds = Vec::new();
+        let mut bind = |grid| {
+            rounds.push(grid);
+            Some([f(rounds.len()), f(4), f(5), f(6)])
+        };
+        let before = gpu.last_times().upload_bytes;
+        let result = if resident {
+            handle
+                .range(weights())
+                .unwrap()
+                .tail(&input.table, &input.factors, &mut bind)
+        } else {
+            gpu.radix4_tail(&input, &mut bind)
+        }
+        .unwrap();
+        (rounds, result, gpu.last_times().upload_bytes - before)
+    };
+    let (a, x, resident) = run(true);
+    let (b, y, streamed) = run(false);
+    assert_eq!(a, b);
+    assert_eq!(x, y);
+    assert_eq!(streamed - resident, (digits.len() / 4) as u64);
+}
+
 #[cfg(feature = "spliff-apps")]
 #[test]
 #[ignore = "requires CUDA and compiled PTX"]

@@ -545,14 +545,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let (mut profile, mut expected) = (None, None);
         while let Some(k) = args.next() {
             match k.as_str() {
-                "--profile" if profile.is_none() => profile = Some(parse_verify_profile(&option_value(&mut args, &k)?)?),
-                "--vk-digest" if expected.is_none() => expected = Some(solana::digest(&option_value(&mut args, &k)?)?),
+                "--profile" if profile.is_none() => {
+                    profile = Some(parse_verify_profile(&option_value(&mut args, &k)?)?)
+                }
+                "--vk-digest" if expected.is_none() => {
+                    expected = Some(solana::digest(&option_value(&mut args, &k)?)?)
+                }
                 _ => return Err(HELP.into()),
             }
         }
         let key = recursion::key::decode(&fs::read(srel)?).ok_or("invalid .srel")?;
-        if key.srel.name.starts_with("solana/") || key.srel.tables.iter().any(|t| t.name == "solana_block") {
-            return Err("use spliff solana verify with an expected slot and pre-lattice digest".into());
+        if key.srel.name.starts_with("solana/")
+            || key.srel.tables.iter().any(|t| t.name == "solana_block")
+        {
+            return Err(
+                "use spliff solana verify with an expected slot and pre-lattice digest".into(),
+            );
         }
         if key.srel.name.starts_with("solana-vm/") && expected.is_none() {
             return Err("Solana VM verification requires a trusted --vk-digest HEX".into());
@@ -683,7 +691,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 blocks = Some(val()?.parse::<usize>()?)
             }
             "--rows" => rows = Some(val()?.parse::<usize>()?),
-            "--pre-lattice-digest" if suite == "solana" => pre_lattice = Some(solana::digest(&val()?)?),
+            "--pre-lattice-digest" if suite == "solana" => {
+                pre_lattice = Some(solana::digest(&val()?)?)
+            }
             "--full-trace" if suite == "solana" || vm_capture => {
                 full_trace = Some(PathBuf::from(val()?))
             }
@@ -776,13 +786,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         engine = "cpu".into();
     }
     if wide {
-        if !matches!(engine.as_str(), "auto" | "cpu" | "cuda" | "metal")
-            || stage1
+        if !matches!(
+            engine.as_str(),
+            "auto" | "cpu" | "cuda" | "metal" | "vulkan"
+        ) || stage1
             || sample
             || trace
             || replay.is_some()
         {
-            return Err("--fold-k 1024 requires CPU, CUDA or Metal proof generation".into());
+            return Err(
+                "--fold-k 1024 requires CPU, CUDA, Metal or Vulkan proof generation".into(),
+            );
         }
         if engine == "auto" {
             engine = "cpu".into();
@@ -991,7 +1005,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let proof = std::fs::read(path)?;
         if let Some(pre_lattice_digest) = pre_lattice {
             let slot = name.parse()?;
-            let expected = solana_slot::CaptureExpectation { slot, pre_lattice_digest, vk_digest: digest.into() };
+            let expected = solana_slot::CaptureExpectation {
+                slot,
+                pre_lattice_digest,
+                vk_digest: digest.into(),
+            };
             let vk = solana_slot::capture_verifier(w.srel, &w.statement, expected)?;
             verify(&vk, &w.statement, &proof, None, None)?;
             solana::report(slot, solana_slot::certificate_target(slot)?);
@@ -1033,17 +1051,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!("  Fold K=1024");
         let start = Instant::now();
         let vk = VerifierKey::from_srel_with_digest(w.srel.clone(), *digest.as_bytes());
-        let proof = if engine == "cpu" {
-            spliff_prover::folded::prove_folded_1024_with_privacy(
-                &vk, &w.statement, &w.streams(), privacy, profile,
-            )
-        } else {
-            spliff_prover::prove_folded_1024_with_engine(
-                backend, &vk, &w.statement, &w.streams(), privacy, profile,
-            )
-        }
+        let proof = spliff_prover::prove_folded_1024_with_engine(
+            backend,
+            &vk,
+            &w.statement,
+            &w.streams(),
+            privacy,
+            profile,
+        )
         .map_err(|e| format!("K=1024 fold failed ({e:?})"))?;
-        verify(&vk, &w.statement, &proof, Some(start.elapsed()), Some(profile))?;
+        verify(
+            &vk,
+            &w.statement,
+            &proof,
+            Some(start.elapsed()),
+            Some(profile),
+        )?;
         return outputs.publish(&proof);
     }
     prove(w, digest.into(), backend, privacy, profile, outputs, None)

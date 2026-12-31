@@ -45,11 +45,16 @@ session falls back to packed host contractions. The host owns the transcript.
   digits on the host. B4 keeps one digit and checks the split residuals.
   With B = 32768 and p = 1 + B·h, they are
   `A0·Z − C·Alpha − q0 − B·t = 0` and `A1·Z + t − h·q0 − p·q1 = 0`.
-* The first levels of large C and Z trees use 16 MiB digit stripes and a
-  reusable 128 MiB spectrum buffer. CUDA computes the frequency dots.
-  The host finishes the inverse transforms and reuses aligned subtree
-  blocks for the combined commitment. PM60 binds Z in W0, while B4 also
-  commits a separate Z root.
+* The first levels of large C and Z trees use up to 16 MiB of signed
+  digits per stripe. Four warps split each ring into eight degree-seven
+  slots. Each warp evaluates two slots in the prepared key's bit-reversed
+  order. Zero padding makes the first stage of the 16-point cyclic NTT
+  a copy. The other three stages exchange values with warp shuffles.
+  Each lane feeds its frequency straight into twelve 128-bit dot products.
+  After 128 columns, the kernel writes the reduced sums to existing
+  scratch space. A second kernel adds the splits before the host inverse
+  transform. The host reuses aligned subtree blocks for the combined
+  commitment. PM60 binds Z in W0, while B4 also commits a separate Z root.
 * For PM60, CUDA retains each of those signed digit arrays when it fits
   in 2 GiB and the allocation succeeds. This costs 128 bytes per ring,
   rounded up to a whole 2,048-ring block. The trace buffers and session
@@ -66,9 +71,15 @@ session falls back to packed host contractions. The host owns the transcript.
 * In structural mode each non-leaf uploads its checked i16 coefficients
   once. A proof-local handle retains the signed bytes through the block
   spectra, range argument, partial evaluations and negacyclic fold.
-  Whole blocks of logical zero reuse one image. Widths from 1,024 to
-  8,192 use one to four physical 2,048-ring tiles. CUDA zero-extends a
-  ragged last tile and adds the frequency dots before the host inverse.
+  Whole blocks of logical zero reuse one image. A literal zero digit
+  ring skips the transform and all twelve products. The biased encoding
+  of logical zero still contributes. Widths from 1,024 to 8,192 support
+  a wider key stride and literal zero extension of the last block.
+* The streamed structural fallback packs four radix-four digits per byte
+  on the pinned upload page. Both the tree and range kernels read these
+  codes directly. The general tree interface also accepts signed bytes
+  outside the radix-four alphabet. Constant-time mode always uses the
+  full signed input and visits every ring.
 * The first three range rounds use a weighted histogram of eight-digit
   codes. The fourth reads the digits through a challenge-dependent lookup
   table. Only then does CUDA store a folded E4 value per pair of logical
@@ -82,12 +93,15 @@ session falls back to packed host contractions. The host owns the transcript.
 
 Set `SPLIFF_CUDA_TIMINGS=1` before creating the engine to record per-kernel
 events for the resident trace, block commitments, retained contraction
-and range rounds. Event pairs are read after existing fences.
+and range rounds. The `blocks` phase reports the fused transform, dot
+and split reduction together under `splf_tree_dot`. Event pairs are
+read after existing fences.
 Set `SPLIFF_FOLDED_TIMINGS=1` for elapsed times, tensor dimensions and
 host witness bytes. The trace interval includes the CUDA Gram computation.
 The `project` interval includes retrieval of Y and Gram. The `images` and
-`fold` intervals include output transfer. For end-to-end measurements see
-[the standalone B4 and PM60 comparison](../../benchmarks/e2e/rtx3080_v03.md).
+`fold` intervals include output transfer. For end-to-end results see the
+[A100 fused tree measurements](../../benchmarks/e2e/a100_fused_tree.md)
+and the [standalone B4 and PM60 comparison](../../benchmarks/e2e/rtx3080_v03.md).
 
 ## Panel execution
 

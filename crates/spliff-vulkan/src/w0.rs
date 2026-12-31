@@ -22,7 +22,8 @@ const SPECTRUM: u32 = INPUT + (STRIPE * 32) as u32;
 // Bound the live frequency matrix to 32 MiB. Reuse it across the
 // 16 MiB input stripe, leaving each block's products disjoint.
 const TILE: u32 = 16;
-const OUT: u32 = SPECTRUM + TILE * BLOCK as u32 * 256;
+const FLAGS: u32 = SPECTRUM + TILE * BLOCK as u32 * 256;
+const OUT: u32 = FLAGS + TILE * BLOCK as u32;
 const _: () = assert!(OUT + 64 * S1_RANK as u32 * 256 <= device::ARENA_WORDS);
 
 /// Commit the signed bytes of each non-leaf radix-four level directly.
@@ -73,14 +74,14 @@ fn products(gpu: &Lease<'_>, blocks: u32, bits: u32) -> Proof<std::ops::Range<u3
         // Each workgroup transforms four rings in independent waves.
         gpu.dispatch(
             device::SPECTRUM,
-            &[src, bits, SPECTRUM, 0, mode],
+            &[src, bits, SPECTRUM, 0, mode, FLAGS],
             BLOCK as u32 / 4,
             count,
         );
         gpu.barrier();
         gpu.dispatch(
             device::TREE_DOT,
-            &[SPECTRUM, dst, S1_RANK as u32, mode],
+            &[SPECTRUM, dst, S1_RANK as u32, mode, FLAGS],
             count,
             S1_RANK as u32,
         );
@@ -262,7 +263,7 @@ impl W0Contraction for Pending<'_> {
                     gpu.stamp(1);
                     gpu.dispatch(
                         device::SPECTRUM,
-                        &[first as u32 * 32, 0, 512, n, mode],
+                        &[first as u32 * 32, 0, 512, n, mode, 0],
                         n.div_ceil(32),
                         1,
                     );

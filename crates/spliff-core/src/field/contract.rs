@@ -131,31 +131,59 @@ fn neon(row: &[Ring60], weights: &[E4]) -> Output {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn simd128(row: &[Ring60], weights: &[E4]) -> Output {
-    use crate::wasm::{lane_sum, mac_packed};
     use core::arch::wasm32::*;
+    const MASK: u64 = (1 << 30) - 1;
     let mut out = [[0; PM60_D]; 4];
+    let zero = i64x2_splat(0);
+    let mask = u64x2_splat(MASK);
+    let mut factors = [[(zero, zero); 4]; 8];
     for (xs, ws) in row.chunks(TILE).zip(weights.chunks(TILE)) {
-        let mut sums = [[[i64x2_splat(0); 3]; 4]; PM60_D / 2];
-        for (x, w) in xs.iter().zip(ws) {
-            let factors = w.0.map(|s| {
-                let lo = u32x4_splat(s as u32);
-                let hi = u32x4_splat((s >> 32) as u32);
-                (i64x2_shuffle::<0, 2>(lo, hi), i64x2_shuffle::<0, 2>(hi, lo))
-            });
-            for (pair, dst) in x.as_chunks::<2>().0.iter().zip(&mut sums) {
-                // SAFETY: each pair has exactly 16 bytes, unaligned loads are allowed.
-                let v = unsafe { v128_load(pair.as_ptr().cast()) };
-                let packed = i32x4_shuffle::<0, 2, 1, 3>(v, v);
-                for j in 0..4 {
-                    mac_packed(&mut dst[j], packed, factors[j].0, factors[j].1);
+        let mut sums = [[[zero; 4]; 4]; PM60_D / 2];
+        for (block, weights) in xs.chunks(8).zip(ws.chunks(8)) {
+            for (dst, w) in factors.iter_mut().zip(weights) {
+                *dst = w.0.map(|v| {
+                    let a = u32x4_splat((v & MASK) as u32);
+                    let b = u32x4_splat((v >> 30) as u32);
+                    (i64x2_shuffle::<0, 2>(a, b), i64x2_shuffle::<0, 2>(b, a))
+                });
+            }
+            for (i, dst) in sums.iter_mut().enumerate() {
+                // Eight terms per half, at most sixteen products < 2^60
+                // in the mixed sum. No carry checks in the inner loop.
+                let mut dots = [[zero; 3]; 4];
+                for (x, w) in block.iter().zip(&factors) {
+                    // SAFETY: 2*i and 2*i+1 are in x. Unaligned loads are allowed.
+                    let v = unsafe { v128_load(x.as_ptr().add(2 * i).cast()) };
+                    let a = i32x4_shuffle::<0, 2, 4, 6>(v128_and(v, mask), u64x2_shr(v, 30));
+                    for (dot, &(b, c)) in dots.iter_mut().zip(w) {
+                        dot[0] = i64x2_add(dot[0], i64x2_extmul_low_u32x4(a, b));
+                        let mixed =
+                            i64x2_add(i64x2_extmul_low_u32x4(a, c), i64x2_extmul_high_u32x4(a, c));
+                        dot[1] = i64x2_add(dot[1], mixed);
+                        dot[2] = i64x2_add(dot[2], i64x2_extmul_high_u32x4(a, b));
+                    }
+                }
+                // Each uncarried digit grows by < 2^35 per group, for
+                // at most 32 groups. Recompose once per tile.
+                for (s, [lo, mid, hi]) in dst.iter_mut().zip(dots) {
+                    s[0] = i64x2_add(s[0], v128_and(lo, mask));
+                    s[1] = i64x2_add(s[1], i64x2_add(u64x2_shr(lo, 30), v128_and(mid, mask)));
+                    s[2] = i64x2_add(s[2], i64x2_add(u64x2_shr(mid, 30), v128_and(hi, mask)));
+                    s[3] = i64x2_add(s[3], u64x2_shr(hi, 30));
                 }
             }
         }
         for (i, group) in sums.into_iter().enumerate() {
-            for j in 0..4 {
+            for (plane, values) in out.iter_mut().zip(group) {
+                // SAFETY: a v128 holds two consecutive u64 lanes.
+                let [a, b, c, d] =
+                    values.map(|v| unsafe { core::mem::transmute::<_, [u64; 2]>(v) });
                 for k in 0..2 {
-                    let dst = &mut out[j][2 * i + k];
-                    *dst = red128_p60(lane_sum(group[j], k) + u128::from(*dst));
+                    let t = a[k] as u128
+                        + ((b[k] as u128) << 30)
+                        + ((c[k] as u128) << 60)
+                        + ((d[k] as u128) << 90);
+                    plane[2 * i + k] = red128_p60(t + u128::from(plane[2 * i + k]));
                 }
             }
         }

@@ -331,7 +331,7 @@ pub fn try_prove_relation_with_profile(
     prove_routed(engine, srel, statement, streams, privacy, profile, None)
 }
 
-/// Use a device for the same wide linked opening as [folded::prove_folded_1024].
+/// Prove a K=1024 linked opening, selecting B4 on supported engines.
 /// As for ordinary folds, unsupported resident layouts use host contractions.
 pub fn prove_folded_1024_with_engine(
     engine: &dyn FusedTableEngine,
@@ -341,8 +341,21 @@ pub fn prove_folded_1024_with_engine(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
+    let rows = streams
+        .iter()
+        .map(|s| usize::try_from(s.total_rows()).map_err(|_| ProveError::Layout))
+        .collect::<Result<Vec<_>, _>>()?;
+    let b4 = engine.accelerated_b4() && spliff_verify::b4_folded::bundle_eligible(&vk.srel, &rows);
     folded::prove_with_width(
-        Some(engine), vk, statement, streams, privacy, profile, true, false, None,
+        Some(engine),
+        vk,
+        statement,
+        streams,
+        privacy,
+        profile,
+        true,
+        b4,
+        None,
     )
 }
 

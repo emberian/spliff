@@ -259,7 +259,8 @@ pub fn rice_pack(coords: &[i64], k: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(rice_bytes(coords.len(), k + 3)?).ok()?;
+    out.try_reserve_exact(rice_bytes(coords.len(), k + 3)?)
+        .ok()?;
     let mut acc = 0u64;
     let mut bits: u32 = 0;
     // Each append has fewer than 64 bits, so a crossing always leaves
@@ -547,11 +548,13 @@ impl DiscreteGaussian {
                 .and_then(|n| start.checked_add(n))
                 .expect("Gaussian stream exhausted");
             let log_sigma = self.bucket.ilog2() + 4;
-            dst.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
-                let mut stream = (*self.stream).clone();
-                stream.set_position(start + (i * CHUNK) as u64 * BYTES);
-                Self::new(log_sigma, stream).unwrap().fill_serial(chunk);
-            });
+            dst.par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(i, chunk)| {
+                    let mut stream = (*self.stream).clone();
+                    stream.set_position(start + (i * CHUNK) as u64 * BYTES);
+                    Self::new(log_sigma, stream).unwrap().fill_serial(chunk);
+                });
             self.stream.set_position(end);
             self.pos = self.entropy.len();
             return;
@@ -684,7 +687,10 @@ mod tests {
         // consumes exactly the rest of the first word.
         let input = [2 << 31, 3 << 31, 24 << 31, -7, 23, -1];
         let mut bytes = rice_pack(&input, 32).unwrap();
-        assert_eq!(rice_unpack(&bytes, 6, 32, i64::MAX, u128::MAX).unwrap(), input);
+        assert_eq!(
+            rice_unpack(&bytes, 6, 32, i64::MAX, u128::MAX).unwrap(),
+            input
+        );
         bytes[15] |= 0x80;
         assert_eq!(rice_unpack(&bytes, 6, 32, i64::MAX, u128::MAX), None);
         assert_eq!(rice_unpack(&[255; 16], 2, 32, i64::MAX, u128::MAX), None);
@@ -758,7 +764,10 @@ mod tests {
     #[test]
     fn fixed_chunks_preserve_buffered_stream_and_tail() {
         let draw = |threads| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
             pool.install(|| {
                 let mut stream = blake3::Hasher::new_keyed(&[5; 32]).finalize_xof();
                 stream.set_position(17);

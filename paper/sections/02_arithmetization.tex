@@ -1,11 +1,12 @@
 \section{Integer Constraints for Boolean and Arithmetic Circuits}\label{sec:arith}
 
-A batch proof over $\Z$ requires an arithmetization in which Boolean gates, multi-bit additions, one-hot addresses, and cross-table links reduce to two integer predicates: affine combinations lying in $\B$ and exact linear equations that do not wrap modulo a prime.
-We introduce a two-column circuit carried through every definition, then derive the general relation and its integer gadgets.
+In $\mathsf{Ex}$ the prover can store the AND bit $z$ and reconstruct the XOR as $a+b-2z$.
+For certified input bits the latter expression is a bit precisely when $z=a\land b$.
+The same principle handles carries and table reads with sparse integer rows.
 
 \subsection{A Two-Column Circuit and Batched Relation}
 
-Consider $K=2$ parallel executions of a circuit combining a Boolean \textsc{and}/\textsc{xor} gate on independent input bits $(a,b)$ with an independently chosen address into a four-entry public ROM $T=(9,4,6,2)$:
+Consider $K=2$ parallel executions of a circuit combining a Boolean \textsc{and}/\textsc{xor} gate on independent input bits $(a,b)$ with an independently chosen address into a four-entry public read-only memory (ROM) $\mathcal T=(9,4,6,2)$:
 \begin{center}
 \fontsize{7.0}{8.5}\selectfont\setlength{\tabcolsep}{1.6pt}
 \begin{tabular}{@{}lcccl@{}}
@@ -43,9 +44,12 @@ For each column $c$, the integer energy
 is nonnegative on $\Z^M$ and vanishes if and only if $v_c\in\B^N$ and $Ow_c=u_c$.
 Keeping the port equations linear rather than squaring and summing them across rows ensures one linear residual per port equation without accumulating row-squared growth across table height.
 
-Because $a+b-2z\in\B$ alone admits the non-Boolean triple $(a,b,z)=(2,0,1)$, circuit soundness relies on inductive input certification.
-The compiler maintains affine expressions already certified as bits: private inputs receive stored bit rows, public bits decode canonically, and negation $1-a$, copying, or wire rotation rewrite affine references without allocating new rows.
-Each gate consumes certified bits and introduces stored coordinates uniquely determined by its bitness rows, so for a well-formed DAG with distinct input identifiers, the compiled Boolean affine system has an integer solution if and only if some input assignment makes the DAG accept, and the canonical-witness theorem identifies every stored coordinate on any satisfying assignment.
+The input premise matters. The triple $(a,b,z)=(2,0,1)$ also gives a binary parity row.
+The compiler therefore certifies input bits first and processes the directed acyclic graph (DAG) in topological order.
+Negation $1-a$, copying and permutation only change references.
+Each new gate fixes its stored outputs uniquely.
+A predicate on stored coordinates can consequently be checked on the canonical assignment of the DAG.
+In particular, \code{compileDagWithPorts_sat_iff} allows overlapping one-hot selectors and eight-byte additions.
 
 \subsection{Addition, Popcount, and Byte-Carry Gadgets}
 
@@ -55,7 +59,7 @@ Integer bitness supports exact arithmetic at bit, popcount, word, and byte granu
 For certified bits $a$ and $b$ (or $a,b,c$), requiring $s-2z\in\B$ on $s=a+b$ (or $s=a+b+c$) forces $z=\lfloor s/2\rfloor\in\B$ because $s\in[0,3]$ has a unique quotient and remainder on division by two; in $\mathsf{Ex}$, $a+b-2z\in\B$ certifies both $z=a\land b$ and $x=a\oplus b$.
 For multi-operand bit column $j$, a five-input skip adder combines five input bits with two lower carries, $p_j=\sum_{\ell=1}^5 b_{\ell j}+l_{j-1}+h_{j-2}$ and $y_j=p_j-2l_j-4h_j$ (missing carries zero).
 Storing $(l_j,h_j)$ and testing only $l_j,y_j\in\B$ forces $h_j\in\B$ by induction: $p_j\in[0,7]$ implies $4h_j=p_j-2l_j-y_j\in[-3,7]$, whose only multiples of $4$ are $0$ and $4$.
-More generally, because binary positional representation on $[0,2^w-1]$ is injective, counting $1\le k\le 31$ certified bits $b_1,\dots,b_k\in\B$ requires $w=\lfloor\log_2 k\rfloor+1\le 5$ stored output bits $y_0,\dots,y_{w-1}\in\B$ and one exact linear port $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ (or four affine bit rows eliminating the top wire), using zero quadratic \textsc{and} gates (\code{SsaFusion.multi_xor_witness}).
+More generally, because binary positional representation on $[0,2^w-1]$ is injective, counting $1\le k\le 31$ certified bits $b_1,\dots,b_k\in\B$ requires $w=\lfloor\log_2 k\rfloor+1\le 5$ stored output bits $y_0,\dots,y_{w-1}\in\B$ and one exact linear port $\sum_{\ell=1}^k b_\ell - \sum_{i=0}^{w-1}2^i y_i=0$ with no quadratic \textsc{and} gates (\code{SsaFusion.multi_xor_witness}).
 
 \paragraph{Weighted-word decomposition and bilinear permutation rows.}
 Parity determines the low bit of an integer sum.
@@ -65,8 +69,13 @@ Formally, for $n\ge 1$ and $0\le x<2^{n+1}$, placing $n$ stored digits $d_0,\dot
  r = x - 2\sum_{i=0}^{n-1} 2^i d_i
 \]
 forces $d_{n-1}=\lfloor x/2^n\rfloor\in\B$ and makes $r+2\sum_{i=0}^{n-2}2^i d_i$ the least nonnegative residue of $x$ modulo $2^n$.
-Three 32-bit summands occupy 33 bit rows and seven occupy 34, cutting the SHA-256~\cite{sha} compression cone from 27,648 to 20,272 slots and BLAKE3~\cite{blake} from 18,944 to 15,472 slots (the encoded \code{.srel} tables occupy 20,465--20,562 and 15,962--16,090 committed wires after constants, public outputs, and cleared scratch).
-For 24-round Keccak-$f[1600]$, folding linear $\theta,\rho,\pi,\iota$ steps into affine forms and recovering each $\chi$ product from its output bit and carry uses $24\times 1{,}600=38{,}400$ products, one per $\chi$ output bit. The standalone relation uses 102,724--103,047 physical wires without separate product planes. The 40,000-wire compact cone is a separate benchmark.
+Three 32-bit summands use 33 rows and seven use 34.
+The resulting compression circuits for SHA-256~\cite{sha} and BLAKE3~\cite{blake} occupy $20{,}272$ and $15{,}472$ slots respectively.
+A circuit of just the computation feeding one output is called its cone.
+
+For Keccak-$f[1600]$, the $\theta,\rho,\pi,\iota$ steps are linear on bits.
+The $\chi$ step uses one product per output bit, hence $24\cdot1{,}600=38{,}400$ products.
+The compact cone and the standalone relation carry different sets of wires (\cref{app:secondary}).
 
 \paragraph{Byte-carry addition and virtual-machine tables.}
 Write $[a]=\sum_{i=0}^7 256^i a_i$ for an unsigned 64-bit word with range-checked bytes $a_i,b_i,s_i\in[0,255]$.
@@ -78,7 +87,19 @@ Setting $c_0=0$, there exist intermediate bit carries $c_1,\dots,c_7\in\B$ satis
 with $c_8=\mathrm{out}$ if and only if $[a]+[b]=[s]+2^{64}\mathrm{out}$.
 Because $a_i+b_i+c_i\in[0,511]$, successive divisions by $256$ fix every intermediate byte and carry uniquely, and weighting \eqref{eq:byte} by $256^i$ telescopes internal carries (\cref{tab:bytes} in \cref{app:secondary}); subtraction applies \eqref{eq:byte} to $[s]+[b]=[a]+2^{64}c_8$.
 Whereas zk8~\cite{zk8} proves circuits of byte-valued gates, here a 64-bit addition uses eight linear carry equations after byte range checks.
-In our RV64IM guest architecture, block-leader retirement tables link to paged read/write RAM and compact ALU tables whose 64-bit \textsc{mul} instructions check bounded limb products inline via product links, keeping every guest below $100$ committed bits per retired instruction (\cref{app:secondary}).
+
+\paragraph{Single static assignment (SSA).}
+Giving each intermediate value a single definition lets a consumer name its producer directly.
+An XOR tree becomes one population count with the low bit as output.
+For an addition tree, a window of bits retains both the low result and the carry into the next window.
+This carry-save representation lets the compiler fuse additions and subtractions before propagating carries.
+A product link is a constraint equating one stored value to the product of two others.
+
+If downstream operations use only the low $b$ bits, addition, subtraction and bitwise operations depend only on those input bits.
+The compiler removes subgraphs with no live output and truncates producers according to demand.
+In an RV64IM block, a retirement row at the block entry records the transition from entry to exit.
+Forwarding supplies the latest register or memory definition within the block.
+A writer link identifies the preceding write supplying a read on a small memory page.
 
 \subsection{One-Hot Addressing, Linear ROM Reads, and Cycle Coverage}
 
@@ -95,15 +116,19 @@ Under a fold with $|\Alpha_{cj}|\le B_\alpha$, any linear port with $\norm{O_r}_
 For $w=8,K=128,B_\alpha=127$, let $B_V=2(2^8+1)KB_\alpha=8{,}355{,}584$: the quadratic sum estimate $NB_V^2$ stays below $P_{60}/2$ at $8{,}256$ rows and exceeds it at $8{,}257$, where this sufficient signed-lifting bound runs out (\cref{sec:formal}).
 
 \paragraph{One-chunk Shout ROM reads and Hotwire cycle coverage.}
-Given a public ROM $T$ of length $N_{\rm rom}=2^w$ addressed by a single chunk ($d=1$ in Shout~\cite{twist}; cf.\ Williams and Xi~\cite[Lemma~3.3]{wx} for 2D positive-cone lookups), one-hotness makes both the read and the commitment gather linear: $t=\sum_v T_v e_v=T_y$ and $\sum_v A_{j,o+v}e_v=A_{j,o+y}$, as shown on $\mathsf{Ex}$ by $O_0w=1$ and $O_1w\in\{6,9\}$.
-Multi-chunk addresses ($d>1$) evaluate the $d$-way indicator product by index sumcheck, while Twist read/write memory~\cite{twist} accumulates preceding increments.
-In Hotwire's unordered table-linking argument~\cite{hotwire}, which separates execution-order linking from cycle coverage, the coverage component requires $T\le 2^W$ cycle indices $t_0,\dots,t_{T-1}\in[0,2^W)$ (with bit $i$ written $t_{j,i}$) to permute $\{0,\dots,T-1\}$.
-Defining $\eqw(r,j)=\prod_{i<W}(j_i r_i+(1-j_i)(1-r_i))$ for arbitrary $r\in\E^W$, permutation coverage is equivalent to the all-point identity
+Given a public ROM $\mathcal T$ of length $N_{\rm rom}=2^w$ addressed by a single chunk (as in Shout~\cite{twist}; cf.\ Williams and Xi~\cite[Lemma~3.3]{wx} for 2D positive-cone lookups), one-hotness makes both the read and the commitment gather linear: $t=\sum_v \mathcal T_v e_v=\mathcal T_y$ and $\sum_v A_{j,o+v}e_v=A_{j,o+y}$, as shown on $\mathsf{Ex}$ by $O_0w=1$ and $O_1w\in\{6,9\}$.
+Multi-chunk addresses  evaluate the multiway indicator product by index sumcheck, while Twist read/write memory~\cite{twist} accumulates preceding increments.
+
+In Hotwire's unordered table-linking argument~\cite{hotwire}, which separates execution-order linking from cycle coverage, the coverage component requires $T\le 2^b$ cycle indices $t_0,\dots,t_{T-1}\in[0,2^b)$ (with bit $i$ written $t_{j,i}$) to permute $\{0,\dots,T-1\}$.
+Defining $\eqw(r,j)=\prod_{i<b}(j_i r_i+(1-j_i)(1-r_i))$ for arbitrary $r\in\E^b$, permutation coverage is equivalent to the all-point identity
 \begin{equation}\label{eq:cycles}
  \sum_{j<T} \eqw(r,t_j) = \sum_{u<T} \eqw(r,u)
- \qquad\text{for all }r\in\E^W,
+ \qquad\text{for all }r\in\E^b,
 \end{equation}
-since evaluating at each Boolean corner $r\in\B^W$ forces every $u<T$ to appear at least once while length $T$ forbids duplicates; the verifier evaluates the right-hand side in $O(W)$ field operations via a prefix recurrence.
+since evaluating at each Boolean corner $r\in\B^b$ forces every $u<T$ to appear at least once while length $T$ forbids duplicates; the verifier evaluates the right-hand side in $O(b)$ field operations via a prefix recurrence.
+
+A fixed list with incorrect coverage gives a nonzero multilinear difference.
+The polynomial identity test at a single uniform random point thus misses it with probability at most $b/|\E|$ (\code{hotwire_cycle_random_point}).
 
 \subsection{Pre-Fold Partial Evaluations and Relation Encoding}
 
@@ -113,5 +138,11 @@ One partial $z_c=\ell\tp w_c\in\E$ per column suffices to update this functional
 For ring shifts the query family is larger: Lu, Yuan, and Ren~\cite{lu} give a converse for direct coefficient packing with exact linear updates.
 In $R_{60}$ of degree $64$, the constant coefficients $[X^0](X^s w)$ for $0\le s<k\le 64$ recover $w_0,-w_{63},\dots,-w_{65-k}$ (empty after $w_0$ at $k=1$); distinguishing their $p^k$ values requires at least $k$ base-field coordinates even with a nonlinear decoder (compared with eight base-field coordinates for one $\E$ partial, or four for $\E_4$).
 
-Across the compiler boundary, the binary \code{.srel} bundle pairs a forward bit-sliced schedule with the sparse constraint matrix (linear ports, products, affine bits, weighted sums, and bilinear form products) and link descriptors; the verification key commits to the encoded bundle.
-The remaining task is to check these integer predicates after combining columns.
+The binary \code{.srel} relation encodes the forward schedule, sparse constraints and links.
+The verifier key binds these bytes.
+For a fixed shape, the single-table hashes, \code{ShieldedJoin}, row-count-pinned \code{pq_sigs} and the statically scheduled RV64IM program in \code{rollup.rs} have program-only keys.
+They can be constructed before a witness is known.
+
+\code{rv64im/relation.rs} specializes the SSA tables to the executed blocks.
+The \code{solana_slot} relation also incorporates the selected trace.
+A verifier using either key therefore fixes a particular schedule as part of the statement.

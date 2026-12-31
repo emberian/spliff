@@ -16,6 +16,14 @@ use spliff_verify::{
 
 mod packed;
 
+/// Replay the validated radix-four codes of a large source. A code
+/// represents eight consecutive signed digits of one coefficient.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeSource<'a> {
+    pub len: usize,
+    pub read: &'a (dyn Fn(usize) -> [u16; 64] + Sync + 'a),
+}
+
 type Grid = [E4; 10];
 
 fn plus(mut a: Grid, b: Grid) -> Grid {
@@ -393,7 +401,7 @@ pub(crate) fn prove(
     linear: &Linear<'_>,
     v: &Vanish,
     digits: &[i8],
-    codes: &[[u16; 64]],
+    codes: Option<CodeSource<'_>>,
     pads: &[E4],
     partial_pads: &[[E4; 64]],
 ) -> Option<(Vec<E4>, E4, E4)> {
@@ -413,10 +421,18 @@ pub(crate) fn prove(
         pads[shape.masks() - 1]
     };
     let mut timer = spliff_verify::profile::Span::new("range_weights");
-    let high = if codes.is_empty() { eq_e4(&linear.point[6..]) } else { Vec::new() };
+    let high = if codes.is_none() {
+        eq_e4(&linear.point[6..])
+    } else {
+        Vec::new()
+    };
     let low = eq_e4(&linear.point[..6]);
     let tau_lo = eq_e4(&v.tau[3..9]);
-    let tau_hi = if codes.is_empty() { eq_e4(&v.tau[9..]) } else { Vec::new() };
+    let tau_hi = if codes.is_none() {
+        eq_e4(&v.tau[9..])
+    } else {
+        Vec::new()
+    };
     let device_range = match resident.filter(|_| engine.is_some() && !leaf).map(|h| {
         h.range(crate::stage1::Radix4Weights {
             linear,
@@ -431,7 +447,7 @@ pub(crate) fn prove(
         _ => return None,
     };
     let mut recovered = zeroize::Zeroizing::new(Vec::new());
-    let digits = if device_range.is_none() && digits.is_empty() && codes.is_empty() {
+    let digits = if device_range.is_none() && digits.is_empty() && codes.is_none() {
         recovered.resize(shape.size * 64, 0);
         resident?.download(&mut recovered).ok()?;
         &recovered[..]
@@ -442,10 +458,9 @@ pub(crate) fn prove(
     let mut packed = (device_range.is_none()
         && privacy == spliff_core::PrivacyMode::ZkStructuralZeroSkip
         && shape.data >= 4096)
-        .then(|| if codes.is_empty() {
-            packed::Packed::new(digits, linear, &high, &tau_hi)
-        } else {
-            packed::Packed::from_codes(codes, linear, v)
+        .then(|| match codes {
+            None => packed::Packed::new(digits, linear, &high, &tau_hi),
+            Some(source) => packed::Packed::from_codes(source, linear, v),
         });
     let mut items = if device_range.is_some() || packed.is_some() {
         Vec::new()
@@ -502,7 +517,8 @@ pub(crate) fn prove(
     };
     let factors_at = |x| factors(v, &[first, mask.r[1], x]);
     let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
-    if let Some(device) = engine.filter(|_| codes.is_empty() && !leaf && (resident.is_none() || device_range.is_some()))
+    if let Some(device) = engine
+        .filter(|_| codes.is_none() && !leaf && (resident.is_none() || device_range.is_some()))
     {
         let input = crate::stage1::Radix4Tail {
             digits,
@@ -693,8 +709,26 @@ mod tests {
             let run = |privacy, compact| {
                 let mut tr = tr.clone();
                 let mut sink = E4Sink::default();
+                let read = |i: usize| codes[i];
                 let end = prove(
-                    None, None, privacy, &mut tr, &mut sink, &linear, &v, if compact { &[] } else { &digits }, if compact { &codes } else { &[] }, &pads, &partials,
+                    None,
+                    None,
+                    privacy,
+                    &mut tr,
+                    &mut sink,
+                    &linear,
+                    &v,
+                    if compact { &[] } else { &digits },
+                    if compact {
+                        Some(CodeSource {
+                            len: codes.len(),
+                            read: &read,
+                        })
+                    } else {
+                        None
+                    },
+                    &pads,
+                    &partials,
                 )
                 .unwrap();
                 (end, sink.finish(), tr.squeeze_digest(b"next"))

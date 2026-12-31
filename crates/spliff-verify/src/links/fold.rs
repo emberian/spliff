@@ -95,7 +95,7 @@ impl Layout {
 
     /// B4 selects a common K from the public table geometry before
     /// computing offsets, virtual address dimensions and headroom.
-    pub(crate) fn with_arity(s: &SrelBundle, n: Vec<usize>, stmt: &[u8], k: usize) -> Option<Self> {
+    pub fn with_arity(s: &SrelBundle, n: Vec<usize>, stmt: &[u8], k: usize) -> Option<Self> {
         if !k.is_power_of_two()
             || k > 1024
             || n.len() != s.tables.len()

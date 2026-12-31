@@ -48,7 +48,8 @@
 \newcommand{\bu}{\beta_{\mathrm{uniq}}}\newcommand{\bs}{\beta_{\mathrm{cons}}}
 \newcommand{\dm}{\Delta_{\max}}
 \newcommand{\code}[1]{{\footnotesize\def\UrlBreaks{\do\_\do\.\do\/}\def\UrlBigBreaks{}\nolinkurl{#1}}}
-\newcommand{\entry}[3]{#1&\code{#2}&\code{#3}\\}
+\newcommand{\indexcode}[1]{{\def\UrlBreaks{\do\_\do\.\do\/}\def\UrlBigBreaks{}\nolinkurl{#1}}}
+\newcommand{\entry}[4]{#1&\indexcode{#2}&\indexcode{#3}&\indexcode{#4}\\}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newtheorem{theorem}{Theorem}
 \newtheorem{lemma}{Lemma}
@@ -78,7 +79,7 @@
 \vspace{2pt}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{1pt}
-{\small 30 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+{\small 30 December 2026 \quad$\cdot$\quad \emph{Predominantly AI-generated work directed and co-authored by Ember Arlynx.}\par}
 \vspace{1pt}
 {\small v0.3.0 \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
 \end{center}
@@ -97,6 +98,7 @@ Batch arguments for Boolean and bounded-integer circuits must certify that wires
 \input{sections/06_formal_results}
 \input{sections/07_related_work}
 \input{sections/08_evaluation}
+\clearpage
 \bibliographystyle{unsrt}
 \begingroup
 \fontsize{8.5}{9.3}\selectfont\raggedright

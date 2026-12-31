@@ -237,6 +237,106 @@ struct Digits<'a> {
     positions: Vec<usize>,
 }
 
+/// Reuse the exact checked short coefficients bound to the first two
+/// source trees. Upload the much smaller remaining intervals together.
+pub(super) fn cached<'a>(
+    engine: &'a CudaAmpereEngine,
+    source: spliff_prover::stage1::DigitSource<'_>,
+    width: usize,
+    fl: &FoldedLayout,
+    c: DevicePtr,
+    z: DevicePtr,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    if !source.narrow
+        || !matches!(width, 1024 | 2048 | 4096 | 8192)
+        || source.rings < fl.w0_total
+        || source.rings > 1 << 24
+        || source.rings > width / 8 * spliff_verify::pcs::layers::MAX_BLOCKS
+        || fl.w0_c_levels.first().map(|v| v.1) != Some(fl.c_total)
+        || fl.w0_z_levels.first().map(|v| v.1) != Some(fl.z_total)
+    {
+        return Err(ProveError::Unsupported);
+    }
+    let mut host = Vec::new();
+    for levels in [
+        &fl.w0_c_levels[1..],
+        &fl.w0_ygz_levels[..],
+        &fl.w0_z_levels[1..],
+    ] {
+        host.extend(levels.iter().map(|(seg, len, _, _)| (seg.offset, *len)));
+    }
+    for seg in [fl.w0_c_ulo, fl.w0_ygz_ulo, fl.w0_z_ulo] {
+        host.push((seg.offset, seg.len));
+    }
+    host.push((fl.w0_total, source.rings - fl.w0_total));
+    let rows = source.gather(&host)?;
+    let staging = Allocation::new(engine, rows.len() * 128)?;
+    let storage = Allocation::new(engine, source.rings * 512)?;
+    let mut spans = vec![
+        (fl.w0_c_levels[0].0.offset, fl.c_total, c),
+        (fl.w0_z_levels[0].0.offset, fl.z_total, z),
+    ];
+    let mut ptr = staging.ptr;
+    for (start, len) in host {
+        spans.push((start, len, ptr));
+        ptr += (len * 128) as u64;
+    }
+    spans.sort_unstable_by_key(|x| x.0);
+    let rings = source.rings * 8;
+    let count = rings.div_ceil(width);
+    let flags = storage.phase("w0_digits", |gpu| {
+        let encode = gpu.d.function(c"w0_encode")?;
+        gpu.begin()?;
+        gpu.d.clear(gpu.compute, gpu.program, count * 4)?;
+        gpu.stage_digits(staging.ptr, rows.as_flattened())?;
+        gpu.start_interval("w0_encode")?;
+        let shift = (width * 8).ilog2();
+        let mut end = 0;
+        for (start, len, src) in spans {
+            if start < end || start > source.rings || len > source.rings - start {
+                return Err("invalid W0 intervals".into());
+            }
+            for (first, size, p) in [(end, start - end, 0u64), (start, len, src)] {
+                if size == 0 {
+                    continue;
+                }
+                let n = (size * 64) as u32;
+                launch!(gpu,@encode,[n.div_ceil(256),1,1],256,p,storage.ptr,
+                        (first*64) as u32,n,shift,gpu.program);
+            }
+            end = start + len;
+        }
+        gpu.end_interval()?;
+        let flags = gpu.read(gpu.program, count)?.to_vec();
+        gpu.complete();
+        Ok(flags)
+    })?;
+    let mut blocks = Vec::with_capacity(count);
+    let mut positions = Vec::with_capacity(count);
+    let mut zero = None;
+    for (i, live) in flags.into_iter().enumerate() {
+        if live > 1 {
+            return Err(ProveError::InvalidRow);
+        }
+        let mut idx = blocks.len();
+        if live == 0 && (i + 1) * width <= rings {
+            idx = *zero.get_or_insert(idx);
+        }
+        if idx == blocks.len() {
+            blocks.push(i as u32);
+        }
+        positions.push(idx);
+    }
+    Ok(Box::new(Digits {
+        narrow: true,
+        storage,
+        width,
+        rings,
+        blocks,
+        positions,
+    }))
+}
+
 pub(crate) fn upload<'a>(
     engine: &'a CudaAmpereEngine,
     source: spliff_prover::stage1::DigitSource<'_>,
@@ -319,17 +419,18 @@ impl DigitsHandle for Digits<'_> {
             return Err(ProveError::Unsupported);
         }
         let mut out = Vec::with_capacity(rings.len() / WIDTH);
-        let source = spliff_prover::stage1::DigitSource {
-            rings: rings.len(), narrow: false, read: &|i| rings[i],
-        };
-        source.stripes(64 * WIDTH, |_, page| {
-            self.storage.phase("upper", |gpu| {
-                let ptr = gpu.ring;
-                tree_stripe(gpu, PrivacyMode::ZkStructuralZeroSkip, Some(key),
-                    Stripe::Short(ptr, page), &mut out)
-            })
-        })?;
-        Ok(out)
+        self.storage.phase("upper", |gpu| {
+            for (i, page) in rings.chunks(64 * WIDTH).enumerate() {
+                tree_stripe(
+                    gpu,
+                    PrivacyMode::ZkStructuralZeroSkip,
+                    (i == 0).then_some(key),
+                    Stripe::Upper(page),
+                    &mut out,
+                )?;
+            }
+            Ok(out)
+        })
     }
 
     fn download(&self, out: &mut [i8]) -> Proof<()> {
@@ -373,9 +474,9 @@ impl DigitsHandle for Digits<'_> {
             let ids = key_ptr + key_bytes as u64;
             let mut out = Vec::with_capacity(self.blocks.len());
             gpu.begin()?;
-            gpu.stage_parts(
+            gpu.stage_bulk(
                 key_ptr,
-                [
+                &[
                     Session::as_words(key.as_flattened()),
                     Session::as_words(TREE_ROOTS.as_flattened()),
                     &self.blocks,

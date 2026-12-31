@@ -134,7 +134,7 @@ fn folded_response_overflow() {
 }
 
 #[test]
-fn range_grids_match_dense_e4() {
+fn radix4_tail_and_resident_range_grids_match_dense_e4() {
     let engine = MetalAmxEngine::try_new().unwrap();
     let mut tr = Transcript::cascade();
     let mut draw = || tr.draw_e4(b"grid");
@@ -219,12 +219,12 @@ fn range_grids_match_dense_e4() {
         for (i, row) in quads.iter().enumerate() {
             assert_eq!(p.quads()[i], *row, "quad {i}");
         }
-        let mut first = true;
+        let mut rounds = Vec::new();
         let got = p
             .tail(&table, &factors, &mut |grid| {
-                if first {
-                    first = false;
+                if rounds.is_empty() {
                     assert_eq!(grid, third);
+                    rounds.push((third, fixed));
                     return Some(fixed);
                 }
                 let x = draw();
@@ -240,7 +240,9 @@ fn range_grids_match_dense_e4() {
                 }
                 assert_eq!(grid, expected, "rows={}", rows.len());
                 rows.truncate(rows.len() / 2);
-                Some([x, E4::ZERO, E4::ZERO, E4::ZERO])
+                let reply = [x, E4::ZERO, E4::ZERO, E4::ZERO];
+                rounds.push((expected, reply));
+                Some(reply)
             })
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -248,6 +250,40 @@ fn range_grids_match_dense_e4() {
         assert!(matches!(
             prepare().tail(&table, &factors, &mut |_| None),
             Err(ProveError::Sumcheck)
+        ));
+        let mut input = spliff_prover::stage1::Radix4Tail {
+            digits: &codes,
+            linear: &linear,
+            low: &low,
+            high: &high,
+            tau_lo: &tau_lo,
+            tau_hi: &tau_hi,
+            table,
+            factors,
+        };
+        let mut expected = rounds.into_iter();
+        let streamed = engine
+            .radix4_tail(&input, &mut |grid| {
+                let (want, reply) = expected.next().unwrap();
+                assert_eq!(grid, want);
+                Some(reply)
+            })
+            .unwrap();
+        assert!(expected.next().is_none());
+        assert_eq!(streamed, rows[0][1]);
+        assert!(matches!(
+            engine.radix4_tail(&input, &mut |_| None),
+            Err(ProveError::Sumcheck)
+        ));
+        input.digits = &codes[1..];
+        assert!(matches!(
+            engine.radix4_tail(&input, &mut |_| panic!("unexpected bind")),
+            Err(ProveError::Unsupported)
+        ));
+        input.digits = &[2; 512];
+        assert!(matches!(
+            engine.radix4_tail(&input, &mut |_| panic!("unexpected bind")),
+            Err(ProveError::InvalidRow)
         ));
     }
 }

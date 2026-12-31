@@ -15,10 +15,11 @@ mod bls;
 mod ed;
 mod ledger;
 mod sha;
-use arithmetic::{Field, F};
+pub(crate) use arithmetic::{Field, F};
+pub(crate) use sha::sha_byte;
 pub(super) use ledger::BlockClaim;
 
-fn at(Port(t, r, w): Port, offset: usize) -> Port {
+pub(crate) fn at(Port(t, r, w): Port, offset: usize) -> Port {
     Port(t, r, w + offset as u32)
 }
 
@@ -31,7 +32,10 @@ struct Batch {
 
 impl Batch {
     fn stride(&self) -> usize {
-        self.equation.as_ref().map_or(self.spec.num_hints.div_ceil(64) as usize, arithmetic::Equation::stride)
+        self.equation.as_ref().map_or(
+            self.spec.num_hints.div_ceil(64) as usize,
+            arithmetic::Equation::stride,
+        )
     }
 
     fn len(&self) -> usize {
@@ -45,25 +49,38 @@ impl Batch {
     fn emit(self, w: &mut Witness) {
         let n = self.len();
         let stride = self.stride();
-        let Self { spec, rows, public, equation } = self;
+        let Self {
+            spec,
+            rows,
+            public,
+            equation,
+        } = self;
         let width = spec.num_hints as usize;
         let source = Packed::new(n, &spec, move |out| {
             if let Some(plan) = &equation {
-                out.row_tiles(width, || plan.scratch(), |scratch, i, row| {
-                    plan.expand(scratch, &rows[i * stride..], row);
-                });
+                out.row_tiles(
+                    width,
+                    || plan.scratch(),
+                    |scratch, i, row| {
+                        plan.expand(scratch, &rows[i * stride..], row);
+                    },
+                );
             } else if width != 0 {
-                out.row_tiles(width, || (), |_, i, row| {
-                    row.data.copy_from_slice(&rows[i * stride..][..stride]);
-                    row.pos = width;
-                });
+                out.row_tiles(
+                    width,
+                    || (),
+                    |_, i, row| {
+                        row.data.copy_from_slice(&rows[i * stride..][..stride]);
+                        row.pos = width;
+                    },
+                );
             }
         });
         w.with_outputs(spec, source, (!public.is_empty()).then_some(public), 1);
     }
 }
 
-struct Circuit {
+pub(crate) struct Circuit {
     first: u16,
     first_rom: u16,
     index: RefCell<HashMap<String, usize>>,
@@ -73,7 +90,7 @@ struct Circuit {
     error: std::cell::Cell<Option<&'static str>>,
 }
 impl Circuit {
-    fn new(w: &Witness) -> Self {
+    pub(crate) fn new(w: &Witness) -> Self {
         Self {
             first: w.srel.tables.len() as u16,
             first_rom: w.srel.shout_roms.len() as u16,
@@ -91,7 +108,7 @@ impl Circuit {
         roms.push(spec);
         id
     }
-    fn row(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u8]) -> Port {
+    pub(crate) fn row(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u8]) -> Port {
         self.append(name, build, |batch| {
             let n = batch.spec.public_ties as usize;
             assert_eq!(n % 8, 0);
@@ -151,12 +168,12 @@ impl Circuit {
     fn table_id(&self, name: &str) -> u16 {
         self.first + self.index.borrow()[name] as u16
     }
-    fn copy(&self, a: Port, b: Port, bits: usize) {
+    pub(crate) fn copy(&self, a: Port, b: Port, bits: usize) {
         self.edges
             .borrow_mut()
             .push(WireLink::Copy(a, b, bits.try_into().unwrap()));
     }
-    fn pin(&self, p: Port, bytes: &[u8]) {
+    pub(crate) fn pin(&self, p: Port, bytes: &[u8]) {
         let mut edges = self.edges.borrow_mut();
         for (i, chunk) in bytes.chunks(8).enumerate() {
             let mut v = [0; 8];
@@ -168,7 +185,7 @@ impl Circuit {
             ));
         }
     }
-    fn bit(&self, p: Port, v: bool) {
+    pub(crate) fn bit(&self, p: Port, v: bool) {
         self.edges.borrow_mut().push(WireLink::Pin(p, 1, v as u64));
     }
     fn fail(&self, message: &'static str) {
@@ -176,10 +193,16 @@ impl Circuit {
             self.error.set(Some(message));
         }
     }
-    fn finish(self, w: &mut Witness) -> Result<()> {
+    pub(crate) fn finish(self, w: &mut Witness) -> Result<()> {
         if let Some(message) = self.error.get() {
             return Err(message.into());
         }
+        self.emit(w)
+    }
+
+    // A public compiler can emit the fixed layout with placeholder values.
+    // Only finish() may supply witness streams to a prover.
+    pub(crate) fn emit(self, w: &mut Witness) -> Result<()> {
         assert_eq!(self.first as usize, w.srel.tables.len());
         assert_eq!(self.first_rom as usize, w.srel.shout_roms.len());
         for batch in self.batches.into_inner() {
@@ -222,7 +245,7 @@ fn majority(t: &mut TableSpec, a: u32, b: u32, c: u32) -> u32 {
 // x < p iff x + (2^width - p) has no final carry. A run of zero
 // constant bits propagates the incoming carry by AND, a run of ones
 // by OR. Bias the population so the predicate is its bit of weight 16.
-fn canonical(t: &mut TableSpec, base: u32, width: u32, p: &Nat) {
+pub(crate) fn canonical(t: &mut TableSpec, base: u32, width: u32, p: &Nat) {
     let bound = (Nat::from(1u8) << width as usize) - p;
     let mut carry = 0;
     let mut i = 0;

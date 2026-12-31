@@ -8,12 +8,11 @@
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(std430,binding=1) readonly buffer Cache { uint retained[]; };
-layout(push_constant) uniform Params { uint digits,basis,dst,rings,mode; } p;
+layout(push_constant) uniform Params { uint digits,basis,dst,rings,mode,flags; } p;
 #include "forward.glsl"
 layout(std430,binding=0) writeonly buffer Output { u64vec4 freq[]; };
-// Tree mode (p.rings == 0) evaluates one 64-digit ring at all 128 frequency
-// points via the 3-stage negacyclic split followed by eight 16-point NTTs.
-// W0 mode (p.rings != 0) contracts retained digits with the 64 x 4 E4 weights.
+// Tree batches and resident radix-four digits (mode 2) evaluate each ring
+// at 128 frequency points. The separate W0 contraction needs no ring flags.
 void main() {
     if(p.rings!=0u && p.mode!=2u) {
         uint index=gl_GlobalInvocationID.x+gl_WorkGroupID.y*128u*gl_NumWorkGroups.x;
@@ -55,11 +54,13 @@ void main() {
         lo=a[src];
         hi=a[src+bits];
     }
-    uint dst=p.dst/8u+ring*32u+lane;
-    if(p.mode!=0u && subgroupAll((lo|hi)==0u)) {
-        freq[dst]=u64vec4(0ul);
-        return;
+    if(p.mode!=0u) {
+        // Publish both states on every tile. Empty rings leave stale spectra.
+        bool zero=subgroupAll((lo|hi)==0u);
+        if(lane==0u) a[p.flags+ring]=zero ? 0u : 1u;
+        if(zero) return;
     }
+    uint dst=p.dst/8u+ring*32u+lane;
     int shift=int((lane*bits)&31u);
     uint64_t x=signed60(int64_t(bitfieldExtract(int(lo),shift,int(bits))));
     uint64_t y=signed60(int64_t(bitfieldExtract(int(hi),shift,int(bits))));

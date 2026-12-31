@@ -18,6 +18,15 @@ pub fn input_major(src: &[i8], inputs: usize, dst: &mut [i8]) {
         // validated extent in both layouts. Neither slice needs alignment.
         return unsafe { x86::transpose(src, inputs, rows, dst) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if inputs.is_multiple_of(16)
+        && rows.is_multiple_of(16)
+        && crate::Isa::detect() == crate::Isa::Neon
+    {
+        // SAFETY: NEON is available and both layouts contain complete
+        // 16-by-16 tiles. The loads and stores allow unaligned slices.
+        return unsafe { neon::transpose(src, inputs, rows, dst) };
+    }
     for (i, block) in dst.chunks_mut(32 * rows).enumerate() {
         for j in (0..rows).step_by(64) {
             let live = (rows - j).min(64);
@@ -34,6 +43,10 @@ pub fn input_major(src: &[i8], inputs: usize, dst: &mut [i8]) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+pub use neon::IntegerFold;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -177,9 +190,11 @@ unsafe fn project(digits: &[[[i8; 16]; 8]], w: &[i8], dst: &mut [E4]) {
 fn row_major_strips_cover_tail_channels() {
     for (inputs, outputs) in [
         (3, 1),
+        (16, 16),
         (31, 63),
         (32, 16),
         (32, 64),
+        (48, 80),
         (65, 129),
         (96, 48),
         (2048, 512),

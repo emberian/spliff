@@ -62,6 +62,47 @@ macro_rules! inner {
     }};
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn transpose4([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
+    let l = _mm256_unpacklo_epi64(a, b);
+    let h = _mm256_unpackhi_epi64(a, b);
+    let m = _mm256_unpacklo_epi64(c, d);
+    let n = _mm256_unpackhi_epi64(c, d);
+    [
+        _mm256_permute2x128_si256::<0x20>(l, m),
+        _mm256_permute2x128_si256::<0x20>(h, n),
+        _mm256_permute2x128_si256::<0x31>(l, m),
+        _mm256_permute2x128_si256::<0x31>(h, n),
+    ]
+}
+
+// Group the even or odd 128-bit pairs in four rows, then join both groups.
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(super) fn transpose8(rows: [__m512i; 8]) -> [__m512i; 8] {
+    let mut v = [_mm512_setzero_si512(); 8];
+    for parity in 0..2 {
+        let pair = |i: usize| {
+            if parity == 0 {
+                _mm512_unpacklo_epi64(rows[i], rows[i + 1])
+            } else {
+                _mm512_unpackhi_epi64(rows[i], rows[i + 1])
+            }
+        };
+        let (a, b, c, d) = (pair(0), pair(2), pair(4), pair(6));
+        let lo = _mm512_shuffle_i64x2::<0x88>(a, b);
+        let hi = _mm512_shuffle_i64x2::<0x88>(c, d);
+        v[parity] = _mm512_shuffle_i64x2::<0x88>(lo, hi);
+        v[parity + 4] = _mm512_shuffle_i64x2::<0xdd>(lo, hi);
+        let lo = _mm512_shuffle_i64x2::<0xdd>(a, b);
+        let hi = _mm512_shuffle_i64x2::<0xdd>(c, d);
+        v[parity + 2] = _mm512_shuffle_i64x2::<0x88>(lo, hi);
+        v[parity + 6] = _mm512_shuffle_i64x2::<0xdd>(lo, hi);
+    }
+    v
+}
+
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn inner_avx2(a: &[Ring60], b: &[Ring60]) -> Ring60 {
     let zero = _mm256_setzero_si256();
@@ -71,15 +112,7 @@ pub(super) unsafe fn inner_avx2(a: &[Ring60], b: &[Ring60]) -> Ring60 {
             // SAFETY: i is 0 or 4. The last load ends at word 63.
             let row =
                 |k: usize| unsafe { _mm256_loadu_si256(x.as_ptr().add((i + k) * 8 + j).cast()) };
-            let (a, b, c, d) = (row(0), row(1), row(2), row(3));
-            let l = _mm256_unpacklo_epi64(a, b);
-            let h = _mm256_unpackhi_epi64(a, b);
-            let m = _mm256_unpacklo_epi64(c, d);
-            let n = _mm256_unpackhi_epi64(c, d);
-            v[j] = _mm256_permute2x128_si256::<0x20>(l, m);
-            v[j + 1] = _mm256_permute2x128_si256::<0x20>(h, n);
-            v[j + 2] = _mm256_permute2x128_si256::<0x31>(l, m);
-            v[j + 3] = _mm256_permute2x128_si256::<0x31>(h, n);
+            v[j..j + 4].copy_from_slice(&transpose4(core::array::from_fn(row)));
         }
         eval8(v, |x, y| _mm256_add_epi64(x, y))
     };
@@ -104,32 +137,11 @@ pub(super) unsafe fn inner_avx2(a: &[Ring60], b: &[Ring60]) -> Ring60 {
 pub(super) unsafe fn inner_ifma(a: &[Ring60], b: &[Ring60]) -> Ring60 {
     let zero = _mm512_setzero_si512();
     let load = |x: &Ring60, _: usize| {
-        // Transpose eight contiguous slots with register shuffles.
-        // The first shuffle groups the even or odd 128-bit pairs in
-        // four rows. The second joins the two groups of four rows.
         let row = |i: usize| {
             // SAFETY: each of the eight slots contains eight u64s.
             unsafe { _mm512_loadu_si512(x.as_ptr().add(8 * i).cast()) }
         };
-        let mut v = [zero; 8];
-        for parity in 0..2 {
-            let pair = |i| {
-                if parity == 0 {
-                    _mm512_unpacklo_epi64(row(i), row(i + 1))
-                } else {
-                    _mm512_unpackhi_epi64(row(i), row(i + 1))
-                }
-            };
-            let (a, b, c, d) = (pair(0), pair(2), pair(4), pair(6));
-            let lo = _mm512_shuffle_i64x2::<0x88>(a, b);
-            let hi = _mm512_shuffle_i64x2::<0x88>(c, d);
-            v[parity] = _mm512_shuffle_i64x2::<0x88>(lo, hi);
-            v[parity + 4] = _mm512_shuffle_i64x2::<0xdd>(lo, hi);
-            let lo = _mm512_shuffle_i64x2::<0xdd>(a, b);
-            let hi = _mm512_shuffle_i64x2::<0xdd>(c, d);
-            v[parity + 2] = _mm512_shuffle_i64x2::<0x88>(lo, hi);
-            v[parity + 6] = _mm512_shuffle_i64x2::<0xdd>(lo, hi);
-        }
+        let v = transpose8(core::array::from_fn(row));
         eval8(v, |x, y| _mm512_add_epi64(x, y))
     };
     // Base 2^52. Each middle digit sums at most 3 * 32 52-bit
@@ -195,36 +207,63 @@ macro_rules! transform {
     }};
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-pub(super) fn mul_lazy_avx2(w: Twiddle60, x: __m256i) -> __m256i {
-    let hi = |v| _mm256_srli_epi64::<32>(v);
-    let lo = |v| _mm256_and_si256(v, _mm256_set1_epi64x(0xffff_ffff));
-    let y = _mm256_set1_epi32(w.1 as i32);
-    let yh = _mm256_set1_epi32((w.1 >> 32) as i32);
-    // High half of x * floor(2^64 w / P). Sum three 32-bit pieces
-    // before carrying. Summing full cross products could overflow,
-    // and LLVM turns the serial carry idiom in high64 into scalar MULs.
-    let m = _mm256_mul_epu32(hi(x), y);
-    let t = _mm256_mul_epu32(x, yh);
-    let middle = _mm256_add_epi64(hi(_mm256_mul_epu32(x, y)), _mm256_add_epi64(lo(m), lo(t)));
-    let q = _mm256_add_epi64(
-        _mm256_add_epi64(_mm256_mul_epu32(hi(x), yh), hi(middle)),
-        _mm256_add_epi64(hi(m), hi(t)),
-    );
+// AVX2 and AVX-512F both have widening u32 products.
+macro_rules! shoup32 {
+    ($name:ident, $isa:literal, $vec:ty, $shr:ident, $shl:ident, $splat:ident, $word:ident,
+     $mul:ident, $add:ident, $sub:ident, $and:ident) => {
+        #[inline]
+        #[target_feature(enable = $isa)]
+        pub(super) fn $name(w: Twiddle60, x: $vec) -> $vec {
+            let hi = |v| $shr::<32>(v);
+            let lo = |v| $and(v, $splat(0xffff_ffff));
+            let y = $word(w.1 as i32);
+            let yh = $word((w.1 >> 32) as i32);
+            // High half of x * floor(2^64 w / P). Sum three 32-bit pieces
+            // before carrying. Summing full cross products could overflow,
+            // and LLVM turns the serial carry idiom in high64 into scalar MULs.
+            let m = $mul(hi(x), y);
+            let t = $mul(x, yh);
+            let middle = $add(hi($mul(x, y)), $add(lo(m), lo(t)));
+            let q = $add($add($mul(hi(x), yh), hi(middle)), $add(hi(m), hi(t)));
 
-    // x*w - q*P = x*w + 399*q - (q << 60) modulo 2^64.
-    // Combine all three cross terms before the single shift.
-    let k = _mm256_set1_epi64x(w.0 as i64);
-    let small = _mm256_set1_epi64x(399);
-    let cross = _mm256_add_epi64(_mm256_mul_epu32(hi(x), k), _mm256_mul_epu32(x, hi(k)));
-    let cross = _mm256_add_epi64(cross, _mm256_mul_epu32(hi(q), small));
-    let low = _mm256_add_epi64(_mm256_mul_epu32(x, k), _mm256_mul_epu32(q, small));
-    _mm256_add_epi64(
-        _mm256_sub_epi64(low, _mm256_slli_epi64::<60>(q)),
-        _mm256_slli_epi64::<32>(cross),
-    )
+            // x*w - q*P = x*w + 399*q - (q << 60) modulo 2^64.
+            // Combine all three cross terms before the single shift.
+            let k = $splat(w.0 as i64);
+            let small = $splat(399);
+            let cross = $add($mul(hi(x), k), $mul(x, hi(k)));
+            let cross = $add(cross, $mul(hi(q), small));
+            let low = $add($mul(x, k), $mul(q, small));
+            $add($sub(low, $shl::<60>(q)), $shl::<32>(cross))
+        }
+    };
 }
+
+shoup32!(
+    mul_lazy_avx2,
+    "avx2",
+    __m256i,
+    _mm256_srli_epi64,
+    _mm256_slli_epi64,
+    _mm256_set1_epi64x,
+    _mm256_set1_epi32,
+    _mm256_mul_epu32,
+    _mm256_add_epi64,
+    _mm256_sub_epi64,
+    _mm256_and_si256
+);
+shoup32!(
+    mul_lazy_avx512,
+    "avx512f",
+    __m512i,
+    _mm512_srli_epi64,
+    _mm512_slli_epi64,
+    _mm512_set1_epi64,
+    _mm512_set1_epi32,
+    _mm512_mul_epu32,
+    _mm512_add_epi64,
+    _mm512_sub_epi64,
+    _mm512_and_si512
+);
 
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn transform_avx2(x: &mut Ring60, inverse: bool) {
@@ -262,24 +301,24 @@ fn avx2_shoup_full_words() {
 #[inline]
 #[target_feature(enable = "avx512ifma,avx512dq")]
 pub(super) fn mul_lazy_ifma(w: Twiddle60, x: __m512i) -> __m512i {
-        let y = _mm512_set1_epi64(w.1 as i64);
-        let xh = _mm512_srli_epi64::<52>(x);
-        let yh = _mm512_srli_epi64::<52>(y);
-        // For full u64 arguments, the two mixed products have 12-bit
-        // high digits. Include the uncarried middle digit in bits 64..127.
-        let m = _mm512_madd52hi_epu64(_mm512_setzero_si512(), x, y);
-        let m = _mm512_madd52lo_epu64(m, xh, y);
-        let m = _mm512_madd52lo_epu64(m, x, yh);
-        let h = _mm512_madd52lo_epu64(_mm512_setzero_si512(), xh, yh);
-        let h = _mm512_madd52hi_epu64(h, xh, y);
-        let h = _mm512_madd52hi_epu64(h, x, yh);
-        let q = _mm512_add_epi64(_mm512_srli_epi64::<12>(m), _mm512_slli_epi64::<40>(h));
-        _mm512_sub_epi64(
-            _mm512_mullo_epi64(x, _mm512_set1_epi64(w.0 as i64)),
-            _mm512_mullo_epi64(q, _mm512_set1_epi64(P60 as i64)),
-        )
+    let y = _mm512_set1_epi64(w.1 as i64);
+    let xh = _mm512_srli_epi64::<52>(x);
+    let yh = _mm512_srli_epi64::<52>(y);
+    // For full u64 arguments, the two mixed products have 12-bit
+    // high digits. Include the uncarried middle digit in bits 64..127.
+    let m = _mm512_madd52hi_epu64(_mm512_setzero_si512(), x, y);
+    let m = _mm512_madd52lo_epu64(m, xh, y);
+    let m = _mm512_madd52lo_epu64(m, x, yh);
+    let h = _mm512_madd52lo_epu64(_mm512_setzero_si512(), xh, yh);
+    let h = _mm512_madd52hi_epu64(h, xh, y);
+    let h = _mm512_madd52hi_epu64(h, x, yh);
+    let q = _mm512_add_epi64(_mm512_srli_epi64::<12>(m), _mm512_slli_epi64::<40>(h));
+    _mm512_sub_epi64(
+        _mm512_mullo_epi64(x, _mm512_set1_epi64(w.0 as i64)),
+        _mm512_mullo_epi64(q, _mm512_set1_epi64(P60 as i64)),
+    )
 }
-    
+
 #[target_feature(enable = "avx512ifma,avx512dq")]
 pub(super) unsafe fn transform_ifma(x: &mut Ring60, inverse: bool) {
     transform!(

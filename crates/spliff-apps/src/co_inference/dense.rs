@@ -475,14 +475,14 @@ impl Panels<'_> {
 }
 
 fn contract_inputs(out: &mut [[i128; 4]; TAU], x: &[i8], stride: usize, alpha: &[Row], v: &[E4]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(target_os = "macos"))
+    ))]
     use spliff_cpu::freivalds::IntegerFold;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use spliff_prover::accelerate::IntegerFold;
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if alpha.len() >= 64 && v.len().is_multiple_of(64) {
         if let Some(fold) = IntegerFold::new(alpha) {
             let mut tile = zeroize::Zeroizing::new([[0i32; TAU]; 64]);
@@ -685,7 +685,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn signed_byte_strips_match_integer_contraction() {
         let v: Vec<_> = (0..64)

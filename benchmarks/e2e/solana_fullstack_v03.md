@@ -1,6 +1,6 @@
 # Solana slot proofs in v0.3
 
-One standalone SPLF60 receipt covers 48 tables per capture. The
+The original standalone SPLF60 receipts covered 48 tables per capture. The
 [measurements](solana_fullstack_v03.csv) use the default `spliff solana`
 command with the bundled SPL transfer selection.
 
@@ -27,7 +27,8 @@ an earlier slot and makes no finality claim for 482653434.
 Ed25519 checks authenticate the FEC roots computed along SHA-256 shred
 paths. The signed bitmap feeds both the four-fifths stake comparison
 and the BLS12-381 aggregation and pairing check. On the bank side, the
-key fixes the initial lattice, account identities and hash tree shapes.
+original key fixed the initial lattice, account identities and hash tree
+shapes. Current keys take the initial lattice digest as a public input.
 Every non-guest change uses all 32 BLAKE3 XOF output blocks per live
 image. The 32 Twist lanes check 32 coordinates at each of 32 addresses.
 The VM consumes the resulting lattice and executes the selected transfer
@@ -60,8 +61,7 @@ both serialized keys and statements byte for byte. Proving times include
 the earlier selector evaluation. Proof randomness and machine load can
 change the results of a rerun.
 
-The [standalone driver](solana_fullstack_v03.mjs) takes just the serialized
-key, statement and proof. Native verification uses the CLI's first timed
+The original driver used the serialized key, statement and proof. Native verification uses the CLI's first timed
 `vk.verify` after key preparation. Wasm measures the first call to
 `verify_receipt` after `init_vk` in a fresh zero-import instance on Node
 26.13.0. Both run pinned to one logical CPU. The driver checks the bank
@@ -75,7 +75,16 @@ trials change the receipt's key digest and first root commitment. These
 checks use the original proof or statement as appropriate. The application
 tests separately exercise changed witnesses and recomputed hash rows.
 
-## Reproduce
+## Run the current B4 benchmark
+
+The [driver](solana_fullstack_v03.mjs) expects the current public
+starting lattice digest and certificate target. Regenerate the receipts
+and keys. The native path calls `spliff solana verify` and rebuilds the
+expected key from the trusted capture. To time offline verification, set
+`SLOT_VK` to the BLAKE3 digest of the independently generated key for
+that slot. The raw Wasm benchmark uses SHA-256 for its external key
+check and tests the proof verifier only. Set `TRUSTED_KEYS` to a directory
+containing independently generated `SLOT/relation.srel` files.
 
 Use fresh output directories. Set `SOLCAP_DIR` to the capture root with
 both block directories and the three shred files. Install the Rust
@@ -100,6 +109,7 @@ for slot in 482658242 482653434; do
     --engine cpu --profile zero-abort --srel "$slot/relation.srel" \
     --statement "$slot/statement.bin" --out "$slot/proof.bin"
   taskset -c "${CPU:-0}" node "$driver" native "$bin" "$slot"
+  export SLOT_VK_SHA256=$(sha256sum "$TRUSTED_KEYS/$slot/relation.srel" | cut -d' ' -f1)
   taskset -c "${CPU:-0}" node "$driver" wasm "$wasm" "$slot"
 done
 ```

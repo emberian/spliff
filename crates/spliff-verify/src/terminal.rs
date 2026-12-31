@@ -17,7 +17,15 @@ pub const BLIND: usize = 128 + PM60_RANK;
 /// Expand the non-identity columns in column order, stored by row.
 /// Smaller widths use a prefix of each row. The error block is implicit.
 pub fn expand(digest: &[u8; 32], cols: usize) -> Vec<Ring60> {
-    expand_matrix(digest, b"spliff/pm60/terminal-key/v2", PM60_RANK, cols, &[], 0).0
+    expand_matrix(
+        digest,
+        b"spliff/pm60/terminal-key/v2",
+        PM60_RANK,
+        cols,
+        &[],
+        0,
+    )
+    .0
 }
 
 /// Resume after a previously expanded column prefix. The cursor counts all
@@ -32,7 +40,9 @@ pub(crate) fn expand_matrix(
     mut offset: u64,
 ) -> (Vec<Ring60>, u64) {
     let _span = crate::profile::Span::new("expand_slots");
-    let mut reader = blake3::Hasher::new_keyed(digest).update(domain).finalize_xof();
+    let mut reader = blake3::Hasher::new_keyed(digest)
+        .update(domain)
+        .finalize_xof();
     reader.set_position(offset);
     let len = cols.checked_mul(rank).expect("matrix size overflow");
     let mut key = alloc::vec![[0; PM60_D]; len];
@@ -71,8 +81,8 @@ pub(crate) fn expand_matrix(
                         reader.fill(&mut buf);
                         pos = 0;
                     }
-                    let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap())
-                        & ((1 << 60) - 1);
+                    let v =
+                        u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) & ((1 << 60) - 1);
                     pos += 8;
                     offset += 8;
                     if v < P60 {
@@ -88,9 +98,8 @@ pub(crate) fn expand_matrix(
 
 #[test]
 fn resumed_expansion_preserves_prefix_edits_and_stream_position() {
-    let expand = |width, prefix: &[Ring60], pos| {
-        expand_matrix(&[27; 32], b"test", 3, width, prefix, pos)
-    };
+    let expand =
+        |width, prefix: &[Ring60], pos| expand_matrix(&[27; 32], b"test", 3, width, prefix, pos);
     let (mut full, end) = expand(43, &[], 0);
     let (mut prefix, pos) = expand(7, &[], 0);
     prefix[7 + 2] = [42; PM60_D];
@@ -171,6 +180,13 @@ impl core::ops::DerefMut for TerminalKey {
 }
 
 impl TerminalKey {
+    pub(crate) fn prepare_spectra(&self, cols: usize) {
+        let stride = self.slots.len() / PM60_RANK;
+        self.prepared
+            .get_or_init(|| Spectra::new(stride))
+            .prepare(&self.slots, stride, cols);
+    }
+
     /// Map a full witness or mask, reusing the verifier's spectra.
     pub fn map(&self, secret: &[Ring60], rank: usize) -> Option<Vec<Ring60>> {
         Matrix::from(self).map(secret, rank)
@@ -676,6 +692,9 @@ mod tests {
         let before = hint_base(&key, &v[..256], root, &minus_one).unwrap();
         key[255][63] = P60 - 1;
         assert!(key.prepared.get().is_none());
+        key.prepare_spectra(65);
+        let blocks = &key.prepared.get().unwrap().blocks;
+        assert!(blocks[1].get().is_some() && blocks[2].get().is_none());
         let after = hint_base(&key, &v[..256], root, &minus_one).unwrap();
         assert_ne!(before, after);
         assert_eq!(

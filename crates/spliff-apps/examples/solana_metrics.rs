@@ -1,7 +1,7 @@
 //! Count the active rows, generate a standalone fixture or test a saved receipt.
-//! The full slot needs the wider 1024-column CPU layout.
+//! Use the linked B4 layout for the full slot. Supply trusted digests for verification.
 use spliff_apps::{
-    solana_slot::{capture, sbpf_vm},
+    solana_slot::{capture, capture_verifier, sbpf_vm, CaptureExpectation},
     Result, Witness,
 };
 use spliff_core::{BitSliceOp, PrivacyMode, SrelBundle, TerminalProfile};
@@ -37,11 +37,32 @@ fn counts(w: &Witness) {
     println!("wires={wires} equations={equations} and_ops={ands} products={products}");
 }
 
-fn verify(dir: &Path) -> Result<()> {
+fn verify(dir: &Path, expected: &str, claim: &[String]) -> Result<()> {
+    let vk_digest = *blake3::Hash::from_hex(expected)?.as_bytes();
     let relation = fs::read(dir.join("relation.srel"))?;
     let mut statement = fs::read(dir.join("statement.bin"))?;
     let mut proof = fs::read(dir.join("proof.bin"))?;
-    let vk = VerifierKey::from_srel(SrelBundle::decode(&relation).ok_or("invalid relation")?);
+    if blake3::hash(&relation).as_bytes() != &vk_digest {
+        return Err("unexpected verification key".into());
+    }
+    let s = SrelBundle::decode(&relation).ok_or("invalid relation")?;
+    let vk = match claim {
+        [slot, pre] => capture_verifier(
+            s,
+            &statement,
+            CaptureExpectation {
+                slot: slot.parse()?,
+                vk_digest,
+                pre_lattice_digest: *blake3::Hash::from_hex(pre)?.as_bytes(),
+            },
+        )?,
+        [] if !s.name.starts_with("solana/")
+            && !s.tables.iter().any(|t| t.name == "solana_block") =>
+        {
+            VerifierKey::from_srel(s)
+        }
+        _ => return Err("slot verification requires SLOT PRE_LATTICE_HEX".into()),
+    };
     let start = Instant::now();
     assert!(vk.verify_hiding(&statement, &proof, PROFILE));
     println!("verify_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
@@ -64,13 +85,13 @@ fn verify(dir: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if let [cmd, dir] = args.as_slice() {
+    if let [cmd, dir, expected, claim @ ..] = args.as_slice() {
         if cmd == "verify" {
-            return verify(Path::new(dir));
+            return verify(Path::new(dir), expected, claim);
         }
     }
     let [workload, arg, out @ ..] = args.as_slice() else {
-        return Err("expected (slot|transfer) SLOT [DIR], text-v3 FILE [DIR] or verify DIR".into());
+        return Err("expected (slot|transfer) SLOT [DIR], text-v3 FILE [DIR] or verify DIR VK_HEX [SLOT PRE_LATTICE_HEX]".into());
     };
     let root = || {
         env::var_os("SOLCAP_DIR")
@@ -98,7 +119,14 @@ fn main() -> Result<()> {
     let vk = VerifierKey::from_srel(w.srel.clone());
     let start = Instant::now();
     let proof = if workload == "slot" {
-        spliff_prover::folded::prove_folded_1024(&vk, &w.statement, &w.streams(), PROFILE)
+        spliff_prover::prove_b4_standalone_with_engine(
+            &spliff_cpu::CpuEngine::new(),
+            &vk,
+            &w.statement,
+            &w.streams(),
+            PrivacyMode::default(),
+            PROFILE,
+        )
     } else {
         let engine = spliff_cpu::composite::CompositeEngine::new(rayon::current_num_threads());
         spliff_prover::try_prove_relation_with_profile(

@@ -15,7 +15,12 @@ struct Grid {
 impl Grid {
     fn new(rho: Vec<F>, count: usize) -> Self {
         let mass = crate::folded::lt_prefix_e4(count, &rho);
-        Self { rho, count, eq: Default::default(), mass }
+        Self {
+            rho,
+            count,
+            eq: Default::default(),
+            mass,
+        }
     }
 
     // Aligned runs need only rho and its prefix mass on the verifier.
@@ -39,6 +44,15 @@ pub struct Rows(Vec<Run>);
 // source often appears in thousands of limbs, especially for the NTT.
 type Cache = BTreeMap<(usize, usize, usize, usize), F>;
 impl Rows {
+    /// Provers can bind the common selector once for adjacent limbs and
+    /// keep the independent limb challenge on each product coefficient.
+    pub fn single_run(&self) -> Option<(usize, usize, &[F], F)> {
+        let [run] = self.0.as_slice() else {
+            return None;
+        };
+        Some((run.start, run.step, run.grid.weights(), run.weight))
+    }
+
     pub fn dense(&self, n: usize) -> Vec<F> {
         let mut v = vec![F::ZERO; n];
         for run in &self.0 {
@@ -64,7 +78,10 @@ impl Rows {
                     let hi = lo + run.grid.rho.len();
                     // A fixed high prefix is also possible when the
                     // varying bits of the start address are all zero.
-                    if hi <= r.len() && hi < usize::BITS as usize && (run.start >> lo << lo) == (run.start >> hi << hi) {
+                    if hi <= r.len()
+                        && hi < usize::BITS as usize
+                        && (run.start >> lo << lo) == (run.start >> hi << hi)
+                    {
                         return at(&r[..lo], run.start & (run.step - 1))
                             .mul(crate::range::eq_prefix(&r[lo..hi], &run.grid.rho, count))
                             .mul(at(&r[hi..], run.start >> hi));
@@ -109,7 +126,12 @@ fn aligned_strides_need_no_dense_grid() {
     let r = point(&mut tr, b"row", 8);
     for (start, step, count, aligned) in [(67, 4, 11, true), (7, 4, 11, false), (4, 3, 17, false)] {
         let grid = Arc::new(Grid::new(point(&mut tr, b"grid", bits(count)), count));
-        let rows = Rows(vec![Run { start, step, grid: grid.clone(), weight: F::ONE }]);
+        let rows = Rows(vec![Run {
+            start,
+            step,
+            grid: grid.clone(),
+            weight: F::ONE,
+        }]);
         let got = rows.eval(&r, &mut Cache::new());
         assert_eq!(grid.eq.get().is_none(), aligned);
         let dense = rows.dense(1 << r.len());

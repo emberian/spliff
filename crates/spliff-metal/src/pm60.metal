@@ -34,10 +34,11 @@ struct PmShape {
     uint rings, pitch, parts, first, k, wr, pack, panels, skip, count, bytes, ringOffset;
 };
 
-// The input is either contiguous signed byte/short digits or the same resident
+// The input is either contiguous signed coefficients or the same resident
 // packed binary W used by Gram and Bin1. Pad absent panels with zero.
 kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* words [[buffer(1)]],
         constant ulong* roots [[buffer(2)]],device ulong* out [[buffer(3)]],
+        device uchar* nonzero [[buffer(4)]],
         uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint i=pos.y*s.rings+pos.x;
     ulong a,b;
@@ -49,20 +50,24 @@ kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* w
         b=p<s.panels ? (words[off+1]>>lane)&1:0;
     } else {
         int x, y;
-        if(s.bytes) {
-            device const char* digits=reinterpret_cast<device const char*>(words)
-                                      +64ul*(s.first*s.rings+i);
+        ulong base=64ul*(s.first*s.rings+i);
+        if(s.bytes==4) {
+            device const int* digits=reinterpret_cast<device const int*>(words)+base;
+            x=digits[lane]; y=digits[lane+32];
+        } else if(s.bytes==1) {
+            device const char* digits=reinterpret_cast<device const char*>(words)+base;
             x=digits[lane]; y=digits[lane+32];
         } else {
-            device const short* digits=reinterpret_cast<device const short*>(words)+64*i;
+            device const short* digits=reinterpret_cast<device const short*>(words)+base;
             x=digits[lane]; y=digits[lane+32];
         }
         a=ulong(x)+(x<0 ? PM:0ul);
         b=ulong(y)+(y<0 ? PM:0ul);
     }
-    if(s.skip && !simd_any((a|b)!=0)) {
-        for(uint j=0;j<4;j++) out[128*i+32*j+lane]=0;
-        return;
+    if(s.skip) {
+        bool live=simd_any((a|b)!=0);
+        if(!lane) nonzero[i]=uchar(live);
+        if(!live) return;
     }
     ulong t=pm_mul(b,roots[1]);
     ulong x[4];
@@ -87,6 +92,7 @@ kernel void pm60_forward(constant PmShape& s [[buffer(0)]], device const uint* w
 // 128 frequencies in parallel. Each key load feeds four block images.
 kernel void pm60_dot(constant PmShape& s [[buffer(0)]],device const uint2* spectra [[buffer(1)]],
         device const uint2* key [[buffer(2)]],device ulong* partial [[buffer(3)]],
+        device const uchar* nonzero [[buffer(4)]],
         uint3 pos [[threadgroup_position_in_grid]], uint f [[thread_index_in_threadgroup]],
         uint3 grid [[threadgroups_per_grid]]) {
     Dot60 sums[4];
@@ -95,8 +101,9 @@ kernel void pm60_dot(constant PmShape& s [[buffer(0)]],device const uint2* spect
         uint2 a=key[(pos.x*s.pitch+j)*128+f];
         #pragma unroll
         for(uint l=0;l<4;l++) {
-            uint block=4*pos.y+l;
-            if(block<s.count) sums[l].add(a,spectra[(block*s.rings+j)*128+f]);
+            uint block=4*pos.y+l, i=block*s.rings+j;
+            if(block<s.count && (!s.skip || nonzero[i]))
+                sums[l].add(a,spectra[i*128+f]);
         }
     }
     #pragma unroll

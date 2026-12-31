@@ -16,7 +16,12 @@ pub(super) fn wide<const P: u32, const INV: bool>(a: &mut [u32; N], roots: &[[u3
                 let q = vuzp2q_u32(vreinterpretq_u32_u64(l), vreinterpretq_u32_u64(h));
                 reduce(vmlsq_u32(vmulq_n_u32(x, w), q, p))
             };
-            for (x, y) in lo.as_chunks_mut::<4>().0.iter_mut().zip(hi.as_chunks_mut::<4>().0) {
+            for (x, y) in lo
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(hi.as_chunks_mut::<4>().0)
+            {
                 let u = vld1q_u32(x.as_ptr());
                 let v = vld1q_u32(y.as_ptr());
                 let b = if INV { v } else { mul(v) };
@@ -41,7 +46,12 @@ pub(super) fn wide<const P: u32, const INV: bool>(a: &mut [u32; N], roots: &[[u3
             let q = i32x4_shuffle::<1, 3, 5, 7>(l, h);
             reduce(i32x4_sub(i32x4_mul(x, u32x4_splat(w)), i32x4_mul(q, p)))
         };
-        for (x, y) in lo.as_chunks_mut::<4>().0.iter_mut().zip(hi.as_chunks_mut::<4>().0) {
+        for (x, y) in lo
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(hi.as_chunks_mut::<4>().0)
+        {
             // SAFETY: each chunk contains one unaligned 128-bit vector.
             unsafe {
                 let u = v128_load(x.as_ptr().cast());
@@ -67,18 +77,32 @@ pub(super) unsafe fn wide<const P: u32, const INV: bool>(a: &mut [u32; N], roots
             let even = _mm256_mul_epu32(x, quotient);
             let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), quotient);
             let q = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<32>(even), odd);
-            reduce(_mm256_sub_epi32(_mm256_mullo_epi32(x, w), _mm256_mullo_epi32(q, p)))
+            reduce(_mm256_sub_epi32(
+                _mm256_mullo_epi32(x, w),
+                _mm256_mullo_epi32(q, p),
+            ))
         };
         let b = if INV { v } else { mul(v) };
         let d = _mm256_sub_epi32(_mm256_add_epi32(u, p), b);
-        (reduce(_mm256_add_epi32(u, b)), if INV { mul(d) } else { reduce(d) })
+        (
+            reduce(_mm256_add_epi32(u, b)),
+            if INV { mul(d) } else { reduce(d) },
+        )
     };
     let fours = |a: &mut [u32; N]| {
         // At half = 4, pack two groups and their distinct roots together.
-        for (pair, ws) in a.as_chunks_mut::<16>().0.iter_mut().zip(roots[32..64].as_chunks::<2>().0) {
-            let splat = |i: usize| _mm256_set_m128i(
-                _mm_set1_epi32(ws[1][i] as i32), _mm_set1_epi32(ws[0][i] as i32)
-            );
+        for (pair, ws) in a
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(roots[32..64].as_chunks::<2>().0)
+        {
+            let splat = |i: usize| {
+                _mm256_set_m128i(
+                    _mm_set1_epi32(ws[1][i] as i32),
+                    _mm_set1_epi32(ws[0][i] as i32),
+                )
+            };
             // SAFETY: the two adjacent unaligned vectors span exactly 16 words.
             unsafe {
                 let ptr = pair.as_mut_ptr().cast::<__m256i>();
@@ -98,7 +122,12 @@ pub(super) unsafe fn wide<const P: u32, const INV: bool>(a: &mut [u32; N], roots
     stages::<INV>(a, roots, 0..5, |lo, hi, [w, quotient]| {
         let w = _mm256_set1_epi32(w as i32);
         let q = _mm256_set1_epi32(quotient as i32);
-        for (x, y) in lo.as_chunks_mut::<8>().0.iter_mut().zip(hi.as_chunks_mut::<8>().0) {
+        for (x, y) in lo
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(hi.as_chunks_mut::<8>().0)
+        {
             // SAFETY: each chunk holds one full unaligned AVX2 vector.
             unsafe {
                 let u = _mm256_loadu_si256(x.as_ptr().cast());

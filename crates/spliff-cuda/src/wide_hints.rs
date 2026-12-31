@@ -115,7 +115,8 @@ mod tests {
     #[ignore = "requires an Ampere or newer GPU"]
     fn wide_hint_stripes() {
         let gpu = CudaAmpereEngine::try_new().unwrap();
-        for width in [422400usize, 1000003] {
+        // Include both previously oversized decoder panels (16 and 64 tokens).
+        for width in [422_400usize, 1_000_003, 2_785_856] {
             let hints = width - 2;
             let pitch = hints.div_ceil(64);
             let mut rows = Packed(vec![0; 1024 * pitch]);
@@ -149,17 +150,21 @@ mod tests {
                 hotwire: Some(HotwireLinkSpec {
                     regions: vec![],
                     virtual_reads: vec![],
-                    bindings: vec![WireLink::Pin(Port(0, 0, 64), 1, 1)],
+                    bindings: vec![
+                        WireLink::Pin(Port(0, 0, 64), 1, 1),
+                        WireLink::Pin(Port(0, 1023, 64), 1, 1),
+                    ],
                 }),
             };
-            let l = Layout::for_folded(&bundle, vec![1024], &[], true).unwrap();
+            let statement = crate::tests::app_statement(&bundle.name, Vec::new(), &[1024]);
+            let l = Layout::for_folded(&bundle, vec![1024], &statement, true).unwrap();
             let fl = FoldedLayout::for_schedule(&bundle, &l, None).unwrap();
             let mut state = gpu
                 .resident_fold(
                     &bundle,
                     &fl,
                     &[&rows],
-                    &[],
+                    &statement,
                     PrivacyMode::ZkStructuralZeroSkip,
                 )
                 .unwrap();
@@ -185,7 +190,7 @@ mod tests {
                     &bundle,
                     &fl,
                     &[&rows],
-                    &[],
+                    &statement,
                     PrivacyMode::ZkStructuralZeroSkip
                 )
                 .is_err());

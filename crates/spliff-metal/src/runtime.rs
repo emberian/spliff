@@ -1,5 +1,6 @@
 //! Minimal typed Objective-C bridge. New/create results are owned. Command
 //! buffers and encoders are autoreleased, scoped to the calling thread's pool.
+use spliff_prover::ProveError;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null_mut, NonNull};
 
@@ -114,6 +115,7 @@ kernels! {
     digit_coins => 128,
     digit_fold => 32,
     digit_finish => 128,
+    range_pack => 32,
     range_scale => 128,
     range_missing => 32,
     range_reduce => 32,
@@ -125,6 +127,10 @@ kernels! {
     range_grid => 32,
     range_bind => 128,
     range_restore => 128,
+    qwen_project => 32,
+    qwen_merge => 128,
+    qwen_matvec => 32,
+    qwen_margins => 128,
 }
 
 pub(super) struct Device {
@@ -192,6 +198,10 @@ impl Device {
         }
     }
 
+    pub fn working_set(&self) -> usize {
+        unsafe { msg!(self.device.id(),"recommendedMaxWorkingSetSize"=>usize) }
+    }
+
     pub fn job(&self, privacy: spliff_core::PrivacyMode) -> Job<'_> {
         Job {
             runtime: self,
@@ -237,6 +247,29 @@ impl Job<'_> {
         buf
     }
 
+    /// T must have no padding. Use an owned buffer for persistent inputs
+    /// and for slices that cannot be mapped as complete VM pages.
+    pub unsafe fn copy_input<T>(&self, data: &[T]) -> Option<Buffer> {
+        let bytes = size_of_val(data);
+        let dst = self.try_buffer(bytes.div_ceil(4))?;
+        dst.ptr
+            .as_ptr()
+            .cast::<u8>()
+            .copy_from_nonoverlapping(data.as_ptr().cast(), bytes);
+        Some(dst)
+    }
+
+    /// Same requirements as shared, for read-only slices without padding.
+    pub unsafe fn input<T>(&self, data: &[T]) -> Option<Buffer> {
+        let bytes = size_of_val(data);
+        if bytes.is_multiple_of(4) {
+            if let Some(buf) = self.shared(data.as_ptr().cast_mut().cast(), bytes / 4) {
+                return Some(buf);
+            }
+        }
+        self.copy_input(data)
+    }
+
     /// Borrow page-aligned storage for a synchronous dispatch. The
     /// allocation must stay live and free of conflicting references
     /// until all commands and the buffer have been released.
@@ -270,6 +303,35 @@ impl Job<'_> {
             }
         }
     }
+}
+
+// SAFETY: T must have u32 alignment or greater and accept every bit
+// pattern. The closure must wait for all writes before returning.
+pub(super) unsafe fn output<T>(
+    d: &Job<'_>,
+    out: &mut [T],
+    live: usize,
+    stage: &str,
+    dispatch: impl FnOnce(&Buffer, &Pool) -> Result<f64, ProveError>,
+) -> Result<(), ProveError> {
+    let n = std::mem::size_of_val(out) / 4;
+    let written = std::mem::size_of_val(&out[..live]) / 4;
+    let ptr = out.as_mut_ptr().cast::<u32>();
+    let shared = d.shared(ptr, n);
+    let copy = shared.is_none();
+    let dst = match shared {
+        Some(b) => b,
+        None => d.try_buffer(n).ok_or(ProveError::Unsupported)?,
+    };
+    // Drain the autorelease pool before relinquishing borrowed storage.
+    let ms = dispatch(&dst, &Pool::new())?;
+    if copy {
+        ptr.copy_from_nonoverlapping(dst.read(written).as_ptr(), written);
+    }
+    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
+        eprintln!("metal {stage} shared={} gpu_ms={ms:.3}", !copy);
+    }
+    Ok(())
 }
 
 pub(super) struct Buffer {

@@ -19,14 +19,15 @@ fn twiddles() -> [u32; 1024] {
     out
 }
 
-pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]>> {
+pub(super) fn run(
+    state: &mut State<'_>,
+    table: usize,
+    z: &[FoldRow],
+) -> Proof<Vec<[B4Ring; 2]>> {
     let fl = state.layout;
-    let [spec] = state.tables.tables.as_slice() else {
-        return Err(ProveError::Unsupported);
-    };
+    let spec = state.tables.tables.get(table).ok_or(ProveError::Layout)?;
     let width = spec.num_wires as usize;
-    let np = fl.p_cnt[0];
-    let pack = fl.c_pack[0];
+    let (_, pack, np) = fl.b4_geometry(table).ok_or(ProveError::Layout)?;
     let blocks = pack * width.div_ceil(256);
     let batch = np.div_ceil(pack) * TAU;
     let sparse = u32::from(state.privacy == PrivacyMode::ZkStructuralZeroSkip);

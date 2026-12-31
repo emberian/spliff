@@ -1,6 +1,17 @@
 use super::*;
 use spliff_core::{srel::SparseRow, BitSliceOp::*};
 
+pub(crate) fn app_statement(name: &str, mut public: Vec<u8>, rows: &[u64]) -> Vec<u8> {
+    public.extend_from_slice(b"SPLIFF-APP\x01");
+    public.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    public.extend_from_slice(name.as_bytes());
+    public.extend_from_slice(&0u64.to_le_bytes());
+    for n in rows {
+        public.extend_from_slice(&n.to_le_bytes());
+    }
+    public
+}
+
 struct Rows(u64);
 impl TableInputStream for Rows {
     fn total_rows(&self) -> u64 {
@@ -395,6 +406,7 @@ fn receipt_roundtrip() {
         .enumerate()
         .fold(0u16, |n, (i, v)| n | ((v as u16) << i))
         .to_le_bytes();
+    let statement = app_statement(&relation.name, statement.to_vec(), &[rows.total_rows()]);
     let vk = VerifierKey::from_srel(relation.clone());
     let mut times = vec![];
     for trial in 0..6 {
@@ -415,7 +427,7 @@ fn receipt_roundtrip() {
         if trial > 0 {
             times.push((proof.len(), prove, verify));
         }
-        let mut wrong = statement;
+        let mut wrong = statement.clone();
         wrong[0] ^= 1;
         assert!(!vk.verify(&wrong, &proof));
         let mut damaged = proof;
@@ -793,13 +805,7 @@ fn resident_parity() {
             offset += 1;
         }
     }
-    statement.extend_from_slice(b"SPLIFF-APP\x01");
-    statement.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
-    statement.extend_from_slice(s.name.as_bytes());
-    statement.extend_from_slice(&0u64.to_le_bytes());
-    for stream in streams {
-        statement.extend_from_slice(&stream.total_rows().to_le_bytes());
-    }
+    let statement = app_statement(&s.name, statement, &streams.map(|s| s.total_rows()));
     let engine = CudaAmpereEngine::try_new().unwrap();
     let vk = VerifierKey::from_srel(s);
     let layout =
@@ -826,7 +832,7 @@ fn resident_parity() {
             assert_eq!(&z[1][66][..2], &[31 * 127, -31 * 127]);
 
             // Two full masks, a lone high bit, then a completely empty
-            // stripe reusing the same spectrum and prepared key.
+            // stripe reusing the same scratch and prepared key.
             let ones = vec![[1; 128]; 2048 * S1_RANK];
             let mut digits = vec![[0; 64]; 2048];
             for (i, ring) in digits[..64].iter_mut().enumerate() {

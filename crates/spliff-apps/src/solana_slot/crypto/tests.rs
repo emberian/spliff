@@ -140,9 +140,18 @@ fn product_links(c: &Circuit, id: u16) -> Vec<WireLink> {
 
 fn expanded_row(batch: &Batch, index: usize) -> Vec<u64> {
     let src = &batch.rows[index * batch.stride()..][..batch.stride()];
-    let Some(plan) = &batch.equation else { return src.to_vec() };
+    let Some(plan) = &batch.equation else {
+        return src.to_vec();
+    };
     let mut data = vec![0; batch.spec.num_hints.div_ceil(64) as usize];
-    plan.expand(&mut plan.scratch(), src, &mut Row { data: &mut data, pos: 0 });
+    plan.expand(
+        &mut plan.scratch(),
+        src,
+        &mut Row {
+            data: &mut data,
+            pos: 0,
+        },
+    );
     data
 }
 
@@ -258,7 +267,10 @@ fn slot_primitive_rows_reject_tampering() -> Result<()> {
         drop(f);
         let batch = c.batches.borrow_mut().swap_remove(mul as usize);
         assert!(batch.stride() * 4 < batch.spec.num_hints.div_ceil(64) as usize);
-        let data: Vec<_> = (0..batch.len()).flat_map(|i| expanded_row(&batch, i)).flat_map(u64::to_le_bytes).collect();
+        let data: Vec<_> = (0..batch.len())
+            .flat_map(|i| expanded_row(&batch, i))
+            .flat_map(u64::to_le_bytes)
+            .collect();
         let bits = batch.spec.num_hints as usize;
         let stride = bits.div_ceil(64) * 8;
         let reference = Inputs {

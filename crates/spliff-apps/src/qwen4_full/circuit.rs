@@ -58,6 +58,7 @@ struct Slab {
     // A dense prefix of each field, plus implicit zero rows.
     fields: Vec<(usize, usize, Zeroizing<Vec<i64>>)>,
     indicator: Option<(usize, usize)>,
+    lut: Option<Lut>,
 }
 
 // Only public gate layouts live here. The sequence includes every width,
@@ -73,7 +74,6 @@ struct Builder {
     proving: bool,
     spec: TableSpec,
     links: Vec<WireLink>,
-    roms: Vec<(usize, Lut)>,
     slabs: Vec<Slab>,
     cursors: BTreeMap<Kind, usize>,
     narrowed: BTreeMap<u32, V>,
@@ -97,7 +97,6 @@ impl Builder {
                 forward_schedule: vec![],
             },
             links: vec![],
-            roms: vec![],
             slabs: vec![],
             cursors: BTreeMap::new(),
             narrowed: BTreeMap::new(),
@@ -128,6 +127,7 @@ impl Builder {
             next: 0,
             fields: vec![],
             indicator: None,
+            lut: None,
         };
         for &(bits, unsigned) in layout {
             // Append a constrained zero sign bit to unsigned ports. A
@@ -138,11 +138,6 @@ impl Builder {
             self.ports.push((wire as usize, width));
             s.fields
                 .push((wire as usize, bits as usize, Zeroizing::new(Vec::new())));
-            if unsigned {
-                self.spec
-                    .constraints
-                    .push(SparseRow::linear(vec![(wire + u32::from(bits), 1)]));
-            }
             self.spec.num_wires += width as u32;
         }
         if extra > 0 {
@@ -260,23 +255,11 @@ impl Builder {
     // so the caller can substitute the result directly into its consumer.
     fn product_row(&mut self, x: i64, y: i64, a: u8, b: u8) -> [V; 3] {
         assert!(a + b <= 58);
-        let (i, new) = self.slab(
+        let (i, _) = self.slab(
             Kind::Product(a, b),
             &[(a, true), (b, true), (a + b, true)],
             0,
         );
-        if new {
-            let s = &self.slabs[i];
-            let w = |j: usize| s.fields[j].0 as u32;
-            self.links.push(WireLink::Product {
-                table: 0,
-                a: w(0),
-                b: w(1),
-                out: w(2),
-                a_bits: a,
-                b_bits: b,
-            });
-        }
         self.append(i, [x, y, x.wrapping_mul(y)])
     }
 
@@ -295,6 +278,90 @@ impl Builder {
         self.linear(&terms, offset, a + b, false)
     }
 
+    // Gate allocation order can vary with public coefficients. Put equal
+    // kinds next to each other, keeping row and logical port IDs unchanged.
+    // Rebase every physical slice, including sign and high aliases.
+    fn canonicalize(&mut self) {
+        let mut order: Vec<_> = (0..self.slabs.len()).collect();
+        order.sort_by_key(|&i| self.slabs[i].kind);
+        let w = self.spec.num_wires as usize;
+        let mut map = vec![0; w];
+        let mut next = 2;
+        for i in order {
+            let start = self.slabs[i].fields[0].0;
+            let end = self.slabs.get(i + 1).map_or(w, |s| s.fields[0].0);
+            for wire in &mut map[start..end] {
+                *wire = next;
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, w);
+        self.slabs.sort_by_key(|s| s.kind);
+        for s in &mut self.slabs {
+            for (wire, _, _) in &mut s.fields {
+                *wire = map[*wire];
+            }
+            if let Some((wire, _)) = &mut s.indicator {
+                *wire = map[*wire];
+            }
+        }
+        for (wire, _) in &mut self.ports {
+            *wire = map[*wire];
+        }
+    }
+
+    fn emit_gates(&mut self) -> Result<Vec<ShoutRomSpec>> {
+        let mut roms = vec![];
+        for i in 0..self.slabs.len() {
+            let s = &self.slabs[i];
+            let w = |j: usize| s.fields[j].0 as u32;
+            let ports = if matches!(s.kind, Kind::Rounded(_)) {
+                2
+            } else {
+                s.fields.len()
+            };
+            for (j, &(_, bits, _)) in s.fields[..ports].iter().enumerate() {
+                if self.ports[s.base + j].1 > bits {
+                    self.spec
+                        .constraints
+                        .push(SparseRow::linear(vec![(w(j) + bits as u32, 1)]));
+                }
+            }
+            let mut product = |b, out, a_bits, b_bits| {
+                self.links.push(WireLink::Product {
+                    table: 0,
+                    a: w(0),
+                    b: w(b),
+                    out: w(out),
+                    a_bits,
+                    b_bits,
+                })
+            };
+            match s.kind {
+                Kind::Word(..) => {}
+                Kind::Rounded(_) => {
+                    // popcount(y) + popcount(low bits of r) - msb(r) is in
+                    // 0..=59 except at the forbidden pair, where it is -1.
+                    let count = w(2);
+                    let mut terms: Vec<_> = (w(0)..count - 1).map(|w| (w, 1)).collect();
+                    terms.push((count - 1, -1));
+                    terms.extend((0..6).map(|j| (count + j, -(1i8 << j))));
+                    self.spec.constraints.push(SparseRow::linear(terms));
+                }
+                Kind::Product(a, b) => product(1, 2, a, b),
+                Kind::Norm => {
+                    product(0, 1, 29, 29);
+                    product(2, 3, 29, 22);
+                    product(4, 5, 29, 22);
+                }
+                Kind::Rom(_) => {
+                    roms.push(self.emit_rom(i, s.lut.unwrap(), u16::try_from(roms.len())?))
+                }
+            }
+        }
+        Ok(roms)
+    }
+
     #[cfg(test)]
     fn finish(self) -> Result<Compiled> {
         self.finish_with(&mut Templates::default())
@@ -304,16 +371,13 @@ impl Builder {
         if let Some(e) = self.error {
             return Err(e.into());
         }
+        self.canonicalize();
         let w = self.spec.num_wires;
         let shape: Vec<_> = self.slabs.iter().map(|s| s.kind).collect();
         let vk = if let Some(key) = templates.keys.get(&shape) {
             Arc::clone(key)
         } else {
-            let mut shout_roms = Vec::with_capacity(self.roms.len());
-            for (i, kind) in std::mem::take(&mut self.roms) {
-                let id = u16::try_from(shout_roms.len())?;
-                shout_roms.push(self.emit_rom(i, kind, id));
-            }
+            let shout_roms = self.emit_gates()?;
             self.spec.num_hints = w - 2;
             self.spec.forward_schedule = (2..w)
                 .map(|dst| BitSliceOp::Hint {
@@ -537,16 +601,8 @@ impl Builder {
         let d = 1i64 << shift;
         let (i, new) = self.slab(Kind::Rounded(shift), &[(32, false), (shift, false)], 0);
         if new {
-            // popcount(y) + popcount(low bits of r) - msb(r) is in 0..=59
-            // except at the forbidden pair, where it is -1. Six local bits
-            // suffice. All-zero padding satisfies this row too.
             let count = self.spec.num_wires;
             let slab = &mut self.slabs[i];
-            let start = slab.fields[0].0 as u32;
-            let mut terms: Vec<_> = (start..count - 1).map(|w| (w, 1)).collect();
-            terms.push((count - 1, -1));
-            terms.extend((0..6).map(|j| (count + j, -(1i8 << j))));
-            self.spec.constraints.push(SparseRow::linear(terms));
             // This count is read only on its own row, never by the projection.
             slab.fields
                 .push((count as usize, 6, Zeroizing::new(Vec::new())));
@@ -848,7 +904,7 @@ impl Builder {
         let mut squares = Vec::with_capacity(x.len());
         let mut scaled = Vec::with_capacity(x.len());
         for &v in x {
-            let (i, new) = self.slab(
+            let (i, _) = self.slab(
                 Kind::Norm,
                 &[
                     (29, true),
@@ -860,19 +916,6 @@ impl Builder {
                 ],
                 0,
             );
-            if new {
-                let w = |j: usize| self.slabs[i].fields[j].0 as u32;
-                for (b, out, b_bits) in [(0, 1, 29), (2, 3, 22), (4, 5, 22)] {
-                    self.links.push(WireLink::Product {
-                        table: 0,
-                        a: w(0),
-                        b: w(b),
-                        out: w(out),
-                        a_bits: 29,
-                        b_bits,
-                    });
-                }
-            }
             let u = v.n + (1 << 28);
             let [u, square, lo, p, upper, q] = self.append(
                 i,
@@ -1032,7 +1075,7 @@ impl Builder {
             64,
         );
         if new {
-            self.roms.push((i, kind));
+            self.slabs[i].lut = Some(kind);
         }
         let a = ((abs.n >> 14) & 1023) as usize;
         let delta = sample(a + 1) - sample(a);
@@ -1369,6 +1412,7 @@ mod tests {
                 continue;
             }
             assert_eq!(b.spec.num_wires, 2 + 32 + u32::from(s) + 6);
+            b.emit_gates().unwrap();
             let check = |bits: u128| {
                 b.spec.constraints[0]
                     .coefficients()
@@ -1392,6 +1436,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn canonical_layout_preserves_aliases() -> Result<()> {
+        let mut cache = Templates::default();
+        let mut build = |flip: bool| -> Result<Compiled> {
+            let mut b = Builder::new(true);
+            if flip {
+                b.product_row(7, 3, 4, 3);
+            }
+            let x = b.word(-19, 9, false);
+            let sign = b.sign(x);
+            let high = b.high(x, 3);
+            if !flip {
+                b.product_row(7, 3, 4, 3);
+            }
+            let c = b.finish_with(&mut cache)?;
+            assert_eq!(c.ports[sign.id as usize / N], (10, 1));
+            assert_eq!(c.ports[high.id as usize / N], (5, 6));
+            Ok(c)
+        };
+        let a = build(false)?;
+        let b = build(true)?;
+        assert!(Arc::ptr_eq(&a.vk, &b.vk));
+        assert_eq!(a.rows.data[..], b.rows.data[..]);
+        Ok(())
     }
 
     #[test]
@@ -1490,6 +1560,41 @@ mod tests {
         let mut sum = [lit(i32::MAX.into())];
         b.accumulate_expert(&mut sum, lit(Q), &[lit(1)]);
         assert!(b.error.is_some());
+    }
+
+    #[test]
+    fn lookup_digits_and_returned_bits() -> Result<()> {
+        for kind in [Lut::Exp, Lut::Silu, Lut::Sigmoid, Lut::Softplus] {
+            let mut b = Builder::new(true);
+            for a in 0..1024 {
+                let n = -(a * 16384 + (a * 97 % 16384));
+                let x = b.word(i64::from(n), 32, false);
+                assert_eq!(b.lut(kind, x).n, i64::from(fixed::lut(kind, n)));
+            }
+            let c = b.finish()?;
+            let rom = &c.vk.srel.shout_roms[0];
+            for row in 0..N {
+                let bit = |wire: u32| {
+                    let off = wire as usize - 2;
+                    (c.rows.data[row * c.rows.pitch + off / 64] >> (off % 64)) & 1
+                };
+                let addr = if row < 1024 { row } else { 0 };
+                for (chunk, digit) in rom.addr_chunks.iter().zip([addr & 31, addr >> 5]) {
+                    for j in 0..32 {
+                        assert_eq!(bit(chunk.base_wire + j), u64::from(j as usize == digit));
+                    }
+                }
+                for link in &c.vk.srel.hotwire.as_ref().unwrap().bindings {
+                    if let &WireLink::Rom(0, j, start, bits) = link {
+                        let v = (0..u32::from(bits))
+                            .map(|k| bit(start + k) << k)
+                            .sum::<u64>();
+                        assert_eq!(v as i64, rom.value_cols[j as usize][addr]);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

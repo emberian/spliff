@@ -192,23 +192,33 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     let mut public = vec![0; n * PUBLIC_BYTES];
     let mut private = zeroize::Zeroizing::new(vec![[0; 12]; n]);
     let rom = decode_image(CODE)?;
-    public.par_chunks_exact_mut(PUBLIC_BYTES)
+    public
+        .par_chunks_exact_mut(PUBLIC_BYTES)
         .zip(private.par_iter_mut())
         .enumerate()
         .with_min_len(8)
-        .try_for_each_init(Machine::default, |machine, (height, (out, hints))| -> Result<()> {
-            let before = balances[height];
-            let block = run_block(
-                machine, &rom, &image.pcs, root(before, chain.sibling), chain.sibling,
-                before, chain.transfers[height], height as u32,
-            )?;
-            if block.next != balances[height + 1] {
-                return Err("rollup guest balance mismatch".into());
-            }
-            out.copy_from_slice(&block.public);
-            *hints = block.private;
-            Ok(())
-        })?;
+        .try_for_each_init(
+            Machine::default,
+            |machine, (height, (out, hints))| -> Result<()> {
+                let before = balances[height];
+                let block = run_block(
+                    machine,
+                    &rom,
+                    &image.pcs,
+                    root(before, chain.sibling),
+                    chain.sibling,
+                    before,
+                    chain.transfers[height],
+                    height as u32,
+                )?;
+                if block.next != balances[height + 1] {
+                    return Err("rollup guest balance mismatch".into());
+                }
+                out.copy_from_slice(&block.public);
+                *hints = block.private;
+                Ok(())
+            },
+        )?;
     check_junctions(&public)?;
     let mut srel = relation(image, n)?;
     let t = srel.tables.pop().unwrap();
@@ -306,6 +316,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn parallel_rollup_boundaries() -> Result<()> {
+        let mut chain = Chain::example(37)?;
+        let w = execute(chain.clone())?.witness;
+        let mut ab = chain.balances;
+        for (i, [x, y]) in chain.transfers.iter().copied().enumerate() {
+            let row = &w.statement[i * PUBLIC_BYTES..][..PUBLIC_BYTES];
+            assert_eq!(row[..32], root(ab, chain.sibling));
+            ab = [ab[0] - x + y, ab[1] + x - y];
+            assert_eq!(row[32..64], root(ab, chain.sibling));
+        }
+        chain.transfers[24][0] = 1001;
+        assert!(execute(chain).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn guest_rejects_bad_merkle_path_and_transfers() -> Result<()> {
         let img = compile::image(1)?;
         let chain = Chain::example(1)?;
@@ -360,6 +386,10 @@ mod tests {
         let vk = verifier(3, &w.statement, &proof)?;
         assert!(vk.verify(&w.statement, &proof));
         assert!(verifier(2, &w.statement, &proof).is_err());
+        assert!(verifier(3, &w.statement[..3 * PUBLIC_BYTES], &proof).is_err());
+        let mut bad_count = w.statement.clone();
+        *bad_count.last_mut().unwrap() ^= 1;
+        assert!(verifier(3, &bad_count, &proof).is_err());
         for i in [0, 32, 64, 96, 100, 232, 299] {
             let mut public = w.statement.clone();
             public[i] ^= 1;

@@ -507,18 +507,24 @@ mod packed_tests {
                 })
                 .collect(),
         };
+        // Fixed pins declare the table extent. Pin the selected bit at both ends.
+        let last = (VOCAB - 2) as u32;
         let bundle = SrelBundle {
             name: "packed".into(),
             tables: vec![spec],
             hotwire: Some(HotwireLinkSpec {
                 regions: vec![],
                 virtual_reads: vec![],
-                bindings: vec![WireLink::Pin(Port(0, 0, 34), 1, 1)],
+                bindings: vec![
+                    WireLink::Pin(Port(0, 0, 34), 1, 1),
+                    WireLink::Pin(Port(0, last, 34 + last % 16), 1, 1),
+                ],
             }),
             shout_roms: vec![],
             twist_memories: vec![],
         };
-        let l = Layout::for_folded(&bundle, vec![VOCAB - 1], &[], true).unwrap();
+        let statement = crate::tests::app_statement(&bundle.name, Vec::new(), &[(VOCAB - 1) as u64]);
+        let l = Layout::for_folded(&bundle, vec![VOCAB - 1], &statement, true).unwrap();
         let fl = FoldedLayout::for_schedule(&bundle, &l, None).unwrap();
         assert_eq!((fl.k, fl.p_cnt[0]), (1024, 243));
         let start = std::time::Instant::now();
@@ -527,7 +533,7 @@ mod packed_tests {
                 &bundle,
                 &fl,
                 &[&rows],
-                &[],
+                &statement,
                 PrivacyMode::ZkStructuralZeroSkip,
             )
             .unwrap();
@@ -547,7 +553,7 @@ mod packed_tests {
                 &bundle,
                 &fl,
                 &[&rows],
-                &[],
+                &statement,
                 PrivacyMode::ZkStructuralZeroSkip
             )
             .is_err());

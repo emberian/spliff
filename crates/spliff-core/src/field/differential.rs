@@ -82,6 +82,58 @@ fn inner60_rejects_unpaired_rings() {
     inner60(&[[0; PM60_D]], &[]);
 }
 
+fn lazy_rings() -> impl Iterator<Item = Ring60> {
+    let edges = [0, 1, P60 - 1, P60, P60 + 1, 2 * P60, 4 * P60, 8 * P60 - 1];
+    let mut seed = 0xd1b5_4a32_d192_ed03u64;
+    let random = (0..32).map(move |_| {
+        core::array::from_fn(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % (8 * P60)
+        })
+    });
+    [
+        [0; PM60_D],
+        [P60 - 1; PM60_D],
+        [8 * P60 - 1; PM60_D],
+        core::array::from_fn(|i| edges[i % edges.len()]),
+    ]
+    .into_iter()
+    .chain(random)
+}
+
+#[test]
+fn transform_ring60_matches_scalar() {
+    for ring in lazy_rings() {
+        // Only the inverse requires canonical inputs for its subtraction biases.
+        let canonical = ring.map(|x| x % P60);
+        for (mut got, inverse) in [(ring, false), (canonical, false), (canonical, true)] {
+            let mut expected = got;
+            scalar_stages(&mut expected, inverse);
+            let expected = if inverse {
+                expected.map(|x| canon60(div8_lazy(x)))
+            } else {
+                expected.map(reduce_lazy)
+            };
+            transform_ring60(&mut got, inverse);
+            assert_eq!(got, expected, "inverse={inverse}");
+        }
+    }
+}
+
+#[test]
+fn normalize_matches_scalar() {
+    for ring in lazy_rings() {
+        let mut got = ring;
+        ntt16::normalize::<false, _>(&mut got);
+        assert_eq!(got, ring.map(reduce_lazy));
+        got = ring;
+        ntt16::normalize::<true, _>(&mut got);
+        assert_eq!(got, ring.map(|x| canon60(div8_lazy(x))));
+    }
+}
+
 #[test]
 fn normalize_at_lane_boundaries() {
     let mut values = [0, 1, P60 - 1, P60, P60 + 1, 2 * P60, 8 * P60, u64::MAX];

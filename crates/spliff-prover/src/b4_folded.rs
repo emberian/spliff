@@ -66,7 +66,10 @@ impl Columns {
         let stride = shape.stride();
         let group = shape.pack.checked_mul(stride).ok_or(ProveError::Layout)?;
         let image_words = shape.image_words();
-        let columns = fl.c_panels(shape.table).checked_mul(fl.k).ok_or(ProveError::Layout)?;
+        let columns = fl
+            .c_panels(shape.table)
+            .checked_mul(fl.k)
+            .ok_or(ProveError::Layout)?;
         let len = columns.checked_mul(image_words).ok_or(ProveError::Layout)?;
         let wr = fl.w_rings[shape.table];
         if group == 0
@@ -87,8 +90,11 @@ impl Columns {
         } else {
             let t = shape.table;
             local = FoldedLayout {
-                n: vec![fl.n[t]], w_rings: vec![wr], c_pack: vec![shape.pack],
-                p_cnt: vec![fl.p_cnt[t]], p_pad: vec![fl.p_pad[t]],
+                n: vec![fl.n[t]],
+                w_rings: vec![wr],
+                c_pack: vec![shape.pack],
+                p_cnt: vec![fl.p_cnt[t]],
+                p_pad: vec![fl.p_pad[t]],
                 ..fl.clone()
             };
             &local
@@ -154,7 +160,10 @@ impl Columns {
     ) -> Result<Self, ProveError> {
         let image_words = shape.image_words();
         let mut images = Zeroizing::new(images);
-        let cols = fl.c_panels(shape.table).checked_mul(fl.k).ok_or(ProveError::Layout)?;
+        let cols = fl
+            .c_panels(shape.table)
+            .checked_mul(fl.k)
+            .ok_or(ProveError::Layout)?;
         if images.is_empty() || cols.checked_mul(image_words) != Some(images.len()) {
             return Err(ProveError::Layout);
         }
@@ -173,8 +182,11 @@ impl Columns {
         })?;
         // Kernels emit only live groups. The multilinear group axis
         // also contains wholly empty groups, whose images are zero.
-        let padded = shape.groups.checked_mul(fl.k)
-            .and_then(|n| n.checked_mul(image_words)).ok_or(ProveError::Layout)?;
+        let padded = shape
+            .groups
+            .checked_mul(fl.k)
+            .and_then(|n| n.checked_mul(image_words))
+            .ok_or(ProveError::Layout)?;
         images.resize(padded, 0);
         Ok(Self {
             data: images,
@@ -333,24 +345,36 @@ fn image_response(cm: &Columns, alpha: &[Row]) -> Vec<[i64; B4_N]> {
             return fold.images(&cm.data, cm.image_words);
         }
     }
+    // Three alpha rows share each load of the C image. The three
+    // 256-coefficient accumulators fit in L1 and are already in the
+    // [group, tau, polynomial] order used by the quotient pass.
+    const _: () = assert!(TAU.is_multiple_of(3));
     let n = cm.data.len() / alpha.len() / B4_N * TAU;
     let polys = cm.image_words / B4_N;
-    (0..n)
-        .into_par_iter()
-        .map(|index| {
-            let g = index / polys / TAU;
-            let t = index / polys % TAU;
-            let poly = index % polys;
-            let mut out = [0i64; B4_N];
-            for (a, row) in alpha.iter().enumerate() {
-                let start = (g * alpha.len() + a) * cm.image_words + poly * B4_N;
-                for (d, &v) in out.iter_mut().zip(&cm.data[start..]) {
-                    *d += i64::from(row[t]) * i64::from(v);
+    let mut out = vec![[0i64; B4_N]; n];
+    out.par_chunks_exact_mut(3 * polys)
+        .enumerate()
+        .for_each(|(i, rows)| {
+            let group = i / (TAU / 3);
+            let t = i * 3 % TAU;
+            let (x, rest) = rows.split_at_mut(polys);
+            let (y, z) = rest.split_at_mut(polys);
+            for poly in 0..polys {
+                let (x, y, z) = (&mut x[poly], &mut y[poly], &mut z[poly]);
+                for (a, row) in alpha.iter().enumerate() {
+                    let start = (group * alpha.len() + a) * cm.image_words + poly * B4_N;
+                    let input = &cm.data[start..start + B4_N];
+                    let weights = [row[t], row[t + 1], row[t + 2]].map(i64::from);
+                    for j in 0..B4_N {
+                        let v = i64::from(input[j]);
+                        x[j] += weights[0] * v;
+                        y[j] += weights[1] * v;
+                        z[j] += weights[2] * v;
+                    }
                 }
             }
-            out
-        })
-        .collect()
+        });
+    out
 }
 
 // B4 uses one signed digit. Fail the attempt before any contractions,
@@ -400,7 +424,17 @@ impl Responses {
             });
             match device() {
                 Err(ProveError::Unsupported) => Ok(host_contractions(shape, z, privacy)),
-                result => result,
+                Ok(mut live) => {
+                    // The final group may be partial. Only completely
+                    // absent groups have identically zero contractions.
+                    let groups = z.len().div_ceil(shape.width * shape.pack);
+                    if live.len() != groups * TAU * shape.rank() * 2 || groups > shape.groups {
+                        return Err(ProveError::Layout);
+                    }
+                    live.resize(len / B4_N, [B4Ring::default(); 2]);
+                    Ok(live)
+                }
+                Err(err) => Err(err),
             }
         })?);
         let image = host.ok_or(ProveError::Layout)?;
@@ -495,23 +529,25 @@ mod host;
 fn shifted_key(polys: &[B4Ring], w: &Weights) -> [E4; B4_N] {
     let mut shifted = [E4::ZERO; B4_N];
     for (s, chunk) in shifted.as_chunks_mut::<PM60_D>().0.iter_mut().enumerate() {
-        let mut sums = [[0i128; 4]; PM60_D];
+        // Two signed 16-bit magnitudes per prime, chunk and rank.
+        // 96 products of 30 x 16 bits fit comfortably in each lane.
+        use crate::folded::Weight;
+        let mut sums = [[0i64; 8]; PM60_D];
         for (k, a) in polys.iter().enumerate() {
             for (i, poly) in [&a.p1, &a.p2].into_iter().enumerate() {
                 for (d, coeff) in poly.chunks_exact(PM60_D).enumerate() {
                     let r = (2 * k + i) * CHUNKS + (s + d) % CHUNKS;
                     let sign = if s + d < CHUNKS { 1 } else { -1 };
+                    let lo = Weight::new(w.lo[r]);
+                    let hi = Weight::new(w.hi[r]);
                     for (dst, &v) in sums.iter_mut().zip(coeff) {
-                        let lo = sign * i128::from(v & 32767);
-                        let hi = sign * i128::from(v >> 15);
-                        for l in 0..4 {
-                            dst[l] += lo * i128::from(w.lo[r].0[l]) + hi * i128::from(w.hi[r].0[l]);
-                        }
+                        lo.add(dst, sign * (v & 32767) as i32);
+                        hi.add(dst, sign * (v >> 15) as i32);
                     }
                 }
             }
         }
-        *chunk = sums.map(|x| E4(x.map(signed60)));
+        *chunk = sums.map(Weight::finish);
     }
     shifted
 }
@@ -522,7 +558,10 @@ fn adjoint(shifted: &[E4; B4_N], u: &[E4; PM60_D]) -> [E4; B4_N] {
         E4::sum_products((0..PM60_D).map(|d| {
             let s = k + (d + c) / PM60_D;
             let x = shifted[s % CHUNKS * PM60_D + d];
-            (if s < CHUNKS { x } else { E4::ZERO.sub(x) }, u[(d + c) % PM60_D])
+            (
+                if s < CHUNKS { x } else { E4::ZERO.sub(x) },
+                u[(d + c) % PM60_D],
+            )
         }))
     })
 }
@@ -537,6 +576,7 @@ pub(crate) fn linear_ops(
     beta: &[E4; TAU],
     u: &[E4; PM60_D],
     factor: E4,
+    prepared_key: Option<Vec<B4Ring>>,
     device: Option<&dyn crate::stage1::DigitsHandle>,
 ) -> Result<(), ProveError> {
     let [c, z, q] = shape.segments(fl);
@@ -548,7 +588,11 @@ pub(crate) fn linear_ops(
     ] {
         let mut blocks = Vec::with_capacity(shape.rings() * digits * shape.groups);
         for r in 0..shape.rings() {
-            let weights = if digits == C_DIGITS { &w.c(r)[..] } else { &w.aux(r)[..] };
+            let weights = if digits == C_DIGITS {
+                &w.c(r)[..]
+            } else {
+                &w.aux(r)[..]
+            };
             for &weight in weights {
                 let scale = factor.mul(weight);
                 for &p in panel {
@@ -564,11 +608,16 @@ pub(crate) fn linear_ops(
         });
     }
     let stride = shape.stride() / B4_N;
-    let key = protocol::coefficients(stride * shape.pack);
+    let key = prepared_key.unwrap_or_else(|| protocol::coefficients(stride * shape.pack));
     let wr = fl.w_pad_rings[shape.table];
-    let shifted: Vec<_> = key.par_chunks_exact(B4_RANK).map(|p| shifted_key(p, w)).collect();
+    let shifted: Vec<_> = key
+        .par_chunks_exact(B4_RANK)
+        .map(|p| shifted_key(p, w))
+        .collect();
     let base = match device.map(|gpu| gpu.b4_adjoint(&shifted, u)) {
-        None | Some(Err(ProveError::Unsupported)) => shifted.par_iter().map(|v| adjoint(v, u)).collect(),
+        None | Some(Err(ProveError::Unsupported)) => {
+            shifted.par_iter().map(|v| adjoint(v, u)).collect()
+        }
         Some(result) => result?,
     };
     if base.len() != shifted.len() {
@@ -602,32 +651,50 @@ pub(crate) fn matrices<'a>(
     z: crate::stage1::W0Z,
 ) -> Option<Vec<crate::stage1::W0Matrix<'a>>> {
     use crate::stage1::W0Matrix;
-    ops.iter_mut().map(|op| {
-        Some(match op {
-            RingOp::Sparse { entries, b } => W0Matrix {
-                base: core::slice::from_ref(b),
-                blocks: entries.clone(),
-            },
-            RingOp::MatrixBlocks { seg_off, cols, blocks, base } => W0Matrix {
-                base: base.get(..*cols)?,
-                blocks: blocks.iter().map(|&(i, w)| (*seg_off + i, w)).collect(),
-            },
-            RingOp::TensorZ { t: 0, pack: 1, panel_w, wire_w, tau_w, scale } => {
-                wire_w.resize(z.panel * PM60_D, E4::ZERO);
-                let mut blocks = Vec::with_capacity(TAU * panel_w.len());
-                for (j, &tau) in tau_w.iter().enumerate() {
-                    let weight = tau.mul(*scale);
-                    for (p, &panel) in panel_w.iter().enumerate() {
-                        if panel != E4::ZERO {
-                            blocks.push((z.start + j * z.plane + p * z.panel, weight.mul(panel)));
+    ops.iter_mut()
+        .map(|op| {
+            Some(match op {
+                RingOp::Sparse { entries, b } => W0Matrix {
+                    base: core::slice::from_ref(b),
+                    blocks: entries.clone(),
+                },
+                RingOp::MatrixBlocks {
+                    seg_off,
+                    cols,
+                    blocks,
+                    base,
+                } => W0Matrix {
+                    base: base.get(..*cols)?,
+                    blocks: blocks.iter().map(|&(i, w)| (*seg_off + i, w)).collect(),
+                },
+                RingOp::TensorZ {
+                    t: 0,
+                    pack: 1,
+                    panel_w,
+                    wire_w,
+                    tau_w,
+                    scale,
+                } => {
+                    wire_w.resize(z.panel * PM60_D, E4::ZERO);
+                    let mut blocks = Vec::with_capacity(TAU * panel_w.len());
+                    for (j, &tau) in tau_w.iter().enumerate() {
+                        let weight = tau.mul(*scale);
+                        for (p, &panel) in panel_w.iter().enumerate() {
+                            if panel != E4::ZERO {
+                                blocks
+                                    .push((z.start + j * z.plane + p * z.panel, weight.mul(panel)));
+                            }
                         }
                     }
+                    W0Matrix {
+                        base: wire_w.as_chunks::<PM60_D>().0,
+                        blocks,
+                    }
                 }
-                W0Matrix { base: wire_w.as_chunks::<PM60_D>().0, blocks }
-            }
-            _ => return None,
+                _ => return None,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 // A 1024-column fold reuses the same sign for all columns. Transpose
@@ -712,6 +779,51 @@ mod tests {
             assert!(matches!(check_response(&z), Err(ProveError::InvalidRow)));
             alpha.fill([127 * sign; TAU]);
             assert!(crate::binary::fold_word(&mut z, &alpha, |_| 1).is_none());
+        }
+    }
+
+    #[test]
+    fn column_digits_match_balanced_division() {
+        let row = [0, 1, 1023, 1024, 2047, 2048, B4_P1 - 1, B4_P2 - 1];
+        let columns = Columns {
+            data: Zeroizing::new(row.repeat(PM60_D / row.len())),
+            image_words: PM60_D,
+        };
+        for d in 0..C_DIGITS {
+            let ring = columns.ring(d);
+            for (i, x) in ring.into_iter().enumerate() {
+                assert_eq!(x, split(i64::from(row[i % row.len()]), C_BASE)[d]);
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_key_matches_signed_schoolbook() {
+        let key = [B4Ring {
+            p1: [B4_P1 - 1; B4_N],
+            p2: [B4_P2 - 1; B4_N],
+        }; B4_RANK];
+        let mut tr = spliff_core::Transcript::cascade();
+        let w = Weights::draw(&mut tr, 2 * B4_RANK * CHUNKS);
+        let got = shifted_key(&key, &w);
+        for (i, value) in got.into_iter().enumerate() {
+            let mut expected = E4::ZERO;
+            for (k, ring) in key.iter().enumerate() {
+                for (p, poly) in [&ring.p1, &ring.p2].into_iter().enumerate() {
+                    for d in 0..CHUNKS {
+                        let s = i / PM60_D + d;
+                        let r = (k * 2 + p) * CHUNKS + s % CHUNKS;
+                        let x = u64::from(poly[d * PM60_D + i % PM60_D]);
+                        let term = w.lo[r].scale(x & 32767).add(w.hi[r].scale(x >> 15));
+                        expected = if s < CHUNKS {
+                            expected.add(term)
+                        } else {
+                            expected.sub(term)
+                        };
+                    }
+                }
+            }
+            assert_eq!(value, expected);
         }
     }
 

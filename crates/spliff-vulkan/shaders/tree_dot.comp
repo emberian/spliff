@@ -5,20 +5,25 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
-layout(push_constant) uniform Params { uint src,dst,ranks,mode; } p;
+layout(std430,binding=0) readonly buffer Flags { uint nonzero[]; };
+layout(push_constant) uniform Params { uint src,dst,ranks,mode,flags; } p;
 void main() {
     uint block=gl_WorkGroupID.x, rank=gl_WorkGroupID.y, point=gl_LocalInvocationID.x;
     uint src=p.src/2+block*2048*128+point, key=rank*2048*128+point;
     uint64_t sum=0;
     for(uint i=0;i<2048;i+=DOT_CHUNK) {
         Wide acc=Wide(0ul,0ul);
-        // Issue eight independent reads before testing for empty
-        // frequencies. A per-word branch otherwise serializes the loads.
+        // Fetch eight ring flags together before the dependent reads.
         for(uint j=0;j<DOT_CHUNK;j+=8) {
-            uint64_t x[8];
-            [[unroll]] for(uint k=0;k<8;k++) x[k]=a[src+(i+j+k)*128];
+            uint live[8];
+            if(p.mode!=0u) {
+                [[unroll]] for(uint k=0;k<8;k++)
+                    live[k]=nonzero[p.flags+block*2048+i+j+k];
+            }
             [[unroll]] for(uint k=0;k<8;k++) {
-                if(p.mode==0u || x[k]!=0ul) mac(acc,x[k],a[key+(i+j+k)*128]);
+                if(p.mode!=0u && live[k]==0u) continue;
+                uint offset=(i+j+k)*128;
+                mac(acc,a[src+offset],a[key+offset]);
             }
         }
         sum+=finish60(acc);

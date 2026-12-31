@@ -249,7 +249,7 @@ Token program's other instruction paths.
 
 ```sh
 spliff solana-vm --srel transfer.srel --statement transfer.pub --out transfer.proof
-spliff verify transfer.srel transfer.pub transfer.proof
+spliff verify transfer.srel transfer.pub transfer.proof --vk-digest "$TRANSFER_VK"
 spliff contract sbpf-spl-transfer --replay transfer.proof
 spliff solana-vm system-transfer
 spliff solana-vm arithmetic
@@ -290,16 +290,35 @@ One equation per coordinate covers up to six changes, with copies between
 consecutive groups. Because the updates commute, the two guest records
 can run last. Their public starting lattice must equal the journal's
 last write at every coordinate. The final SHA-256 digest must match the
-bank hash inside the signed footer. The [full-slot example](../../benchmarks/e2e/solana_ssa.md)
-uses the wide CPU layout. Set `SOLCAP_DIR` to the capture root and choose
-a fresh output directory.
+bank hash inside the signed footer.
+
+The public block row includes the slot, bank hash, block id and certificate
+target, in that order. Slot 482658242 uses a successor vote for 482658242
+and its block id. Slot 482653434 has an in-footer vote for 482653432.
+Use `--require-finality` to reject the latter. Registry membership,
+proofs of possession and leader scheduling are external assumptions.
+
+For verification, supply the expected slot and SHA-256 of the starting
+lattice (1,024 little-endian u16 values) from trusted prior state. Supply
+either a trusted BLAKE3 digest of the exact encoded relation or a local
+trusted capture and transfer selection from which to rebuild the key.
+The receipt and its accompanying files cannot supply these trust anchors.
+Regenerate keys and receipts when changing the selection or statement
+layout. In Rust, pass these inputs as `CaptureExpectation` to
+`capture_verifier`, then call `verify_hiding` on the returned key with
+the same statement, proof and intended profile.
 
 ```sh
-cargo run --release -p spliff-apps --example solana_metrics -- slot 482658242 slot
-cargo run --release -p spliff-apps --example solana_metrics -- verify slot
+spliff solana 482658242 --input "$SOLCAP_DIR" --profile zero-abort \
+  --srel slot.srel --statement slot.pub --out slot.proof
+spliff solana verify 482658242 slot.srel slot.pub slot.proof \
+  --pre-lattice-digest "$PRE_LATTICE_DIGEST" --vk-digest "$SLOT_VK" \
+  --require-finality --profile zero-abort
 ```
 
-Use the expected verification key and statement. Other journal entries
+The linked B4 route uses five columns on supported engines. The
+`solana_metrics` example accepts `slot 482658242 DIR` and
+`verify DIR VK_HEX 482658242 PRE_LATTICE_HEX`. Other journal entries
 are account changes supplied to the proof. Their transaction execution
 and authorization remain outside the guest.
 
@@ -331,8 +350,8 @@ in the Lean project after building `Spliff.Srel.Codec`.
 The `SPLIFF-APP` payload is bound by the statement digest. Applications
 must supply the expected context independently. In particular,
 
-* For a Solana slot, pin the registry digest and derive the expected
-  relation from that registry. For sBPF text, pin the program digest and
+* For a Solana slot, pin the slot, starting lattice digest and exact
+  capture key as described above. For sBPF text, pin the program digest and
   derive the program relation. For net changes, supply the expected bank
   hash from the trusted footer. A digest in the trailer alone proves no
   link to these inputs.

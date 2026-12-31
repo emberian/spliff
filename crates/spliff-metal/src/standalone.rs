@@ -89,27 +89,11 @@ unsafe fn output<T: Copy + Default>(
     out
 }
 
-fn b4_geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
-    let ([wr], [pack], [panels]) = (
-        fl.w_rings.as_slice(),
-        fl.c_pack.as_slice(),
-        fl.p_cnt.as_slice(),
-    ) else {
-        return Err(ProveError::Unsupported);
-    };
-    let (wr, pack, panels) = (*wr, *pack, *panels);
-    if Some(pack) != spliff_verify::b4_folded::panel_pack(wr, panels)
-        || !fl.k.is_power_of_two()
-        || fl.k > 1024
-        || fl.z_digits != 1
-    {
-        return Err(ProveError::Layout);
-    }
-    Ok((wr, pack, panels))
-}
-
 pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
-    let (wr, _, np) = b4_geometry(fl)?;
+    if fl.n.len() != 1 {
+        return Err(ProveError::Unsupported);
+    }
+    let (wr, _, np) = fl.b4_geometry(0).ok_or(ProveError::Layout)?;
     if words.len() != np * fl.k * wr {
         return Err(ProveError::Layout);
     }
@@ -119,11 +103,11 @@ pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec
     let raw = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2) };
     let w =
         unsafe { d.shared(raw.as_ptr().cast_mut(), raw.len()) }.unwrap_or_else(|| d.upload(raw));
-    images(d, fl, &w)
+    images(d, fl, 0, &w)
 }
 
-fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
-    let (wr, pack, np) = b4_geometry(fl)?;
+fn images(d: &Job<'_>, fl: &FoldedLayout, t: usize, w: &Buffer) -> Proof<Vec<u32>> {
+    let (wr, pack, np) = fl.b4_geometry(t).ok_or(ProveError::Layout)?;
     // A short stack has no contribution beyond its last physical panel.
     let blocks = wr.div_ceil(4) * if d.skip_zeros { np.min(pack) } else { pack };
     let cols = np.div_ceil(pack) * fl.k;
@@ -247,7 +231,9 @@ pub(super) fn trace<'a>(
         return Err(ProveError::Unsupported);
     }
     if b4 {
-        b4_geometry(fl)?;
+        for t in 0..nt {
+            fl.b4_geometry(t).ok_or(ProveError::Layout)?;
+        }
     } else if k > 128 && !wide {
         return Err(ProveError::Unsupported);
     }
@@ -256,10 +242,7 @@ pub(super) fn trace<'a>(
         || !s.shout_roms.is_empty()
         || !s.twist_memories.is_empty()
     {
-        if b4 {
-            return Err(ProveError::Unsupported);
-        }
-        let l = spliff_verify::links::fold::Layout::for_folded(s, fl.n.clone(), statement, wide)
+        let l = spliff_verify::links::fold::Layout::with_arity(s, fl.n.clone(), statement, k)
             .ok_or(ProveError::Unsupported)?;
         if !l.windows.is_empty() {
             return Err(ProveError::Unsupported);
@@ -297,7 +280,7 @@ pub(super) fn trace<'a>(
             return Err(ProveError::Layout);
         }
         coordinates += width * np;
-        if coordinates > i32::MAX as usize || (b4 && width > spliff_verify::b4_folded::MAX_WIDTH) {
+        if coordinates > i32::MAX as usize {
             return Err(ProveError::Unsupported);
         }
         let end = base
@@ -464,10 +447,14 @@ impl ResidentFold for State<'_> {
     }
 
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
+        self.b4_table_images(0)
+    }
+    fn b4_table_images(&mut self, table: usize) -> Proof<Vec<u32>> {
         if !self.b4 {
             return Err(ProveError::Unsupported);
         }
-        images(&self.d, self.fl, &self.tables[0])
+        let w = self.tables.get(table).ok_or(ProveError::Layout)?;
+        images(&self.d, self.fl, table, w)
     }
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
         if self.b4 {

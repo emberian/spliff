@@ -5,9 +5,9 @@ use hashes::{sha_chain, Block, Hash, IV};
 mod bindings;
 mod journal;
 mod verify;
-pub use verify::{capture_verifier, certificate_target, CaptureExpectation};
 use spliff_core::TwistMemSpec;
 use std::{fs, path::Path};
+pub use verify::{capture_verifier, certificate_target, CaptureExpectation};
 
 pub mod sbpf_vm;
 
@@ -28,7 +28,7 @@ fn short(p: &mut &[u8]) -> Result<usize> {
     Ok(u16::from_le_bytes(get(p)?) as usize)
 }
 
-mod crypto;
+pub(crate) mod crypto;
 
 struct Leader {
     signature: [u8; 64],
@@ -320,9 +320,19 @@ fn bank(
         let sides = p;
         let start = blake.len();
         let journal = changes.as_mut().filter(|_| !trace.indices.contains(&index));
-        let neg = side(&mut p, &key, journal.is_some().then_some(&mut blake), &mut input)?;
+        let neg = side(
+            &mut p,
+            &key,
+            journal.is_some().then_some(&mut blake),
+            &mut input,
+        )?;
         let mid = blake.len();
-        let pos = side(&mut p, &key, journal.is_some().then_some(&mut blake), &mut input)?;
+        let pos = side(
+            &mut p,
+            &key,
+            journal.is_some().then_some(&mut blake),
+            &mut input,
+        )?;
         trace.record(index, key, &sides[..sides.len() - p.len()], &neg, &pos)?;
         // LtHash is additive. Apply the two VM records last, exactly once,
         // using the account images read from and written to guest RAM.
@@ -542,8 +552,30 @@ fn quorum_boundary() {
 #[ignore = "requires SOLCAP_DIR with both mainnet slots"]
 fn mainnet() -> Result<()> {
     let dir = std::env::var_os("SOLCAP_DIR").ok_or("missing SOLCAP_DIR")?;
-    for slot in [482653434, 482658242] {
+    // SHA-256 of the 2048 bytes at offset 136 of each captured SBNK.
+    for (slot, digest) in [
+        (
+            482653434,
+            "19b5d1f8559c2630b3f38b01a7a4d0b10adb69242aaf6dfd96c8e84ae15fd53d",
+        ),
+        (
+            482658242,
+            "575d441a9a169ece7f1a2efc4713038c2dcdacf26bb8f7f0c22f5492780b2e67",
+        ),
+    ] {
         let w = capture(Path::new(&dir), slot)?;
+        let rows: Vec<_> = w
+            .streams()
+            .iter()
+            .map(|s| s.total_rows() as usize)
+            .collect();
+        assert!(spliff_verify::b4_folded::bundle_eligible(&w.srel, &rows));
+        let expected = CaptureExpectation {
+            slot,
+            pre_lattice_digest: *blake3::Hash::from_hex(digest)?.as_bytes(),
+            vk_digest: w.srel.vk_digest(),
+        };
+        verify::tests::check_mainnet(&w, expected)?;
         for (id, stream) in w.streams().iter().enumerate() {
             crate::tests::check_stage1(&w, id);
             let n = stream.total_rows();

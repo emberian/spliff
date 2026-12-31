@@ -972,18 +972,38 @@ impl Layout {
                 equal(exit, &bits(dst), &[0; 64]);
             }
         }
+        // A last occurrence with no outgoing data flow may be absent
+        // from every route. Keep the canonical layout when existing
+        // endpoints already bind the full height (including strides).
+        let mut covered = vec![false; batches.len()];
+        let mut mark = |Port(t, row, _): Port| {
+            if let Some(i) = t.checked_sub(first) {
+                let i = usize::from(i);
+                covered[i] |= row as usize == batches[i].rows - 1;
+            }
+        };
+        for &link in links(w).iter() {
+            match link.instance(link.repetitions() - 1) {
+                Some(WireLink::Copy(a, b, _)) => {
+                    mark(a);
+                    mark(b);
+                }
+                Some(WireLink::Pin(a, ..)) => mark(a),
+                _ => {}
+            }
+        }
         let mut public = Some(public);
-        for batch in batches {
+        for (batch, bound) in batches.into_iter().zip(covered) {
             let output = if batch.t.public_ties != 0 {
                 public.take()
             } else {
                 None
             };
-            // The last occurrence in an SSA batch may have no outgoing
-            // data flow. Bind the active-row extent even for that case.
-            let id = u16::try_from(w.srel.tables.len())?;
-            let last = u32::try_from(batch.rows - 1)?;
-            links(w).push(WireLink::Pin(Port(id, last, 1), 1, 1));
+            if !bound {
+                let id = u16::try_from(w.srel.tables.len())?;
+                let last = u32::try_from(batch.rows - 1)?;
+                links(w).push(WireLink::Pin(Port(id, last, 1), 1, 1));
+            }
             batch.install(w, self, &data, output);
         }
         Ok(())

@@ -242,7 +242,7 @@ pub(super) fn leader(key: &Digest, l: &Nat) -> TableSpec {
 
 // SHA-256 compression CV, message words and output are little-endian
 // wires in big-endian word order. Map a byte on the wire to that ABI.
-pub(super) fn sha_byte(t: u16, row: usize, base: u32, i: usize) -> Port {
+pub(crate) fn sha_byte(t: u16, row: usize, base: u32, i: usize) -> Port {
     Port(t, (row + i / 64) as u32, base + 8 * ((i % 64) ^ 3) as u32)
 }
 

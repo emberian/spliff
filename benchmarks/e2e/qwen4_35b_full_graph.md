@@ -4,6 +4,8 @@ The compact receipt for **[9419] → [11]** covers the authenticated Q20 graph, 
 
 [Raw timings and sizes](qwen4_35b_full_graph.csv) · [Measurement driver](qwen4_35b_full_graph.py) · [Integer graph and model pins](qwen4_full_reference.md)
 
+The [shared-layout follow-up](qwen4_35b_templates.md) measures the updated circuit and its matching verifier. The measurements below describe the earlier receipts.
+
 ## Decode throughput
 
 T counts new tokens in one causal sequence. The proof uses a one-token prompt. The native column is the mean of three llama-bench CUDA decode trials at each length, with no prompt-processing test. The CSV preserves all trial durations in ns. Native decode uses the same GGUF and hardware with the native arithmetic and benchmark-generated inputs. Startup, file publication and verification are excluded from proved throughput. The timer includes all generation, host decoding of the authenticated weight pages, transfers, witness construction, layer chaining and all 40 + T SPLF60 proofs.

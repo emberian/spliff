@@ -4,6 +4,10 @@
 use super::*;
 use spliff_verify::pcs::layers::PLANES;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use neon::{encode_neon as encode, Table as Weights};
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -67,14 +71,36 @@ fn bucket_carries_match_canonical_sums() {
     }
 }
 
+// Preserve the order of repeated codes across the carry at 16.
+// BucketSum::push already adds both weights with NEON on AArch64.
+#[inline]
+fn scatter(
+    hist: &mut [BucketSum],
+    counts: &mut [u8],
+    codes: &[u16; WIDTH],
+    l: &[E4; WIDTH],
+    eq: &[E4; WIDTH],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: keep the ISA transition outside all 64 updates.
+        return unsafe { x86::scatter(hist, counts, codes, l, eq) };
+    }
+    for (k, &id) in codes.iter().enumerate() {
+        hist[id as usize].push([l[k], eq[k]], &mut counts[id as usize]);
+    }
+}
+
 // Prepare each public table once, outside the parallel row loop. Later
 // rounds halve the width, so the last few products can use scalar E4.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 struct Weights<'a> {
     values: &'a [E4],
     #[cfg(target_arch = "x86_64")]
     table: Option<x86::Table>,
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 impl<'a> Weights<'a> {
     fn new(values: &'a [E4]) -> Self {
         Self {
@@ -97,6 +123,7 @@ impl<'a> Weights<'a> {
     }
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 fn encode(ring: &[i8; WIDTH * PLANES]) -> [u16; WIDTH] {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: dispatch on the required ISA and read exactly one ring.
@@ -128,7 +155,10 @@ struct Point {
 impl Point {
     fn new(r: &[E4]) -> Self {
         let (lo, hi) = r.split_at(r.len() / 2);
-        Self { lo: eq_e4(lo), hi: eq_e4(hi) }
+        Self {
+            lo: eq_e4(lo),
+            hi: eq_e4(hi),
+        }
     }
     fn at(&self, i: usize) -> E4 {
         self.lo[i % self.lo.len()].mul(self.hi[i / self.lo.len()])
@@ -139,7 +169,7 @@ impl Point {
 }
 
 struct Stream<'a> {
-    codes: &'a [[u16; WIDTH]],
+    codes: CodeSource<'a>,
     live: Vec<usize>,
     high: Point,
     tau: Point,
@@ -152,24 +182,47 @@ pub(super) struct Packed<'a> {
 }
 
 impl<'a> Packed<'a> {
-    pub(super) fn from_codes(codes: &'a [[u16; WIDTH]], linear: &Linear<'_>, v: &Vanish) -> Self {
+    pub(super) fn from_codes(codes: CodeSource<'a>, linear: &Linear<'_>, v: &Vanish) -> Self {
         let n = linear.shape.data;
         let high = Point::new(&linear.point[6..]);
         let tau = Point::new(&v.tau[9..]);
         let zero = if linear.shape.narrow { 0xc000 } else { 0x8000 };
-        let live = codes.par_iter().enumerate()
-            .filter_map(|(i, r)| (i >= n || *r != [zero; WIDTH]).then_some(i))
+        let live = (0..codes.len)
+            .into_par_iter()
+            .filter(|&i| i >= n || (codes.read)(i) != [zero; WIDTH])
             .collect();
-        let missing = (0..n).into_par_iter()
-            .filter(|&i| codes[i] == [zero; WIDTH])
+        let missing = (0..n)
+            .into_par_iter()
+            .filter(|&i| (codes.read)(i) == [zero; WIDTH])
             .map(|i| [high.at(i), tau.at(i)])
-            .reduce(|| [E4::ZERO; 2], |mut a, b| {merge(&mut a, b); a});
-        let padding = E4::ONE.sub(spliff_verify::folded::lt_prefix_e4(codes.len(), &v.tau[9..]));
+            .reduce(
+                || [E4::ZERO; 2],
+                |mut a, b| {
+                    merge(&mut a, b);
+                    a
+                },
+            );
+        let padding = E4::ONE.sub(spliff_verify::folded::lt_prefix_e4(codes.len, &v.tau[9..]));
         Self {
-            stream: Some(Stream { codes, live, high, tau }),
+            stream: Some(Stream {
+                codes,
+                live,
+                high,
+                tau,
+            }),
             rows: vec![
-                Row { index: 0, l: missing[0].mul(linear.scale), eq: missing[1], codes: [zero; WIDTH] },
-                Row { index: 0, l: E4::ZERO, eq: padding, codes: [0xaaaa; WIDTH] },
+                Row {
+                    index: 0,
+                    l: missing[0].mul(linear.scale),
+                    eq: missing[1],
+                    codes: [zero; WIDTH],
+                },
+                Row {
+                    index: 0,
+                    l: E4::ZERO,
+                    eq: padding,
+                    codes: [0xaaaa; WIDTH],
+                },
             ],
             hist: Vec::new(),
         }
@@ -183,8 +236,14 @@ impl<'a> Packed<'a> {
         if let Some(s) = &self.stream {
             if let Some(&i) = s.live.get(j) {
                 return Row {
-                    index: i, codes: s.codes[i], eq: s.tau.at(i),
-                    l: if i < linear.shape.data { s.high.at(i).mul(linear.scale) } else { E4::ZERO },
+                    index: i,
+                    codes: (s.codes.read)(i),
+                    eq: s.tau.at(i),
+                    l: if i < linear.shape.data {
+                        s.high.at(i).mul(linear.scale)
+                    } else {
+                        E4::ZERO
+                    },
                 };
             }
             return self.rows[j - s.live.len()];
@@ -254,7 +313,8 @@ impl<'a> Packed<'a> {
         low: &[E4],
         tau_lo: &[E4],
     ) -> ([Bucket; 64], Vec<Bucket>) {
-        let workers = self.len()
+        let workers = self
+            .len()
             .div_ceil(4096)
             .min(rayon::current_num_threads())
             .min(16);
@@ -262,7 +322,8 @@ impl<'a> Packed<'a> {
         let low = Weights::new(low);
         let tau_lo = Weights::new(tau_lo);
         let len = self.len();
-        self.hist = (0..workers).into_par_iter()
+        self.hist = (0..workers)
+            .into_par_iter()
             .map(|worker| {
                 let mut hist = vec![BucketSum::default(); CODES];
                 let mut counts = vec![0u8; CODES];
@@ -277,15 +338,7 @@ impl<'a> Packed<'a> {
                         &linear.pads[row.index - n]
                     };
                     tau_lo.fill(row.eq, &mut eq);
-                    #[cfg(target_arch = "x86_64")]
-                    if is_x86_feature_detected!("avx2") {
-                        // SAFETY: keep the ISA transition outside all 64 updates.
-                        unsafe { x86::scatter(&mut hist, &mut counts, &row.codes, l, &eq) };
-                        continue;
-                    }
-                    for (k, &id) in row.codes.iter().enumerate() {
-                        hist[id as usize].push([l[k], eq[k]], &mut counts[id as usize]);
-                    }
+                    scatter(&mut hist, &mut counts, &row.codes, l, &eq);
                 }
                 hist.into_iter().map(BucketSum::finish).collect::<Vec<_>>()
             })
@@ -391,8 +444,12 @@ impl<'a> Packed<'a> {
                                 bound[row.codes[i] as usize]
                             } else if self.stream.is_some() {
                                 let codes = &row.codes[i * prefix.len()..];
-                                Sample::new(E4::sum_products(prefix.iter().zip(codes)
-                                    .map(|(&e, &k)| (e, bound[k as usize].w))))
+                                Sample::new(E4::sum_products(
+                                    prefix
+                                        .iter()
+                                        .zip(codes)
+                                        .map(|(&e, &k)| (e, bound[k as usize].w)),
+                                ))
                             } else {
                                 Sample::new(values[j][i])
                             }
@@ -443,19 +500,72 @@ impl<'a> Packed<'a> {
             let prefix = eq_e4(&mask.r[3..]);
             let zero = bound[self.rows[0].codes[0] as usize].w;
             let pad = bound[0xaaaa].w;
-            return Some((0..stream.tau.len()).into_par_iter().map(|i| {
-                let w = match stream.codes.get(i) {
-                    None => pad,
-                    Some(row) if *row == self.rows[0].codes => zero,
-                    Some(row) => E4::sum_products(prefix.iter().zip(row)
-                        .map(|(&e, &k)| (e, bound[k as usize].w))),
+            let item = |i: usize| {
+                let w = if i >= stream.codes.len {
+                    pad
+                } else {
+                    let row = (stream.codes.read)(i);
+                    if row == self.rows[0].codes {
+                        zero
+                    } else {
+                        E4::sum_products(
+                            prefix
+                                .iter()
+                                .zip(row)
+                                .map(|(&e, k)| (e, bound[k as usize].w)),
+                        )
+                    }
                 };
                 Item {
-                    l: if i < n { stream.high.at(i).mul(coeff) }
-                        else { pads.get(i - n).map_or(E4::ZERO, |row| row[0]) },
-                    w, eq: stream.tau.at(i).mul(tau_lo[0]),
+                    l: if i < n {
+                        stream.high.at(i).mul(coeff)
+                    } else {
+                        pads.get(i - n).map_or(E4::ZERO, |row| row[0])
+                    },
+                    w,
+                    eq: stream.tau.at(i).mul(tau_lo[0]),
                 }
-            }).collect());
+            };
+            // A padded table of three E4s per ring can consume several
+            // GiB. Replay complete pairs until the remaining table fits
+            // in 384 MiB. Keep the dense transcript and original order.
+            let limit = if cfg!(test) { 4096 } else { 1 << 22 };
+            let mut len = stream.tau.len();
+            let mut early = Vec::new();
+            fn replay(i: usize, coins: &[E4], read: &impl Fn(usize) -> Item) -> Item {
+                match coins.split_last() {
+                    None => read(i),
+                    Some((&x, rest)) => {
+                        replay(2 * i, rest, read).fold(replay(2 * i + 1, rest, read), x)
+                    }
+                }
+            }
+            while len > limit {
+                let poly = (0..len / 2)
+                    .into_par_iter()
+                    .fold(Sums::default, |mut sum, i| {
+                        let u = replay(2 * i, &early, &item);
+                        let v = replay(2 * i + 1, &early, &item);
+                        sum.add_pair(
+                            [Sample::new(u.w), Sample::new(v.w)],
+                            [u.l, v.l],
+                            u.eq.add(v.eq),
+                            b != E4::ZERO,
+                        );
+                        sum
+                    })
+                    .map(Sums::finish)
+                    .reduce(Terms::default, Terms::merge);
+                let grid = poly.grid(a, b, v.tau[mask.r.len()]);
+                early.push(mask.send(tr, sink, grid)?);
+                len /= 2;
+            }
+            return Some(
+                (0..len)
+                    .into_par_iter()
+                    .map(|i| replay(i, &early, &item))
+                    .collect(),
+            );
         }
         let end = self.rows.len() - 2;
         let zero = values[end][0];

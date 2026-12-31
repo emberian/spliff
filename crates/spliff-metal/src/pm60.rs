@@ -18,6 +18,7 @@ enum Input {
     Columns([usize; 6]),
     Signed16,
     Signed8(usize),
+    Signed32(usize),
 }
 const _: () = assert!(PCS_BLOCK == 2048 && S1_BLOCK == 512);
 
@@ -30,6 +31,7 @@ pub(super) struct Plan {
     key: Buffer,
     tw: Buffer,
     spectra: Buffer,
+    nonzero: Buffer,
     partial: Buffer,
     result: Buffer,
     rings: usize,
@@ -64,6 +66,7 @@ impl Plan {
             key,
             tw: d.upload(words(&roots)),
             spectra: d.buffer(limit * rings * 256),
+            nonzero: d.buffer((limit * rings).div_ceil(4)),
             partial: d.buffer(limit * S1_RANK * parts * 256),
             result: d.buffer(limit * S1_RANK * 256),
             rings,
@@ -86,14 +89,13 @@ impl Plan {
         let ([first, k, wr, pack, np, offset], required, bytes) = match input {
             Input::Columns(layout) => {
                 let [_, k, wr, _, np, _] = layout;
-                (layout, np * k * wr * 2, false)
+                (layout, np * k * wr * 2, 0)
             }
-            Input::Signed16 => ([0; 6], count * self.rings * 32, false),
-            Input::Signed8(first) => (
-                [first, 0, 0, 0, 0, 0],
-                (first + count) * self.rings * 16,
-                true,
-            ),
+            Input::Signed16 => ([0; 6], count * self.rings * 32, 2),
+            Input::Signed8(first) => ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 16, 1),
+            Input::Signed32(first) => {
+                ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 64, 4)
+            }
         };
         if data.len() < required {
             return Err(ProveError::Layout);
@@ -109,7 +111,7 @@ impl Plan {
             np as u32,
             d.skip_zeros as u32,
             count as u32,
-            bytes as u32,
+            bytes,
             offset as u32,
         ]);
         let mut cmd = d.commands(&pool);
@@ -118,12 +120,12 @@ impl Plan {
         unsafe {
             cmd.dispatch(
                 Kernel::pm60_forward,
-                &[&dims, data, &self.tw, &self.spectra],
+                &[&dims, data, &self.tw, &self.spectra, &self.nonzero],
                 [self.rings, count, 1],
             );
             cmd.dispatch(
                 Kernel::pm60_dot,
-                &[&dims, &self.spectra, &self.key, &self.partial],
+                &[&dims, &self.spectra, &self.key, &self.partial, &self.nonzero],
                 [S1_RANK, count.div_ceil(4), parts],
             );
             cmd.dispatch(
@@ -243,6 +245,44 @@ pub(super) fn resident(
     width: usize,
     count: usize,
 ) -> Proof<Vec<Image>> {
+    products(d, key, data, width, count, Input::Signed8)
+}
+
+/// The prover emits the next level in signed coefficient order. Read
+/// that layout directly, without packing an intermediate i16 stripe.
+pub(super) fn upper(d: &Job<'_>, key: &[Spectrum], rings: &[[i32; 64]]) -> Proof<Vec<Image>> {
+    if rings.is_empty()
+        || !rings.len().is_multiple_of(PCS_BLOCK)
+        || rings.len() > u32::MAX as usize / 64
+        || key.len() != S1_RANK * PCS_BLOCK
+    {
+        return Err(ProveError::Unsupported);
+    }
+    let _pool = Pool::new();
+    let len = rings.len() * 64;
+    let ptr = rings.as_ptr().cast::<u32>();
+    // SAFETY: the input is contiguous initialized i32s. All commands
+    // finish and release their read-only views before this call returns.
+    let data = unsafe { d.shared(ptr.cast_mut(), len) }
+        .unwrap_or_else(|| d.upload(unsafe { std::slice::from_raw_parts(ptr, len) }));
+    products(
+        d,
+        key,
+        &data,
+        PCS_BLOCK,
+        rings.len() / PCS_BLOCK,
+        Input::Signed32,
+    )
+}
+
+fn products(
+    d: &Job<'_>,
+    key: &[Spectrum],
+    data: &Buffer,
+    width: usize,
+    count: usize,
+    input: fn(usize) -> Input,
+) -> Proof<Vec<Image>> {
     let pitch = key.len() / S1_RANK;
     if !matches!(pitch, 2048 | 4096 | 8192) || pitch < width || key.len() != pitch * S1_RANK {
         return Err(ProveError::Unsupported);
@@ -260,7 +300,7 @@ pub(super) fn resident(
     let mut images = Vec::with_capacity(count);
     for first in (0..count).step_by(plan.limit) {
         let n = plan.limit.min(count - first);
-        images.extend_from_slice(plan.compute(d, data, n, Input::Signed8(first))?);
+        images.extend_from_slice(plan.compute(d, data, n, input(first))?);
     }
     Ok(images)
 }
@@ -307,6 +347,40 @@ pub(super) fn columns(
         result.push(out);
     }
     Ok(result)
+}
+
+#[test]
+fn pm60_dot_zero_skip_preserves_stale_spectra() {
+    use spliff_core::PrivacyMode;
+    let engine = crate::MetalAmxEngine::try_new().unwrap();
+    let _pool = Pool::new();
+    // Cross both the 128-ring split and the four-block dot boundary.
+    let (rings, count) = (129, 5);
+    let key = vec![[1; 128]; rings * S1_RANK];
+    for mode in [
+        PrivacyMode::ZkStructuralZeroSkip,
+        PrivacyMode::ZkConstantTime,
+    ] {
+        let d = engine.device.job(mode);
+        let mut plan = Plan::new(&d, &key, rings, rings, count).unwrap();
+        let mut data = d.buffer(count * rings * 64);
+        // First leave a nonzero spectrum and flag at every index.
+        for row in data.cleared(data.len()).chunks_exact_mut(64) {
+            row[0] = 1;
+        }
+        plan.compute(&d, &data, count, Input::Signed32(0)).unwrap();
+        let rows = data.cleared(data.len());
+        rows[(rings + 127) * 64 + 31] = 1;
+        rows[(4 * rings + 128) * 64 + 63] = 1;
+        let got = plan.compute(&d, &data, count, Input::Signed32(0)).unwrap();
+        for (image, word) in got.iter().zip([0, 1 << 31, 0, 0, 1 << 63]) {
+            assert_eq!(*image, [ntt16::forward_binary(word); S1_RANK]);
+        }
+        // SAFETY: both passes completed. Only structural mode leaves the
+        // previous spectrum in place for the first (now empty) ring.
+        let first = unsafe { plan.spectra.read(256) };
+        assert_eq!(first, words(&[u64::from(d.skip_zeros); 128]));
+    }
 }
 
 #[test]
@@ -364,6 +438,8 @@ fn signed_blocks_match_cpu() {
             &digits,
         )
         .unwrap();
+        let wide: Vec<_> = digits.iter().map(|r| r.map(i32::from)).collect();
+        assert!(upper(&d, key.prepared_freqs(), &wide).unwrap() == result);
         for (src, got) in digits.chunks_exact(PCS_BLOCK).zip(result) {
             let a: Vec<_> = src
                 .iter()

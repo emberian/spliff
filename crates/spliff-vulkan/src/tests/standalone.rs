@@ -32,6 +32,26 @@ impl TableInputStream for Inputs {
         }
     }
 }
+// The verifier binds each table's row count after the packed public bits.
+fn statement(s: &SrelBundle, rows: &[usize]) -> Vec<u8> {
+    let mut stmt = vec![0; rows.iter().sum::<usize>().div_ceil(8)];
+    let mut pos = 0;
+    for &n in rows {
+        for i in 0..n {
+            stmt[pos / 8] |= ((i & 1) as u8) << (pos % 8);
+            pos += 1;
+        }
+    }
+    stmt.extend_from_slice(b"SPLIFF-APP\x01");
+    stmt.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+    stmt.extend_from_slice(s.name.as_bytes());
+    stmt.extend_from_slice(&0u64.to_le_bytes());
+    for &n in rows {
+        stmt.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    stmt
+}
+
 fn instance(n: usize) -> (SrelBundle, Vec<u8>) {
     let t = TableSpec {
         name: "partial".into(),
@@ -59,20 +79,15 @@ fn instance(n: usize) -> (SrelBundle, Vec<u8>) {
             },
         ],
     };
-    let mut stmt = vec![0; n.div_ceil(8)];
-    for i in 0..n {
-        stmt[i / 8] |= ((i & 1) as u8) << (i % 8);
-    }
-    (
-        SrelBundle {
-            name: "partial".into(),
-            tables: vec![t],
-            shout_roms: vec![],
-            twist_memories: vec![],
-            hotwire: None,
-        },
-        stmt,
-    )
+    let s = SrelBundle {
+        name: "partial".into(),
+        tables: vec![t],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let stmt = statement(&s, &[n]);
+    (s, stmt)
 }
 
 #[test]
@@ -279,13 +294,13 @@ fn wide_multi_table_fold() {
     // 64 panels of the first table exceed the entire arena as i16 Z.
     // The second table changes the pitch and ends in a partial panel.
     let engine = VulkanRdnaEngine::try_new().unwrap();
-    let (mut s, mut stmt) = instance(8192);
-    let (mut tail, bits) = instance(129);
-    stmt.extend(bits);
-    s.tables.push(tail.tables.remove(0));
+    let (mut s, _) = instance(8192);
+    s.tables.push(s.tables[0].clone());
+    let stmt = statement(&s, &[8192, 129]);
     for (t, width) in s.tables.iter_mut().zip([102724, 33025]) {
         t.num_wires = width;
-        t.forward_schedule.extend((65..width).map(|dst| Not { dst, a: 0 }));
+        t.forward_schedule
+            .extend((65..width).map(|dst| Not { dst, a: 0 }));
     }
     let layout = Layout::for_folded(&s, vec![8192, 129], &stmt, false).unwrap();
     let fl = FoldedLayout::new(&s, &layout).unwrap();
@@ -443,22 +458,32 @@ fn signed_byte_commitments() {
 #[test]
 #[ignore = "requires Vulkan hardware"]
 fn signed_pcs_stripes_and_detached_w0() {
-    for mode in [MODE, PrivacyMode::ZkStructuralZeroSkip] {
-        check_pcs_stripes(mode);
-    }
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    let dense = check_pcs_stripes(&engine, MODE);
+    let sparse = check_pcs_stripes(&engine, PrivacyMode::ZkStructuralZeroSkip);
+    assert!(
+        dense == sparse,
+        "PCS spectra differ before the inverse transform"
+    );
 }
 
-fn check_pcs_stripes(mode: PrivacyMode) {
+fn check_pcs_stripes(
+    engine: &VulkanRdnaEngine,
+    mode: PrivacyMode,
+) -> Vec<spliff_prover::stage1::BlockSpectrum> {
     use spliff_prover::stage1::W0Source;
     use spliff_verify::pcs::{PcsKey, PCS_BLOCK};
-    let engine = VulkanRdnaEngine::try_new().unwrap();
     let key = PcsKey::universal();
     let mut cache = crate::w0::Cache::default();
+    let mut spectra = Vec::new();
     // Four 32 MiB spectrum tiles followed by a short stripe that
     // must reuse both the key and the same frequency indexing.
     const STRIPE: usize = 64 * PCS_BLOCK;
     let weights = std::array::from_fn(elem);
     let digit = |i: usize, j: usize| match i % 5 {
+        // Reuse a populated tile with an empty block, then test a lone high digit.
+        _ if i / PCS_BLOCK == 16 => 0,
+        _ if i == STRIPE => i16::from(j == 63),
         0 => i16::MIN,
         1 => i16::MAX,
         2 => 0,
@@ -476,6 +501,12 @@ fn check_pcs_stripes(mode: PrivacyMode) {
                 let got = cache
                     .batch(&mut gpu, (first == 0).then(|| key.prepared_freqs()), &data)
                     .unwrap();
+                let start = spectra.len();
+                spectra.extend(got);
+                // Check the dense result against the CPU once per stripe.
+                if mode != MODE {
+                    continue;
+                }
                 let slots: Vec<_> = data
                     .iter()
                     .map(|v| {
@@ -488,7 +519,7 @@ fn check_pcs_stripes(mode: PrivacyMode) {
                     .chunks_exact(PCS_BLOCK)
                     .enumerate()
                     .filter_map(|(block, chunk)| {
-                        let actual = got[block].map(PcsKey::finish_frequency_dot);
+                        let actual = spectra[start + block].map(PcsKey::finish_frequency_dot);
                         let reference = key.commit_block_coeff_dense(chunk);
                         (actual != reference).then_some(block)
                     })
@@ -500,7 +531,7 @@ fn check_pcs_stripes(mode: PrivacyMode) {
             }
         }
     }
-    let pending = cache.detach(&engine, mode).unwrap();
+    let pending = cache.detach(engine, mode).unwrap();
     let result = pending.contract(&weights).unwrap();
     for (out, len) in [(result.c, STRIPE + 1), (result.z, 127)] {
         assert_eq!(out.len(), len);
@@ -511,6 +542,7 @@ fn check_pcs_stripes(mode: PrivacyMode) {
             assert_eq!(*v, expected, "ring {i}");
         }
     }
+    spectra
 }
 
 #[test]

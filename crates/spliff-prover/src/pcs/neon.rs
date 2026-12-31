@@ -1,6 +1,8 @@
 //! Negacyclic products in coefficient order. A sliding window into [-c,c]
 //! supplies the wraparound sign without splitting the inner loop.
 use super::*;
+use crate::folded::Weight;
+use spliff_verify::pcs::layers::MAX_WIDTH;
 use std::arch::aarch64::*;
 
 pub(super) struct Coin {
@@ -152,9 +154,133 @@ fn add_digits(dst: &mut [i32; 64], x: &[i8; 64], packed: &[[i8; 4]; 128]) {
     }
 }
 
+// One pair per two rings, with the four E4 components adjacent in
+// each 15-bit plane. Even the largest all -2 block fits signed lanes.
+const _: () = assert!(MAX_WIDTH * 2 * 32767 < i32::MAX as usize);
+type Pair = [[i16; 2]; 16];
+
+pub(super) struct Weights(Vec<Pair>);
+
+impl Weights {
+    pub(super) fn new(row: &[E4]) -> Self {
+        assert!(row.len() <= MAX_WIDTH);
+        let pairs = row
+            .chunks(2)
+            .map(|w| {
+                let pair = [w[0], w.get(1).copied().unwrap_or(E4::ZERO)];
+                core::array::from_fn(|i| {
+                    pair.map(|x| ((x.0[i % 4] >> (15 * (i / 4))) & 32767) as i16)
+                })
+            })
+            .collect();
+        Self(pairs)
+    }
+}
+
+pub(super) fn digit_partial(
+    weights: &Weights,
+    rings: &[[i8; 64]],
+    privacy: PrivacyMode,
+) -> [E4; 64] {
+    let sparse = skips_zero_rings(privacy);
+    let mut sums = [[0i32; 64]; 16];
+    for (pair, rows) in weights.0.iter().zip(rings.chunks(2)) {
+        let a = &rows[0];
+        let b = rows.get(1).unwrap_or(&[0; 64]);
+        if sparse && *a == [0; 64] && *b == [0; 64] {
+            continue;
+        }
+        #[cfg(test)]
+        ops::add(&ops::PARTIALS, rows.len() as u64);
+        // SAFETY: eight 8-byte loads span each ring. Each iteration
+        // updates the corresponding eight i32 lanes of a single plane.
+        unsafe {
+            let widen = |x: &[i8; 64]| {
+                core::array::from_fn::<_, 8, _>(|k| vmovl_s8(vld1_s8(x.as_ptr().add(8 * k))))
+            };
+            let (a, b) = (widen(a), widen(b));
+            for (sum, &[u, v]) in sums.iter_mut().zip(pair) {
+                let (u, v) = (vdupq_n_s16(u), vdupq_n_s16(v));
+                for k in 0..8 {
+                    let p = sum.as_mut_ptr().add(8 * k);
+                    let lo = vmlal_s16(vld1q_s32(p), vget_low_s16(a[k]), vget_low_s16(u));
+                    let hi = vmlal_high_s16(vld1q_s32(p.add(4)), a[k], u);
+                    vst1q_s32(p, vmlal_s16(lo, vget_low_s16(b[k]), vget_low_s16(v)));
+                    vst1q_s32(p.add(4), vmlal_high_s16(hi, b[k], v));
+                }
+            }
+        }
+    }
+    // Join adjacent planes into Weight's two 30-bit halves.
+    core::array::from_fn(|k| {
+        Weight::finish(core::array::from_fn(|i| {
+            let j = i % 4 + (i / 4) * 8;
+            i64::from(sums[j][k]) + (i64::from(sums[j + 4][k]) << 15)
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spliff_verify::pcs::draw_e4_vec;
+
+    const MODES: [PrivacyMode; 2] = [
+        PrivacyMode::ZkStructuralZeroSkip,
+        PrivacyMode::ZkConstantTime,
+    ];
+
+    #[test]
+    fn digit_partials_match_i128() {
+        let mut row = draw_e4_vec(&mut Transcript::cascade(), b"weight", MAX_WIDTH);
+        row[..32].fill(E4([P60 - 1; 4]));
+        row[32] = E4([0, 32767, 1 << 30, 1 << 45]);
+        let mut stream = blake3::Hasher::new().finalize_xof();
+        let rings: Vec<_> = (0..MAX_WIDTH)
+            .map(|i| match i {
+                0..32 => [-2; 64],
+                _ if i % 7 < 2 => [0; 64],
+                _ => {
+                    let mut bytes = [0; 64];
+                    stream.fill(&mut bytes);
+                    bytes.map(|b| (b & 3) as i8 - 2)
+                }
+            })
+            .collect();
+        let full = Weights::new(&row);
+        for n in [
+            0, 1, 2, 3, 31, 32, 33, 127, 128, 129, 1023, 2047, 2048, 4096, 8191, MAX_WIDTH,
+        ] {
+            let tail = Weights::new(&row[..n]);
+            for mode in MODES {
+                let want = block_partial(&row, rings[..n].iter().map(|r| r.map(i32::from)), mode);
+                for weights in [&full, &tail] {
+                    assert_eq!(digit_partial(weights, &rings[..n], mode), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_block_extremes_and_zero_work() {
+        let packed = Weights::new(&vec![E4([P60 - 1; 4]); MAX_WIDTH]);
+        for mode in MODES {
+            for d in [-2i8, -1, 0, 1] {
+                let rings = vec![[d; 64]; MAX_WIDTH];
+                let (got, counts) = ops::count(|| digit_partial(&packed, &rings, mode));
+                let expected = signed60(-i128::from(d) * MAX_WIDTH as i128);
+                assert_eq!(got, [E4([expected; 4]); 64]);
+                let skip = d == 0 && skips_zero_rings(mode);
+                assert_eq!(counts[1], if skip { 0 } else { MAX_WIDTH as u64 });
+            }
+            // A mixed pair still costs two rows. Only the middle pair
+            // and the unpaired zero at the end may be skipped.
+            let rings = [[0; 64], [1; 64], [0; 64], [0; 64], [0; 64]];
+            let (got, counts) = ops::count(|| digit_partial(&packed, &rings, mode));
+            assert_eq!(got, [E4([P60 - 1; 4]); 64]);
+            assert_eq!(counts[1], if skips_zero_rings(mode) { 2 } else { 5 });
+        }
+    }
 
     #[test]
     fn widening_fold_matches_schoolbook() {

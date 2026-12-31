@@ -14,9 +14,9 @@ const CV: u32 = 514;
 const MSG: u32 = 770;
 const LEN: u32 = 1282;
 const COUNTER: u32 = 1346;
-// B4 bounds each physical table separately. Put the delta table first
-// so that successive XOF tables have consecutive indices.
-const XOF_ROWS: u32 = 1 << 18;
+// Keep 401,995 rows in one matrix. Split the larger journal just past
+// the last full power of two so B4 pads only its short final segment.
+const XOF_ROWS: u32 = 1 << 19;
 
 // Six pairs plus both endpoints fit below 8192 wires per row, including
 // the signed wrap. No consumer observes an intermediate lattice.
@@ -165,9 +165,11 @@ impl Journal {
         } else {
             for i in 0..32 {
                 if i != 0 {
-                    self.links.push(Copy(p(root + i - 1, CV), p(root + i, CV), 832));
+                    self.links
+                        .push(Copy(p(root + i - 1, CV), p(root + i, CV), 832));
                 }
-                self.links.push(Copy(p(root + i, 2), Port(dest.0, first + i, dest.2), 512));
+                self.links
+                    .push(Copy(p(root + i, 2), Port(dest.0, first + i, dest.2), 512));
             }
         }
         if stack.as_slice() != [root] {
@@ -211,11 +213,7 @@ impl Journal {
         let n = self.rows.len();
         if self.pending != 0 {
             for field in 1 + 2 * self.pending..FIELDS - 1 {
-                let p = Port(
-                    self.delta,
-                    u32::try_from(n - 32)?,
-                    2 + 512 * field as u32,
-                );
+                let p = Port(self.delta, u32::try_from(n - 32)?, 2 + 512 * field as u32);
                 zero_block(&mut self.links, p);
             }
         }

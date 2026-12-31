@@ -146,14 +146,21 @@ impl Equation {
     // Keep only the inputs of the deterministic integer expansion. A single
     // immutable plan serves all rows, including unaligned replay batches.
     fn emit(&self, c: &Circuit, prefix: impl FnOnce(&mut Row<'_>)) -> Port {
-        let row = c.append(&self.name, || self.matrix(), |batch| {
-            batch.equation.get_or_insert_with(|| self.clone());
-            let start = batch.rows.len();
-            batch.rows.resize(start + self.stride(), 0);
-            let mut out = Row { data: &mut batch.rows[start..], pos: 0 };
-            prefix(&mut out);
-            assert_eq!(out.pos, self.prefix_bits);
-        });
+        let row = c.append(
+            &self.name,
+            || self.matrix(),
+            |batch| {
+                batch.equation.get_or_insert_with(|| self.clone());
+                let start = batch.rows.len();
+                batch.rows.resize(start + self.stride(), 0);
+                let mut out = Row {
+                    data: &mut batch.rows[start..],
+                    pos: 0,
+                };
+                prefix(&mut out);
+                assert_eq!(out.pos, self.prefix_bits);
+            },
+        );
         if row.1 == 0 {
             for plan in &self.products {
                 plan.links(row.0, &mut c.edges.borrow_mut());
@@ -166,7 +173,13 @@ impl Equation {
         let outputs = if matches!(self.op, Op::Pair(_)) { 2 } else { 1 };
         Scratch {
             columns: vec![0; self.columns * outputs],
-            values: Vec::with_capacity(self.products.iter().map(Products::scratch_len).max().unwrap_or(0)),
+            values: Vec::with_capacity(
+                self.products
+                    .iter()
+                    .map(Products::scratch_len)
+                    .max()
+                    .unwrap_or(0),
+            ),
         }
     }
 
@@ -185,7 +198,8 @@ impl Equation {
             }
         }
         assert_eq!(hints.pos, self.carries);
-        self.write_carries(columns, hints).expect("inconsistent field operation");
+        self.write_carries(columns, hints)
+            .expect("inconsistent field operation");
     }
 
     // ac ± bd and (a+b)(c+d) - ac - bd.
@@ -415,7 +429,7 @@ fn carries(
     }
 }
 
-pub(super) struct Field<'a> {
+pub(crate) struct Field<'a> {
     pub c: &'a Circuit,
     pub p: Nat,
     pub n: usize,
@@ -429,7 +443,7 @@ pub(super) struct Field<'a> {
     pair: OnceCell<Equation>,
 }
 #[derive(Clone, Copy)]
-pub(super) struct F<'a> {
+pub(crate) struct F<'a> {
     pub f: &'a Field<'a>,
     pub port: Port,
     index: usize,

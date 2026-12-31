@@ -5,6 +5,29 @@ using radix4::F;
 using radix4::Wide;
 struct Pair { F a,b; };
 
+// Expand an interval of retained tree coefficients, host digits or an
+// implicit alignment gap. Each warp is wholly inside one radix-4 block.
+// Report invalid 15-bit inputs separately from the structural zero map.
+extern "C" __global__ void w0_encode(const short *src,L *dst,U first,U n,
+                                      U shift,U *flags) {
+    U i=blockIdx.x*256+threadIdx.x;
+    if (i>=n) return;
+    int v=src ? int(src[i]) : 0;
+    U x=U(v+16384);
+    if (src) {
+        U live=__any_sync(FULL,v!=0);
+        U bad=__any_sync(FULL,x>=32768);
+        if (!(i&31) && live) atomicOr(flags+((first+i)>>shift),live|(bad<<1));
+    }
+    L code=0;
+#pragma unroll
+    for (U j=0;j<8;j++) {
+        U d=((x>>(2*j))&3)-(j==7 ? 0:2);
+        code|=L(d&255)<<(8*j);
+    }
+    dst[first+i]=code;
+}
+
 // The low seven digits are centered, the top digit is unsigned.
 D int decode(L x) {
     return __dp4a(int(x),0x40100401,-5462)
@@ -123,15 +146,16 @@ struct Block { L first; F weight; };
 // Threads traverse consecutive coefficients of one block at a time.
 // Matrix, sparse and tensor terms all share the same signed dot.
 extern "C" __global__ void w0_matrix(const L *digits,const F *base,U cols,
-                                     const Block *blocks,U n,Pair *terms) {
+                                     const Block *blocks,U n,U batch,Pair *terms) {
     U i=128*blockIdx.x+threadIdx.x;
     if (i>=64*cols) return;
     Dot dot={};
-    for (U j=0;j<n;j++) {
+    U first=blockIdx.y*batch;
+    for (U j=first;j<min(n,first+batch);j++) {
         int d=decode(digits[64*blocks[j].first+i]);
         if (d) dot.mac(d,blocks[j].weight);
     }
-    terms[i]={base[i],dot.finish()};
+    terms[blockIdx.y*64*cols+i]={base[i],dot.finish()};
 }
 
 extern "C" __global__ void w0_scatter(Pair *rings,const Pair *terms,U cols,
@@ -168,11 +192,19 @@ extern "C" __global__ void w0_projection(Projection j,const F *values,Pair *out)
     int sign=j.b3[k*j.n3+lo];
     F left=sign>0 ? j.eta[k] : sign<0 ? F{}-j.eta[k] : F{};
     F sum={};
-    for (U r=0;r<j.n1*j.n2;r++) {
-        int s=j.sign(k,r);
-        if (s) {
-            F x=values[r*j.n3+lo];
-            sum=s>0 ? sum+x : sum-x;
+    // A warp shares both signs. Skip a whole second-axis panel when
+    // the first sign vanishes, and hoist its stride out of the loop.
+    for (U a=0;a<j.n1;a++) {
+        int s1=j.s1[k*j.n1+a];
+        if (!s1) continue;
+        const F *panel=values+a*j.n2*j.n3+lo;
+#pragma unroll 4
+        for (U b=0;b<j.n2;b++) {
+            int s=s1*j.s2[k*j.n2+b];
+            if (s) {
+                F x=panel[b*j.n3];
+                sum=s>0 ? sum+x : sum-x;
+            }
         }
     }
     out[i]={left,sum};

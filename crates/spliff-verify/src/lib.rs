@@ -152,14 +152,14 @@ impl VerifierKey {
             .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
     }
 
-    /// Prepare the wide PCS slots, leaf spectra and terminal matrix for standalone receipts.
+    /// Prepare wide PCS slots and the leaf and terminal spectra for standalone receipts.
     pub fn warm_folded(&self) {
         const WIDTH: usize = pcs::layers::LEAF_WIDTH
             + pcs::layers::LEAF_LOW_RINGS
             + sumcheck::bank_width(TerminalProfile::StatisticalLhlZk, 0, false);
         const _: () = assert!(WIDTH <= TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK);
         let _ = self.pcs_key().slots_for_width(pcs::layers::MAX_WIDTH);
-        let _ = self.terminal_key_for_width(WIDTH);
+        self.terminal_key_for_width(WIDTH).prepare_spectra(WIDTH);
         let _ = self.leaf_spectra();
     }
 

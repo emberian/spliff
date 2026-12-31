@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["std"]
+# Enable native parallel sumcheck. The prover itself always links std.
+std = []
 folded-profile = ["spliff-verify/folded-profile"]
 # Entry points that bind a statement other than the one proved. Only
 # negative tests of a verifier enable this.

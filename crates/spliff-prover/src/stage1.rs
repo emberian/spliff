@@ -1,13 +1,13 @@
 //! Device boundary for the shared-column protocol. A legacy replay fold
 //! cannot be unpacked into the columns used by the link sumchecks.
-use crate::ProveError;
-use spliff_verify::links::fold::Row;
-use zeroize::Zeroizing;
-
-use crate::binary::{linear_zero, transpose, virtual_bits};
+use crate::{
+    binary::{linear_zero, transpose, virtual_bits},
+    ProveError,
+};
 use rayon::prelude::*;
 use spliff_core::{BitSliceOp, TableSpec};
-use spliff_verify::links::fold::Layout;
+use spliff_verify::links::fold::{Layout, Row};
+use zeroize::Zeroizing;
 
 /// Check a block of row-major public inputs and load their wire planes.
 pub(crate) fn public_planes(
@@ -25,7 +25,7 @@ pub(crate) fn public_planes(
             let src = &row[2 * i..];
             let bits = u64::from(src[0]) | (u64::from(src.get(1).copied().unwrap_or(0)) << 32);
             let start = bit_offset + r * ties + i * 64;
-            if bits & mask != crate::stage1::statement_word(statement, start, group.len()) {
+            if bits & mask != statement_word(statement, start, group.len()) {
                 return Err(ProveError::InvalidRow);
             }
             tile[r] = bits;
@@ -40,7 +40,7 @@ pub(crate) fn public_planes(
                     .fold(0, |x, &v| (x << 1) | ((v >> j) & 1));
             }
         } else {
-            crate::binary::transpose(&mut tile);
+            transpose(&mut tile);
             group.copy_from_slice(&tile[..group.len()]);
         }
     }
@@ -50,7 +50,12 @@ pub(crate) fn public_planes(
 /// Both host evaluation and device import check the exact planes used for
 /// the commitment. Unused lanes are zero and excluded from one-hot counts.
 pub(crate) fn check_planes(
-    spec: &TableSpec, l: &Layout, t: usize, planes: &[u64], live: u64, parallel: bool,
+    spec: &TableSpec,
+    l: &Layout,
+    t: usize,
+    planes: &[u64],
+    live: u64,
+    parallel: bool,
 ) -> Result<(), ProveError> {
     if planes[0] != 0 || planes[1] != live {
         return Err(ProveError::InvalidRow);
@@ -78,6 +83,19 @@ pub(crate) fn check_planes(
     }
     let valid = |g: &spliff_core::srel::SparseRow| {
         if g.is_linear() {
+            // On very short weighted tables a ripple carry through every
+            // coefficient bit costs more than accumulating the active lanes.
+            if live <= u16::MAX as u64 && g.linear_terms().is_none() {
+                let mut sums = [0i128; 16];
+                for (i, c) in g.coefficients() {
+                    let mut mask = planes[i as usize];
+                    while mask != 0 {
+                        sums[mask.trailing_zeros() as usize] += i128::from(c);
+                        mask &= mask - 1;
+                    }
+                }
+                return sums.iter().all(|&x| x == 0);
+            }
             linear_zero(g, planes)
         } else {
             virtual_bits(g, planes, |_| {}).is_some()
@@ -104,7 +122,12 @@ pub(crate) struct Trace<'a> {
 impl Trace<'_> {
     /// Fill whole, word-padded rows. The folded prover supplies its final
     /// storage. The explicit matrix reuses a bounded slab across panels.
-    pub fn evaluate(&self, stream: &dyn crate::TableInputStream, first: usize, dst: &mut [u64]) -> Result<(), ProveError> {
+    pub fn evaluate(
+        &self,
+        stream: &dyn crate::TableInputStream,
+        first: usize,
+        dst: &mut [u64],
+    ) -> Result<(), ProveError> {
         let spec = self.spec;
         let nw = spec.num_wires as usize;
         let wr = nw.div_ceil(64);
@@ -112,7 +135,7 @@ impl Trace<'_> {
         let nh = spec.num_hints as usize;
         let pw = pt.div_ceil(32);
         let rows = dst.len() / wr;
-        let batch = rows.clamp(1,4096);
+        let batch = rows.clamp(1, 4096);
         // An identity hint schedule can load full row words, including
         // Qwen's very wide ports. Validate the mapping before bypassing it.
         let packed = stream.packed_words().filter(|data| {
@@ -124,52 +147,65 @@ impl Trace<'_> {
             ))
         });
         let mut words = vec![0; batch * pw];
-        let mut hints = Zeroizing::new(vec![0; if packed.is_some() {0} else {nh * batch.div_ceil(32)}]);
-        for (i,out) in dst.chunks_mut(batch*wr).enumerate() {
-            let start = first+i*batch;
-            let count = out.len()/wr;
+        let mut hints = Zeroizing::new(vec![
+            0;
+            if packed.is_some() {
+                0
+            } else {
+                nh * batch.div_ceil(32)
+            }
+        ]);
+        for (i, out) in dst.chunks_mut(batch * wr).enumerate() {
+            let start = first + i * batch;
+            let count = out.len() / wr;
             let pitch = count.div_ceil(32);
-            let public = &mut words[..count*pw];
+            let public = &mut words[..count * pw];
             if packed.is_none() {
-                let planes = &mut hints[..nh*pitch];
+                let planes = &mut hints[..nh * pitch];
                 if i != 0 {
                     planes.fill(0);
                     public.fill(0);
                 }
-                stream.fill_batch(start as u64,count,public,planes);
+                stream.fill_batch(start as u64, count, public, planes);
             }
-            out.par_chunks_mut(64*wr).enumerate().try_for_each_init(
-                || Zeroizing::new(vec![0u64;nw]),
-                |wp,(b,rows)| {
-                    let r0 = b*64;
-                    let len = rows.len()/wr;
-                    let live_mask = u64::MAX >> (64-len);
-                    wp[1]=live_mask;
+            out.par_chunks_mut(64 * wr).enumerate().try_for_each_init(
+                || Zeroizing::new(vec![0u64; nw]),
+                |wp, (b, rows)| {
+                    let r0 = b * 64;
+                    let len = rows.len() / wr;
+                    let live_mask = u64::MAX >> (64 - len);
+                    wp[1] = live_mask;
                     if let Some(data) = packed {
-                        let stride=nh.div_ceil(64);
-                        for (j,group) in wp[2..].chunks_mut(64).enumerate() {
-                            let mut tile=[0;64];
-                            for (r,v) in tile[..len].iter_mut().enumerate() {
-                                *v=data[(start+r0+r)*stride+j];
+                        let stride = nh.div_ceil(64);
+                        for (j, group) in wp[2..].chunks_mut(64).enumerate() {
+                            let mut tile = [0; 64];
+                            for (r, v) in tile[..len].iter_mut().enumerate() {
+                                *v = data[(start + r0 + r) * stride + j];
                             }
                             transpose(&mut tile);
                             group.copy_from_slice(&tile[..group.len()]);
                         }
                     } else {
-                        public_planes(&mut wp[2..2+pt], &public[r0*pw..(r0+len)*pw], self.statement, self.public+(start+r0)*pt)?;
+                        public_planes(
+                            &mut wp[2..2 + pt],
+                            &public[r0 * pw..(r0 + len) * pw],
+                            self.statement,
+                            self.public + (start + r0) * pt,
+                        )?;
                         evaluate_u64_planes(spec, wp, &hints, pitch, r0, len, live_mask);
                     }
-                    check_planes(spec,self.layout,self.table,wp,live_mask,count<256)?;
-                    for (j,src) in wp.chunks(64).enumerate() {
-                        let mut tile=[0;64];
+                    check_planes(spec, self.layout, self.table, wp, live_mask, count < 256)?;
+                    for (j, src) in wp.chunks(64).enumerate() {
+                        let mut tile = [0; 64];
                         tile[..src.len()].copy_from_slice(src);
                         transpose(&mut tile);
-                        for (row,word) in rows.chunks_exact_mut(wr).zip(tile) {
-                            row[j]=word;
+                        for (row, word) in rows.chunks_exact_mut(wr).zip(tile) {
+                            row[j] = word;
                         }
                     }
                     Ok(())
-                })?;
+                },
+            )?;
         }
         Ok(())
     }
@@ -177,7 +213,15 @@ impl Trace<'_> {
 
 // Schedule validation guarantees every source has been written. Unused
 // destinations stay zero in the worker scratch across consecutive blocks.
-fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pitch: usize, r0: usize, len: usize, live_mask: u64) {
+fn evaluate_u64_planes(
+    spec: &TableSpec,
+    wp: &mut [u64],
+    hint_planes: &[u32],
+    pitch: usize,
+    r0: usize,
+    len: usize,
+    live_mask: u64,
+) {
     // Each hint plane spans at most two words in this block.
     let w32 = r0 / 32;
     for op in &spec.forward_schedule {
@@ -202,8 +246,7 @@ fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pi
                 wp[dst as usize] = live_mask ^ wp[a as usize];
             }
             BitSliceOp::Maj3 { dst, a, b, c } => {
-                let (wa, wb, wc) =
-                    (wp[a as usize], wp[b as usize], wp[c as usize]);
+                let (wa, wb, wc) = (wp[a as usize], wp[b as usize], wp[c as usize]);
                 wp[dst as usize] = (wa & wb) ^ ((wa ^ wb) & wc);
             }
             BitSliceOp::PopCount { dst, ref inputs } => {
@@ -213,8 +256,7 @@ fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pi
                     |i| wp[i as usize],
                     |a, b, c| (a ^ b ^ c, (a & b) ^ ((a ^ b) & c)),
                 );
-                let n = spliff_core::srel::popcount_width(inputs.len())
-                    .unwrap();
+                let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
                 wp[dst as usize..][..n].copy_from_slice(&bits[..n]);
             }
             BitSliceOp::SkipAdd {
@@ -222,8 +264,7 @@ fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pi
                 dst_hi,
                 inputs,
             } => {
-                let [a, b, c, d, e, f, g] =
-                    inputs.map(|ix| wp[ix as usize]);
+                let [a, b, c, d, e, f, g] = inputs.map(|ix| wp[ix as usize]);
                 let maj = |x: u64, y: u64, z: u64| (x & y) ^ ((x ^ y) & z);
                 let x = maj(a, b, c);
                 let y = maj(d, e, f);
@@ -233,7 +274,6 @@ fn evaluate_u64_planes(spec: &TableSpec, wp: &mut [u64], hint_planes: &[u32], pi
             }
         }
     }
-
 }
 
 /// Scalar scratch for small unlinked direct proofs.
@@ -412,6 +452,20 @@ pub struct W0Projection {
 
 /// First-level digits retained independently of the trace session.
 pub trait W0Contraction {
+    /// Reuse the C and Z stripes of this proof in their W0 positions.
+    /// Only the other tree levels, low digits and fresh pads need a reader.
+    fn encode<'a>(
+        self: Box<Self>,
+        _source: DigitSource<'_>,
+        _width: usize,
+        _layout: &FoldedLayout,
+    ) -> Result<Box<dyn DigitsHandle + 'a>, ProveError>
+    where
+        Self: 'a,
+    {
+        Err(ProveError::Unsupported)
+    }
+
     fn contract(
         self: Box<Self>,
         weights: &[spliff_core::E4; 64],
@@ -426,12 +480,30 @@ pub trait ResidentFold {
     fn b4_images(&mut self) -> Result<Vec<u32>, ProveError> {
         Err(ProveError::Unsupported)
     }
+    /// Return this table's complete set of images while the other
+    /// tables stay resident for the common projection and fold.
+    fn b4_table_images(&mut self, table: usize) -> Result<Vec<u32>, ProveError> {
+        if table == 0 {
+            self.b4_images()
+        } else {
+            Err(ProveError::Unsupported)
+        }
+    }
     /// Optional integer bridge acceleration. Return the two split-key
     /// contractions in B4 frequency order, indexed by [group, tau, rank,
     /// source prime]. Each split uses both CRT primes. The host retains
     /// the inverse transforms, exact division and digit range checks.
     fn b4_contractions(
         &mut self,
+        _z: &[FoldRow],
+    ) -> Result<Vec<[spliff_core::B4Ring; 2]>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+    /// The same contractions for one table of a linked bundle. The
+    /// accelerator returns live groups only, just like b4_table_images.
+    fn b4_table_contractions(
+        &mut self,
+        _table: usize,
         _z: &[FoldRow],
     ) -> Result<Vec<[spliff_core::B4Ring; 2]>, ProveError> {
         Err(ProveError::Unsupported)
@@ -451,6 +523,11 @@ pub trait ResidentFold {
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>, ProveError> {
         Err(ProveError::Unsupported)
     }
+    /// Can this resident session use both retained trees to encode B4 W0?
+    fn supports_b4_w0(&self) -> bool {
+        false
+    }
+
     /// Select the source of the next sequence of tree batches. A device
     /// may retain these digits until the coefficient challenges are known.
     fn retain_w0(&mut self, _source: W0Source) {}
@@ -508,8 +585,30 @@ impl DigitSource<'_> {
         Ok(rows)
     }
 
+    /// Pack the remaining host segments for one upload. In particular,
+    /// never visit alignment gaps or the retained C and Z input levels.
+    pub fn gather(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> Result<Zeroizing<Vec<[i16; 64]>>, ProveError> {
+        let n = ranges
+            .iter()
+            .try_fold(0usize, |n, &(_, len)| n.checked_add(len))
+            .filter(|&n| n <= self.rings)
+            .ok_or(ProveError::Layout)?;
+        let mut out = Zeroizing::new(vec![[0; 64]; n]);
+        let mut cursor = 0;
+        for &(first, len) in ranges {
+            self.fill(first, &mut out[cursor..cursor + len])?;
+            cursor += len;
+        }
+        Ok(out)
+    }
+
     fn fill(&self, first: usize, rows: &mut [[i16; 64]]) -> Result<(), ProveError> {
-        use rayon::prelude::*;
+        if first > self.rings || rows.len() > self.rings - first {
+            return Err(ProveError::Layout);
+        }
         let bias = if self.narrow { 16384 } else { 32768 };
         rows.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
             *dst = crate::pcs::checked_ring((self.read)(first + i), bias)

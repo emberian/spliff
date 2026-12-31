@@ -405,6 +405,30 @@ impl Twiddle60 {
         let q = (wide_mul(v, self.1) >> 64) as u64;
         v.wrapping_mul(self.0).wrapping_sub(q.wrapping_mul(P60))
     }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    fn mul_lazy_wasm(self, x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+        use core::arch::wasm32::*;
+        // Carry each 32-bit cross product separately, as in high64.
+        let a = i32x4_shuffle::<0, 2, 1, 3>(x, x);
+        let l = u32x4_splat(self.1 as u32);
+        let h = u32x4_splat((self.1 >> 32) as u32);
+        let hi = |v| u64x2_shr(v, 32);
+        let m = i64x2_add(
+            i64x2_extmul_high_u32x4(a, l),
+            hi(i64x2_extmul_low_u32x4(a, l)),
+        );
+        let t = i64x2_add(
+            i64x2_extmul_low_u32x4(a, h),
+            v128_and(m, u64x2_splat(0xffff_ffff)),
+        );
+        let q = i64x2_add(i64x2_extmul_high_u32x4(a, h), i64x2_add(hi(m), hi(t)));
+        i64x2_sub(
+            i64x2_mul(x, u64x2_splat(self.0)),
+            i64x2_mul(q, u64x2_splat(P60)),
+        )
+    }
 }
 
 const fn roots(inverse: bool) -> [Twiddle60; 8] {
@@ -429,16 +453,15 @@ pub const TWISTS: [u64; 8] = {
     a
 };
 
-// Use the native high multiply for each Shoup product, and NEON pairs
-// or fixed-size arrays (four lanes for AVX2) for the independent butterflies.
-#[cfg(not(target_arch = "wasm32"))]
+// NEON and Wasm SIMD128 process pairs of independent butterflies.
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "simd128"))]
 const LANES: usize = if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
     4
 } else {
     2
 };
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "simd128"))]
 #[inline(always)]
 fn stage<const N: usize, const INVERSE: bool>(x: &mut Ring60) {
     for (i, block) in x.chunks_exact_mut(N * 2).enumerate() {
@@ -482,7 +505,30 @@ fn stage<const N: usize, const INVERSE: bool>(x: &mut Ring60) {
                     }
                 }
             }
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::*;
+                // SAFETY: x and y are disjoint pairs of u64s. The loads
+                // and stores support unaligned 16-byte accesses.
+                unsafe {
+                    let a = v128_load(x.as_ptr().cast());
+                    let b = v128_load(y.as_ptr().cast());
+                    let (lo, hi) = if INVERSE {
+                        let d = i64x2_sub(i64x2_add(a, u64x2_splat(bias)), b);
+                        (i64x2_add(a, b), w.mul_lazy_wasm(d))
+                    } else {
+                        let t = w.mul_lazy_wasm(b);
+                        let d = i64x2_sub(i64x2_add(a, u64x2_splat(2 * P60)), t);
+                        (i64x2_add(a, t), d)
+                    };
+                    v128_store(x.as_mut_ptr().cast(), lo);
+                    v128_store(y.as_mut_ptr().cast(), hi);
+                }
+            }
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
             {
                 let (a, b) = (*x, *y);
                 if INVERSE {
@@ -500,7 +546,7 @@ fn stage<const N: usize, const INVERSE: bool>(x: &mut Ring60) {
 
 // Inverse inputs to the stages are below P, 2P and 4P respectively.
 // Forward bounds grow by at most 2P per stage. Only canonicalize once.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "simd128"))]
 #[inline(always)]
 fn portable_stages(x: &mut Ring60, inverse: bool) {
     if inverse {
@@ -514,9 +560,12 @@ fn portable_stages(x: &mut Ring60, inverse: bool) {
     }
 }
 
-/// Share one runtime-stride butterfly across all six Wasm stages.
-#[cfg(target_arch = "wasm32")]
-fn portable_stages(x: &mut Ring60, inverse: bool) {
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+use scalar_stages as portable_stages;
+
+// Share one runtime-stride butterfly across all six scalar Wasm stages.
+#[cfg(any(test, all(target_arch = "wasm32", not(target_feature = "simd128"))))]
+fn scalar_stages(x: &mut Ring60, inverse: bool) {
     let table = if inverse { &INV } else { &FWD };
     for step in 0..3usize {
         let n = if inverse {

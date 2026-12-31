@@ -48,6 +48,27 @@ inline F total(F x) {
     return x;
 }
 
+// Recover the resident 16-bit codes directly from eight signed planes.
+// Distinguish the biased code of a logical zero from literal zero digits.
+kernel void range_pack(device const char* digits [[buffer(0)]],device ushort* codes [[buffer(1)]],
+        device uint* flags [[buffer(2)]],constant uint2& info [[buffer(3)]],
+        uint r [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    bool live=false, bad=false;
+    for(uint k=lane;k<64;k+=32) {
+        uint i=r*64+k, id=0;
+        #pragma unroll
+        for(uint j=0;j<8;j++) {
+            uint v=r<info.x ? uint(int(digits[8ul*i+j])+2):2;
+            bad|=v>3;
+            id|=v<<(2*j);
+        }
+        codes[i]=ushort(id);
+        live|=id!=info.y;
+    }
+    uint flag=simd_any(bad) ? 2u:uint(simd_any(live));
+    if(!lane) flags[r]=flag;
+}
+
 kernel void range_scale(constant Layer& s [[buffer(0)]],device F* hi [[buffer(1)]],
         constant F& scale [[buffer(2)]],uint i [[thread_position_in_grid]]) {
     if(i<s.data) hi[i]=hi[i]*scale;
@@ -83,7 +104,7 @@ inline Pair weight(constant Layer& s,device const F* hi,device const F* low,
         Pair v=extra[r-s.rings];
         return Pair{v.l*low[k],v.eq*low[64+k]};
     }
-    F l=r<s.data ? hi[r]*low[k]:low[128+(r-s.data)*64+k];
+    F l=r<s.data ? hi[r]*low[k]:(r<s.physical ? low[128+(r-s.data)*64+k]:F{});
     return Pair{l,hi[s.rings+r]*low[64+k]};
 }
 

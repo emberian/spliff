@@ -161,7 +161,12 @@ impl PcsKey {
 
     pub fn expand(seed: &[u8; 32]) -> Self {
         let (inner, prefix_bytes) = crate::terminal::expand_matrix(
-            seed, b"spliff/pm60/pcs-inner/v2", PCS_RANK, PCS_BLOCK, &[], 0,
+            seed,
+            b"spliff/pm60/pcs-inner/v2",
+            PCS_RANK,
+            PCS_BLOCK,
+            &[],
+            0,
         );
         Self {
             matrix: PcsMatrix { inner },
@@ -201,7 +206,8 @@ impl PcsKey {
                 layers::MAX_WIDTH,
                 &self.inner,
                 self.prefix_bytes,
-            ).0
+            )
+            .0
         });
         (wide, layers::MAX_WIDTH)
     }
@@ -511,10 +517,16 @@ impl PcsKey {
         let cacheable = r_nr.len() <= usize::BITS as usize
             && batch.buckets.len() <= 32
             && batch.extras.len() <= 4
-            && batch.extras.iter().all(|(_, _, w)| w.len() <= layers::MAX_WIDTH);
+            && batch
+                .extras
+                .iter()
+                .all(|(_, _, w)| w.len() <= layers::MAX_WIDTH);
         if cacheable {
             let hit = self.projections.with(|recent| {
-                recent.iter().rev().find(|p| p.point == r_nr && p.batch == *batch)
+                recent
+                    .iter()
+                    .rev()
+                    .find(|p| p.point == r_nr && p.batch == *batch)
                     .map(|p| p.planes)
             });
             if let Some(planes) = hit {
@@ -619,7 +631,11 @@ impl PcsKey {
         let max_work = cols.max(overlap);
         let planes = contract_rows(max_work, 64, eval_row);
         if cacheable {
-            let projection = Projection { point: r_nr.to_vec(), batch: batch.clone(), planes };
+            let projection = Projection {
+                point: r_nr.to_vec(),
+                batch: batch.clone(),
+                planes,
+            };
             self.projections.with(|recent| {
                 if recent.len() == KEEP {
                     recent.pop_front();

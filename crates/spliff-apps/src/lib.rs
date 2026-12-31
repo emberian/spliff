@@ -12,6 +12,7 @@ use planes::{Packed, Planes};
 
 pub mod co_inference;
 pub mod co_spliff;
+pub mod ecdsa;
 pub mod hashes;
 pub mod pq_sigs;
 pub mod qwen4_full;

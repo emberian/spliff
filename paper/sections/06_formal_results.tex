@@ -1,119 +1,146 @@
 \section{Formal Results and Limitations}\label{sec:formal}
 
-Every formal result used in this paper is stated once in this section in three uniform parts: statement in plain words, assumptions, and what it does not cover.
-
-\subsection{Summary of Mechanized Results}
-
-Two Lean 4.37.1~\cite{lean} root libraries, \code{PositiveConeGram} (\factLeanPcgMods{} modules, $2{,}811$ theorem constants) and \code{SpliffCore} (\factLeanSpliffMods{} modules, over $13{,}200$ theorem constants; over $16{,}000$ audited theorem constants in total, including private lemmas and generated equations), build using only Lean's standard distribution with zero external packages and zero \code{sorry}.
-Every theorem depends only on \code{propext}, \code{Classical.choice}, and \code{Quot.sound}.
-\Cref{tab:status} classifies all mechanized result families; \cref{app:statements} gives full quantified statements and indexes $116$ selected declarations.
+\Cref{tab:status} separates three different inputs to the proofs.
+The interactive extractor starts with a prover it can reset.
+The oracle reduction constructs such a prover by replay.
+The commitment reduction starts with opening trees for the same public roots.
+\Cref{app:statements} gives the quantified forms and filenames.
 
 \begin{table*}[t]
-\caption{Formal result families audited in Lean 4.37.1 (\texttt{PositiveConeGram}: \factLeanPcgMods{} modules; \texttt{SpliffCore}: \factLeanSpliffMods{} modules; standard axioms only). Reductions leave lattice hardness advantages, ideal-oracle modeling, and key-family collision laws as explicit hypotheses.}\label{tab:status}
+\caption{Proof status by conclusion. The Lean 4.37.1~\cite{lean} libraries are \texttt{PositiveConeGram} and \texttt{SpliffCore}. The machine-checked statements use only the standard axioms of propositional extensionality, classical choice and quotient soundness.}\label{tab:status}
 \smalltable
-\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.24\textwidth} >{\raggedright\arraybackslash}p{.26\textwidth} Y@{}}
+\begin{tabularx}{\textwidth}{@{}l Y l@{}}
 \toprule
-Result family & Assumptions & Not covered & Proof\\\midrule
-Arithmetization \& \texttt{.srel} & Well-formed DAG; $[0,255]$ bytes; uniform challenges & General compiler and guest ISA refinement & Machine-checked (\cref{app:statements})\\
-Coupled Gram \& Wald extraction & Margins \eqref{eq:radii}; odd $q\ge 3$; coprime diffs; classical tape & Module-SIS hardness; wall time; quantum rewinding & Machine-checked (\cref{thm:gram,thm:lift,thm:knowledge}, \cref{lem:fraction})\\
-Shared-block Thm.~$3'$ \& $\binlaw^{\otimes 3}$ & Shared block key; independent all-$\binlaw$ factors & Linear loss in Thm.~$3'$; Rademacher outer tensor factors & Machine-checked (\cref{app:statements})\\
-$R_{60}$ \& hiding radix-4 PCS & Layer/leaf forks; $|c_i|\le 31$; $255$-slot LHL / Dual-MLWE hop & Folded wire-parser extraction; joint overflow rate & Machine-checked (\cref{app:statements})\\
-Zero knowledge \& LHL hiding & Uniform pads/salts; slot collision law; Q127/Q100 step bounds & Validating $\eps_{\rm step}$ in Rust; retry conditioning; timing & Machine-checked (\cref{app:statements})\\
-Classical ROM \& adaptive QROM & Ideal finite oracle; cubic-field binary outer fold; readout & BLAKE3 instantiation; PM60 matrix as binary hash & Machine-checked (\cref{app:statements})\\
-\texttt{co-SPLIFF}, co-inf.\ \& recursion & 1 passive fault; Gaussian ratio; causal no-wrap; $\ell_1\le 2^{42}$ & Active MPC; hash-retry loop; FP32 layers; folded IVC & Machine-checked (\cref{app:statements})\\
+Object & Conclusion & Status\\\midrule
+Circuit rows & DAG with ports, cycle coverage, SSA identities and block retirement & Machine-checked\\
+Interactive fold & Theorems 1--3, dense and tensor clearing, finite runners, shared blocks & Machine-checked\\
+Completeness & B4 response tail for fixed binary rows, $K=1{,}024$ & Machine-checked\\
+ & Eighth moment for the tensor projection and combined guard bound & Proved on paper\\
+Fiat--Shamir & Two-query guessing for Gram in a finite classical oracle & Machine-checked\\
+Polynomial openings & Digit batching and sumcheck round bounds separately, conditional fork extraction & Machine-checked\\
+ & Combined degree-9/5 error by a union bound & Proved on paper\\
+Receipts & Direct byte predicates, conditional direct and folded special soundness & Machine-checked\\
+Hiding & Mask bijections, conditional drift, support budgets, passive view and clamp tails & Machine-checked\\
+Quantum oracle & False-statement bounds in the specified public-check games & Machine-checked\\
+Applications & Causal panels, Q20 certificates, direct child acceptance and history validity & Machine-checked\\
+Parameters & Dimensions, radii and no-wrap inequalities & Machine-checked\\
+Key distribution & Concrete lattice hardness, slot collision law and hash idealization & External assumptions\\
+Serialized folded proof & Extraction of the requisite trees from one accepting byte transcript & Not proved\\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
-\paragraph{1. Arithmetization, population-count compressors, and relation encoding.}
-\emph{Statement.} For a well-formed \code{ConeDag} with distinct inputs, the compiled Boolean affine constraints have an integer solution if and only if some input assignment makes the DAG accept, and the canonical-witness theorem identifies every stored coordinate on any satisfying assignment.
-The 1-row \textsc{and}/\textsc{xor} gate, 5-input skip adder, 15- and 31-input zero-\textsc{and} population-count compressors, arbitrary-$n$ weighted gate ($n\ge 1$) and 32-bit weighted sum, 8-byte carry chain \eqref{eq:byte} on $[0,255]^8$, one-hot port \eqref{eq:pointer}, one-chunk linear Shout read, Hotwire cycle permutation \eqref{eq:cycles}, RV64IM cone row equivalences, and \code{.srel} checked-encode roundtrip and forward-checker theorems are exact equivalences; one $\E$ partial updates a fixed linear form under scalar folds, whereas recovering $k\le 64$ negacyclic monomial constant terms requires at least $k$ base-field coordinates.
-\code{compileDagWithPorts_sat_iff} extends the equivalence to one-hot chunks $O$ and eight-byte additions $U$ on the same stored coordinates, with local interior carries.
-For a fixed incorrect list of $T\le 2^W$ cycles, \code{hotwire_cycle_random_point} bounds acceptance of \eqref{eq:cycles} at one uniform $r\in\E^W$ by $W/|\E|$. The separate univariate product check on faithfully encoded labels accepts at most $(T-1)/|\E|$ of scalar challenges.
-\code{SsaFusion} and \code{VmSsa} prove parity via population count up to 31 inputs, two-limb signed ADD/SUB fusion up to 16 operands with folded headroom, and preservation modulo $2^d$ for low-bit arithmetic and bitwise consumers.
-\code{leader_rows_sound} proves sequential execution of checked blocks with register and same-width RAM forwarding. The four-operation RV64 model links a sorted memory scan to execution by a permutation of access records.
-\emph{Assumptions.} Certified input bits, byte ranges $[0,255]$, fixed data before uniform draws, valid source wiring and conservative demand $d\le64$.
-\emph{Scope.} The RV64IM bundle fixes the first $7{,}000$ SHA-256 guest retirements. The block and row theorems do not verify the Rust planner or arbitrary guest decoding.
+\subsection{Circuit and Fold Results}
 
-\paragraph{2. Coupled Gram folding, Wald extraction, and projection clearing.}
-\emph{Statement.} \Cref{thm:gram} bounds $\Pr[\Alpha\tp\DG\Alpha=0]\le\eG$ ($<2^{-142}$ at $s=255,\tau=18$, exact $2s^{-\tau}-s^{-2\tau}$ on $\bigl(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\bigr)$ when $0\in S$).
-\Cref{thm:lift}, \cref{lem:fraction}, and \cref{thm:knowledge} prove deterministic affine extraction, dense $\binlaw$ clearing ($\le 2^{-R}$), and interactive knowledge soundness: \code{runExtractorOp} uses at most $K+1$ expected prover calls, \code{runBconsOp} uses at most $K+1$ expected calls, and \code{runBuniqWaldOp} uses at most $2(K+1)$ expected calls with linear uniqueness loss.
-Deployed rank-6 B4 ($d=256,\kappa=6$) and rank-12 PM60 parameters satisfy strict unconditioned extraction margins; Theorem~$3'$ proves the $B$-block shared-key quadratic bound via two independent attempts; two-level $\binlaw$ Kronecker clearing gives $\le 2^{-R_1}+2^{-R_2}$; independent all-$\binlaw$ tensor rows give $\le(3/4)^R$ (2-factor) and $\le(7/8)^R$ (3-factor, below $2^{-147}$ at $R=768$, with interactive statistical error including finite fuel below $2^{-133}$ at $M=2^{20},K=1{,}024,\tau=18$ for B4); and under $R=256$ dense rows, the event $\norm{Jw}_2^2<\norm{w}_2^2$ has probability below $2^{-140}$, giving conditional radius $37\bc<1{,}016\bc$ on $K$ fixed references.
-\emph{Assumptions.} Strict integer margins \eqref{eq:radii}, odd $q\ge 3$, coprime alphabet differences, nonempty finite key list, classical resettable tape, and independent factor draws.
-\code{fiat_shamir_gram_rom_extraction} treats the five-message Gram protocol in a classical finite random oracle. For a deterministic prover selecting an ordered pair of linked query positions, the acceptance probability is at most $Q^2$ times the average interactive extractor success, statistical error and two collision probabilities combined. The average includes a uniform guess of both positions.
-The budget $Q$ includes verifier lookups. Repeated queries reuse the original answer.
-For a header queried before its parent, \code{fiat_shamir_any_order} adds at most $Q^2\delta$ when every projection value has probability at most $\delta$. The game indexes first occurrences and uses independent finite answer tapes.
-\emph{Scope.} Remaining assumptions include the derivation of folded forks from serialized receipts, concrete Module-SIS hardness, concrete B4 rank selection ($\kappa=4,5$), wall-clock time, quantum rewinding, and single-squeeze XOF pseudorandomness across the $768$ tensor rows.
+\paragraph{Compilation.}
+\emph{Statement.} Satisfying the compiled rows with one-hot and carry ports is equivalent to accepting the graph with the specified selections and additions.
+The forward checker agrees with matrix semantics.
+Polynomial identity testing for a wrong cycle list costs at most $b/|\E|$.
+The SSA identities preserve parity, signed sums, demanded low bits and live outputs.
+Checked block transitions agree with sequential register and memory updates.
+\emph{Assumptions.} The graph is well formed with distinct inputs, the bytes are in $[0,255]$, the cycle list precedes the draw, and the consumer demand is conservative.
+\emph{Not covered.} The Rust planner, arbitrary guest decoding and all memory widths.
+The RV64IM bundle fixes the first $7{,}000$ retirements of a SHA-256 guest.
+Trace-specialized keys reveal the selected schedule.
 
-\paragraph{3. $R_{60}$ opening, hiding radix-4 PCS, and byte parsers.}
-\emph{Statement.} $P_{60}=2^{60}-399$ is prime and $R_{60}\cong\E^8$; nonzero $g\in\Z^{64}$ with $\norm{g}_\infty\le 63$ or $\norm{g}_2\le 181$ are two-sided units; single-row and split-key two-identity B4 congruences lift without wraparound; three projections over $\F_p^d$ miss a fixed nonzero residual with probability $p^{-3}<2^{-179}$.
-In \code{FastHidingPcs}, $P_2$ and $P_4$ characterize $\{0,1\}$ and $\{-2,-1,0,1\}$ on centered base lifts without wraparound; fused linear-plus-vanishing sumcheck has error at most $(n+1)/P_{60}^4<2^{-232}$ ($n\le 64$); Round-0 Method-of-Four-Russians bucketing and 1-bit \textsc{xor} or 2-bit $t=2$ sparsity hold identically; degree-3/5 Libra masks and the $q_0 X_0(X_0-1)$ endpoint pad induce exact coin bijections; $51$ fifteen-bit (or $377$ two-bit) blinding rings cover all $255$ CRT slot supports and $64$ two-bit rings certify Dual-MLWE dimension $3{,}328$; bottom-up extraction from a single $1{,}152$-ring Whiteout column through stepped rank-12 layers extracts exact small-digit witnesses or a short collision ($\beta_\infty\le 66{,}048$, $\mathrm{BKZ}\in[874.9,1{,}093]$); omitting zero rings in \code{ZkStructuralZeroSkip} preserves all transcript and receipt bytes; and in \code{WholeSystemSecurity}, \code{receipt_tables_or_collision} and \code{opened_root_sound} connect the \code{SPLF60} v2 direct byte parser and opened PCS roots to table satisfaction or a Module-SIS collision.
-\emph{Assumptions.} Algebraic fork chains and common pre-$\Alpha$ roots for folded extraction; public-coin sumcheck rewinds and short cleared openings for direct byte special soundness; Chen--Nguyen root-Hermite formula for BKZ bit estimates.
-For structured folded receipts with three PM60 or five B4 columns, \code{folded_receipt_tables_or_msis_collision} composes stepped extraction and root binding. It identifies the Gram fork's $x_{\rm ext}$ with the ring encoding of the range witness $W$ and proves the table constraints and response mixture, or extracts a short collision. This requires the top sign, common data and exact unprojected checks.
-For up to $65{,}536$ independent nonzero quinary blocks, the per-coordinate probabilities of reaching absolute values $46{,}341$ and $32{,}768$ are at most $2^{-45}$ and $2^{-22}$, respectively. The dense eight-sigma threshold exceeds the signed 16-bit range.
-\emph{Scope.} The folded theorem starts from algebraic fork trees. Deriving them from the wire parser and bounding the joint overflow rate remain separate steps.
+\paragraph{Extraction.}
+\emph{Statement.} \Cref{thm:gram,thm:lift,thm:knowledge} give the coupled error, integer extraction alternatives and linear uniqueness loss.
+The operational bounds are $K+1$ expected calls each for extraction and consistency and $2(K+1)$ for uniqueness, with slack \eqref{eq:fuel}.
+At $T\ge146\cdot255^{18}$ and $W_f+1\ge2^{136}$ the interactive statistical sum is below $2^{-133}$ for either projection law at the dimensions of \cref{sec:fold}.
+For shared dense blocks both the two-attempt and Wald bounds hold.
+\emph{Assumptions.} A nonempty finite key list, a resettable classical tape, the margins \eqref{eq:radii}, coprime nonzero differences and the stated independent coin laws.
+\emph{Not covered.} Wall time, quantum rewinding and an implementation of independent tensor draws by a concrete hash.
 
-\paragraph{4. Zero-knowledge hiding, Whiteout IRS, and statistical LHL.}
-\emph{Statement.} Masked sumcheck pads in \code{Fp3}, \code{Slot8}, and \code{E4} induce exact simulator bijections for fixed challenges; in the finite box model, distinguishing advantage reduces to Module-LWE pad uniformity; ideal 64-step mod-4 Whiteout IRS has zero TV distance and sub-Markov drift at most $\eps_{\rm init}+64\eps_{\rm step}+\tau_{\rm tail}$ ($<2^{-80}$ for $N\le 2^{17}$ under the stated Q127/Q100 premises); and rank-26, 78-ring 1-column statistical-LHL salts (tags 3 and 4) satisfy all $255$ CRT subset budgets ($14{,}760\ge 14{,}184$ at $s'=1$) with key-averaged TV $<2^{-128}$ (as does the historical 2-column 92-ring tuple).
-\emph{Assumptions.} Uniform coin/salt draws, ideal line laws or bounded $\eps_{\rm init},\eps_{\rm step},\tau_{\rm tail}$, and a key family obeying the support-dependent CRT collision inequality.
-\emph{Not covered.} Proving the Q127/Q100 step error bounds on compiled Rust code, output conditioning across hash-coupled retries, concrete BLAKE3 key collision laws, and timing or cache side channels.
+\paragraph{Completeness.}
+\emph{Statement.} For each of $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. The projection term in \cref{sec:fold} uses an entry cap of $524{,}800$ at standard deviation at most $362.04$.
+\emph{Assumptions.} Rows fixed before the challenges, independent signed-byte columns and independent bit-difference factors.
+\emph{Not covered.} A joint failure rate for all commitment layers and terminal retries, or privacy of a witness-dependent abort.
 
-\paragraph{5. Framed transcripts, statement trailers, and adaptive QROM.}
-\emph{Statement.} Single framed operations (including tag-5 squeeze requests with declared length $32$ and empty payload) are prefix-free, finite sequences are injective across three distinct 32-byte domain keys, and 11-byte \code{SPLIFF-APP} v1 trailers reject forged per-table row-count vectors on non-split statements with positive public bit counts.
-In the adaptive QROM \code{Fp3} public-check game (and \code{Splf60} \code{Slot8}/\code{E4} specializations) with $Q$ queries, false-statement acceptance is at most $\epsilon_{\rm col}+\epsilon_{\rm bind}+2(Q+1)^2 r_{\rm full}$, with Chen's absolute-value sparse one-hot hash gap and Liu's finite dyadic rotation $g\ge\epsilon_{\rm CCB}/2-(k+1)/C$ ($k=\lceil\log_4 C\rceil$) in at most three expected coherent calls.
-\emph{Assumptions.} Ideal finite random oracle, commitment preservation, verified readout, and normalized principal-plane decomposition.
-\emph{Not covered.} Instantiating the oracle with BLAKE3 and non-interactive QROM knowledge extraction from a serialized folded receipt.
+\subsection{From Transcripts to Openings}
 
-\paragraph{6. Collaborative proving, streaming co-inference, and recursion.}
-\emph{Statement.} Under \code{REP3}, local Gram shares sum to $V\tp V$, hidden Gram-fold difference packets depend only on edge tapes and sum to zero, column folds and quadratic round polynomials decompose locally, and the missing edge tape simulates the packets of one passive party given its local inputs, incident tapes and packet totals. On common unclamped acceptance, the two honest short responses have joint mass $D(z_1)D(z_2)/M^2$. The 26-bit box and public pads admit exact couplings. At $\sigma=2^{29}\ge36\|v\|_2$, translating a clamping mask by $432v$ gives mass at most $2^{-102}$ per party and below $2^{-100}$ per attempt across three parties. The key-averaged root and rejected-image TV bounds are each below $2^{-128}$ under separate 13-bit salt and 30-bit mask entropy hypotheses, the rejection law and the CRT collision law.
-For streaming co-inference, one panel holds $K(n+2^m)$ integers, append/rollback preserves the committed prefix, and over $P$ causal epochs single-opening verification \eqref{eq:coinf} bounds false-token acceptance by $P/255^{18}+(P-1+m)/P_{60}^4$ ($<2^{-130}$ at $1{,}048{,}576$ tokens). For direct tags 1--3 with at most 20 rounds, size parameter $n\le48$, and the stated norm and hint caps, the byte formula gives less than 90 KiB at width $\le259$ and 60 KiB at width $\le179$. With eight active experts, skipping the other 248 yields the same folded values and hence the same bytes under deterministic encoding.
-For recursion, row $\ell_1\le 2^{42}$ lifts modulo $P_{60}$, quotient and radix-$2^{23}$ carry chains, 20-bit fixed-key rows, zero-\textsc{and} \code{WireLink::Product} Karatsuba ($3\times 20$-bit) and 6-limb multiplications and signed limb squares, 16-point cyclic NTT \code{Slot8} products, and additive union-bound recursion budgets hold, whereas decider-only norm-reset accumulation over $[A\mid I]$ accepts every absorbed target after three honest folds.
-In \code{FullTransformer}, \code{qwen4_integer_graph_sound} derives local correctness from RMSNorm brackets and 22-bit limb reconstruction with a signed 36-bit high part, doubled Softmax residuals, signed quotient ports, seven router comparisons plus 248 loser checks, and 58-bit slacks for the $248{,}319$ losing vocabulary rows. With shared rank-26 boundary images the result is the Q20 hidden trajectory and greedy tokens, a short opening collision, or projection acceptance at most $P_{60}^{-4}$. For an affine batch with a fresh independent coefficient isolating any selected projection, \code{qwen4_batched_graph_sound} bounds the error by $2/P_{60}^4<2^{-238}$.
-\emph{Assumptions.} One passive corruption, independent ideal masks, normalized Gaussian partial masses with likelihood gain at least $(27/10)^n$ per energy drop of $2n\sigma^2$, a fixed challenge, and certified bit wires. The Q20 theorem fixes extracted wires before uniform field projections, with supplied integer weights, lookup tables, flattened edge keys and separate projected equations.
-\emph{Not covered.} Active MPC security, hash-dependent retry simulation in tag~5, GGUF parsing, deriving the affine batch law from the Q20 transcript, floating-point transitions, an in-circuit verifier for folded PCS receipts, and unbounded IVC.
+\paragraph{Classical random oracle.}
+\emph{Statement.} The probability of accepting a Fiat--Shamir Gram transcript is bounded by $Q^2$ times the mean of extraction success, statistical error and both collision probabilities added together.
+An early prediction of a projection costs at most another $Q^2\delta$.
+\emph{Assumptions.} A deterministic prover, independent finite answer tapes, first-occurrence indexing including verifier lookups, linked query positions and maximum projection atom $\delta$.
+\emph{Not covered.} Deriving this replay model or the PCS extraction trees from the serialized BLAKE3 transcript.
 
-\subsection{Examples and Guard Thresholds}
+\paragraph{Ring and digit checks.}
+\emph{Statement.} The prime, splitting maps, small-unit criteria, quotient lifts and three constant-term checks give the algebra of \cref{sec:closure}.
+Batching costs $(n+1)/p^4$ and the rounds cost $(5n+4)/p^4$, together less than $2^{-231}$.
+\emph{Assumptions.} Bounded signed residuals, $1\le n\le64$, fixed table before batching, fresh challenges, round degree checks and a correct endpoint.
+\emph{Not covered.} Inferring integer equality from an unbounded field residual.
 
-\Cref{tab:laws} collects mechanized bounds and constructive counterexamples (Ex.~1--15) showing what fails when specific protocol guards are omitted.
+\paragraph{Stepped commitments.}
+\emph{Statement.} \code{Stepped.bottom_up} derives valid planes and opening equations throughout the tree. A different digit-valid inner opening gives a kernel vector with infinity norm at most $66{,}048<p/2$. The leaf alternative has a separate squared-norm budget.
+\emph{Assumptions.} Both child plane arrays agree with the corresponding fork inputs. Every internal node satisfies the subtracted commitment equation and coordinatewise $P_4=0$ after division by the challenge difference. Differences are nonzero with coefficient magnitudes at most four, including at the leaf. The leaf has two bounded responses, the prescribed equations and extracted data bounded by $16{,}384$ in magnitude.
+\emph{Not covered.} Deriving these premises from the terminal response norm or from the general mod-4 difference bound of 62.
 
-\begin{table*}[t]
-\caption{Mechanized design bounds and constructive counterexamples (Ex.~1--15) audited in Lean 4.37.1 (\texttt{PositiveConeGram}, \texttt{Spliff.DesignLaws}, and \texttt{Spliff.PcsSoundness}).}\label{tab:laws}
-\smalltable
-\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}p{.24\textwidth} Y@{}}
-\toprule
-Result & Hypotheses & Conclusion\\\midrule
-Char.-0 vs.\ mod-$p$ (Ex.~8) & Integer defects vs.\ $p\ge 2$ & Over $\Z$, total defect vanishes iff all entries lie in $\B$; mod $2$, all $x(x-1)\equiv 0$ and $(1,1,1)$ passes mod-2 one-hot; for every $p\ge 3$, $w=(2,\dots,2)\in\Z^p$ has $\sum(2^2-2)=2p\equiv 0\pmod p$.\\
-Linear vs.\ quad.\ port (Ex.~9) & $w=8,K=128,B_\alpha=127$, $B_V=8{,}355{,}584$ & Linear (V8) residual $(2^w+1)KB_\alpha<P_{60}/2$ is independent of $N$; quadratic envelope $NB_V^2<P_{60}/2$ at $N=8{,}256$ and exceeds $P_{60}/2$ at $N=8{,}257$.\\
-Partial-state bound & $k\le 64$, any $H\colon R_{60}\to\F_p^m$ & Scalar fold updates one fixed form with $1$ $\E$ element/column; recovering $[X^0](X^s w)$ for $s<k$ requires $m\ge k$ base-field elements.\\
-Unit bound example (Ex.~10) & $f_{\rm zd}\in R_{60}$, $\norm{f_{\rm zd}}_\infty=132$ & Explicit 8-term zero-divisor above the sufficient norm bound $63$ satisfies $f_{\rm zd}g_{\rm zd}=0$ and has no inverse in $R_{60}$.\\
-Sign \& chain-ring (Ex.~11) & Strictly decreasing radial weight; $\Z/2^{2k}\Z$ & Nonzero $\langle z,cx\rangle$ gives unequal conditional sign probabilities when $b\in\{\pm 1\}$ is revealed; $X^2=0$ over $\Z/2^{2k}\Z$ has $2^k>2$ roots ($k\ge 2$).\\
-Tie multiplicity (Ex.~12) & $t$ uniform ties over $\F_{P_{60}}^n$ & $2^{128}\le P_{60}^t\iff t\ge 3$; at $t=1$, projection miss probability is $P_{60}^{-1}>2^{-60}$.\\
-Schedule \& zero-skip & Common panel fn; zero-ring filter & Arrival-order canonical assembly and AC folds agree; skipping zero rings in $R_{60}$, B4, selectors, and MLEs gives byte-identical transcripts and receipts.\\
-Share faults \& chains & Linear shares; digest-linked chunks & An invalid aggregate implies some included share fails the linear check; valid chunk transitions with matching endpoint digests give reachability or a hash collision.\\
-Ex.~1--4 & Sign-only $J$ (E1); odd $q\ge 5$ (E2); passing (V1) (E3); $q_{A1}=12289\cdot 40961\cdot 61441$ (E4) & (E1) $(1,1,1,3)/2$ passes (V1)--(V7) on even $\alpha$; (E2) $(-m,-m,-m,m)$ ($m=(q-1)/2$) wraps mod $q$; (E3) $(2,0)$ passes all except (V6) w.p.~$1$; (E4) nonunit difference $12{,}289$ passes (V1)--(V7).\\
-Ex.~5--7 & Rank-1 mask (E5); stale restart (E6); $R\theta^2\le\Bj^2,2\theta<q$ (E7) & (E5) Rank-1 Gram mask leaks nullspace; (E6) stale round-1 restart skews HVZK; (E7) 1-sparse $\theta e_0$ passes (V1) w.p.~$1$ at threshold $R\theta^2\le\Bj^2$.\\
-Rademacher tensor (Ex.~13) & $s_1,s_2\in\{\pm 1\}^2$, $b_3\in\{-1,0,1\}$, $u/2$ & On $2\times 2$ all-ones $u/2$, every Rademacher tensor draw gives $4\mid\langle s_1\otimes s_2\otimes b_3, u\rangle$, passing (V1) w.p.~$1$ for any row count $R$.\\
-Unbounded PCS kernel (Ex.~14) & $\mathrm{PCS\_RANK}=12$ ($768$ eqs), $N>768$, $L\ge 4,B_{\rm leaf}\ge 2^{28}$ & Gaussian elimination constructs $v\neq 0$ with $A_{\rm inner}(w+v)=A_{\rm inner}w$; omitting per-layer digit checks wraps $2^{15(L-1)}B_{\rm leaf}>P_{60}/2$, whereas 2-bit PCS holds $2\beta_\infty=132{,}096<P_{60}$.\\
-Singleton-slot LHL (Ex.~15) & $\mathrm{PCS\_RANK}=12$, $s'=8$ ($46{,}344$ b) vs.\ $s'=1$ ($6{,}024$ b) & Checking 264-bit LHL surplus only on $s'=8$ admits $61$ 12-bit, $49$ 15-bit, or $363$ 2-bit rings, all failing at $s'=1$ ($5{,}856,5{,}880,5{,}808<6{,}024$); $(753,377,63,51,42)$ pass all $255$ slot subsets.\\
-\bottomrule
-\end{tabularx}
-\end{table*}
+\paragraph{Direct and folded receipts.}
+\emph{Statement.} Successful direct execution implies the parsing, transcript, codec, sumcheck, lift and norm predicates in \code{Splf60V2Acceptance}.
+With rewinds, \code{receipt_tables_or_collision} yields valid direct tables or a short collision.
+For structured folded modes 3 and 5, \code{folded_receipt_tables_or_msis_collision} identifies the centered Gram extraction with the range witness, proves table validity and the response mixture, or yields a PCS or initial-key collision.
+\emph{Assumptions.} Direct mode requires a bound statement, a short cleared fork, short same-image views, exact batched identities at more than $2^r$ distinct nonzero challenges for $r$ rounds, coverage and headroom.
+The folded result needs three compatible trees per root, sign checks, common earlier data and the exact unprojected basis and fold equations.
+\emph{Not covered.} A folded byte parser producing those trees, or extraction from direct acceptance alone.
 
-\subsection{Bindings Between Formal Model and Implementation}
+\paragraph{Parameters and estimator convention.}
+\emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring folded budget are arithmetic properties of the parameter record.
+\emph{Assumptions.} Binding uses module short integer solution (Module-SIS) hardness at the corresponding radius. Computational pad hiding uses module learning with errors (Module-LWE).
+\emph{Not covered.} Concrete bit security. The Chen--Nguyen root-Hermite model~\cite{chennguyen} and the quantum Core-SVP cost convention $0.265\beta$ bits for block size $\beta$ are heuristic estimator choices. An arithmetic inequality for a key prefix or a direct column gives no cost guarantee for another width.
 
-Six forms of evidence connect the Lean theories to the Rust workspace:
+\subsection{Privacy and Oracle Models}
+
+\paragraph{Masking.}
+\emph{Statement.} For fixed challenges the ideal masked rounds have explicit coin bijections. In the cubic-field box model the simulator gap equals the gap between the supplied pad and a uniform pad.
+The ideal Whiteout weight identity cancels the common acceptance factor.
+For the finite-precision sampler the pre-acceptance drift is bounded by $\eps_{\rm init}+64\eps_{\rm step}+\eps_{\rm tail}$, with the first two terms together below $2^{-80}$.
+The separate key-averaged commitment-root TV bound for tags 3 and 4 is below $2^{-128}$.
+\emph{Assumptions.} Uniform pads, valid line weights, the slot collision law, salt entropy, a supplied tail bound and
+$\eps_{\rm init}\le1216\cdot2^{-128}+N_s2^{-110}$, $N_s\le2^{17}$, $\eps_{\rm step}\le2^{-88}$.
+\emph{Not covered.} Derivation of these fixed-point premises from Rust, conditioning across retries, and leakage from timing or memory accesses. Replay mode discloses a panel digest. Public \code{SPLL60} link fixtures disclose linear combinations.
+
+\paragraph{Adaptive quantum random oracle (QROM).}
+\emph{Statement.} Measuring and reprogramming a query incurs a quadratic factor because the query position is unknown and squared amplitudes determine probabilities.
+For the integer-key game with independent rows, clear responses, a cubic field and one binary outer fold, false acceptance is at most $\epsilon_{\rm col}+\epsilon_{\rm bind}+2(Q+1)^2r_{\rm full}$.
+At $\tau=18$ and $Q=2^{64}$ the Gram contribution alone is about $2^{-13.9}$.
+In the separate \code{Slot8} game the four-rate loss is below $2^{-130}$ for $Q\le2^{64}$, $K\le1{,}024$, $B_\alpha=127$, $\tau\ge33$, $R\ge270$ and output length at least 260 bits.
+\emph{Assumptions.} The sender preserves the commitment register and has a valid opening at the cut. The oracle and readout obey the respective games.
+\emph{Not covered.} The tensor receipt, a concrete hash instantiation and quantum knowledge extraction.
+
+\paragraph{Three parties.}
+\emph{Statement.} The local identities give \eqref{eq:rep3gram}, mask-only difference packets and exact box translation. An outside observer's accepted public view and one passive party's packet simulation have exact couplings on the common unclamped support. The discrete Gaussian clamp mass is at most $2^{-102}$ per party and below $2^{-100}$ per attempt. The root and rejected-image distances are separately below $2^{-128}$.
+\emph{Assumptions.} Fixed challenge, private channels, authenticated broadcast, prescribed totals and local shares, independent tapes, Gaussian ratio and shift bounds, the slot law, 13-bit salt and 30-bit mask coordinate entropy, and the rejection subdistribution of \cref{app:statements}.
+\emph{Not covered.} Active faults, hash-dependent repeated attempts or a verifier guarantee about the producer's sampling procedure.
+
+\subsection{Applications}
+
+\paragraph{Streaming.}
+\emph{Statement.} A causal strategy with a false entry passes \eqref{eq:coinf} with probability at most $P/255^{18}+(P-1+m)/p^4$, below $2^{-130}$ for $P=K=1{,}024$, $m=16$.
+One raw panel contains $K(n+2^m)$ integers by definition.
+\emph{Assumptions.} Integer residuals have magnitude below $p$, each panel precedes its coins, and the weight opening is correct.
+\emph{Not covered.} Process memory, the cost of the folded log and a dimension-independent receipt size.
+
+\paragraph{Integer transformer.}
+\emph{Statement.} \code{Certificate.discharge} derives \code{LocalChecks} from the circuit rows and safe projections.
+\code{qwen4_integer_graph_sound} gives agreement on every generated prefix, a short rank-26 boundary collision, or pass probability at most $p^{-4}$.
+The affine batch version gives $2p^{-4}$.
+\emph{Assumptions.} Supplied Q20 weights and lookup tables, fixed extracted trace, valid input, block, head and edge rows, and the required marginal draw laws. The batch needs a fresh isolating coefficient.
+\emph{Not covered.} Parsing GGUF model files, deriving that batch law from the byte transcript or equivalence with floating-point inference.
+
+\paragraph{Direct recursion.}
+\emph{Statement.} Satisfying the direct parent circuit implies child acceptance for the reconstructed projection. In the history scheme an accepted tip yields a valid chain and an accumulator witness.
+\emph{Assumptions.} The bytes encode the same private assignment, and the oracle agrees with transcript draws. Tree budgets assume local extraction and failure bounds.
+\emph{Not covered.} Private-opening extraction from history validity, in-circuit verification of folded PCS children or a self-verifying incremental proof.
+
+\subsection{Implementation Bindings}
+
+\emph{Statement.} The following interfaces connect the formal objects to programs.
 \begin{enumerate}
-\item \emph{Byte comparison.} Running the optional source audit (\code{--audit}) re-encodes five Lean relation bundles (\code{sha256}, \code{blake3}, \code{simon128}, \code{keccak}, \code{rv64im}) and checks exact byte equality against the distributed \code{.srel} files.
-\item \emph{Transcript and parser byte alignment.} For direct tags 1--4, \code{FramedOp} and \code{SinterVerifier.Splf60V2} follow \code{spliff-core}'s tag-5/tag-6 squeeze framing, three 32-byte domain keys, 8-byte \code{SPLF60} v2 header layout, 11-byte \code{SPLIFF-APP} v1 trailer check, 4-bit mod-4 lift ($|c_i|\le 31$), 42-bit terminal root codec, carry hints, and Rice norm bounds.
-\item \emph{Live direct receipts.} The audit generates a Rust direct receipt for each of tags 1--4. Both Rust and Lean's \code{sinterVerifySplf60V2} must accept each original and reject 25 single-bit mutations per tag. Rust supplies the public key, three linear rows and targets. This differential check does not establish equivalence for every byte string.
-\item \emph{Matched parameters.} In \code{ConfidenceTheorems}, \code{spliff_v03_deployed_parameters} proves inequalities for a Lean parameter record. The source audit separately checks selected Rust constants including \code{B4_RANK = 6}, \code{PCS_RANK = 12}, \code{BIN1_R = 768}, \code{columns} $\in\{0,1,3,5\}$, and selected profile sizes (\cref{tab:profiles}).
-\item \emph{Conditional scheduler and zero-skip correspondence.} The Rust \code{CompositeEngine} is assumed to merge by absolute panel index as in \code{heterogeneous_schedule_invariance}. Separately, \code{ZkStructuralZeroSkip} skips zero rings under the proved functional equality with dense \code{dotR60}, assuming identical backend arithmetic.
-\item \emph{Separate machine-code arithmetic splice.} The external Sinter work~\cite{sinter} links Lean \code{PM60} and \code{Slot8} multiplications to verified sBPFv3 instruction sequences ($79$ and $5{,}880$ instructions) independently of the Rust host (\cref{app:secondary}).
+\item The Lean emitters produce \code{sha256}, \code{blake3}, \code{simon128}, \code{keccak}, \code{rv64im} and \code{direct-digest} bundles for byte comparison with the distributed \code{.srel} files.
+\item For \code{columns = 1}, \code{ReceiptAudit.lean} runs the executable verifier on a Rust receipt, its key, three rows and targets for each tag 1--4. The differential check compares decisions on each original and 25 single-bit variants per tag.
+\item \code{spliff_v03_deployed_parameters} in \code{ConfidenceTheorems.lean} concerns Lean records for modes 1, 3 and 5. A separate source check compares ranks, tensor rows, widths and profile tuples with Rust. Replay dispatch adds mode 0.
+\item \code{heterogeneous_schedule_invariance} uses assembly by panel index. Deleting zero terms preserves the dot product as a function, hence every deterministic output on the same tape.
+\item The sBPFv3 arithmetic compilation and local execution records belong to Sinter~\cite{sinter}.
 \end{enumerate}
-
-\subsection{Operational Limits}
-
-Three boundaries govern deployment of SPLIFF v0.3.0.
-First, soundness and computational hiding rest on Module-SIS, Module-LWE, and random-oracle modeling of BLAKE3, while statistical LHL rests on concrete key-family slot-collision bounds.
-Second, wire formats enforce distinct privacy boundaries: standalone direct and folded receipts (\code{columns} $\in\{1,3,5\}$ and \code{CoSpliffZk}) mask their roots, sumchecks, links, and partial evaluations (checked by \code{masks_transcript}), whereas replay-bound receipts (\code{columns = 0}) expose unblinded panel digests and require an independent \code{FoldBinding}, and public-fixture \code{SPLL60} receipts disclose linear witness combinations.
-Third, in \code{CoSpliffZk}, tag~5 certifies verifier equations and norm caps rather than how the producer sampled, and the Q20 graph theorem concerns integer inference with private openings of shared boundary images.
+\emph{Assumptions.} The Rust \code{CompositeEngine} implements that ordering and each backend implements the same arithmetic.
+\emph{Not covered.} Binary refinement for arbitrary Rust inputs, equivalence of all verifier decisions and transfer of the Sinter result to the host compiler.

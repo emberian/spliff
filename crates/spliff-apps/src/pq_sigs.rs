@@ -601,13 +601,6 @@ impl Wiring {
                 for part in 0..5 {
                     let row = base + (chain * 5 + part) as u32;
                     let port = |w| Port(WOTS, row, w);
-                    if row != base {
-                        self.links.push(WireLink::Copy(
-                            Port(WOTS, base, WOTS_KEY),
-                            port(WOTS_KEY),
-                            256 + 63,
-                        ));
-                    }
                     self.links.push(WireLink::Pin(
                         port(WOTS_TAG),
                         21,
@@ -616,13 +609,6 @@ impl Wiring {
                     let flags = digits + 140 + (15 * chain + 3 * part) as u32;
                     self.links
                         .push(WireLink::Copy(Port(PUBLIC, 0, flags), port(WOTS_ACTIVE), 3));
-                    if part != 0 {
-                        self.links.push(WireLink::Copy(
-                            Port(WOTS, row - 1, WOTS_OUT),
-                            port(2),
-                            128,
-                        ));
-                    }
                     if part == 4 {
                         ends.extend(self.node(port(WOTS_OUT)));
                     }
@@ -680,13 +666,6 @@ impl Wiring {
             let mut index = e.to_vec();
             index.resize(32, Bit::Fixed(false));
             self.bind(Port(STEP, base, STEP_KEY + key_bits(self.sha)), &index);
-            for i in 1..ACTIVE as u32 {
-                self.links.push(WireLink::Copy(
-                    Port(STEP, base, STEP_KEY),
-                    Port(STEP, base + i, STEP_KEY),
-                    (key_bits(self.sha) + 32) as u16,
-                ));
-            }
             msg = th(self, 2, ends);
             msg = self.merkle(msg, key, e, layer, None);
         }
@@ -772,7 +751,13 @@ fn write_node(r: &mut Row, sha: bool, mut node: Node) {
     r.bytes(&node);
 }
 
-fn lean_chain_tables(w: &mut Witness, sha: bool, n: usize, aux: &Arc<Vec<Auxiliary>>, hw: &mut HotwireLinkSpec) {
+fn lean_chain_tables(
+    w: &mut Witness,
+    sha: bool,
+    n: usize,
+    aux: &Arc<Vec<Auxiliary>>,
+    hw: &mut HotwireLinkSpec,
+) {
     let groups = 2 * n;
     let total = groups * CYCLES;
     let bits = total.next_power_of_two().ilog2();
@@ -1045,8 +1030,40 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
             r.put(flags.into(), 3);
         });
         assert_eq!(id, WOTS);
+        // The key and address repeat every layer. The four handoffs
+        // repeat every chain, including across layer and record boundaries.
+        for row in 1..175 {
+            copy_rows(
+                &mut hw.bindings,
+                Port(WOTS, 0, WOTS_KEY),
+                Port(WOTS, row, WOTS_KEY),
+                256 + 63,
+                n * 7,
+                175,
+            );
+        }
+        for part in 1..5 {
+            copy_rows(
+                &mut hw.bindings,
+                Port(WOTS, part - 1, WOTS_OUT),
+                Port(WOTS, part, 2),
+                128,
+                n * 7 * 35,
+                5,
+            );
+        }
     } else {
         lean_chain_tables(w, sha, n, &aux, &mut hw);
+        for row in 1..ACTIVE as u32 {
+            copy_rows(
+                &mut hw.bindings,
+                Port(STEP, 0, STEP_KEY),
+                Port(STEP, row, STEP_KEY),
+                (key_bits(sha) + 32) as u16,
+                2 * n,
+                ACTIVE as u32,
+            );
+        }
     }
     // Product links already apply to every row. Only the fixed template
     // needs relocation by the per-record row pitches.
@@ -1292,21 +1309,32 @@ mod tests {
         let template = &one.srel.hotwire.as_ref().unwrap().bindings;
         let packed = &three.srel.hotwire.as_ref().unwrap().bindings;
         assert_eq!(packed.len(), template.len());
+        assert_eq!(
+            packed
+                .iter()
+                .filter(|run| run.repetitions() == 3 * 7 * 35)
+                .count(),
+            4
+        );
         for (&run, &single) in packed.iter().zip(template) {
             if matches!(single, WireLink::Product { .. }) {
                 assert_eq!(run, single);
                 continue;
             }
-            assert_eq!(run.repetitions(), 3);
-            assert_eq!(run.instance(0), Some(single));
-            let at =
-                |Port(t, r, w)| Port(t, r + 2 * one.streams[t as usize].total_rows() as u32, w);
-            let last = match single {
-                WireLink::Copy(a, b, n) => WireLink::Copy(at(a), at(b), n),
-                WireLink::Pin(a, n, x) => WireLink::Pin(at(a), n, x),
-                _ => unreachable!(),
-            };
-            assert_eq!(run.instance(2), Some(last));
+            let per = single.repetitions();
+            assert_eq!(run.repetitions(), 3 * per);
+            for j in 0..per {
+                let at =
+                    |Port(t, r, w)| Port(t, r + 2 * one.streams[t as usize].total_rows() as u32, w);
+                let first = single.instance(j).unwrap();
+                let last = match first {
+                    WireLink::Copy(a, b, n) => WireLink::Copy(at(a), at(b), n),
+                    WireLink::Pin(a, n, x) => WireLink::Pin(at(a), n, x),
+                    _ => unreachable!(),
+                };
+                assert_eq!(run.instance(j), Some(first));
+                assert_eq!(run.instance(2 * per + j), Some(last));
+            }
         }
         Ok(())
     }

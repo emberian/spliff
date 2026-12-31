@@ -230,11 +230,19 @@ impl Columns {
 // Expand at most one key block per worker, or a bounded stripe for folding.
 type Codes = [u16; PM60_D];
 
-fn expand_codes(src: &[Codes], dst: &mut Vec<i8>) {
-    dst.resize(src.len() * PM60_D * PLANES, 0);
-    for (out, &code) in dst.chunks_exact_mut(PLANES).zip(src.as_flattened()) {
-        for (j, x) in out.iter_mut().enumerate() {
-            *x = ((code >> (2 * j)) & 3) as i8 - 2;
+fn encode_ring(ring: Ring, narrow: bool) -> Codes {
+    let zero = if narrow { 0xc000 } else { 0x8000 };
+    ring.map(|x| (x as u16).wrapping_add(zero))
+}
+
+fn expand_codes(src: range::CodeSource<'_>, start: usize, end: usize, dst: &mut Vec<i8>) {
+    let end = end.min(src.len);
+    dst.resize((end - start) * PM60_D * PLANES, 0);
+    for (i, ring) in (start..end).zip(dst.chunks_exact_mut(PM60_D * PLANES)) {
+        for (out, code) in ring.chunks_exact_mut(PLANES).zip((src.read)(i)) {
+            for (j, x) in out.iter_mut().enumerate() {
+                *x = ((code >> (2 * j)) & 3) as i8 - 2;
+            }
         }
     }
 }
@@ -243,7 +251,9 @@ pub(crate) struct Committed<'a> {
     pub(crate) resident: Option<Box<dyn crate::stage1::DigitsHandle + 'a>>,
     shape: Shape,
     digits: Zeroizing<Vec<i8>>,
-    codes: Zeroizing<Vec<Codes>>,
+    // Only the fresh linear pads need storage on the large host path.
+    // The caller can replay the exact committed rings for each opening.
+    pub(crate) replay_bank: Option<Zeroizing<Vec<Ring>>>,
     repeated: Vec<bool>,
     pub linear: Zeroizing<Vec<E4>>,
     masks: Zeroizing<Vec<E4>>,
@@ -351,9 +361,9 @@ impl<'a> Committed<'a> {
                         return Err(ProveError::Layout);
                     }
                     let next = spectrum_level(blocks, lay.mp);
-                    if let Some(handle) = resident.filter(|_| {
-                        !lay.compact() && block_width_for_tree(next.len()) == PCS_BLOCK
-                    }) {
+                    if let Some(handle) = resident
+                        .filter(|_| !lay.compact() && block_width_for_tree(next.len()) == PCS_BLOCK)
+                    {
                         match handle.upper_blocks(key.prepared_freqs(), &next) {
                             Ok(rows) => {
                                 let n = next.len().div_ceil(PCS_BLOCK);
@@ -407,6 +417,10 @@ impl<'a> Committed<'a> {
         profile: TerminalProfile,
         privacy: PrivacyMode,
         engine: Option<&'a dyn crate::FusedTableEngine>,
+        cached: Option<(
+            &crate::stage1::FoldedLayout,
+            Box<dyn crate::stage1::W0Contraction + 'a>,
+        )>,
     ) -> Result<Self> {
         let (bank, linear) = pads(2 * vars(shape.data))?;
         let (mask_bank, masks) = pads(shape.masks())?;
@@ -429,7 +443,14 @@ impl<'a> Committed<'a> {
         let layer = Layer::new(shape);
         let resident = match (engine, layer.as_ref()) {
             (Some(device), Some(lay)) if privacy == PrivacyMode::ZkStructuralZeroSkip => {
-                match device.resident_digits(source, lay.r_blk, privacy) {
+                let retained = match cached {
+                    Some((layout, cache)) => cache.encode(source, lay.r_blk, layout),
+                    None => Err(ProveError::Unsupported),
+                };
+                match retained.or_else(|e| match e {
+                    ProveError::Unsupported => device.resident_digits(source, lay.r_blk, privacy),
+                    e => Err(e),
+                }) {
                     Ok(handle) => Some(handle),
                     Err(ProveError::Unsupported) => None,
                     Err(e) => return Err(e),
@@ -438,17 +459,11 @@ impl<'a> Committed<'a> {
             _ => None,
         };
         let mut data = Zeroizing::new(Vec::new());
-        let mut codes = Zeroizing::new(Vec::new());
-        if resident.is_none() && shape.narrow && shape.data >= 262_144
-            && skips_zero_rings(privacy) && !cfg!(target_family = "wasm")
-        {
-            codes.resize(source.rings, [0u16; PM60_D]);
-            codes.par_iter_mut().enumerate().try_for_each(|(i, dst)| {
-                let ring = checked_ring((source.read)(i), 1 << 14).ok_or(ProveError::InvalidRow)?;
-                *dst = ring.map(|x| (x as u16).wrapping_add(0xc000));
-                Ok::<_, ProveError>(())
-            })?;
-        } else if resident.is_none() {
+        let replay = resident.is_none()
+            && shape.data >= 262_144
+            && skips_zero_rings(privacy)
+            && !cfg!(target_family = "wasm");
+        if !replay && resident.is_none() {
             data.resize(shape.size * 64, 0i8);
             data.par_chunks_mut(64 * PLANES)
                 .enumerate()
@@ -465,11 +480,22 @@ impl<'a> Committed<'a> {
         drop(w0_digits);
         // The encoding of zero depends on the sign plane. Only complete
         // blocks can reuse the same image and the same partial evaluation.
-        let repeated = if !codes.is_empty() {
+        let repeated = if replay {
             let width = layer.as_ref().ok_or(ProveError::Layout)?.r_blk / PLANES;
-            codes.par_chunks_exact(width)
-                .map(|block| block.iter().all(|r| *r == [0xc000; PM60_D]))
-                .collect()
+            let bias = if shape.narrow { 1 << 14 } else { 1 << 15 };
+            (0..source.rings.div_ceil(width))
+                .into_par_iter()
+                .map(|j| {
+                    let end = (j + 1) * width;
+                    let mut repeated = end <= source.rings;
+                    for i in j * width..end.min(source.rings) {
+                        let r =
+                            checked_ring((source.read)(i), bias).ok_or(ProveError::InvalidRow)?;
+                        repeated &= r == [0; PM60_D];
+                    }
+                    Ok(repeated)
+                })
+                .collect::<Result<Vec<_>>>()?
         } else if let Some(lay) = layer
             .as_ref()
             .filter(|_| resident.is_none() && skips_zero_rings(privacy))
@@ -515,16 +541,21 @@ impl<'a> Committed<'a> {
             (None, Some(cols), roots)
         } else {
             let lay = layer.ok_or(ProveError::Layout)?;
-            let levels = if !codes.is_empty() {
+            let levels = if replay {
                 #[cfg(target_family = "wasm")]
                 unreachable!();
                 #[cfg(not(target_family = "wasm"))]
                 {
-                    let next = commit_level(shape.size, lay.r_blk, lay.mp, &repeated, |_, range| {
-                        let mut buf = Zeroizing::new(Vec::new());
-                        expand_codes(&codes[range.start / PLANES..range.end / PLANES], &mut buf);
-                        key.commit_block_radix4(buf.as_chunks::<PM60_D>().0, true)
-                    });
+                    let codes = range::CodeSource {
+                        len: source.rings,
+                        read: &|i| encode_ring((source.read)(i), shape.narrow),
+                    };
+                    let next =
+                        commit_level(shape.size, lay.r_blk, lay.mp, &repeated, |_, range| {
+                            let mut buf = Zeroizing::new(Vec::new());
+                            expand_codes(codes, range.start / PLANES, range.end / PLANES, &mut buf);
+                            key.commit_block_radix4(buf.as_chunks::<PM60_D>().0, true)
+                        });
                     let mut levels = PcsTree::build_levels(key, next, privacy);
                     levels.insert(0, Vec::new());
                     levels
@@ -559,7 +590,7 @@ impl<'a> Committed<'a> {
             shape,
             resident,
             digits: data,
-            codes,
+            replay_bank: replay.then_some(bank),
             repeated,
             linear,
             masks,
@@ -611,9 +642,12 @@ fn digit_partial<T: Copy + Into<i32> + Default + Eq>(
 
 // Prepare the public row once, including the choice of CPU kernel.
 enum DigitWeights {
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     Split(Vec<Weight>),
     #[cfg(target_arch = "x86_64")]
     Packed(x86::Weights),
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    Neon(neon::Weights),
 }
 
 impl DigitWeights {
@@ -622,14 +656,22 @@ impl DigitWeights {
         if let Some(weights) = x86::Weights::new(row) {
             return Self::Packed(weights);
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            Self::Neon(neon::Weights::new(row))
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         Self::Split(row.iter().copied().map(Weight::new).collect())
     }
 
     fn partial(&self, rings: &[[i8; PM60_D]], privacy: PrivacyMode) -> [E4; PM60_D] {
         match self {
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
             Self::Split(w) => digit_partial(w, rings, privacy),
             #[cfg(target_arch = "x86_64")]
             Self::Packed(w) => x86::digit_partial(w, rings, privacy),
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon(w) => neon::digit_partial(w, rings, privacy),
         }
     }
 }
@@ -829,14 +871,31 @@ pub(crate) fn prove<'a>(
     roots: &mut Vec<Ring60>,
     sink: &mut E4Sink,
     mut current: Committed<'a>,
+    first: Option<&RingReader<'_>>,
     mut point: Vec<E4>,
     mut scale: E4,
     mut claim: E4,
     profile: TerminalProfile,
     privacy: PrivacyMode,
 ) -> Result<Opening> {
+    let mut previous: Option<Zeroizing<Vec<Ring>>> = None;
     loop {
         let shape = current.shape;
+        let source = current.replay_bank.as_deref();
+        let read = |i: usize| {
+            let ring = if i >= shape.data {
+                source.unwrap().get(i - shape.data).copied().unwrap_or([0; PM60_D])
+            } else if let Some(data) = &previous {
+                data[i]
+            } else {
+                first.expect("first layer reader")(i)
+            };
+            encode_ring(ring, shape.narrow)
+        };
+        let codes = source.map(|_| range::CodeSource {
+            len: shape.size / PLANES,
+            read: &read,
+        });
         let linear = Linear::new(shape, &point, scale, claim);
         let v = Vanish::draw(tr, vars(shape.size), shape.narrow);
         let partials = current
@@ -852,7 +911,7 @@ pub(crate) fn prove<'a>(
             &linear,
             &v,
             &current.digits,
-            &current.codes,
+            codes,
             &current.masks,
             partials,
         )
@@ -900,13 +959,19 @@ pub(crate) fn prove<'a>(
         let partials = match current.resident.as_ref().map(|h| h.partials(&weights)) {
             Some(Ok(v)) if v.len() == lay.m => v,
             Some(Ok(_)) => return Err(ProveError::Layout),
-            None if !current.codes.is_empty() => {
+            None if codes.is_some() => {
                 let row = DigitWeights::new(&weights);
-                current.codes.par_chunks(lay.r_blk / PLANES)
-                    .map_init(|| Zeroizing::new(Vec::new()), |buf, block| {
-                        expand_codes(block, buf);
-                        row.partial(buf.as_chunks::<PM60_D>().0, privacy)
-                    }).collect()
+                let width = lay.r_blk / PLANES;
+                (0..lay.m)
+                    .into_par_iter()
+                    .map_init(
+                        || Zeroizing::new(Vec::new()),
+                        |buf, j| {
+                            expand_codes(codes.unwrap(), j * width, (j + 1) * width, buf);
+                            row.partial(buf.as_chunks::<PM60_D>().0, privacy)
+                        },
+                    )
+                    .collect()
             }
             None => cpu(&current.digits),
             Some(Err(ProveError::Unsupported)) => {
@@ -946,16 +1011,21 @@ pub(crate) fn prove<'a>(
             h.fold(&c, &mut out).map(|()| out)
         }) {
             Some(Ok(v)) => v,
-            None if !current.codes.is_empty() => {
+            None if codes.is_some() => {
                 let mut out = Zeroizing::new(vec![[0i64; PM60_D]; lay.r_blk]);
                 let mut buf = Zeroizing::new(Vec::new());
                 const BLOCKS: usize = 32;
-                for (i, chunk) in current.codes.chunks(BLOCKS * lay.r_blk / PLANES).enumerate() {
-                    expand_codes(chunk, &mut buf);
-                    let first = i * BLOCKS;
-                    let end = c.len().min(first + BLOCKS);
-                    let part = fold_digits(&c[first..end], lay.r_blk, &buf,
-                        &current.repeated[first..current.repeated.len().min(end)], privacy);
+                let width = lay.r_blk / PLANES;
+                for first in (0..lay.m).step_by(BLOCKS) {
+                    let end = lay.m.min(first + BLOCKS);
+                    expand_codes(codes.unwrap(), first * width, end * width, &mut buf);
+                    let part = fold_digits(
+                        &c[first..end],
+                        lay.r_blk,
+                        &buf,
+                        &current.repeated[first..current.repeated.len().min(end)],
+                        privacy,
+                    );
                     for (sum, &x) in out.as_flattened_mut().iter_mut().zip(part.as_flattened()) {
                         *sum += x;
                     }
@@ -978,7 +1048,8 @@ pub(crate) fn prove<'a>(
         timer.next("release_digits");
         drop(current.resident.take());
         drop(current.digits);
-        drop(current.codes);
+        drop(current.replay_bank);
+        drop(previous);
         timer.next("repack");
         let mut data = Zeroizing::new(vec![[0; 64]; lay.next.data]);
         for (i, x) in folded.iter().enumerate() {
@@ -1002,7 +1073,7 @@ pub(crate) fn prove<'a>(
             data[lay.low[i].offset..][..PCS_ULO_RINGS].copy_from_slice(lo);
         }
         drop(timer);
-        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy, engine)?;
+        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy, engine, None)?;
         roots.extend_from_slice(&next.roots);
         tr.absorb_rings(b"layer/next", &next.roots);
         let checks = Checks::new(tr, &lay, &c, &end, [&tree.root, &z.root]);
@@ -1013,6 +1084,7 @@ pub(crate) fn prove<'a>(
         let mask = LinearMask::new(&next.linear, &mut claim);
         (point, scale) = layer_sumcheck(ops, &data, tr, sink, checks.target, Some(mask), privacy)
             .ok_or(ProveError::Sumcheck)?;
+        previous = next.replay_bank.is_some().then_some(data);
         current = next;
     }
 }
@@ -1167,6 +1239,17 @@ mod tests {
             let bias = if narrow { 16384 } else { 32768 };
             for x in [-bias, -bias + 1, -2, -1, 0, 1, bias - 2, bias - 1] {
                 let d = digits(x, narrow).unwrap();
+                let codes = range::CodeSource {
+                    len: 3,
+                    read: &|i| encode_ring([if i == 1 { x } else { 0 }; PM60_D], narrow),
+                };
+                let mut expanded = Vec::new();
+                expand_codes(codes, 1, 5, &mut expanded);
+                assert_eq!(expanded.len(), 2 * PM60_D * PLANES);
+                for row in expanded.chunks_exact(PLANES).take(PM60_D) {
+                    assert_eq!(row, d);
+                }
+                assert_eq!(&expanded[PM60_D * PLANES..], digits(0, narrow).unwrap().repeat(PM60_D));
                 assert!(d.iter().all(|v| (-2..=1).contains(v)));
                 assert!(!narrow || (0..=1).contains(&d[7]));
                 let sum = d.iter().rev().fold(0, |s, &v| 4 * s + i32::from(v));

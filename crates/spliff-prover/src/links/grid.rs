@@ -40,17 +40,25 @@ impl Rounds {
     ) -> Option<()> {
         const BLOCK: usize = 1024;
         self.jobs.clear();
+        let mut work = 0;
         for (id, term) in terms.iter().enumerate() {
             if term.coeff() == F::ZERO {
                 continue;
             }
             let pairs = term.rows(columns).div_ceil(2);
+            work += pairs * term.degree();
             for start in (0..pairs).step_by(BLOCK) {
                 self.jobs.push((id, start..(start + BLOCK).min(pairs)));
             }
         }
         let jobs = &self.jobs;
-        let count = jobs.len().min(rayon::current_num_threads());
+        // In the last rounds the cost of dispatching each small term
+        // exceeds the remaining arithmetic.
+        let count = if work < 1024 {
+            jobs.len().min(1)
+        } else {
+            jobs.len().min(rayon::current_num_threads())
+        };
         if count == 0 {
             grid.clear();
             grid.resize(degree + 1, F::ZERO);
@@ -138,7 +146,13 @@ impl Scratch {
         }
     }
 
-    fn add<C: ?Sized>(&mut self, term: &impl Factors<C>, columns: &C, pairs: Range<usize>, need_one: bool) {
+    fn add<C: ?Sized>(
+        &mut self,
+        term: &impl Factors<C>,
+        columns: &C,
+        pairs: Range<usize>,
+        need_one: bool,
+    ) {
         let d = term.degree();
         let at = |j, i| term.at(columns, j, i);
         if term.rows(columns) == 1 {
@@ -170,7 +184,11 @@ impl Scratch {
                 [zero.finish(), one.finish(), delta.finish()]
             };
             for (dst, v) in self.quadratic.iter_mut().zip(values) {
-                *dst = dst.add(if term.coeff() == F::ONE { v } else { term.coeff().mul(v) });
+                *dst = dst.add(if term.coeff() == F::ONE {
+                    v
+                } else {
+                    term.coeff().mul(v)
+                });
             }
             return;
         }
@@ -242,20 +260,25 @@ impl Scratch {
 
 // Unsigned limbs and two's-complement ports are base-field scalars before
 // the first bind. Each sum contains at most 256 products below 2^120.
-fn scalar_grid(pairs: Range<usize>, at: impl Fn(usize) -> F, values: &[u64], need_one: bool) -> [F; 3] {
+fn scalar_grid(
+    pairs: Range<usize>,
+    at: impl Fn(usize) -> F,
+    values: &[u64],
+    need_one: bool,
+) -> [F; 3] {
     let mut result = [F::ZERO; 3];
     for start in (pairs.start..pairs.end).step_by(256) {
         let mut sums = [[0u128; 4]; 3];
         for h in start..pairs.end.min(start + 256) {
-            let (b,d) = (values[2*h],values[2*h+1]);
+            let (b, d) = (values[2 * h], values[2 * h + 1]);
             if b | d == 0 {
                 continue;
             }
-            let (a,c) = (at(2*h),at(2*h+1));
+            let (a, c) = (at(2 * h), at(2 * h + 1));
             if a == F::ZERO && c == F::ZERO {
                 continue;
             }
-            let (x,y) = (c.sub(a),sub60(d,b));
+            let (x, y) = (c.sub(a), sub60(d, b));
             for j in 0..4 {
                 sums[0][j] += u128::from(a.0[j]) * u128::from(b);
                 if need_one {

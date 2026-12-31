@@ -250,7 +250,7 @@ impl CudaAmpereEngine {
             .map_err(|e| format!("dense device trace: {e:?}"))?;
         let mut digest = [0; 32];
         let src = state.buffers[0];
-        stack(&mut state.gpu, fl, src, privacy, Some(&mut digest))?;
+        stack(&mut state.gpu, fl, src, privacy, Some(&mut digest), 0)?;
         tr.absorb_bytes(b"dense/B4", &digest);
         let j = TensorBin1::new(tr, fl.log_j).ok_or("dense projection dimensions")?;
         state.yg(&j, Some(&mut digest))?;

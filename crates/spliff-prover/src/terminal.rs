@@ -254,7 +254,8 @@ struct Rotations {
 
 impl Rotations {
     fn new(x: &[i64]) -> Self {
-        let rows = x.chunks_exact(PM60_D)
+        let rows = x
+            .chunks_exact(PM60_D)
             .map(|a| {
                 let mut row = [0; 2 * PM60_D];
                 for i in 0..PM60_D {
@@ -343,12 +344,15 @@ impl Rotations {
             rows.par_chunks(32)
                 .zip(self.rows.par_chunks(32))
                 .map(block)
-                .reduce(|| Zeroizing::new([0; PM60_D]), |mut a, b| {
-                    for j in 0..PM60_D {
-                        a[j] += b[j];
-                    }
-                    a
-                })
+                .reduce(
+                    || Zeroizing::new([0; PM60_D]),
+                    |mut a, b| {
+                        for j in 0..PM60_D {
+                            a[j] += b[j];
+                        }
+                        a
+                    },
+                )
         } else {
             block((rows, &self.rows))
         }
@@ -1021,14 +1025,17 @@ mod tests {
 
     #[test]
     fn rotations_match_scalar_across_parallel_threshold() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
         pool.install(|| {
             for n in [255, 256, 257, 1214] {
                 let x: Vec<_> = (0..n * PM60_D).map(|i| (i % 401) as i64 - 200).collect();
                 let rotations = Rotations::new(&x);
                 let mut z: Vec<_> = x.iter().map(|&v| v * 1_000_000).collect();
                 let mut want = z.clone();
-                let scales = core::array::from_fn::<_, PM60_D, _>(|i| (i % 7) as i8 - 3);
+                let scales = core::array::from_fn(|i| (i % 7) as i8 - 3);
                 rotations.add(&mut z, &scales);
                 for (row, a) in want.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
                     for (j, &scale) in scales.iter().enumerate() {
@@ -1043,7 +1050,9 @@ mod tests {
                     for (r, a) in rotated.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
                         rotate_add(r, a, j, 1);
                     }
-                    let expected = rotated.iter().zip(&z)
+                    let expected = rotated
+                        .iter()
+                        .zip(&z)
                         .map(|(&a, &b)| i128::from(a) * i128::from(b))
                         .sum::<i128>();
                     assert_eq!(narrow[j], expected);
@@ -1072,6 +1081,10 @@ mod tests {
             let rotations = Rotations::new(&x);
             let narrow = rotations.dot(&z, true);
             let wide = rotations.dot(&z, false);
+            // Compare each corrected dot with an explicit rotation and
+            // update, including all signs and wrap positions.
+            let mut updated = z.clone();
+            let deltas: [i64; PM60_D] = core::array::from_fn(|j| (j % 7) as i64 - 3);
             for j in 0..PM60_D {
                 let mut row = vec![0; x.len()];
                 for (dst, src) in row.chunks_exact_mut(PM60_D).zip(x.chunks_exact(PM60_D)) {
@@ -1084,6 +1097,16 @@ mod tests {
                     .sum();
                 assert_eq!(narrow[j], expected);
                 assert_eq!(wide[j], expected);
+                let mut corrected = narrow[j];
+                for i in 0..j {
+                    corrected += i128::from(deltas[i]) * rotations.gram[j - i];
+                }
+                let mut direct = 0i128;
+                for (v, r) in updated.iter_mut().zip(row) {
+                    direct += i128::from(*v) * i128::from(r);
+                    *v += deltas[j] * r;
+                }
+                assert_eq!(corrected, direct);
             }
             let label = mod4_label(&[0xe4; 32]);
             kernel

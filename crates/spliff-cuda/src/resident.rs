@@ -105,6 +105,7 @@ impl Drop for State<'_> {
 }
 
 enum Stripe<'a> {
+    Upper(&'a [[i32; 64]]),
     Short(DevicePtr, &'a [[i16; 64]]),
     Byte(&'a [i8]),
 }
@@ -126,6 +127,7 @@ fn tree_stripe(
     const _: () = assert!(64 * TREE_WORDS * 4 <= TREE * 32);
     let sparse = privacy == PrivacyMode::ZkStructuralZeroSkip;
     let (input, rings, packed) = match stripe {
+        Stripe::Upper(d) if d.len().is_multiple_of(WIDTH) => (gpu.ring, d.len(), false),
         Stripe::Short(p, d) if d.len().is_multiple_of(WIDTH) => (p, d.len(), false),
         Stripe::Byte(d) if d.len().is_multiple_of(64) => {
             // Preserve the full signed-byte API. Constant-time callers
@@ -153,6 +155,7 @@ fn tree_stripe(
         )?;
     }
     match stripe {
+        Stripe::Upper(d) => gpu.stage_upper(input, d.as_flattened())?,
         Stripe::Short(_, d) => gpu.stage_digits(input, d.as_flattened())?,
         Stripe::Byte(d) if packed => gpu.stage_radix4(input, d)?,
         Stripe::Byte(d) => gpu.stage_bytes(input, d)?,
@@ -164,7 +167,7 @@ fn tree_stripe(
         launch!(gpu,@dot,[n,splits,1],128,input,gpu.projection,gpu.program,
                 rings as u32,WIDTH as u32,WIDTH as u32,0u64);
     } else {
-        let shorts = u32::from(matches!(stripe, Stripe::Short(..)));
+        let shorts = u32::from(!matches!(stripe, Stripe::Byte(_)));
         launch!(gpu,@dot,[n,splits,1],128,input,gpu.projection,gpu.program,
                 rings as u32,u32::from(sparse),shorts);
     }
@@ -278,12 +281,6 @@ pub(super) fn resident_plans(
     // The innermost factor must contain whole 64-bit words. Each of
     // its entries needs two mask bits, while the signs use a byte.
     let tensor_bytes = BIN1_R * ((1usize << l1) + (1 << l2) + (1 << l3) / 4);
-    if b4
-        && (tables.tables.len() != 1
-            || tables.tables[0].num_wires as usize > spliff_verify::b4_folded::MAX_WIDTH)
-    {
-        return Err(ProveError::Unsupported);
-    }
     if !(32..=MAX_K).contains(&k) || !k.is_power_of_two() || l3 < 6 || tensor_bytes > 4 * PLAN_WORDS
     {
         return Err(ProveError::Unsupported);
@@ -324,7 +321,7 @@ pub(super) fn resident_plans(
             || fl.has_partial[t] != (fl.n[t] % k != 0)
             || fl.c_pack[t] == 0
             || if b4 {
-                Some(fl.c_pack[t]) != spliff_verify::b4_folded::panel_pack(wr, fl.p_cnt[t])
+                fl.b4_geometry(t).is_none()
             } else {
                 fl.c_pack[t] > (S1_BLOCK / wr).max(1)
             }
@@ -334,7 +331,7 @@ pub(super) fn resident_plans(
             return Err(ProveError::Layout);
         }
         bytes += fl.p_cnt[t] as u64 * k as u64 * wr as u64 * 8;
-        if bytes > (4u64 << 30).min(usize::MAX as u64) || (b4 && fl.p_cnt[t] > 64) {
+        if bytes > (4u64 << 30).min(usize::MAX as u64) {
             return Err(ProveError::Unsupported);
         }
         if wide_hints::needed(spec.num_wires, k) {
@@ -364,13 +361,9 @@ pub(super) fn resident_plans(
     {
         // Use the verifier's registration of implicit link selectors and
         // shifted address windows as well as explicit one-hot chunks.
-        let layout = spliff_verify::links::fold::Layout::for_folded(
-            tables,
-            fl.n.clone(),
-            statement,
-            !b4 && k == MAX_K,
-        )
-        .ok_or(ProveError::Unsupported)?;
+        let layout =
+            spliff_verify::links::fold::Layout::with_arity(tables, fl.n.clone(), statement, k)
+                .ok_or(ProveError::Unsupported)?;
         for (t, plan) in plans.iter_mut().enumerate() {
             plan.check_selectors(&layout.chunks[t], &layout.windows, t)
                 .map_err(|_| ProveError::Unsupported)?;
@@ -536,7 +529,7 @@ fn stacked_images(
     src: DevicePtr,
     privacy: PrivacyMode,
 ) -> Result<Vec<u32>> {
-    stack(gpu, fl, src, privacy, None)
+    stack(gpu, fl, src, privacy, None, 0)
 }
 
 fn stack(
@@ -545,11 +538,12 @@ fn stack(
     src: DevicePtr,
     privacy: PrivacyMode,
     digest: Option<&mut [u8; 32]>,
+    table: usize,
 ) -> Result<Vec<u32>> {
-    let pack = fl.c_pack[0] as u32;
+    let pack = fl.c_pack[table] as u32;
     let k = fl.k as u32;
-    let wr = fl.w_rings[0] as u32;
-    let np = fl.p_cnt[0] as u32;
+    let wr = fl.w_rings[table] as u32;
+    let np = fl.p_cnt[table] as u32;
     let rings = wr.div_ceil(4) * pack;
     if rings == 0 || rings as usize > KEY_BITS / 256 {
         return Err("invalid B4 stack".into());
@@ -1075,14 +1069,21 @@ impl State<'_> {
 
 impl ResidentFold for State<'_> {
     fn b4_contractions(&mut self, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]>> {
-        quotient::run(self, z)
+        self.b4_table_contractions(0, z)
+    }
+
+    fn b4_table_contractions(&mut self, table: usize, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]>> {
+        quotient::run(self, table, z)
     }
 
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
-        let [src] = self.buffers.as_slice() else {
-            return Err(ProveError::Layout);
-        };
-        stacked_images(&mut self.gpu, self.layout, *src, self.privacy).map_err(failure)
+        self.b4_table_images(0)
+    }
+
+    fn b4_table_images(&mut self, table: usize) -> Proof<Vec<u32>> {
+        let &src = self.buffers.get(table).ok_or(ProveError::Layout)?;
+        self.layout.b4_geometry(table).ok_or(ProveError::Layout)?;
+        stack(&mut self.gpu, self.layout, src, self.privacy, None, table).map_err(failure)
     }
 
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
@@ -1097,6 +1098,10 @@ impl ResidentFold for State<'_> {
             return Err(ProveError::Layout);
         }
         self.tree(key, digits).map_err(failure)
+    }
+
+    fn supports_b4_w0(&self) -> bool {
+        self.privacy == PrivacyMode::ZkStructuralZeroSkip
     }
 
     fn retain_w0(&mut self, source: W0Source) {

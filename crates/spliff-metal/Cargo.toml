@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-stage2-tests = ["dep:spliff-apps", "spliff-prover/folded-profile"]
+spliff-apps = ["dep:spliff-apps"]
+stage2-tests = ["spliff-apps", "spliff-prover/folded-profile"]
 
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
