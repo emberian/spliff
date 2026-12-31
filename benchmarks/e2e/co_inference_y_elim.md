@@ -15,7 +15,7 @@ The A100 figures are medians of trials 1 through 5 after a warm-up. The Mac figu
 
 ## A100
 
-The reduced run was **1.51×** as fast as the full layout in the same executable and **1.79×** the [562.36 tok/s historical trial](colab_gpu_qwen4_35b.csv) (per-table cleanup, trial 4). The later [616.43 tok/s median](colab_gpu_qwen4_35b.md) used per-rollout cleanup. The improvement over that median is **1.63×**. Both paths here share the faster handling of public zero padding and parallel reductions of the router and shared bucket.
+The reduced run was **1.51×** as fast as the full layout in the same executable and **1.79×** the [562.36 tok/s historical trial](a100_gpu_qwen4_35b.csv) (per-table cleanup, trial 4). The later [616.43 tok/s median](a100_gpu_qwen4_35b.md) used per-rollout cleanup. The improvement over that median is **1.63×**. Both paths here share the faster handling of public zero padding and parallel reductions of the router and shared bucket.
 
 | Median over 40 layers, ms | Full | Shared down |
 |---|---:|---:|

@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B on a Colab A100
+# Qwen4-35B-A3B on an A100 in Google Colaboratory
 
-[Raw trials](colab_gpu_qwen4_35b.csv) · [Runner](colab_gpu_qwen4_35b.py) · [Integer relation](qwen4_blocks.md)
+[Raw trials](a100_gpu_qwen4_35b.csv) · [Runner](a100_gpu_qwen4_35b.py) · [Integer relation](qwen4_blocks.md)
 
 **One generated token through the full Q20 graph took 263.20 s to generate and prove, or 0.00380 tok/s.** The narrower standalone proof for 64 inputs through all 40 integer MoE blocks took 281.59 s including CUDA capture and self-check, or **0.227 inputs/s**. Independent single-core verification of that batch reached **0.238 inputs/s** at the median of five warm trials. The unsealed 4,096-input run reached 616.43 inputs/s.
 
@@ -14,14 +14,14 @@ The [full-graph experiment](qwen4_35b_full_graph.md) on this A100 proved the gre
 | Q20 forward | 7.929 | 0.1261 |
 | Q20 generation and proof | 263.200 | 0.00380 |
 | Generation, proof and initial self-check | 416.000 | 0.00240 |
-| Independent x86-64 check on Colab | 161.372 | 0.00620 |
-| Independent Node SIMD128 check on Colab | 312.474 | 0.00320 |
+| Independent x86-64 check on Google Colaboratory | 161.372 | 0.00620 |
+| Independent Node SIMD128 check on Google Colaboratory | 312.474 | 0.00320 |
 
 The native benchmark averages trial rates and durations separately. Generation plus proof took 10,894× the mean native duration. Against the matching Q20 forward interval, adding the proof increased elapsed time by 3,219.6%. This is a single generated-token observation. See the longer native runs below for steady-state behavior.
 
-The [source run](qwen4_35b_full_graph.csv) supplies generation and initial self-check times. For the independent check here, the Colab VM read the original 24,234,394-byte packet with SHA-256 `e06138f393100e11fb6fe4a871c755843c48b9646630b325db6959189e0b1d2a`, its 48-byte statement and authenticated pages of the original GGUF. The graph and MoE packets require their own matching readers.
+The [source run](qwen4_35b_full_graph.csv) supplies generation and initial self-check times. For the independent check here, the same VM read the original 24,234,394-byte packet with SHA-256 `e06138f393100e11fb6fe4a871c755843c48b9646630b325db6959189e0b1d2a`, its 48-byte statement and authenticated pages of the original GGUF. The graph and MoE packets require their own matching readers.
 
-Both Colab readers accepted the original and rejected 25/25 single-bit changes each. The graph Wasm reader imports `qwen.page` and read 4,086 authenticated pages. It also rejected a changed model, prompt, output and page. The two CPU checks ran on separate logical cores of this VM, with the mutation sweeps outside their verification timers. These single-pass timings differ from the separate Linux host measurements in the graph report.
+Both readers on that VM accepted the original and rejected 25/25 single-bit changes each. The graph Wasm reader imports `qwen.page` and read 4,086 authenticated pages. It also rejected a changed model, prompt, output and page. The two CPU checks ran on separate logical cores of this VM, with the mutation sweeps outside their verification timers. These single-pass timings differ from the separate Linux host measurements in the graph report.
 
 ## Linked SPLF60 receipts
 
@@ -155,12 +155,12 @@ curl -fsSL "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$rev" | \
 cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 \
   -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF
 cmake --build llama.cpp/build --target llama-bench llama-batched-bench -j 9
-python3 "$b/colab_gpu_qwen4_35b.py" native reference
-python3 "$b/colab_gpu_qwen4_35b.py" parallel reference
+python3 "$b/a100_gpu_qwen4_35b.py" native reference
+python3 "$b/a100_gpu_qwen4_35b.py" parallel reference
 dd if=model/UD-Q4_K_M/*00002-of-00002.gguf of=/dev/null bs=8M
-python3 "$b/colab_gpu_qwen4_35b.py" native reference-warm
-python3 "$b/colab_gpu_qwen4_35b.py" parallel reference-warm
-python3 "$b/colab_gpu_qwen4_35b.py" stage final-dense
+python3 "$b/a100_gpu_qwen4_35b.py" native reference-warm
+python3 "$b/a100_gpu_qwen4_35b.py" parallel reference-warm
+python3 "$b/a100_gpu_qwen4_35b.py" stage final-dense
 
 bin=target/release/examples/qwen4_receipt
 "$bin" layout
@@ -188,7 +188,7 @@ PYTHONPATH=./wasm-runtime RAYON_NUM_THREADS=1 taskset -c 6 \
   python3 -u "$b/qwen4_memory64.py" \
   target/wasm64-unknown-unknown/release/examples/qwen4_wasm.wasm \
   cache.bin receipt-64 --trials 0 > wasm64.log
-python3 "$b/colab_gpu_qwen4_35b.py" report . > results.csv
+python3 "$b/a100_gpu_qwen4_35b.py" report . > results.csv
 ```
 
 The memory64 build uses Rust 1.103.0-nightly (528ecff3e) for the experimental architecture. The `getrandom` setting applies only to the deterministic, verifier-only module. All proving runs use the native entropy provider. The smaller module ran under Node 22.23.5. Both loaders reject modules with imports before instantiation.

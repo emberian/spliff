@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory(dir=base) as tmp1:
         "3 Short-Integer Gram Folding",
         "4 Polynomial Openings, Small-Radix Commitments, and Zero Knowledge",
         "5 Collaborative Proving, Streaming Co-Inference, and Direct-Receipt Recursion",
-        "6 Formal Results and Limitations",
+        "6 Formal Results and Implementation Checks",
         "7 Related Work",
         "8 Implementation and End-to-End Evaluation",
     ):

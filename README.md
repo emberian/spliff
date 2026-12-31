@@ -46,7 +46,7 @@ Sub-stage Stage-1 diagnostic breakdowns—including RTX 3080 kernel intervals ac
 
 ## Machine-checked proofs and reproduction
 
-[PositiveConeGram](lean/PositiveConeGram.lean) (9 modules, 2,811 theorem constants) and [SpliffCore](lean/SpliffCore.lean) (32 modules, 8,331 theorem constants) audit **11,142 theorem constants** in standard-library Lean 4.37.1 with zero `sorry` and zero external dependencies. Section 6 summarizes the formal results and Appendix A indexes 93 selected declarations.
+[PositiveConeGram](lean/PositiveConeGram.lean) and [SpliffCore](lean/SpliffCore.lean) use standard-library Lean 4.37.1. Their build audits the transitive axioms of every theorem. Section 6 summarizes the formal results, Appendix A indexes the declarations, and [proof coverage](lean/ProofCoverage.md) tracks the connections to the implementation.
 
 | Result family | Lean source |
 | --- | --- |
@@ -68,7 +68,7 @@ make paper
 python3 scripts/hygiene_audit.py --v03-strict
 ```
 
-`make paper` regenerates all tables from frozen recorded CSVs, checks all 93 live Lean declarations and the 11,142-constant axiom audit, builds `paper/main.pdf` via both BibTeX and the standalone [Hexagon bundle](paper/hexagon_meta.json), and runs the repository hygiene audit.
+`make paper` regenerates the tables, checks the declaration index and theorem axioms, and compares the BibTeX and standalone [Hexagon](paper/hexagon_meta.json) builds. The checker prints the current declaration and theorem counts. Run `python3 -B paper/check_sources.py --audit --lean-only` to also compare emitted relations and replay Rust receipt fixtures in Lean.
 
 ## License
 

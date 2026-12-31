@@ -1,4 +1,4 @@
-\section{Formal Results and Limitations}\label{sec:formal}
+\section{Formal Results and Implementation Checks}\label{sec:formal}
 
 \Cref{tab:status} separates three different inputs to the proofs.
 The interactive extractor starts with a prover it can reset.
@@ -15,17 +15,17 @@ Object & Conclusion & Status\\\midrule
 Circuit rows & DAG with ports, cycle coverage, SSA identities and block retirement & Machine-checked\\
 Interactive fold & Theorems 1--3, dense and tensor clearing, finite runners, shared blocks & Machine-checked\\
 Completeness & B4 response tail for fixed binary rows, $K=1{,}024$ & Machine-checked\\
- & Tensor eighth moment and combined guard bound & Machine-checked\\
+ & Joint B4 codecs, stepped folds, lookup draws and conditional retries & Machine-checked\\
 Fiat--Shamir & Two-query guessing for Gram in a finite classical oracle & Machine-checked\\
 Polynomial openings & Digit batching and sumcheck round bounds separately, conditional fork extraction & Machine-checked\\
  & Fixed-table degree-9/5 check with a binary top plane & Machine-checked\\
-Receipts & Direct byte predicates, conditional direct and folded special soundness & Machine-checked\\
+Receipts & Direct predicates, folded decoding and replay through Gram draws & Machine-checked\\
 Hiding & Mask bijections, conditional drift, support budgets, passive view and clamp tails & Machine-checked\\
 Quantum oracle & False-statement bounds in the specified public-check games & Machine-checked\\
 Applications & Causal panels, Q20 certificates, direct child acceptance and history validity & Machine-checked\\
 Parameters & Dimensions, radii and no-wrap inequalities & Machine-checked\\
 Key distribution & Concrete lattice hardness, slot collision law and hash idealization & External assumptions\\
-Serialized folded proof & Extraction of the requisite trees from one accepting byte transcript & Not proved\\
+Folded extraction & Special soundness given consistent openings and fork evidence & Machine-checked\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -50,12 +50,12 @@ At $T\ge146\cdot255^{18}$ and $W_f+1\ge2^{136}$ the interactive statistical sum 
 For shared dense blocks both the two-attempt and Wald bounds hold.
 In the clear game, checking the extracted matrix against the actual header and anchor responses preserves the per-key Wald bound. This route derives the selector equations without selector queries. Bundle validity additionally requires compiler alignment and separated link identities.
 \emph{Assumptions.} A nonempty finite key list, a resettable classical tape, the margins \eqref{eq:radii}, coprime nonzero differences and the stated independent coin laws.
-\emph{Not covered.} Wall time, quantum rewinding and an implementation of independent tensor draws by a concrete hash.
+The cost counts classical oracle calls. Independence is a property of the game.
 
 \paragraph{Completeness.}
-\emph{Statement.} Over $N_Z$ binary rows, \code{b4_k1024_response_completeness} gives a total charge of at most $18N_Z2^{-35}$ for the response cap. For one zero-padded table, \code{b4_joint} combines both codecs at the threshold $523{,}776$ of \cref{sec:fold}.
-\emph{Assumptions.} Rows fixed before the challenges, independent signed-byte columns and independent bit-difference factors.
-\emph{Not covered.} A joint failure rate for all commitment layers and terminal retries, or privacy of a witness-dependent abort.
+For one padded binary table with $K=1{,}024$, \code{b4_completion} adds the cost of narrowing, exceptional lookup draws, terminal retries and fatal errors to the two codec terms of \cref{sec:fold}.
+For $d\ge1$ folds the narrowing charge is $d/2^{72}$ up to $2^{27}$ initial digit rings. Above that threshold only the first fold pays $1/8$ in place of $2^{-72}$, up to $2^{29}$ rings.
+The theorem takes the packing constraints, ideal conditional draw laws and a per-attempt bound including sampler error and final checks as inputs. An abort can depend on the witness.
 
 \subsection{From Transcripts to Openings}
 
@@ -63,7 +63,7 @@ In the clear game, checking the extracted matrix against the actual header and a
 \emph{Statement.} The probability of accepting a Fiat--Shamir Gram transcript is bounded by $Q^2$ times the mean of extraction success, statistical error and both collision probabilities added together.
 An early prediction of a projection costs at most another $Q^2\delta$.
 \emph{Assumptions.} A deterministic prover, independent finite answer tapes, first-occurrence indexing including verifier lookups, linked query positions and maximum projection atom $\delta$.
-\emph{Not covered.} Deriving this replay model or the PCS extraction trees from the serialized BLAKE3 transcript.
+The ideal tapes model the two Gram queries. Concrete BLAKE3 replay checks the resulting byte schedule.
 
 \paragraph{Ring and digit checks.}
 \emph{Statement.} The prime, splitting maps, small-unit criteria, quotient lifts and three constant-term checks give the algebra of \cref{sec:closure}.
@@ -74,16 +74,14 @@ The quartic check costs $(6n+5)/p^4$. With a binary top plane and one fresh endp
 \paragraph{Stepped commitments.}
 \emph{Statement.} \code{Stepped.bottom_up} derives valid planes and opening equations throughout the tree. A different digit-valid inner opening gives a kernel vector with infinity norm at most $66{,}048<p/2$. The leaf alternative has a separate squared-norm budget.
 \emph{Assumptions.} Both child plane arrays agree with the corresponding fork inputs. Every internal node satisfies the subtracted commitment equation and coordinatewise $P_4=0$ after division by the challenge difference. Differences are nonzero with coefficient magnitudes at most four, including at the leaf. The leaf equations share a recovered high bin. Extracted data have magnitude at most $16{,}384$.
-For decoded leaf pairs with distinct residues modulo four, \code{receipt_binding} separately allows differences up to 62. Its tighter bound assumes the two convolution operator bounds.
-\emph{Not covered.} Deriving these operator bounds from the fixed-point verifier or substituting them throughout the tree.
+For decoded leaf pairs with distinct residues modulo four, \code{receipt_binding} handles differences up to 62 separately. Lean tests each operator bound exactly by integer elimination on $b^2 I-M^\top M$ for the convolution matrix $M$ and cap $b$. This extra test discharges the tighter leaf bound without assuming equivalence to the Rust fixed-point gate.
 
 \paragraph{Direct and folded receipts.}
-\emph{Statement.} Successful direct execution implies the parsing, transcript, codec, sumcheck, lift and norm predicates in \code{Splf60V2Acceptance}.
-With rewinds, \code{receipt_tables_or_collision} yields valid direct tables or a short collision.
-For structured folded modes 3 and 5, \code{folded_receipt_tables_or_msis_collision} identifies the centered Gram extraction with the range witness, proves local table validity and the response mixture, or yields a PCS or initial-key collision.
-\emph{Assumptions.} Direct mode requires a bound statement, a short cleared fork, short same-image views, exact batched identities at more than $2^r$ distinct nonzero challenges for $r$ rounds, coverage and headroom.
-The folded result needs compatible trees, signs, common earlier data and exact selector and fold checks. In a two-table PM60 instance, \code{linked_field_receipt} lifts field checks on selectors, aligns all 18 responses and recovers the public rows and their copy link given six block checks per response, padding checks and link forks.
-\emph{Not covered.} Constructing these rewinds from folded bytes, or extraction from direct acceptance alone.
+Direct acceptance implies \code{Splf60V2Acceptance}. Given a bound statement, short compatible openings, compiler coverage, headroom and exact identities at more than $2^r$ distinct nonzero challenges for $r$ rounds, \code{receipt_tables_or_collision} yields valid local tables or a collision.
+
+In the wide PM60 example, $2{,}049$ and $1{,}025$ rows share a one-bit copy. All input wires are public. \code{public_rows} reconstructs the bundle from a framed statement and this public comparison. In the clear resampling game the port equations fix the entire witness. The loss beyond checked extraction is bounded by $1024/255^{18}+\eG<2^{-133}$ at each key.
+
+\code{opened_rows} uses the tensor and all 18 fold columns replayed from the bytes. It establishes the same bundle and response equations, or a collision, given compatible opening trees, sign, padding, six local image checks per response and field selector checks. The general private-witness result still requires these rewinds and separated link checks. Deriving them from a serialized proof remains open.
 
 \paragraph{Parameters and estimator convention.}
 \emph{Statement.} The rank-$\factBfourRank{}$ B4 margins, the rank-$\factPcsRank{}$ key prefixes and the $\factLeafTotal{}$-ring multi-column budget follow from the rank records and the separate \code{LogUp12} layout.
@@ -137,10 +135,11 @@ In the history scheme \code{history_valid} derives a valid chain and an accumula
 
 \subsection{Implementation Bindings}
 
-\emph{Statement.} The following interfaces connect the formal objects to programs.
+\emph{Statement.} The release checks include the following comparisons.
 \begin{enumerate}
-\item The Lean emitters produce \code{sha256}, \code{blake3}, \code{simon128}, \code{keccak}, \code{rv64im} and \code{direct-digest} bundles for byte comparison with the distributed \code{.srel} files.
-\item For \code{columns = 1}, \code{ReceiptAudit.lean} runs the executable verifier on a Rust receipt, its key, three rows and targets for each tag 1--4. The differential check compares decisions on each original and 25 single-bit variants per tag.
+\item The seven Lean outputs match the distributed \code{.srel} files byte for byte, including \code{osaka_evm} and \code{direct-digest}.
+\item \code{ReceiptAudit.lean} compares four direct Rust receipts and 25 single-bit variants per tag.
+\item \code{FoldedReceiptAudit.lean} compares SIMON PM60, SHA-256 B4 and the wide PM60 copy. Lean checks the public digests, wire fields, draws through Gram, all $42{,}240$ response coefficients, carry hints, full norm and nonce. Rust supplies the public layout, terminal key, terminal anchor and three tie images. There are eight negative controls per receipt.
 \item \code{spliff_v03_deployed_parameters} in \code{ConfidenceTheorems.lean} concerns Lean records for modes 1, 3 and 5. A separate source check compares ranks, tensor rows, widths and profile tuples with Rust. Replay dispatch adds mode 0.
 \item \code{heterogeneous_schedule_invariance} uses assembly by panel index. Deleting zero terms preserves the dot product as a function, hence every deterministic output on the same tape.
 \item The sBPFv3 arithmetic compilation and local execution records belong to Sinter~\cite{sinter}.

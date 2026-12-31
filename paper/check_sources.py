@@ -301,9 +301,10 @@ def lean_audit(text, full):
         with tempfile.TemporaryDirectory() as tmp:
             run("lake", "env", "lean", "--run", "Spliff/Srel.lean", tmp)
             run("lake", "env", "lean", "--run", "EmitDirect.lean", tmp)
-            for key in ("direct-digest", "sha256", "blake3", "simon128", "keccak", "rv64im"):
+            for key in ("direct-digest", "sha256", "blake3", "simon128", "keccak", "rv64im", "osaka_evm"):
                 name = key + ".srel"
                 check((Path(tmp) / name).read_bytes() == (root / "srel" / name).read_bytes(), name)
+            print("PASS all seven emitted SREL bundles match the distributed files")
             run(
                 "cargo",
                 "run",

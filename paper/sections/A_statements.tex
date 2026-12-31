@@ -151,12 +151,12 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Checked extraction}{WholeSystemSecurity.RewindBridge}{RewindBridge}{interactive_bundle_soundness}
 \entry{Joint codecs}{ProjectionCodec}{ProjectionCodec}{b4_joint}
 \entry{B4 runner}{ConfidenceTheorems}{ConfidenceTheorems}{explicit_b4_operational_rewinding}
-\entry{Response entry}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_per_coordinate_completeness}
+\entry{Joint completion}{JointCompletion}{JointCompletion}{b4_completion}
 \entry{Response matrix}{CompletenessProofs.B4Tail}{CompletenessProofs}{b4_k1024_response_completeness}
 \entry{Theorem 2}{InteractiveRewinding}{InteractiveRewinding}{theorem2_strict_deterministic_affine_extraction}
 \entry{Wald uniqueness}{InteractiveRewinding}{InteractiveRewinding}{wald_repeat_until_complete_linear_uniqueness}
 \entry{Theorem 3 (finite fuel)}{InteractiveRewinding}{InteractiveRewinding}{theorem3_operational_wald_linear_knowledge_soundness}
-\entry{General projection}{InteractiveRewinding}{InteractiveRewinding}{theorem3_operational_wald_linear_knowledge_soundness_of_clearing}
+\entry{Public mixed game}{WholeSystemSecurity.MixedRewind}{MixedRewind}{acceptance_bound}
 \entry{Timeout budget}{InteractiveRewinding}{InteractiveRewinding}{operational_error_lt_2neg133}
 \entry{Theorem $3'$}{SingleRingZeroBridge}{SingleRingZeroBridge}{shared_block_theorem3_prime_knowledge_soundness}
 \entry{8-slot splitting}{SingleRingZeroBridge}{P60}{p60_eight_slot_splitting}
@@ -246,8 +246,8 @@ Result & Namespace & File & Declaration\\\midrule
 \entry{Gram oracle}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_gram_rom_extraction}
 \entry{Early query}{WholeSystemSecurity.ClassicalROM}{WholeSystemSecurity}{fiat_shamir_any_order}
 \entry{Direct conditional forks}{WholeSystemSecurity.Direct}{WholeSystemSecurity}{receipt_tables_or_collision}
-\entry{Terminal budgets}{TerminalBridge}{TerminalBudget}{receipt_binding}
-\entry{Opened-root consistency}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{opened_root_sound}
+\entry{Exact operator}{TerminalBridge.OperatorCertificate}{OperatorCertificate}{binding}
+\entry{Linked field replay}{FoldedBinding}{FoldedBinding}{opened_rows}
 \entry{Folded special soundness}{WholeSystemSecurity.Radix}{WholeSystemSecurity}{folded_receipt_tables_or_msis_collision}
 \entry{Tag 2 multi-column}{WholeSystemSecurity.Radix.LogUp12}{WholeSystemSecurity}{response_floor}
 \bottomrule
@@ -255,12 +255,17 @@ Result & Namespace & File & Declaration\\\midrule
 \end{table*}
 
 \begin{table*}[p]
-\caption{Hiding, quantum games and applications. Source paths are relative to the library directory.}\label{tab:lean_apps}
+\caption{Folded bytes, hiding, quantum games and applications.}\label{tab:lean_apps}
 \fontsize{7.4}{9.4}\selectfont\setlength{\tabcolsep}{2.5pt}
 \renewcommand{\arraystretch}{1.02}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.18\textwidth}>{\raggedright\arraybackslash}p{.216\textwidth}>{\raggedright\arraybackslash}p{.168\textwidth}Y@{}}
 \toprule
 Result & Namespace & File & Declaration\\\midrule
+\entry{Folded wire}{SinterVerifier.Splf60V2}{FoldedWire}{folded_terminal_agreement}
+\entry{Gram replay}{FoldedPrefix}{FoldedPrefix}{replay_exact}
+\entry{Byte binding}{FoldedBinding}{FoldedBinding}{read_sound}
+\entry{Nonce and norm}{FoldedBinding}{FoldedBinding}{finish_sound}
+\entry{Public copy}{FoldedBinding}{FoldedBinding}{public_rows}
 \entry{Quaternary pad}{ZK}{ZeroKnowledge}{quaternary_layer_exact}
 \entry{Libra \texttt{Fp3} bij.}{ZK}{ZeroKnowledge/Base}{libra_simulator_exact_bijection}
 \entry{Supplied pad gap}{ZK}{ZeroKnowledge/Base}{concrete_zk_simulator_mlwe_reduction}

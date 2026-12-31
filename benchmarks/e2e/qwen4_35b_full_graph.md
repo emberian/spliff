@@ -58,7 +58,7 @@ The T = 1 receipt is **24,234,394 bytes**. Its SHA-256 is `e06138f393100e11fb6fe
 | Wasm32 SIMD128, Node 26.13 | 217.941539 s | 25/25 |
 | Wasm64 SIMD128, Node 26.13 | 160.545505 s | 25/25 |
 
-Each reader accepted the same packet on a single pinned Linux CPU. The [same-VM checks on Colab](colab_gpu_qwen4_35b.md) measured 161.372 s native and 312.474 s with Wasm32 SIMD128. The timings exclude the mutation sweep. Wasm read 4,086 pages during acceptance and also rejected changed model, prompt, output, route, boundary and page data. The full-graph worker in mistral.rs independently read the same packet and returned the same IDs.
+Each reader accepted the same packet on a single pinned Linux CPU. The [same-VM checks on Google Colaboratory](a100_gpu_qwen4_35b.md) measured 161.372 s native and 312.474 s with Wasm32 SIMD128. The timings exclude the mutation sweep. Wasm read 4,086 pages during acceptance and also rejected changed model, prompt, output, route, boundary and page data. The full-graph worker in mistral.rs independently read the same packet and returned the same IDs.
 
 On the 48-vCPU Linux build host, the CPU worker in mistral.rs also generated its own compact receipt for the same request with four Rayon threads. It took 363.227423 s to generate and prove one token (0.0027531 tok/s) and 117.459747 s for self-verification. Its 24,234,997-byte receipt has SHA-256 `5b00345bdc44505eace0f899760644422fc57394f357e5f243e74ba9cf3d32fc`. Its statement was byte-identical to the CUDA statement. The Spliff CLI independently accepted that CPU receipt in 139.449235 s on one core and rejected 25/25 receipt mutations. These runs used the same proof layout and separate randomness.
 
@@ -70,7 +70,7 @@ The explicit token format costs `40 + 4 × (prompt length + T)` bytes. The maxim
 
 ## Reproduction
 
-Use the authenticated two-shard directory described in the [reference](qwen4_full_reference.md). The measured GPU was an A100-SXM4-40GB with driver 580.82.07. The native binary identified its build commit as unknown. The Colab CPU was shared with independent CPU readers. These are single proof measurements, with no peak bandwidth claim.
+Use the authenticated two-shard directory described in the [reference](qwen4_full_reference.md). The measured GPU was an A100-SXM4-40GB with driver 580.82.07. The native binary identified its build commit as unknown. The CPU on the Google Colaboratory VM was shared with independent CPU readers. These are single proof measurements, with no peak bandwidth claim.
 
 ```sh
 export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16

@@ -19,9 +19,9 @@ The [integer Qwen4 block benchmark](qwen4_blocks.md) proves all 40 layers
 for each supplied token in one folded receipt, with standalone native and
 Wasm readers and authenticated full-width matrix openings.
 
-The [Colab A100 comparison](colab_gpu_qwen4_35b.md) measures llama.cpp
+The [Google Colaboratory A100 comparison](a100_gpu_qwen4_35b.md) measures llama.cpp
 decode and prefill, CUDA dense local checks through 4,096 inputs, and
-standalone integer MoE receipts for one and 64 inputs. Its [CSV](colab_gpu_qwen4_35b.csv)
+standalone integer MoE receipts for one and 64 inputs. Its [CSV](a100_gpu_qwen4_35b.csv)
 includes the individual timings and CUDA breakdowns.
 
 The [streaming co-inference benchmark](co_inference_4096.md) uses 64

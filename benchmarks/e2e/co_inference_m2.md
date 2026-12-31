@@ -210,7 +210,7 @@ Run on macOS with Metal 4 and Accelerate from the repository root.
 Use a fresh directory for the three checkpoint outputs.
 
 ```sh
-export CARGO_TARGET_DIR=/Users/ember/claude-tmp/w115-m2-target
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUSTC_WRAPPER=sccache RAYON_NUM_THREADS=12
 export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 cargo build --release -p spliff-cli --bin spliff --example co_inference_m2
