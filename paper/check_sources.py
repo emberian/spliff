@@ -190,14 +190,14 @@ def arithmetic():
     )
 
 
-def run(*args, stdin=None, reject=False):
+def run(*args, stdin=None, reject=False, extra_env=None):
     result = subprocess.run(
         args,
         check=False,
         cwd=lean,
         input=stdin,
         text=True,
-        env={"LEAN_NUM_THREADS": "2", **os.environ},
+        env={"LEAN_NUM_THREADS": "2", **os.environ, **(extra_env or {})},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -321,6 +321,18 @@ def lean_audit(text, full):
             for tag in range(1, 5):
                 check(f"tag {tag} accepted, 25 mutations rejected" in receipts, receipts[-2000:])
             print("PASS Rust and Lean agree on 4 direct receipts and 100 single-bit mutations")
+            run(
+                "cargo", "run", "--locked", "--release", "-p", "spliff-prover",
+                "--features", "folded-profile", "--example", "folded_audit", "--", tmp,
+            )
+            folded = run(
+                "lake", "env", "lean", "FoldedReceiptAudit.lean",
+                extra_env={"SPLIFF_FOLDED_FIXTURES": tmp},
+            )
+            check("warning:" not in folded, folded[-2000:])
+            for case in ("simon128 columns=3 K=128", "sha256 columns=5 K=1024", "linked columns=3 K=1024"):
+                check(f"{case} response=42240 match, 8 negative controls" in folded, folded[-2000:])
+            print("PASS 3 folded fixtures, prefix replay, terminal response, nonce and 24 negative controls")
     return total, len(names)
 
 

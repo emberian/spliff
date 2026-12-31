@@ -17,6 +17,10 @@ test-hooks = []
 name = "folded_profile"
 required-features = ["folded-profile"]
 
+[[example]]
+name = "folded_audit"
+required-features = ["folded-profile"]
+
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
 spliff-verify = { workspace = true, features = ["std"] }

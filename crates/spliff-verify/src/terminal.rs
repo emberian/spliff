@@ -457,6 +457,10 @@ pub(crate) struct LeafAExtra<'a> {
 /// Checked response including the implicit error in the identity block.
 #[derive(Default)]
 pub struct OpeningSummary {
+    /// Public inputs to the final nonce hash, for independent replay.
+    /// Captured only after the prover-supplied digest has matched.
+    #[cfg(feature = "folded-profile")]
+    pub nonce_inputs: Option<([u8; 32], TieRings)>,
     /// Signed coefficients of the masked response followed by the
     /// reconstructed error. These are derivable from the public proof.
     pub response: Vec<i64>,
@@ -599,6 +603,8 @@ pub(crate) fn verify_and_summarize<'a>(
             h.update(encoded.as_flattened());
         }
         *out = OpeningSummary {
+            #[cfg(feature = "folded-profile")]
+            nonce_inputs: Some((anchor, tie)),
             response,
             target,
             target_digest: *h.finalize().as_bytes(),

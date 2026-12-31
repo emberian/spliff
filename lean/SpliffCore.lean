@@ -41,12 +41,30 @@ import Spliff.AttentionRounding
 import Spliff.ProjectionCodec
 import Spliff.TerminalBudget
 import Spliff.FoldedComposition
+import Spliff.FoldedBinding
+import Spliff.MixedRewind
+import Spliff.JointCompletion
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
 
 -- Hand-named declarations plus an exhaustive check for generated proofs.
 #assert_std_axioms
+  Spliff.SinterVerifier.Splf60V2.folded_terminal_agreement
+  Spliff.FoldedPrefix.replay_exact
+  Spliff.FoldedBinding.read_sound
+  Spliff.FoldedBinding.finish_sound
+  Spliff.FoldedBinding.linked_sound
+  Spliff.FoldedBinding.public_rows
+  Spliff.FoldedBinding.opened_rows
+  Spliff.TerminalBridge.OperatorCertificate.check_iff
+  Spliff.TerminalBridge.OperatorCertificate.binding
+  Spliff.WholeSystemSecurity.MixedRewind.compiles
+  Spliff.WholeSystemSecurity.MixedRewind.acceptance_bound
+  Spliff.WholeSystemSecurity.MixedRewind.statistical_error
+  Spliff.WholeSystemSecurity.MixedRewind.linked_output
+  Spliff.JointCompletion.b4_completion
+  Spliff.JointCompletion.path_uniform
   Spliff.ProjectionCodec.b4_joint
   Spliff.ProjectionCodec.physical_readout
   Spliff.TerminalBridge.receipt_binding
