@@ -65,7 +65,7 @@ struct Input {
     const Params *params;
     const L *digits;
     const F *high,*tau;
-    U data, padded, pads, reserved;
+    U data, padded, pads, pitch;
     D F linear(U i) const {
         U ring=i/64;
         if (ring<data) return high[ring]*params->scale*params->low[i%64];

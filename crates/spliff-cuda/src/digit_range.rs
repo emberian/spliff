@@ -25,9 +25,39 @@ struct Range<'a> {
     quads: Vec<[E4; 2]>,
 }
 
+// Send two short factors per equality table. Their outer product is
+// formed directly in device memory, in little-endian variable order.
+pub(super) fn from_points<'a>(
+    digits: &'a Digits<'_>,
+    linear: &spliff_verify::pcs::layers::Linear<'_>,
+    low: &[E4],
+    tau_lo: &[E4],
+    tau_point: &[E4],
+) -> Proof<Box<dyn DigitRange + 'a>> {
+    use spliff_verify::tensor_bin1::eq_e4;
+    let point = linear.point.get(6..).ok_or(ProveError::Layout)?;
+    if point.len() > tau_point.len() || tau_point.len() > MAX_LOGICAL_RINGS.ilog2() as usize {
+        return Err(ProveError::Unsupported);
+    }
+    let (a, b) = point.split_at(point.len() / 2);
+    let (c, d) = tau_point.split_at(tau_point.len() / 2);
+    prepare(
+        digits,
+        Radix4Weights {
+            linear,
+            low,
+            tau_lo,
+            high: &eq_e4(a),
+            tau_hi: &eq_e4(c),
+        },
+        Some((&eq_e4(b), &eq_e4(d))),
+    )
+}
+
 pub(super) fn prepare<'a>(
     digits: &'a Digits<'_>,
     weights: Radix4Weights<'_>,
+    outer: Option<(&[E4], &[E4])>,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
     let Radix4Weights {
         linear,
@@ -36,15 +66,17 @@ pub(super) fn prepare<'a>(
         tau_hi,
         tau_lo,
     } = weights;
-    let rings = tau_hi.len();
+    let (h_outer, t_outer) = outer.unwrap_or_default();
+    let rings = tau_hi.len() * t_outer.len().max(1);
+    let high_len = high.len() * h_outer.len().max(1);
     let pads = linear.pads.len();
     let physical = digits.rings / 8;
     if !rings.is_power_of_two()
-        || !(128..=1 << 24).contains(&rings)
+        || !(128..=MAX_LOGICAL_RINGS).contains(&rings)
         || low.len() != 64
         || tau_lo.len() != 64
-        || high.len() < linear.shape.data
-        || high.len() > rings
+        || high_len < linear.shape.data
+        || high_len > rings
         || pads > 64
         || physical > rings
         || physical != linear.shape.data + pads
@@ -53,19 +85,20 @@ pub(super) fn prepare<'a>(
     }
     let engine = digits.storage.engine;
     let header = 256 + 18;
-    let params = header + 128 + 1 + 64 * pads;
+    let factors = header + 128 + 1 + 64 * pads;
+    let params = factors + outer.map_or(0, |(h, t)| high.len() + h.len() + tau_hi.len() + t.len());
     let meta = Allocation::new(
         engine,
-        (params + high.len() + rings + 3 + 2 * CODES) * BYTES + (2 * rings + 2) * 4,
+        (params + high_len + rings + 3 + 2 * CODES) * BYTES + (2 * rings + 2) * 4,
     )?;
     let base = meta.ptr;
     let high_ptr = base + (params * BYTES) as u64;
-    let tau = high_ptr + (high.len() * BYTES) as u64;
+    let tau = high_ptr + (high_len * BYTES) as u64;
     let extra = tau + (rings * BYTES) as u64;
     let bins = extra + (3 * BYTES) as u64;
     let index = bins + (2 * CODES * BYTES) as u64;
     let slot = index + ((rings + 2) * 4) as u64;
-    let compact = Compact {
+    let mut compact = Compact {
         input: Input {
             params: base,
             digits: digits.storage.ptr,
@@ -74,7 +107,7 @@ pub(super) fn prepare<'a>(
             data: linear.shape.data as u32,
             padded: (physical * 64) as u32,
             pads: pads as u32,
-            reserved: 0,
+            pitch: 32,
         },
         index,
         slot,
@@ -99,13 +132,22 @@ pub(super) fn prepare<'a>(
                 &linear.scale.0,
                 limbs(linear.pads.as_flattened()),
                 limbs(high),
+                limbs(h_outer),
                 limbs(tau_hi),
+                limbs(t_outer),
             ],
         )?;
         gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
         gpu.start_interval("digit_mark")?;
         launch!(gpu,@mark,[compact.rings/4,1,1],128,compact,gpu.invalid);
-        launch!(gpu,@scale,[compact.rings/128,1,1],128,compact);
+        if outer.is_some() {
+            let expand = gpu.d.function(c"digit_weights")?;
+            let ptr = base + (factors * BYTES) as u64;
+            launch!(gpu,@expand,[compact.rings/128,1,1],128,compact,ptr,
+                high.len() as u32,h_outer.len() as u32,tau_hi.len() as u32);
+        } else {
+            launch!(gpu,@scale,[compact.rings/128,1,1],128,compact);
+        }
         let blocks = (compact.rings / 128).min(4096);
         launch!(gpu,@missing,[blocks,3,1],128,compact,gpu.tile);
         launch!(gpu,@reduce,[1,3,1],128,gpu.tile,blocks,extra);
@@ -129,13 +171,29 @@ pub(super) fn prepare<'a>(
         gpu.complete();
         Ok((active, quads))
     })?;
-    // W only, one element per pair of logical coefficients. The ring
-    // tail needs three elements per ring once all six low bits are bound.
-    let bytes = (active as usize * 32 + 3 * rings) * BYTES;
+    // On wide inputs regenerate the first low fold from the lookup table.
+    // Materialize only the second fold, at 16 field elements per live ring.
+    // Try the same plan before host replay on smaller cards under pressure.
+    let bytes = |pitch: u32| (active as usize * pitch as usize + 3 * rings) * BYTES;
+    let normal = if outer.is_some() || rings > 1 << 24 {
+        Err(ProveError::Unsupported)
+    } else {
+        Allocation::new(engine, bytes(32))
+    };
+    let values = match normal {
+        Err(ProveError::Unsupported) => {
+            compact.input.pitch = 16;
+            Allocation::new(engine, bytes(16))?
+        }
+        result => result?,
+    };
     if std::env::var_os("SPLIFF_CUDA_TIMINGS").is_some() {
-        eprintln!("cuda digit_range active={active} rings={rings} values_bytes={bytes}");
+        eprintln!(
+            "cuda digit_range active={active} rings={rings} pitch={} values_bytes={}",
+            compact.input.pitch,
+            bytes(compact.input.pitch)
+        );
     }
-    let values = Allocation::new(engine, bytes)?;
     Ok(Box::new(Range {
         meta,
         values,
@@ -159,7 +217,8 @@ impl DigitRange for Range<'_> {
     ) -> Proof<E4> {
         let c = &self.compact;
         let w = self.values.ptr;
-        let rows = w + u64::from(self.active) * 32 * BYTES as u64;
+        let pitch = c.input.pitch;
+        let rows = w + u64::from(self.active) * u64::from(pitch) * BYTES as u64;
         self.meta.phase("range", |gpu| {
             let third = gpu.d.function(c"digit_third")?;
             let low = gpu.d.function(c"digit_low")?;
@@ -171,8 +230,9 @@ impl DigitRange for Range<'_> {
             let reduce = gpu.d.function(c"range_reduce")?;
             gpu.begin()?;
             gpu.stage_u64s(self.meta.ptr, [limbs(table), limbs(factors.as_flattened())])?;
-            let mut fixed = [E4::ZERO; 5];
-            let mut challenge = |gpu: &mut Session, blocks: u32, first: bool| -> Result<()> {
+            let mut fixed = [E4::ZERO; 6];
+            let fixed_len = if pitch == 16 { 6 } else { 5 };
+            let mut challenge = |gpu: &mut Session, blocks: u32, width: u32| -> Result<()> {
                 gpu.start_interval("range_reduce")?;
                 launch!(gpu,@reduce,[1,6,1],128,gpu.tile,blocks,gpu.ring);
                 gpu.end_interval()?;
@@ -182,17 +242,20 @@ impl DigitRange for Range<'_> {
                     gpu.complete();
                     return Err("range sumcheck rejected".into());
                 };
-                if first {
+                if width == 0 {
                     fixed[..4].copy_from_slice(&next)
                 } else {
-                    fixed[4] = next[0]
+                    fixed[4] = next[0];
+                    if width == 64 {
+                        fixed[5] = next[0];
+                    }
                 }
-                gpu.stage_u64s(gpu.program, [limbs(&fixed)])
+                gpu.stage_u64s(gpu.program, [limbs(&fixed[..fixed_len])])
             };
             gpu.start_interval("digit_third")?;
             launch!(gpu,@third,[512,6,1],128,c.input,self.bins,gpu.tile);
             gpu.end_interval()?;
-            challenge(gpu, 512, true)?;
+            challenge(gpu, 512, 0)?;
             let lut = gpu.projection;
             let pads = c.input.pads;
             launch!(gpu,@low,[512,1,1],128,c.input.params,gpu.program,pads,0u32,lut);
@@ -202,9 +265,11 @@ impl DigitRange for Range<'_> {
                 gpu.start_interval("digit_grid")?;
                 launch!(gpu,@grid,[blocks,1,1],128,*c,lut,w,gpu.program,width,pairs,gpu.tile);
                 gpu.end_interval()?;
-                challenge(gpu, blocks, false)?;
+                challenge(gpu, blocks, width)?;
                 gpu.start_interval("digit_bind")?;
-                launch!(gpu,@fold,[pairs.div_ceil(128),1,1],128,*c,lut,w,gpu.program,width,pairs);
+                if width / 2 <= pitch {
+                    launch!(gpu,@fold,[pairs.div_ceil(128),1,1],128,*c,lut,w,gpu.program,width,pairs);
+                }
                 launch!(gpu,@low,[((pads+2)*width/2).div_ceil(128),1,1],128,c.input.params,gpu.program,pads,width,lut);
                 gpu.end_interval()?;
             }
@@ -216,7 +281,7 @@ impl DigitRange for Range<'_> {
                 gpu.start_interval("range_grid")?;
                 launch!(gpu,@upper,[blocks,6,1],128,c.input,gpu.program,rows,stride,pairs,gpu.tile);
                 gpu.end_interval()?;
-                challenge(gpu, blocks, false)?;
+                challenge(gpu, blocks, 1)?;
                 gpu.start_interval("range_bind")?;
                 launch!(gpu,@upper_fold,[pairs.div_ceil(128),1,1],128,c.input,gpu.program,rows,stride,pairs);
                 gpu.end_interval()?;

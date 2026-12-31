@@ -134,6 +134,15 @@ extern "C" __global__ void digit_scale(Compact c) {
     U i=blockIdx.x*128+threadIdx.x;
     if (i<c.in.data) const_cast<F *>(c.in.high)[i]=c.in.high[i]*c.in.params->scale;
 }
+// The high and tau points can differ in length when pads cross a power
+// of two. Only the data prefix of high is used, tau covers every slot.
+extern "C" __global__ void digit_weights(Compact c,const F *f,U a,U b,U d) {
+    U i=blockIdx.x*128+threadIdx.x;
+    if (i<c.in.data)
+        const_cast<F *>(c.in.high)[i]=(f[i%a]*f[a+i/a])*c.in.params->scale;
+    f+=a+b;
+    const_cast<F *>(c.in.tau)[i]=f[i%d]*f[d+i/d];
+}
 extern "C" __global__ void digit_missing(Compact c,F *out) {
     U t=blockIdx.y;
     F v={};
@@ -142,8 +151,8 @@ extern "C" __global__ void digit_missing(Compact c,F *out) {
     emit(v,out);
 }
 
-// Two unsigned 32-bit halves per limb. There are at most 2^30 entries,
-// so atomics cannot wrap. Shard the common near-zero codes across CTAs.
+// At most (2^25 + 2) * 64 entries including the two sentinel slots.
+// A sum of unsigned 32-bit halves fits u64 even for a single hot bin.
 constexpr U SHARDS=256;
 constexpr U CODES=65536;
 D U shard(U id) { return (id+16)&0x3fff; }
@@ -210,8 +219,11 @@ extern "C" __global__ void digit_low(Params *p,const F *fixed,U pads,U width,F *
     *q=mix(*q,q[stride],fixed[4]);
 }
 
-D F value(Compact c,const F *lut,const F *w,U s,U k,U width) {
-    return width==64 ? lut[c.code(s,k)]:w[s*32+k/2];
+D F value(Compact c,const F *lut,const F *w,const F *fixed,U s,U k,U width) {
+    if (width==64) return lut[c.code(s,k)];
+    if (width==32 && c.in.pitch==16)
+        return mix(lut[c.code(s,k)],lut[c.code(s,k+1)],fixed[5]);
+    return w[s*c.in.pitch+(k*c.in.pitch)/64];
 }
 
 // Read a pair once for all six evaluations. Affine increments replace
@@ -222,8 +234,8 @@ extern "C" __global__ void digit_grid(Compact c,const F *lut,const F *w,const F 
     U stride=64/width;
     for (U i=blockIdx.x*128+threadIdx.x;i<pairs;i+=gridDim.x*128) {
         U s=(2*i)/width,k=(2*i%width)*stride;
-        Row x={c.weight(s,k,false),value(c,lut,w,s,k,width),c.weight(s,k,true)};
-        Row d={c.weight(s,k+stride,false)-x.l,value(c,lut,w,s,k+stride,width)-x.w,
+        Row x={c.weight(s,k,false),value(c,lut,w,fixed,s,k,width),c.weight(s,k,true)};
+        Row d={c.weight(s,k+stride,false)-x.l,value(c,lut,w,fixed,s,k+stride,width)-x.w,
                c.weight(s,k+stride,true)-x.eq};
 #pragma unroll 1
         for (U t=0;t<6;t++) {
@@ -242,8 +254,8 @@ extern "C" __global__ void digit_bind(Compact c,const F *lut,F *w,const F *fixed
     U i=blockIdx.x*128+threadIdx.x;
     if (i>=pairs) return;
     U stride=64/width,s=(2*i)/width,k=(2*i%width)*stride;
-    F a=value(c,lut,w,s,k,width),b=value(c,lut,w,s,k+stride,width);
-    w[s*32+k/2]=mix(a,b,fixed[4]);
+    F a=value(c,lut,w,fixed,s,k,width),b=value(c,lut,w,fixed,s,k+stride,width);
+    w[s*c.in.pitch+(k*c.in.pitch)/64]=mix(a,b,fixed[4]);
 }
 
 extern "C" __global__ void digit_restore(Compact c,const F *w,Row *rows) {
@@ -251,7 +263,7 @@ extern "C" __global__ void digit_restore(Compact c,const F *w,Row *rows) {
     if (i>=c.rings) return;
     F l=i<c.in.data ? c.in.high[i]*c.in.params->low[0] :
         i-c.in.data<c.in.pads ? reinterpret_cast<const F *>(c.in.params+1)[64*(i-c.in.data)]:F{};
-    rows[i]=Row{l,w[c.slot[i]*32],c.in.tau[i]*c.in.params->tau[0]};
+    rows[i]=Row{l,w[c.slot[i]*c.in.pitch],c.in.tau[i]*c.in.params->tau[0]};
 }
 } // namespace radix4
 

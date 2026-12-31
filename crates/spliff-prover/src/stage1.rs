@@ -733,6 +733,25 @@ pub trait DigitsHandle {
 
     /// Reserve the whole reduction before the host mutates the transcript.
     fn range(&self, weights: Radix4Weights<'_>) -> Result<Box<dyn DigitRange + '_>, ProveError>;
+
+    /// Large streamed layers can evaluate the two ring equality vectors
+    /// one device shard at a time. Contiguous backends use the dense ABI.
+    fn range_from_points(
+        &self,
+        linear: &spliff_verify::pcs::layers::Linear<'_>,
+        low: &[spliff_core::E4],
+        tau_lo: &[spliff_core::E4],
+        tau_point: &[spliff_core::E4],
+    ) -> Result<Box<dyn DigitRange + '_>, ProveError> {
+        use spliff_verify::tensor_bin1::eq_e4;
+        self.range(Radix4Weights {
+            linear,
+            high: &eq_e4(&linear.point[6..]),
+            low,
+            tau_hi: &eq_e4(tau_point),
+            tau_lo,
+        })
+    }
 }
 
 pub struct Radix4Weights<'a> {

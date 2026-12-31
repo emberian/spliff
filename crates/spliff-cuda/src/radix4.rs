@@ -13,11 +13,16 @@ struct Input {
     data: u32,
     padded: u32,
     pads: u32,
-    reserved: u32,
+    pitch: u32,
 }
 
 const BYTES: usize = size_of::<E4>();
 const _: () = assert!(BYTES == 32 && size_of::<Input>() == 48);
+
+// digit_fold addresses 16 u32 words per digit ring and eight digit rings
+// per logical ring. The last word at this limit is exactly u32::MAX.
+const MAX_LOGICAL_RINGS: usize = 1 << 25;
+const _: () = assert!(MAX_LOGICAL_RINGS as u64 * 8 * 16 == 1u64 << 32);
 
 fn limbs(values: &[E4]) -> &[u64] {
     // SAFETY: E4 is repr(C), four u64s with no padding.
@@ -105,7 +110,7 @@ pub(crate) fn run(
         data: linear.shape.data as u32,
         padded: (input.digits.len() / 8) as u32,
         pads: linear.pads.len() as u32,
-        reserved: 0,
+        pitch: 0,
     };
     let compute = |gpu: &mut Session, bind: &mut Radix4Bind<'_>| -> Result<E4> {
         let third = gpu.d.function(c"range_third")?;
@@ -251,7 +256,7 @@ pub(super) fn cached<'a>(
     if !source.narrow
         || !matches!(width, 1024 | 2048 | 4096 | 8192)
         || source.rings < fl.w0_total
-        || source.rings > 1 << 24
+        || source.rings > MAX_LOGICAL_RINGS
         || source.rings > width / 8 * spliff_verify::pcs::layers::MAX_BLOCKS
         || fl.w0_c_levels.first().map(|v| v.1) != Some(fl.c_total)
         || fl.w0_z_levels.first().map(|v| v.1) != Some(fl.z_total)
@@ -351,7 +356,7 @@ pub(crate) fn upload<'a>(
     if privacy != PrivacyMode::ZkStructuralZeroSkip
         || !matches!(width, 1024 | 2048 | 4096 | 8192)
         || source.rings == 0
-        || source.rings > 1 << 24
+        || source.rings > MAX_LOGICAL_RINGS
         || source.rings > width / 8 * spliff_verify::pcs::layers::MAX_BLOCKS
     {
         return Err(ProveError::Unsupported);
@@ -587,6 +592,16 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn range(&self, weights: Radix4Weights<'_>) -> Proof<Box<dyn DigitRange + '_>> {
-        digit_range::prepare(self, weights)
+        digit_range::prepare(self, weights, None)
+    }
+
+    fn range_from_points(
+        &self,
+        linear: &spliff_verify::pcs::layers::Linear<'_>,
+        low: &[E4],
+        tau_lo: &[E4],
+        tau_point: &[E4],
+    ) -> Proof<Box<dyn DigitRange + '_>> {
+        digit_range::from_points(self, linear, low, tau_lo, tau_point)
     }
 }

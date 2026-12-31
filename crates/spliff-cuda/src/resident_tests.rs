@@ -436,3 +436,74 @@ fn wide_spectra_keep_key_stride() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CUDA and compiled PTX"]
+fn factored_range_matches_dense_with_ragged_padding() {
+    use spliff_prover::stage1::{DigitSource, Radix4Weights};
+    use spliff_verify::{
+        pcs::layers::{Linear, Shape},
+        tensor_bin1::eq_e4,
+    };
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let f = |i: usize| E4([i as u64 + 1, 2, P60 - 3, 5]);
+    // The pads on an exact power of two add one more tau variable.
+    for (n, narrow) in [(1500usize, false), (2048, true)] {
+        let shape = Shape::new(n, narrow).unwrap();
+        let source = DigitSource {
+            rings: shape.size / 8,
+            narrow,
+            read: &|i| {
+                if i % 7 == 0 {
+                    [0; 64]
+                } else {
+                    std::array::from_fn(|k| ((i * 64 + k) as i16 >> 1) as i32)
+                }
+            },
+        };
+        let handle = gpu
+            .resident_digits(source, 2048, PrivacyMode::ZkStructuralZeroSkip)
+            .unwrap();
+        let point: Vec<_> = (0..n.next_power_of_two().ilog2() as usize + 6)
+            .map(f)
+            .collect();
+        let tau: Vec<_> = (0..source.rings.next_power_of_two().ilog2() as usize)
+            .map(|i| f(31 + i))
+            .collect();
+        let linear = Linear::new(shape, &point, f(9), E4::ZERO);
+        let low = eq_e4(&point[..6]);
+        let tau_lo = eq_e4(&tau[..6]);
+        let run = |factored: bool| {
+            let before = gpu.last_times().upload_bytes;
+            let range = if factored {
+                handle.range_from_points(&linear, &low, &tau_lo, &tau)
+            } else {
+                handle.range(Radix4Weights {
+                    linear: &linear,
+                    low: &low,
+                    tau_lo: &tau_lo,
+                    high: &eq_e4(&point[6..]),
+                    tau_hi: &eq_e4(&tau),
+                })
+            }
+            .unwrap();
+            let quads = range.quads().to_vec();
+            let mut rounds = Vec::new();
+            let end = range
+                .tail(
+                    &std::array::from_fn(f),
+                    &std::array::from_fn(|i| [f(i), f(i + 1), f(i + 2)]),
+                    &mut |grid| {
+                        rounds.push(grid);
+                        Some([f(rounds.len()), f(4), f(5), f(6)])
+                    },
+                )
+                .unwrap();
+            ((quads, rounds, end), gpu.last_times().upload_bytes - before)
+        };
+        let (dense, full) = run(false);
+        let (factored, short) = run(true);
+        assert_eq!(dense, factored);
+        assert!(short < full);
+    }
+}

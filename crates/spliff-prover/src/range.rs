@@ -421,20 +421,23 @@ pub(crate) fn prove(
         pads[shape.masks() - 1]
     };
     let mut timer = spliff_verify::profile::Span::new("range_weights");
-    let dense_weights = codes.is_none() || resident.is_some();
-    let mut high = if dense_weights {
+    let dense_weights = codes.is_none();
+    let high = if dense_weights {
         eq_e4(&linear.point[6..])
     } else {
         Vec::new()
     };
     let low = eq_e4(&linear.point[..6]);
     let tau_lo = eq_e4(&v.tau[3..9]);
-    let mut tau_hi = if dense_weights {
+    let tau_hi = if dense_weights {
         eq_e4(&v.tau[9..])
     } else {
         Vec::new()
     };
     let device_range = match resident.filter(|_| engine.is_some() && !leaf).map(|h| {
+        if codes.is_some() {
+            return h.range_from_points(linear, &low, &tau_lo, &v.tau[9..]);
+        }
         h.range(crate::stage1::Radix4Weights {
             linear,
             high: &high,
@@ -447,12 +450,6 @@ pub(crate) fn prove(
         None | Some(Err(crate::ProveError::Unsupported)) => None,
         _ => return None,
     };
-    // A prepared kernel owns its weights. A streamed CPU fallback
-    // evaluates them from the point, so neither needs these two arrays.
-    if codes.is_some() && resident.is_some() {
-        high = Vec::new();
-        tau_hi = Vec::new();
-    }
     let mut recovered = zeroize::Zeroizing::new(Vec::new());
     let digits = if device_range.is_none() && digits.is_empty() && codes.is_none() {
         recovered.resize(shape.size * 64, 0);
