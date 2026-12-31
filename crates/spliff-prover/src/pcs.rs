@@ -212,6 +212,7 @@ fn put_image(out: &mut [[i32; PM60_D]], stride: usize, j: usize, img: &[Ring60; 
 
 pub(crate) type RingReader<'a> = dyn Fn(usize) -> [i32; PM60_D] + Sync + 'a;
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn narrow_ring(
     dst: &mut [i16; PM60_D],
     ring: [i32; PM60_D],
