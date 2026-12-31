@@ -336,7 +336,6 @@ require(
     == {
         "verification.csv",
         "standalone_sha256.csv",
-        "applications.csv",
         "peers_epyc48.csv",
         "profiles.rs",
         "profiles.mjs",

@@ -444,78 +444,75 @@ def render():
         FixtureKiB=f"{int(fixture['receipt_bytes']) / 1024:.2f}",
     )
 
-    # One source record supplies every clock and size in a standalone row.
-    ws = records(E2E + "workloads_e2e.csv")
+    # Standalone receipts. Each row is the median of three fresh processes.
+    rx = records(E2E + "rx6750xt_standalone.csv")
+    contracts = records(E2E + "i9_12900_contracts.csv")
+    check(len(rx) == 45 and len(contracts) == 6, "standalone sample counts")
+
+    def fresh(data, name, engine, profile, columns):
+        group = [r for r in data if r["workload"] == name]
+        check(
+            [r["trial"] for r in group] == ["1", "2", "3"]
+            and len({(r["table_rows"], r["command"]) for r in group}) == 1
+            and all(
+                (r["engine"], r["threads"], r["profile"], r["columns"]) == (engine, "6", profile, columns)
+                and float(r["prove_ms"]) > 0
+                and int(r["proof_bytes"]) > 0
+                and int(r["peak_rss_kib"]) > 0
+                and 0 <= float(r["load1"]) < 3.5
+                for r in group
+            ),
+            ("standalone samples", name),
+        )
+        return group
+
+    def verify_ms(group):
+        times = [float(r["verify_ms"]) for r in group if r["verify_ms"]]
+        check(len(times) in (0, 3) and all(x > 0 for x in times), "driver verification")
+        return f"{median(times):,.2f}" if times else "---"
+
+    path = {"1": "Direct", "3": "PM60", "5": "B4"}
     standalone = []
-    for name, label in [("shielded", "Shielded transfer"), ("delegation", "16-of-24 delegation")]:
-        r = one(ws, workload=name, n=1, engine="cpu", threads=22)
-        direct = name == "shielded"
-        check(
-            r["needs_replay"] == "false"
-            and r["profile"] == "CompactZk"
-            and (r["columns"], r["trace_k"]) == (("1", "") if direct else ("4", "128")),
-            name,
-        )
-        standalone.append(
-            [
-                label,
-                "Core i9, 22 threads",
-                "Direct" if direct else r"PM60 folded$^*$",
-                "1" if direct else r["trace_k"],
-                f"{float(r['total_prove_ms']):,.1f}",
-                f"{int(r['proof_bytes']) / 1024:.2f}",
-                f"{float(r['standalone_verify_ms']):.3f}",
+    for data, name, label, platform, engine, profile, columns in [
+        (contracts, "spl-transfer-1", "SPL transfer", "Core i9", "spliff-cpu-avx2-vnni", "zero-abort", "1"),
+        (
+            contracts,
+            "shielded-transfer-1",
+            "Shielded transfer",
+            "Core i9",
+            "spliff-cpu-avx2-vnni",
+            "compact",
+            "3",
+        ),
+        *(
+            (rx, key + "-65536", label, "RX 6750 XT", "spliff-vulkan-rdna", "zero-abort", "5")
+            for key, label in [
+                ("sha256", "SHA-256"),
+                ("blake3", "BLAKE3"),
+                ("simon128", "SIMON-128"),
+                ("keccak", "Keccak-$f[1600]$"),
             ]
-        )
-    turbo = records(E2E + "rtx3080_standalone_turbo.csv")
-    for key, label in [
-        ("sha256", "SHA-256"),
-        ("blake3", "BLAKE3"),
-        ("simon128", "SIMON-128"),
-        ("keccak", "Keccak-$f[1600]$"),
+        ),
     ]:
-        r = one(turbo, hash=key, version="wide", count=65536)
-        check(
-            r["engine"] == "cpu+cuda"
-            and r["scheme"] == "b4"
-            and r["tamper_rejected"] == r["tamper_total"] == "25",
-            key,
-        )
-        # Use the pre-LogUp geometry at the CSV's revision (6cc65e7).
-        min_size = (1152 + 38) * 64 * (26 + 1) // 8
-        check(int(r["receipt_bytes"]) >= min_size, ("B4 record below response floor", key, min_size))
+        group = fresh(data, name, engine, profile, columns)
+        check(group[0]["table_rows"] == ("1" if data is contracts else "65536"), name)
         standalone.append(
             [
                 label,
-                "RTX 3080, CPU + CUDA",
-                "B4",
-                f"{int(r['stage1_k']):,}",
-                f"{float(r['prove_ms']):,.1f}",
-                f"{int(r['receipt_bytes']) / 1024:,.2f}",
-                f"{float(r['verify_ms']):.2f}",
+                platform,
+                path[columns],
+                f"{med(group, 'prove_ms'):,.1f}",
+                f"{med(group, 'proof_bytes') / 1024:,.2f}",
+                verify_ms(group),
+                f"{med(group, 'peak_rss_kib') / 1024:,.0f}",
             ]
         )
-        if key == "sha256":
-            narrow = one(turbo, hash=key, version="turbo", count=r["count"])
-            check(
-                all(narrow[k] == r[k] for k in ("statement_blake3", "relation_blake3", "stage1_k")),
-                "block comparison",
-            )
-            facts.update(
-                RtxNarrowMS=f"{float(narrow['prove_ms']):,.1f}",
-                RtxNarrowKiB=f"{int(narrow['receipt_bytes']) / 1024:,.1f}",
-                RtxWideRate=f"{float(r['standalone_hash_s']):,.0f}",
-            )
-        if key == "keccak":
-            facts["KeccakStandalone"] = f"{int(r['standalone_wires']):,}"
+        if name == "sha256-65536":
+            facts["RxShaRate"] = f"{65536000 / med(group, 'prove_ms'):,.0f}"
     out["standalone"] = rows(standalone)
-    rx = (root / "crates/spliff-vulkan/RX6750XT.md").read_text()
-    for key, driver, layout in [
-        ("RxHost", "AMDVLK", "Before"),
-        ("RxDevice", "AMDVLK", "After"),
-        ("RxRadv", "RADV", "After"),
-    ]:
-        facts[key] = capture(r"^\| " + driver + r" \| B4 · 65,536 \| " + layout + r" \| ([\d,.]+) \|", rx)
+    # The Keccak relation is the one of the earlier RTX 3080 record, which lists its width.
+    wide = one(records(E2E + "rtx3080_standalone_turbo.csv"), hash="keccak", version="wide", count=65536)
+    facts["KeccakStandalone"] = f"{int(wide['standalone_wires']):,}"
 
     pairs = records(E2E + "recursion_v03.csv")
     fast = one(pairs, workload="direct", rayon_threads=16)
@@ -547,96 +544,120 @@ def render():
         SlotRelation=f"{int(sol['srel_bytes']) / 1e6:.1f}",
     )
     cospliff = records(E2E + "co_spliff.csv")
-    simon = one(cospliff, case="simon128", scope="rep3_trace_owner_pcs")
-    facts["OwnerMS"] = f"{float(simon['wall_ms']):.1f}"
+    check(all(r["trials"] == "5" for r in cospliff), "co-SPLIFF trials")
+    facts["CoSimonMS"] = f"{float(one(cospliff, case='simon128', scope='direct_v2_tag5')['wall_ms']):.1f}"
+    owner = one(cospliff, case="shielded", scope="rep3_trace_owner_pcs")
+    facts["OwnerMS"] = f"{float(owner['wall_ms']):,.1f}"
     facts["GramMS"] = f"{float(one(cospliff, case='gram1024', scope='gram_only')['wall_ms']):.1f}"
 
     rv_notes = (root / E2E / "rv64im_ssa.md").read_text()
     facts["RvGeneral"] = capture(
         r"general image interface gave\s+([\d.]+) active bits per instruction", rv_notes
     )
-    rv_compact = records(E2E + "rv64im_ssa.csv")
+    rv = records(E2E + "rx6750xt_rv64im.csv")
+    check(len(rv) == 24, "RV64IM sample count")
+
+    def guest(name, instructions):
+        group = [x for x in rv if x["guest"] == name]
+        r = group[0]
+        check(
+            [x["trial"] for x in group] == ["1", "2", "3"]
+            and len({(x["rows"], x["wires"], x["fold_k"], x["instructions"]) for x in group}) == 1
+            and r["instructions"] == instructions
+            and all(
+                (x["tamper_rejections"], x["resident"], x["columns"], x["threads"]) == ("25", "true", "5", "6")
+                and 0 <= float(x["load1"]) < 3.5
+                and abs(int(instructions) / (1000 * float(x["prove_ms"])) - float(x["prove_mhz"])) < 1e-5
+                and float(x["verify_1core_ms"]) > 0
+                for x in group
+            ),
+            ("RV64IM samples", name),
+        )
+        return group
+
     loads = []
     rv_table_rows = []
-    for guest_key, disp_guest, insns, fk in [
-        ("fibonacci", "\\texttt{fibonacci} (loop)", "65536", "128"),
-        ("sha256", "\\texttt{sha256} (trace)", "65536", "128"),
-        ("chacha20", "\\texttt{chacha20} (trace)", "65536", "128"),
-        ("ipv4", "\\texttt{ipv4} (trace)", "65536", "128"),
-        ("mul_chain50", "\\texttt{mul\\_chain50} (trace)", "65536", "128"),
-        ("mul_chain88", "\\texttt{mul\\_chain88} (trace)", "65536", "128"),
-        ("ram_pointer_chase", "\\texttt{ram\\_pointer\\_chase}", "131072", "128"),
-        ("state_rollup", "\\texttt{state\\_rollup} (1,024 blk)", "15138816", "128"),
-        ("state_rollup", "\\texttt{state\\_rollup} (1,024 blk)", "15138816", "1024"),
+    for guest_key, disp_guest, insns in [
+        ("fibonacci", "\\texttt{fibonacci} (loop)", "65536"),
+        ("sha256", "\\texttt{sha256} (trace)", "65536"),
+        ("chacha20", "\\texttt{chacha20} (trace)", "65536"),
+        ("ipv4", "\\texttt{ipv4} (trace)", "65536"),
+        ("mul_chain50", "\\texttt{mul\\_chain50} (trace)", "65536"),
+        ("mul_chain88", "\\texttt{mul\\_chain88} (trace)", "65536"),
+        ("ram_pointer_chase", "\\texttt{ram\\_pointer\\_chase}", "131072"),
     ]:
-        (r,) = (
-            x
-            for x in rv_compact
-            if x["guest"] == guest_key and x["instructions"] == insns and x["fold_k"] == fk
-        )
-        check(r["tamper_rejections"] == "25", guest_key)
-        loads.append(float(r["load1"]))
+        group = guest(guest_key, insns)
+        r = group[0]
+        k = int(r["fold_k"])
+        loads.extend(float(x["load1"]) for x in group)
         sizes = list(zip(map(int, r["rows"].split("+")), map(int, r["wires"].split("+")), strict=True))
         active = sum(n * w for n, w in sizes) / int(insns)
-        padded = sum(((n + int(fk) - 1) // int(fk)) * int(fk) * w for n, w in sizes) / int(insns)
+        padded = sum(((n + k - 1) // k) * k * w for n, w in sizes) / int(insns)
         check(abs(active - float(r["committed_bits_per_instruction"])) < 0.0001, guest_key)
-        if guest_key == "state_rollup":
-            facts["RollupWires"] = f"{int(r['wires']):,}"
+        prove = med(group, "prove_ms")
         rv_table_rows.append(
             [
                 disp_guest,
-                f"{int(r['instructions']):,}",
-                f"{int(r['fold_k']):,}",
+                f"{int(insns):,}",
+                f"{k:,}",
                 f"{active:.2f}",
                 f"{padded:.2f}",
-                f"{float(r['prove_ms']):,.1f}",
-                f"{float(r['prove_mhz']):.3f}",
-                f"{int(r['proof_bytes']) / 1024:,.2f}",
-                f"{float(r['verify_1core_ms']):.2f}",
-                f"{int(r['peak_rss_kib']) / 1024:,.1f}",
+                f"{prove:,.1f}",
+                f"{int(insns) / (1000 * prove):.3f}",
+                f"{med(group, 'proof_bytes') / 1024:,.2f}",
+                f"{med(group, 'verify_1core_ms'):.2f}",
+                f"{med(group, 'peak_rss_kib') / 1024:,.1f}",
             ]
         )
     out["rv64im"] = rows(rv_table_rows)
-
     facts.update(LoadMin=f"{min(loads):.2f}", LoadMax=f"{max(loads):.2f}")
-    # Historical Stage 1 samples archived in 2a90850. Each digest identifies
-    # panel commitments, not a relation key. Keep this series separate from
-    # linked proofs and derive its sizes from the recorded tables alone.
-    apps = records("paper/bench/applications.csv")
+
+    # Application receipts from the samples behind the README tables. The driver
+    # run of the rollup supplies its width and instruction count.
+    rollup = guest("state_rollup", "15138816")
+    check((rollup[0]["blocks"], rollup[0]["rows"]) == ("1024", "1024"), "rollup shape")
+    facts.update(
+        RollupWires=f"{int(rollup[0]['wires']):,}",
+        RollupInstructions=f"{int(rollup[0]['instructions']):,}",
+    )
     arows = []
-    for suite, name, table_ids in [
-        ("slh-dsa-64", "SLH-DSA-SHA2-128s", ("sha256-weighted", "tree_root")),
-        ("leanxmss-blake3", "leanXMSS, BLAKE3", ("blake3-weighted", "tree_root")),
-        ("leanxmss-sha256", "leanXMSS, SHA-256", ("sha256-weighted", "tree_root")),
-        ("ml-dsa-44", "ML-DSA-44", ("keccak-integer", "az_minus_ct1", "challenge")),
+    for name, label, units, profile in [
+        ("ml-dsa-44-256", "ML-DSA-44 signatures", 256, "ZeroAbortZk"),
+        ("leanxmss-blake3-1408", "leanXMSS signatures, BLAKE3", 1408, "ZeroAbortZk"),
+        ("slh-dsa-sha2-128s-64", "SLH-DSA-SHA2-128s signatures", 64, "ZeroAbortZk"),
+        ("ed25519-256", "Ed25519 signatures", 256, "zero-abort"),
+        ("secp256k1-8", "secp256k1 ECDSA signatures", 8, "zero-abort"),
+        ("p256-passkey-1", "WebAuthn P-256 assertion", 1, "zero-abort"),
+        ("bls12-381-quorum-644", "BLS12-381 quorum certificate", 1, "zero-abort"),
+        ("rv64im-rollup-1024", "RV64IM rollup blocks", 1024, "ZeroAbortZk"),
+        ("rv64im-sha2-chain-1173", "RV64IM SHA-256 chain steps", 1173, "zero-abort"),
+        ("rv64im-sha3-chain-256", "RV64IM SHA-3 chain steps", 256, "zero-abort"),
+        ("rv64im-btreemap-512", "RV64IM B-tree insertions", 512, "zero-abort"),
     ]:
-        group = [r for r in apps if r["suite"] == suite]
-        check(
-            tuple(r["table"] for r in group) == table_ids
-            and all(
-                re.fullmatch("[0-9a-f]{64}", r["digest"])
-                and 0 < float(r["stage1_ms"]) < float("inf")
-                and all(int(r[k]) > 0 for k in ("rows", "wires", "panels"))
-                for r in group
-            ),
-            ("historical signature tables", suite),
-        )
-        r = group[0]
-        # The archived tree_root or challenge table has one row per signature.
-        n = int(group[-1]["rows"])
-        ms = sum(float(x["stage1_ms"]) for x in group)
-        bits = sum(int(x["rows"]) * int(x["wires"]) for x in group)
+        group = fresh(rx, name, "spliff-vulkan-rdna", profile, "5")
+        check(units == 1 or str(units) in group[0]["command"].split(), ("unit count", name))
+        tables = list(map(int, group[0]["table_rows"].split("+")))
+        prove = med(group, "prove_ms")
+        if name == "rv64im-rollup-1024":
+            size = med(group, "proof_bytes")
+            check(
+                tables == [int(rollup[0]["rows"])]
+                and abs(med(rollup, "proof_bytes") - size) < size / 100
+                and abs(med(rollup, "prove_ms") - prove) < prove / 4,
+                "the two rollup records disagree",
+            )
+            facts["RollupMHz"] = f"{int(rollup[0]['instructions']) / (1000 * prove):.1f}"
         arows.append(
             [
-                name,
-                f"{n:,}",
-                len(group),
-                f"{int(r['rows']):,}",
-                f"{int(r['wires']):,}",
-                f"{bits / n:,.1f}",
-                f"{sum(int(x['panels']) for x in group):,}",
-                f"{ms:,.1f}",
-                f"{1000 * n / ms:,.1f}",
+                label,
+                f"{units:,}",
+                len(tables),
+                f"{sum(tables):,}",
+                f"{prove:,.1f}",
+                f"{1000 * units / prove:,.1f}" if units > 1 else "---",
+                f"{med(group, 'proof_bytes') / 1024:,.2f}",
+                verify_ms(group),
+                f"{med(group, 'peak_rss_kib') / 1024:,.0f}",
             ]
         )
     out["apps"] = rows(arows)

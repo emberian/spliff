@@ -63,11 +63,12 @@ Dense & 1,024 & 33,292,288 & 37 & 1,016 & 5--8 & 2.5--4\\
 
 \subsection{Processor Receipts and Prover Costs}
 
-\Cref{tab:rv64im} lists the executions in \code{rv64im_ssa.csv}. Active bits count committed wires before padding. Allocating whole panels raises one row above 100 bits per instruction. The loop row specializes Fibonacci. The same binary uses \factRvGeneral{} active bits per instruction with the general compiler (\code{rv64im_ssa.md}). The state rollup uses a fixed \factRollupWires{}-wire relation replicated over 1,024 blocks and reports nominal guest instructions. The other guests use the execution-dependent relations of \cref{sec:arith}.
-The six-thread AMD EPYC Milan runs had one-minute loads of \factLoadMin{}--\factLoadMax{}. Proving excludes preparation. Verification uses the median of three warm calls on one pinned core.
+\Cref{tab:rv64im} lists the executions in \code{rx6750xt_rv64im.csv}. Active bits count committed wires before padding. Allocating whole panels raises one row above 100 bits per instruction. The loop row specializes Fibonacci. The same binary uses \factRvGeneral{} active bits per instruction with the general compiler (\code{rv64im_ssa.md}). These guests use the execution-dependent relations of \cref{sec:arith}.
+The runs used six threads of a Core i9-12900 and an RX 6750 XT, with one-minute loads of \factLoadMin{}--\factLoadMax{}. Proving excludes preparation. Each sample's verification time is the median of three calls on one pinned core.
+The state rollup in \cref{tab:apps} uses a fixed \factRollupWires{}-wire relation replicated over 1,024 blocks. With its nominal count of \factRollupInstructions{} guest instructions the median is \factRollupMHz{} million instructions per second.
 
 \begin{table*}[t]
-\caption{Measured \texttt{ZeroAbortZk} receipts with \texttt{columns = 3}, one run per row. Active and padded counts are bits per instruction. MHz denotes millions of guest instructions proved per second. RSS is peak resident memory.}\label{tab:rv64im}
+\caption{Measured \texttt{ZeroAbortZk} receipts with \texttt{columns = 5} on the RX 6750 XT, medians of three fresh processes. The prover selects the arity $K$. Active and padded counts are bits per instruction. MHz denotes millions of guest instructions proved per second. RSS is peak host memory.}\label{tab:rv64im}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
 \toprule
@@ -80,7 +81,7 @@ Guest & Instructions & $K$ & Active & Padded & Prove (ms) & MHz & KiB & Verify (
 \Cref{tab:cuda} isolates Stage 1 before the PM60 opening. Increasing $K$ reduces the number of panels. The SIMON row uses SIMON-128~\cite{simoncipher}. Keccak here counts 40,000 compact wires. The standalone relation in \cref{tab:standalone} uses \factKeccakStandalone{} wires.
 
 \begin{table*}[t]
-\caption{Measured RTX 3080 panel reduction for 65,536 instances (ms, one run per cell). Device intervals, panel counts and rates in millions of instances per second use $K=1{,}024$.}\label{tab:cuda}
+\caption{Measured RTX 3080 panel reduction for 65,536 instances (ms, one run per cell), archived at revision \texttt{2a90850}. Device intervals, panel counts and rates in millions of instances per second use $K=1{,}024$.}\label{tab:cuda}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrrr@{}}
 \toprule
@@ -92,24 +93,22 @@ Kernel & Wires & 128 & 256 & 1,024 & Trace & Binary & B4 & Fold & Digest & Panel
 \end{tabular*}
 \end{table*}
 
-\Cref{tab:apps} summarizes the signature rows archived in \code{paper/bench/applications.csv} at revision \code{2a90850}.
-That revision reports three M2 Max CPU workers and one run per table. The CSV records panel commitment digests, but omits the host, worker count, relation revision and verification-key digest.
+\Cref{tab:apps} lists the application receipts in \code{rx6750xt_standalone.csv}, recorded at revision \code{8883270} under the conditions of the RX 6750 XT rows in \cref{tab:standalone}.
+Each row is one linked proof over all of its tables.
 
-The linked layouts differ. In \code{03078c7}, SLH-DSA-SHA2-128s~\cite{slh} uses four tables with 93 general compression rows per signature.
+SLH-DSA-SHA2-128s~\cite{slh} uses four tables with 93 general compression rows per signature.
 Both leanXMSS variants use six tables, with 33 such rows for BLAKE3 and 34 for SHA-256.
-For ML-DSA-44~\cite{fips204}, the first table uses $7+b_i$ rows per record $i$, where $b_i$ counts \code{SampleInBall} squeeze blocks. Each row holds a full Keccak permutation. The archived first table counts individual rounds.
+For ML-DSA-44~\cite{fips204}, the first table uses $7+b_i$ rows per record $i$, where $b_i$ counts \code{SampleInBall} squeeze blocks. Each row holds a full Keccak permutation.
 
 \paragraph{Local settlement.}
 Sinter~\cite{sinter} translates the Lean verifier to sBPFv3, the Solana virtual machine instruction set. A four-row opening with a SHA-256 transcript consumed \factSplice{} compute units in each of two local executors, Agave and Trjitt.
 
 \begin{table*}[t]
-\caption{Historical Stage~1 reductions. A unit is one signature. Bits per unit count active rows times wire width across the recorded tables, divided by batch size. Times sum independent reductions and exclude preparation, cross-table links and the PM60 opening.}\label{tab:apps}
+\caption{Standalone \texttt{ZeroAbortZk} receipts with \texttt{columns = 5} on the RX 6750 XT, medians of three fresh processes. Rows sum the active rows of the linked tables. Verification is one driver call on the proving host, and a dash marks a driver that omits it. RSS is peak host memory.}\label{tab:apps}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
 \toprule
- & & & \multicolumn{2}{c}{First table} &\multicolumn{4}{c}{Recorded tables}\\
-\cmidrule(lr){4-5}\cmidrule(lr){6-9}
-Workload & Units & Tables & Rows & Width & Bits/unit & Panels & ms & Units/s\\\midrule
+Workload and unit & Units & Tables & Rows & Prove (ms) & Units/s & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
 \dataset{apps}
 \bottomrule
 \end{tabular*}

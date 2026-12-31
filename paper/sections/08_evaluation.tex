@@ -25,11 +25,11 @@ New IDs & Segments & Public B & Receipt B & Forward & Prove & Total & IDs/s & Se
 \end{table*}
 
 \begin{table*}[t]
-\caption{One prover run per row. The Core i9-12900 rows use Compact and the CPU workload timer with a separate verifier call. The starred delegation row records decoded field 4 in \texttt{workloads\_e2e.csv}, outside the v2 dispatch table. Each RTX 3080 row processes 65,536 inputs with eight CPU threads, structural zero skipping, ZeroAbort and mode 5. Proving omits input generation, engine and key setup, verification and file I/O. The RTX verification column gives the driver time with unspecified affinity.}\label{tab:standalone}
+\caption{Standalone receipts on a Core i9-12900 with six worker threads and structural zero skipping. Each row is the median of three fresh processes. The Core i9 rows prove one transfer on the CPU, the direct one with ZeroAbort and the folded one with Compact. Each RX 6750 XT row processes 65,536 inputs through Vulkan with ZeroAbort. Path follows the \texttt{columns} field of \cref{tab:dispatch}. Proving omits input generation, engine and key setup, verification and file I/O. Verification is one driver call on the proving host with unspecified affinity. RSS is peak host memory. Sources \texttt{i9\_12900\_contracts.csv} and \texttt{rx6750xt\_standalone.csv}.}\label{tab:standalone}
 \smalltable\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrr@{}}
 \toprule
-Circuit & Platform & Path & $K$ & Prove (ms) & Size (KiB) & Verify (ms)\\\midrule
+Circuit & Platform & Path & Prove (ms) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
 \dataset{standalone}
 \bottomrule
 \end{tabular*}
@@ -71,12 +71,10 @@ The degree-eight arithmetic uses three levels of Karatsuba multiplication, with 
 The standalone GPU measurements include proof serialization.
 \Cref{tab:standalone} keeps the times and lengths of each run together.
 
-For SHA-256 the matching $\factPcsStripe{}$-ring configuration took \factRtxNarrowMS{}~ms and \factRtxNarrowKiB{}~KiB in the same experiment (\code{rtx3080_standalone_turbo.csv}).
-On RX 6750 XT, moving B4 commitments and non-leaf range work to the GPU changed the AMDVLK time from \factRxHost{} to \factRxDevice{}~ms. RADV took \factRxRadv{}~ms for the GPU path.
-Each driver and configuration supplied one SHA-256 run (\code{RX6750XT.md}).
+The RX 6750 XT rows use the AMDVLK driver (\code{rx6750xt_standalone.md}).
 
 \begin{table*}[t]
-\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
+\caption{Paired \texttt{SPLF60} v2 SHA-256 proving, 65,536 rows. A and B are marginal medians in ms. The difference is the median of within-pair $B-A$ in ms. Replay uses 171 panels of the 20,562-wire layout, including the opening and excluding independent replay. The two standalone groups use the resident scheduler. All five groups predate the LogUp leaf (revisions \texttt{2a90850} and \texttt{3b85251}), so their times are not comparable with \cref{tab:standalone}. Sources \texttt{sha64k-replay-v2.csv} and \texttt{rtx3080\_resident.csv}.}\label{tab:fleet}
 \fontsize{7.7}{9.5}\selectfont\setlength{\tabcolsep}{1.8pt}\centering
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llllrrrrr@{}}
 \toprule
@@ -110,7 +108,7 @@ Lattice Jolt~\cite{kestrel} & 16-core CPU, 14 RISC-V workloads & Up to 2.65 mill
 \href{https://github.com/a16z/dovetail}{Dovetail} & M5 Max, 18 threads, 256 ML-DSA-44 signatures & 165 ms proving, 106,269 bytes, 23.6 ms verifying on one thread. Medians of 24 cold runs.\\
 \href{https://www.irreducible.com/posts/announcing-binius64}{Binius64} & AWS c7i.8xlarge, multithreaded ECDSA \texttt{ethsign} & 557.73 ms proving after 9.57 ms witness generation, 187.75 KiB, 33.65 ms verifying.\\
 \href{https://plonky3.github.io/Plonky3-recursion/appendix/benchmark.html}{Plonky3} & M4 Pro, 14 cores, 1,000 Keccak hashes & 707 ms for the base proof over KoalaBear, before recursion.\\\midrule
-SPLIFF v0.3.0 & RTX 3080, 65,536 SHA-256 compressions & \factRtxWideRate{} compressions/s for the standalone B4 run in \cref{tab:standalone}.\\
+SPLIFF v0.3.1 & RX 6750 XT, 65,536 SHA-256 compressions & \factRxShaRate{} compressions/s for the standalone B4 row in \cref{tab:standalone}.\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -129,7 +127,8 @@ Warm one-core medians over three calls were \factParentNative{} and \factParentW
 
 The collaborative experiment ran three parties sequentially in one process on a single core without a network.
 For $K=1{,}024$ the Gram phase took \factGramMS{}~ms.
-For SIMON-128 the parties returned the trace to its owner, who produced the proof alone. This path took \factOwnerMS{}~ms (\code{co_spliff.csv}, five trials).
+SIMON-128 fits a direct tag-5 receipt, which the three parties produced in \factCoSimonMS{}~ms.
+For the shielded transfer the parties returned the trace to its owner, who produced the folded proof alone. This path took \factOwnerMS{}~ms (\code{co_spliff.csv}, five trials).
 
 \subsection{Paired Scheduling and Direct Verification}
 
@@ -151,4 +150,4 @@ The SPLIFF hash statement publishes each result. The VM and aggregation rows use
 For a guest program, the relevant denominator is the number of instructions executed by that program.
 For a chain of hashes, each compression consumes the preceding digest.
 The independent inputs of \cref{tab:standalone} instead share a circuit and can fill a panel simultaneously.
-The published aggregation times include proof generation. The historical signature rates in \cref{tab:apps} cover independent table reductions only, excluding cross-table links and the opening proof.
+The published aggregation times include proof generation. The signature rows in \cref{tab:apps} are complete linked proofs.
