@@ -52,6 +52,11 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
              u32 LE index for leanXMSS. ML-DSA-44 uses one sample block per
              record unless FILE supplies a nonzero count byte per record.
   rv64im     fibonacci | sha256 | chacha20 | ipv4 | mul_chain50 | mul_chain88 | ram_pointer_chase
+             sha2-chain | sha3-chain  [--iters 1..32768] [--input SEED | --seed HEX]
+             SHA-256 or Keccak-256, default 2 iterations on 32 zero bytes.
+             Supply 32 raw seed bytes in a file or 64 hexadecimal digits.
+             btreemap [--ops 1..16384]   insertions, default 16
+             --rows also accepts the hash or insertion count for these guests.
              image --input IMAGE --rows N   flat RV64IM binary linked at 0x10000
              verify-image N IMAGE STATEMENT RECEIPT   derive the key by re-execution
              rollup-block [--input FILE] | rollup-chain [--blocks N] [--input FILE]
@@ -633,6 +638,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         };
         return verify(&vk, &public, &proof, None, None);
     }
+    let rv_chain = suite == "rv64im"
+        && matches!(name.as_str(), "sha2-chain" | "sha3-chain" | "sha2_chain" | "sha3_chain");
+    let rv_tree = suite == "rv64im" && name == "btreemap";
+    let mut seed = None;
     let rollup = suite == "rv64im"
         && matches!(
             name.as_str(),
@@ -687,6 +696,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 }
                 wide = true;
             }
+            "--seed" if rv_chain => seed = Some(*blake3::Hash::from_hex(val()?)?.as_bytes()),
+            "--iters" if rv_chain => rows = Some(val()?.parse::<usize>()?),
+            "--ops" if rv_tree => rows = Some(val()?.parse::<usize>()?),
             "--blocks" if rollup && name == "rollup-chain" => {
                 blocks = Some(val()?.parse::<usize>()?)
             }
@@ -763,6 +775,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     {
         return Err("incompatible options".into());
     }
+    if seen.contains("--rows") && (seen.contains("--iters") || seen.contains("--ops")) {
+        return Err("specify the workload size only once".into());
+    }
+    if seed.is_some() && input.is_some() {
+        return Err("choose --input or --seed".into());
+    }
     let rv_image = suite == "rv64im" && name == "image";
     if rv_image && (input.is_none() || rows.is_none()) {
         return Err("rv64im image requires --input IMAGE --rows N".into());
@@ -773,7 +791,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             suite.as_str(),
             "hashes" | "pq" | "contract" | "rv64im" | "zkml"
         )
-        || input.is_some() && !rollup && !rv_image && !vm_text && !vm_capture
+        || input.is_some() && !rollup && !rv_image && !rv_chain && !vm_text && !vm_capture
             && !matches!(suite.as_str(), "solana" | "pq" | "zkml")
         || rollup && rows.is_some()
     {
@@ -825,6 +843,27 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             fast,
         )?,
         "pq" => pq_sigs::batch(&name, input.as_deref(), rows)?,
+        "rv64im" if rv_chain => {
+            let seed = match input {
+                Some(path) => fs::read(path)?.try_into().map_err(|_| "expected a 32-byte seed")?,
+                None => seed.unwrap_or([0; 32]),
+            };
+            let iters = rows.unwrap_or(2);
+            let w = match name.as_str() {
+                "sha2-chain" | "sha2_chain" => rv64im::sha2_chain(seed, iters)?,
+                _ => rv64im::sha3_chain(seed, iters)?,
+            };
+            let digest = blake3::Hash::from_bytes(w.statement[32..64].try_into()?);
+            println!("  hashes={iters} seed={} digest={digest}", blake3::Hash::from_bytes(seed));
+            w
+        }
+        "rv64im" if rv_tree => {
+            let ops = rows.unwrap_or(16);
+            let w = rv64im::btreemap(ops)?;
+            let checksum = u64::from_le_bytes(w.statement[296..304].try_into()?);
+            println!("  insertions={ops} checksum={checksum:016x}");
+            w
+        }
         "rv64im" if rollup => {
             use rv64im::rollup::Chain;
             let count = if name == "rollup-chain" {
@@ -1176,6 +1215,24 @@ mod tests {
             invoke(&["contract", "spl", "--rows", "1", "--engine", "cpu", "--profile", profile])?;
         }
         assert!(invoke(&["zkml", "qwen4-35b-a3b", "--sample"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rv64im_operation_counts() -> Result<()> {
+        let seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        invoke(&["rv64im", "sha2-chain", "--iters", "2", "--seed", seed, "--sample"])?;
+        invoke(&["rv64im", "sha3-chain", "--rows", "2", "--sample"])?;
+        invoke(&["rv64im", "btreemap", "--ops", "16", "--sample"])?;
+        for args in [
+            &["rv64im", "sha2-chain", "--iters", "2", "--rows", "2"][..],
+            &["rv64im", "sha3-chain", "--seed", "1234"],
+            &["rv64im", "sha3-chain", "--ops", "16"],
+            &["rv64im", "btreemap", "--iters", "2"],
+            &["rv64im", "btreemap", "--seed", seed],
+        ] {
+            assert!(invoke(args).is_err(), "{args:?}");
+        }
         Ok(())
     }
 

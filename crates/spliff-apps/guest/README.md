@@ -1,5 +1,64 @@
 # RV64IM guests
 
+## Operation benchmarks
+
+| Command after `spliff rv64im` | Unit | Default | Public result |
+| --- | --- | ---: | --- |
+| `sha2-chain --iters N` | SHA-256 of 32 bytes | 2 | Final digest |
+| `sha3-chain --iters N` | Keccak-256 of 32 bytes | 2 | Final digest |
+| `btreemap --ops N` | One insertion plus the lookup and deletion workload below | 16 | 64-bit checksum |
+
+`--rows` is an alias for the count in these three commands. For example,
+save a receipt with its public statement and trusted relation, then verify it.
+
+```sh
+spliff rv64im sha2-chain --iters 3 --engine cpu \
+  --srel chain.srel --statement chain.pub --out chain.receipt
+spliff verify chain.srel chain.pub chain.receipt
+spliff rv64im sha3-chain --iters 2 --engine cpu
+spliff rv64im btreemap --ops 16 --engine cpu
+```
+
+Both chains accept 1 through 32,768 hashes, including the 1,173 and
+18,771 SHA-256 counts from Binary Jolt Table 21. Supply the public seed
+as 32 raw bytes with `--input FILE` or 64 hexadecimal digits with
+`--seed HEX`. The default is all zeros. SHA-256 pads each digest as a
+256-bit message. Keccak-256 uses suffix `0x01` and 24 software rounds.
+
+The C images read the seed at `0x280000`, a little-endian u32 count at
+`0x280020` and write the final digest at `0x300000`. The proof specializes
+each image to one hash per row using the same static compiler as the
+rollup. The interpreter executes that invocation for every row. Hotwire
+copies all 256 output bits to the next input and binds both endpoints to
+the public statement. Its first 68 bytes contain the seed, final digest
+and little-endian u32 count. Check the seed against the intended input.
+
+The B-tree guest inserts 1 through 16,384 distinct key-value pairs in an
+order-four tree, looks up each key in reverse insertion order, removes
+the smallest quarter (rounded up) and sums the remaining entries with
+keys in `[0x2000, 0xc000)`. The checksum covers all three query phases.
+The host sets the last u32 of the image to the insertion count before
+hashing the image. The general retirement relation covers execution up to
+ECALL, including splits, rotations and merges in RAM. The standard exit
+statement contains the checksum in `a0` and at bytes 296–303, followed
+by the insertion count at 304–311. Both are little-endian u64 values.
+
+### Rebuild the three fixtures
+
+Use Clang and LLD 23.1.5. Run from the repository root.
+
+```sh
+cd crates/spliff-apps/guest/src
+for guest in sha2_chain sha3_chain btreemap; do
+  clang --target=riscv64-unknown-elf -march=rv64im -mabi=lp64 -O3 \
+    -ffreestanding -fno-builtin -nostdlib -Werror -Wall -Wextra -fuse-ld=lld \
+    -Wl,-T,link.ld -Wl,--oformat=binary -o "$guest.check" start.S "$guest.c"
+  cmp "$guest.check" "../$guest.bin"
+done
+```
+
+## State rollup
+
 Run the compiled state-transition example from the repository root after
 building the release CLI. Choose fresh file names for each proof.
 

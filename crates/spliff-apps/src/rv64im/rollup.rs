@@ -7,8 +7,6 @@ use spliff_core::srel::WireLink;
 mod compile;
 
 const CODE: &[u8] = include_bytes!("../../guest/state_rollup.bin");
-pub(super) const INPUT: u64 = 0x280000;
-const OUTPUT: u64 = 0x300000;
 const CAP_BITS: u32 = 12;
 const PUBLIC_BYTES: usize = 100;
 pub const MAX_BLOCKS: usize = 4096;
@@ -96,7 +94,7 @@ fn run_block(
     ) {
         *dst = v;
     }
-    interpret(machine, CODE, rom, pcs.len(), &input[..], Some(pcs))?;
+    interpret(machine, CODE, rom, &input[..], Schedule::Compiled(pcs))?;
     let pc = usize::try_from(machine.pc.checked_sub(START).ok_or("bad exit PC")?)?;
     if CODE.get(pc..).and_then(|tail| tail.get(..4)) != Some(&0x73u32.to_le_bytes())
         || machine.regs[10] != 0

@@ -3,17 +3,23 @@
 use super::*;
 use spliff_core::{HotwireLinkSpec, ShoutRomSpec, TwistMemSpec};
 
+mod benchmarks;
 mod fibonacci;
 mod gates;
 mod multiply;
 mod ram;
 mod relation;
 pub mod rollup;
+mod static_image;
 mod stream;
 mod symbolic;
 
+pub use benchmarks::{btreemap, sha2_chain, sha3_chain};
+
 const START: u64 = 0x10000;
-pub const GUESTS: [&str; 7] = [
+const INPUT: u64 = 0x280000;
+const OUTPUT: u64 = 0x300000;
+pub const GUESTS: [&str; 10] = [
     "fibonacci",
     "sha256",
     "chacha20",
@@ -21,12 +27,21 @@ pub const GUESTS: [&str; 7] = [
     "mul_chain50",
     "mul_chain88",
     "ram_pointer_chase",
+    "sha2_chain",
+    "sha3_chain",
+    "btreemap",
 ];
+/// Guests whose size is measured in retired instructions.
+pub const RETIREMENT_GUESTS: &[&str] = GUESTS.split_at(7).0;
+
 fn image(guest: &str) -> Result<&'static [u8]> {
     Ok(match guest {
         "fibonacci" => include_bytes!("../guest/fibonacci.bin"),
         "chacha20" => include_bytes!("../guest/chacha20.bin"),
         "ipv4" => include_bytes!("../guest/ipv4.bin"),
+        "sha2_chain" => include_bytes!("../guest/sha2_chain.bin"),
+        "sha3_chain" => include_bytes!("../guest/sha3_chain.bin"),
+        "btreemap" => include_bytes!("../guest/btreemap.bin"),
         "sha256" => include_bytes!("../guest/sha256_guest.bin"),
         "mul_chain50" => include_bytes!("../guest/chain50.bin"),
         "mul_chain88" => include_bytes!("../guest/chain88.bin"),
@@ -130,7 +145,7 @@ struct Trace {
 fn run(code: &[u8], n: usize) -> Result<(Machine, Trace, Vec<Decoded>)> {
     let rom = decode_image(code)?;
     let mut state = Machine::default();
-    let trace = interpret(&mut state, code, &rom, n, &[], None)?;
+    let trace = interpret(&mut state, code, &rom, &[], Schedule::Prefix(n))?;
     Ok((state, trace, rom))
 }
 
@@ -144,14 +159,36 @@ fn decode_image(code: &[u8]) -> Result<Vec<Decoded>> {
         .collect())
 }
 
+enum Schedule<'a> {
+    Prefix(usize),
+    Compiled(&'a [u16]),
+    UntilEcall,
+}
+
+fn branch_taken(f: u32, x: u64, y: u64) -> Result<bool> {
+    Ok(match f {
+        0 => x == y,
+        1 => x != y,
+        4 => (x as i64) < (y as i64),
+        5 => (x as i64) >= (y as i64),
+        6 => x < y,
+        7 => x >= y,
+        _ => return Err("illegal branch".into()),
+    })
+}
+
 fn interpret(
     state: &mut Machine,
     code: &[u8],
     rom: &[Decoded],
-    n: usize,
     input: &[u32],
-    expected_pcs: Option<&[u16]>,
+    schedule: Schedule<'_>,
 ) -> Result<Trace> {
+    let (n, capacity, expected_pcs) = match schedule {
+        Schedule::Prefix(n) => (n, n, None),
+        Schedule::Compiled(pcs) => (pcs.len(), 0, Some(pcs)),
+        Schedule::UntilEcall => (1 << 24, 0, None),
+    };
     let cycles = u32::try_from(n)?;
     state.pc = START;
     state.regs.fill(0);
@@ -159,13 +196,11 @@ fn interpret(
     state.ram.load_image(code);
     for (i, pair) in input.chunks(2).enumerate() {
         let high = pair.get(1).copied().unwrap_or(0);
-        *state.ram.cell(rollup::INPUT + 8 * i as u64) =
-            u64::from(pair[0]) | (u64::from(high) << 32);
+        *state.ram.cell(INPUT + 8 * i as u64) = u64::from(pair[0]) | (u64::from(high) << 32);
     }
     // Statically compiled blocks check their schedule as they run and
     // need only the resulting machine state.
     let record = expected_pcs.is_none();
-    let capacity = if record { n } else { 0 };
     let mut t = Trace {
         operands: Vec::with_capacity(capacity),
         pc: Vec::with_capacity(capacity),
@@ -209,16 +244,7 @@ fn interpret(
                 pc + 4
             }
             0x63 => {
-                let take = match f {
-                    0 => x == y,
-                    1 => x != y,
-                    4 => (x as i64) < (y as i64),
-                    5 => (x as i64) >= (y as i64),
-                    6 => x < y,
-                    7 => x >= y,
-                    _ => return Err("illegal branch".into()),
-                };
-                if take {
+                if branch_taken(f, x, y)? {
                     next = pc.wrapping_add(imm)
                 }
                 0
@@ -290,6 +316,11 @@ fn interpret(
                     }
                 }
             }
+            0x73 if matches!(schedule, Schedule::UntilEcall)
+                && code[4 * idx..4 * idx + 4] == 0x73u32.to_le_bytes() =>
+            {
+                return Ok(t);
+            }
             0x73 => return Err(format!("guest stopped after {cycle} retirements").into()),
             _ => return Err(format!("illegal opcode at {pc:x}").into()),
         };
@@ -308,13 +339,18 @@ fn interpret(
         state.regs[rd] = val;
         state.pc = next;
     }
+    if matches!(schedule, Schedule::UntilEcall) {
+        return Err("guest exceeded retirement limit before ECALL".into());
+    }
     Ok(t)
 }
 
-/// Execute the first `n` retirements of a built-in guest and build the
-/// relation, the public statement and the witness streams for them.
+/// Build a built-in guest's relation, public statement and witness streams.
+/// For the two chains, `n` counts hashes starting at a zero seed. Use
+/// [`sha2_chain`] or [`sha3_chain`] for another public seed. For [`btreemap`]
+/// it counts insertions. For [`RETIREMENT_GUESTS`] it counts retirements.
 ///
-/// Every guest except `fibonacci` uses the general retirement relation,
+/// The B-tree and instruction prefixes except `fibonacci` use the general retirement relation,
 /// which decodes each instruction from the image and checks its operands,
 /// result, control flow and memory accesses. From five retirements on,
 /// `fibonacci` uses a circuit specialized to that one binary: it checks
@@ -324,6 +360,12 @@ fn interpret(
 /// supplied by the host, and its width per retirement is not comparable
 /// with the general relation's.
 pub fn execute(guest: &str, n: usize) -> Result<Witness> {
+    match guest {
+        "sha2_chain" | "sha2-chain" => return sha2_chain([0; 32], n),
+        "sha3_chain" | "sha3-chain" => return sha3_chain([0; 32], n),
+        "btreemap" => return btreemap(n),
+        _ => {}
+    }
     if !(1..=1 << 24).contains(&n) {
         return Err("retirements must be in 1..=16777216".into());
     }
@@ -347,8 +389,9 @@ fn build(guest: &str, code: &[u8], n: usize) -> Result<Witness> {
     witness(guest, code, state, trace, rom)
 }
 
-/// Derive the verification key for the first `n` retirements of a built-in
-/// guest and check the claimed statement and the receipt's row counts.
+/// Derive the verification key for a built-in guest using the same units as
+/// [`execute`]. For chains, compare the first 32 statement bytes against the
+/// intended seed. Call `verify` on the returned key to check the receipt.
 /// The specialized Fibonacci path regenerates the recurrence and exit
 /// state directly from the checked image and retirement count.
 ///
@@ -373,7 +416,17 @@ pub fn verifier(
     statement: &[u8],
     proof: &[u8],
 ) -> Result<spliff_verify::VerifierKey> {
-    checked_key(execute(guest, n)?, statement, proof)
+    let w = match guest {
+        "sha2_chain" | "sha2-chain" | "sha3_chain" | "sha3-chain" => {
+            let seed = statement
+                .get(..32)
+                .ok_or("missing chain seed")?
+                .try_into()?;
+            benchmarks::chain(&guest.replace('-', "_"), seed, n)?
+        }
+        _ => execute(guest, n)?,
+    };
+    checked_key(w, statement, proof)
 }
 
 /// Re-execute a caller-supplied public image and check the statement and
@@ -432,7 +485,7 @@ fn witness(
         public.extend_from_slice(&r.to_le_bytes());
     }
     for i in 0..4 {
-        let value = state.ram.get(&(0x300000 + 8 * i)).copied().unwrap_or(0);
+        let value = state.ram.get(&(OUTPUT + 8 * i)).copied().unwrap_or(0);
         public.extend_from_slice(&value.to_le_bytes());
     }
     let mut w = Witness::new(&format!("rv64im/{guest}"), &[]);
@@ -465,7 +518,7 @@ mod tests {
         assert_eq!((m.regs[10], m.regs[11]), (55, 89));
         let (m, _, _) = run(image("sha256")?, 7000)?;
         assert_eq!(m.ram.get(&0x300000), Some(&0x8f01cfea_ba7816bf));
-        for g in GUESTS {
+        for &g in RETIREMENT_GUESTS {
             let w = execute(g, 257)?;
             let (_, _, start, end) = &w.srel.hotwire.as_ref().unwrap().regions[0];
             for (id, (t, s)) in w.srel.tables.iter().zip(w.streams()).enumerate() {

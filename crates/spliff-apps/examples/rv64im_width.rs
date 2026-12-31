@@ -55,7 +55,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    for g in rv64im::GUESTS {
+    for &g in rv64im::RETIREMENT_GUESTS {
         report(g, n, &rv64im::execute(g, n)?);
     }
     let chain = rollup::execute(rollup::Chain::example(128)?)?;

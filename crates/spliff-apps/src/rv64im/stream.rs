@@ -147,7 +147,7 @@ fn guest_throughput() -> Result<()> {
         let mut times = Vec::new();
         for _ in 0..31 {
             let start = Instant::now();
-            let trace = interpret(&mut state, code, &rom, n, &[], None)?;
+            let trace = interpret(&mut state, code, &rom, &[], Schedule::Prefix(n))?;
             black_box((&trace, &state));
             times.push(start.elapsed());
         }
