@@ -6,6 +6,13 @@
 //! The verifier's layout determines the supported table sizes and link
 //! schedules. Host PM60 commitments use dense blocks in constant-time
 //! mode and witness-indexed byte tables in structural zero-skip mode.
+//!
+//! Set `SPLIFF_FOLDED_ROUTES=1` for a separate stderr line per route
+//! decision. `requested` names the configured engine (possibly composite).
+//! A resident trace does not imply resident openings. `rings` is the
+//! logical data length before linear pads, with W0 at `layer=0`.
+
+pub(crate) mod routes;
 
 use crate::{
     b4_folded,
@@ -2062,6 +2069,20 @@ pub fn prove_projected_with_engine(
     )
 }
 
+// C and Z are each one global tree, including inter-table gaps, link
+// pads and B4 auxiliary digits. Only their full-width bottom stripes
+// pass through tree_batch. Y/G can still come from the host independently.
+fn retainable_b4_trees(fl: &FoldedLayout, privacy: PrivacyMode) -> bool {
+    privacy == PrivacyMode::ZkStructuralZeroSkip
+        && [(&fl.w0_c_levels, fl.c_total), (&fl.w0_z_levels, fl.z_total)]
+            .into_iter()
+            .all(|(levels, len)| {
+                levels.first().is_some_and(|&(seg, count, width, _)| {
+                    count == len && seg.len == len && width == PCS_BLOCK
+                })
+            })
+}
+
 fn prove_with_ports(
     engine: Option<&dyn FusedTableEngine>,
     vk: &VerifierKey,
@@ -2102,6 +2123,7 @@ fn prove_with_ports(
     }
     let z_digits = fl.z_digits;
 
+    let routes = routes::Routes::new(engine, fl.w0_total);
     let timing = std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some();
     let start = std::time::Instant::now();
     let mut last = start;
@@ -2122,7 +2144,10 @@ fn prove_with_ports(
         } else {
             eng.resident_fold(s, &fl, streams, statement, privacy)
         } {
-            Ok(state) => Some(state),
+            Ok(state) => {
+                routes.event("trace", "resident", "accepted");
+                Some(state)
+            }
             Err(ProveError::Unsupported) => None,
             Err(err) => return Err(err),
         },
@@ -2172,13 +2197,19 @@ fn prove_with_ports(
             .unwrap_or(name)
             .starts_with("cpu")
     }) {
-        PackedWitness::build_with_engine(eng, s, &l, &fl, streams, statement, privacy).or_else(
-            |err| match err {
-                ProveError::Unsupported => PackedWitness::build(s, &l, &fl, streams, statement),
-                other => Err(other),
-            },
-        )?
+        match PackedWitness::build_with_engine(eng, s, &l, &fl, streams, statement, privacy) {
+            Ok(pw) => {
+                routes.event("trace", "nonresident", "resident_declined");
+                pw
+            }
+            Err(ProveError::Unsupported) => {
+                routes.event("trace", "host", "unsupported");
+                PackedWitness::build(s, &l, &fl, streams, statement)?
+            }
+            Err(err) => return Err(err),
+        }
     } else {
+        routes.event("trace", "host", if engine.is_some() { "cpu" } else { "no_engine" });
         PackedWitness::build(s, &l, &fl, streams, statement)?
     };
     if timing {
@@ -2308,10 +2339,7 @@ fn prove_with_ports(
     // Only full-width trees use device stripes.
     let full_width = |len| spliff_verify::pcs::block_width_for_tree(len) == PCS_BLOCK;
     let cache_b4 = use_b4
-        && s.tables.len() == 1
-        && privacy == PrivacyMode::ZkStructuralZeroSkip
-        && full_width(fl.c_total)
-        && full_width(fl.z_total)
+        && retainable_b4_trees(&fl, privacy)
         && resident.as_ref().is_some_and(|gpu| gpu.supports_b4_w0());
     let retain = |len| (!use_b4 || cache_b4) && full_width(len);
     if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.c_total)) {
@@ -2382,11 +2410,10 @@ fn prove_with_ports(
             // The public key expansion is independent of the projection.
             // Run it while the device computes Y and G, before the CPU
             // workers are needed for packing tree levels.
-            let shape = &b4.as_ref().ok_or(ProveError::Layout)?[0];
-            let blocks = shape.stride() / B4_N * shape.pack;
+            let shapes = b4.as_deref().ok_or(ProveError::Layout)?;
             let slot = &mut prepared_key;
             rayon::in_place_scope(|scope| {
-                scope.spawn(move |_| *slot = Some(spliff_verify::b4_folded::coefficients(blocks)));
+                scope.spawn(move |_| *slot = Some(b4_folded::linear_key(shapes)));
                 state.project(&j_mat)
             })?
         }
@@ -2628,13 +2655,13 @@ fn prove_with_ports(
         }
         [0; PM60_D]
     };
-    let w0 = layers::Committed::new(pcs_key, shape_w0, &get_w0, profile, privacy, engine, cached)?;
-    let device = w0.resident.as_deref().filter(|_| {
-        use_b4
-            && s.tables.len() == 1
-            && privacy == PrivacyMode::ZkStructuralZeroSkip
-            && fl.w0_total >= 4096
-    });
+    let w0 = layers::Committed::new(
+        pcs_key, shape_w0, &get_w0, profile, privacy, engine, cached, routes,
+    )?;
+    let host_reason = routes::w0_host_reason(
+        use_b4, s.tables.len(), privacy, fl.w0_total, w0.resident.is_some(),
+    );
+    let device = w0.resident.as_deref().filter(|_| host_reason.is_none());
     let z_layout = || W0Z {
         start: fl.w0_z_levels[0].0.offset + fl.z_segs[0].offset,
         panel: fl.w_pad_rings[0],
@@ -2741,12 +2768,22 @@ fn prove_with_ports(
     });
     let [val_f, val_g_raw] = match accelerated {
         None | Some(Err(ProveError::Unsupported)) if !begun => {
+            let reason = host_reason.unwrap_or(if fl.has_partial[0] {
+                "partial_panel"
+            } else {
+                "unsupported"
+            });
+            routes.event("gram_sumcheck", "host", reason);
             host_gram(&fl, s, z_tables, lambda, mu, gamma_diag, privacy, |grid| {
                 let msg = grid.message(claim).ok_or(ProveError::Sumcheck)?;
                 step(msg, &mut claim).ok_or(ProveError::Sumcheck)
             })?
         }
-        Some(result) => result?,
+        Some(result) => {
+            let values = result?;
+            routes.event("gram_sumcheck", "resident", "accepted");
+            values
+        }
         None => return Err(ProveError::Sumcheck),
     };
     if state.r.len() != fl.gram_vars() || val_f.mul(val_g_raw) != claim {
@@ -2977,6 +3014,7 @@ fn prove_with_ports(
     // The stage-1 and tree checks share the same coefficient challenge.
     let adj = crate::pcs::LayerAdjoint::new(&u_c_vec);
     if let (Some(shapes), Some(weights)) = (&b4, &weights) {
+        let key = prepared_key.unwrap_or_else(|| b4_folded::linear_key(shapes));
         for (shape, weights) in shapes.iter().zip(weights) {
             b4_folded::linear_ops(
                 &mut ops,
@@ -2988,7 +3026,7 @@ fn prove_with_ports(
                 &beta_c,
                 &u_c_vec,
                 g_pow,
-                prepared_key.take(),
+                &key,
                 w0.resident.as_deref(),
             )?;
             g_pow = g_pow.mul(gamma_0);
@@ -3290,7 +3328,14 @@ fn prove_with_ports(
         Some(gpu.linear(&input, &mut |msg| step(msg, &mut w0_claim, &mut r_0)))
     });
     let [l_0, val_0] = match accelerated {
-        None | Some(Err(ProveError::Unsupported)) if r_0.is_empty() => host_linear(
+        None | Some(Err(ProveError::Unsupported)) if r_0.is_empty() => {
+            let reason = host_reason.unwrap_or(if accelerated.is_none() {
+                "matrix_layout"
+            } else {
+                "unsupported"
+            });
+            routes.event("linear_sumcheck", "host", reason);
+            host_linear(
             &fl,
             s,
             ops,
@@ -3307,8 +3352,13 @@ fn prove_with_ports(
                 let msg = grid.message(w0_claim).ok_or(ProveError::Sumcheck)?;
                 step(msg, &mut w0_claim, point).ok_or(ProveError::Sumcheck)
             },
-        )?,
-        Some(result) => result?,
+            )?
+        }
+        Some(result) => {
+            let values = result?;
+            routes.event("linear_sumcheck", "resident", "accepted");
+            values
+        }
         None => return Err(ProveError::Sumcheck),
     };
     if r_0.len() != w0_rounds || l_0.mul(val_0) != w0_claim {

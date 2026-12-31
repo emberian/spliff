@@ -354,23 +354,18 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     );
     let (challenge, clock) = challenge(&mut w, &records, public.to_vec());
     let mut links = vec![];
-    let absorption = absorb(&mut links, |t| {
-        record_rows(&mut w, t, 7 * n, None, &records, move |records, i, row| {
-            let rec = &records[i / 7];
-            let j = i % 7;
-            let last;
-            let bytes = if j == 6 {
-                last = padded(&rec.preimage[816..]);
-                last.as_slice()
-            } else {
-                &rec.preimage[j * 136..][..136]
-            };
-            let input = &rec.states[rec.states.len() - 7 + j];
-            for (&lane, b) in input.iter().zip(bytes.chunks_exact(8)) {
-                row.put(lane ^ u64::from_le_bytes(b.try_into().unwrap()), 64);
-            }
-            row.bytes(bytes);
-        })
+    let states = Arc::clone(&records);
+    let absorption = absorb(&mut w, &mut links, 7 * n, move |i| {
+        let rec = &states[i / 7];
+        let j = i % 7;
+        let last;
+        let bytes = if j == 6 {
+            last = padded(&rec.preimage[816..]);
+            last.as_slice()
+        } else {
+            &rec.preimage[j * 136..][..136]
+        };
+        operands(&rec.states[rec.states.len() - 7 + j], bytes)
     });
     let ntt = ntt::attach(&mut w, &records, &params, &mut links);
     sample::attach(&mut w, &records, &params, ntt, &mut links);

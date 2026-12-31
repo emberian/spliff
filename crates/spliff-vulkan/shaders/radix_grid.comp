@@ -38,5 +38,7 @@ void main() {
         F value=plus(times(l,w),times(eq,polynomial(w,a[2],a[3])));
         total=plus(total,value);
     }
-    emitGrid(total,t);
+    // During reduction step=0 or 6*shard indexes a disjoint output grid.
+    // step=1 selects the LUT dispatch and returns above.
+    emitGrid(total,t+(p.n==0 ? p.step : 0u));
 }

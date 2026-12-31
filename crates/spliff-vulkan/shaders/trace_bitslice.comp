@@ -6,7 +6,7 @@
 #include "trace.glsl"
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
-layout(std430,binding=1) readonly buffer Trace { uint w32[]; };
+layout(std430,binding=1) buffer Trace { uint w32[]; };
 // Exchange one bit of the lane number with one bit of the bit index at each step.
 uint swap_bits(uint x,uint shift,uint mask) {
     uint y=subgroupShuffleXor(x,shift);
@@ -24,14 +24,31 @@ uint transpose32(uint x) {
     return x;
 }
 void main() {
-    if(p.mode==3) {
+    if(p.mode==7) {
+        // Direct, checked row-major hints. Insert 0 and live, then clear
+        // every bit outside the last hint and every absent row.
+        uint word=gl_GlobalInvocationID.x, row=gl_WorkGroupID.y;
+        uint pitch=columnWords();
+        if(word>=pitch) return;
+        uint x=0;
+        if(row<p.count && word*32<p.wires) {
+            uint src=row*p.hintWords;
+            x=word==0 ? 2u : a[src+word-1]>>30;
+            if(word<p.hintWords) x|=a[src+word]<<2;
+            uint bits=p.wires-word*32;
+            if(bits<32) x&=(1u<<bits)-1;
+        }
+        w32[p.packedW+row*pitch+word]=x;
+        return;
+    }
+    if(p.mode==3 || p.mode==8) {
         uint i=gl_GlobalInvocationID.x;
         if(i>=p.numChunks*p.columns) return;
         uint off=p.chunks+2*(i/p.columns), start=a[off], end=start+a[off+1];
         uint base=p.packedW+(i%p.columns)*columnWords();
         uint pos=0, count=0;
         for(uint j=start/32;j<((end+31)/32);j++) {
-            uint bits=a[base+j] & (0xffffffffu<<uint(max(int(start)-int(32*j),0)));
+            uint bits=(p.mode==8 ? w32[base+j] : a[base+j]) & (0xffffffffu<<uint(max(int(start)-int(32*j),0)));
             bits&=0xffffffffu>>(32-min(end-j*32,32u));
             count+=bitCount(bits);
             pos|=(j*32+uint(findLSB(bits))) & (0u-uint(bits!=0));
@@ -41,7 +58,7 @@ void main() {
         uint row=(i%p.columns)*p.pack+start/p.width;
         if(count>1 || (p.count!=0 && count!=uint(row<p.count)))
             atomicOr(a[p.invalid],2u);
-        a[p.selectors+i]=pos | (0u-uint(count==0));
+        if(p.mode==3) a[p.selectors+i]=pos | (0u-uint(count==0));
         return;
     }
     // Four full wave32 subgroups are mandatory for this pipeline.
@@ -64,7 +81,9 @@ void main() {
         // The compiled writers emit packed columns. The same self-inverse
         // shuffle network recovers planes for projection and folding.
         uint col=gl_WorkGroupID.y*32+gl_SubgroupInvocationID;
-        uint addr=p.packedW+col*columnWords()+tile;
+        // A resident stripe keeps the full table's column pitch.
+        uint pitch=p.mode==6 ? p.steps : columnWords();
+        uint addr=p.packedW+col*pitch+tile;
         uint x=p.mode==6 ? w32[addr] : a[addr];
         uint wire=tile*32+gl_SubgroupInvocationID;
         x=transpose32(x);

@@ -21,22 +21,62 @@ original proof format and measurements.
 
 | Slot | Tables | Link descriptors | Link bytes | Relation bytes | Statement bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 482658242 | 41 | 328,610 | 9,041,708 | 31,760,688 | 11,537 |
-| 482653434 | 42 | 390,302 | 10,732,225 | 36,403,120 | 8,281 |
+| 482658242 | 41 | 288,555 | 7,906,493 | 30,625,473 | 11,537 |
+| 482653434 | 42 | 350,247 | 9,597,010 | 35,267,905 | 8,281 |
 
 For 482658242 the original measurement recorded 84,641,148 relation
 bytes. The checkout immediately before this change already produced
-53,743,668 bytes with 1,488,595 descriptors. Grouping interleaved copies
-and pins into strided runs reduced the link payload from 31,728,110 to
-9,041,708 bytes. The remaining 22,718,980 bytes include matrices,
+53,743,668 bytes with 1,488,595 descriptors. The updated relation
+represents 1,970,027 link instances with 288,555 descriptors. Grouping
+interleaved copies and pins into strided runs and reducing the number
+of pairing rows lowered the link payload from 31,728,110 to 7,906,493
+bytes. The remaining 22,718,980 bytes include matrices,
 schedules, memories and ROMs. Link bytes are the difference between
 canonical encodings with and without the bindings.
 
-A separate matrix per eight validators would use 121 tables and
-42,114,611 bytes for 482658242. Instead, each group of four votes selects
+Before the pairing update, a separate matrix per eight validators used
+121 tables and 42,114,611 bytes for 482658242. With one shared reader
+the same pairing circuit used 41 tables and 31,760,688 bytes.
+In the slot circuit, each group of four votes selects
 one of 16 precomputed points. All 161 groups share one lookup table.
 The group index is fixed, and each selection uses the public rank bits.
 The key includes every subset and is independent of the signer bitmap.
+
+## Five-column CPU proof for 482658242
+
+The Solana and CPU proof sources match `90861fc`. The CLI selected AVX2
+VNNI with K = 1,024, the zero-abort profile, structural privacy and 16
+Rayon threads. The full process peaked at 3,320,876 KiB (3.17 GiB).
+CPU time and memory access in this mode can depend on witness data.
+Constant-time proving and GPU memory were not measured for this slot.
+
+| Measurement | Original | Linked B4 |
+| --- | ---: | ---: |
+| Relation bytes | 84,641,148 | 30,625,473 |
+| Peak RSS GiB | 31.91 | 3.17 |
+| Prove s | 595.467 | 656.838 |
+| Receipt bytes | 291,140 | 693,200 |
+| Load average at launch | 25.17 | 48.31 |
+
+Relation size fell 63.8% and peak RSS fell 90.1%. The proof took 10.3%
+longer on the shared host. The measurements are single runs under
+different loads. An intermediate build before the pairing update took
+571.177 s and peaked at 3,361,832 KiB with a 31,760,688-byte key.
+
+The prover builds hint tiles as needed and batches large link polynomials.
+It regenerates early opening digits from the same committed inputs and
+masks. For this run, link processing took 47.928 s, the first opening
+commitment took 188.163 s and opening layers took 218.007 s.
+
+The serialized relation and statement matched an independent capture
+build byte for byte. The native CLI rebuilt the expected key and verified
+the proof with same-slot finality required (7,874 ms inside verification).
+The digest-pinned driver with one Rayon thread took 7,766 ms and rejected
+12 statement mutations and two receipt mutations. Separate CLI checks
+rejected deleted and redirected bank links, a second exit or quorum row,
+an incorrect starting digest and an incorrect slot. The link checks also
+failed when given the changed key's digest. The historical Wasm numbers
+above do not cover this receipt.
 
 ## What the proof covers
 
@@ -69,7 +109,7 @@ programs that produced them. The key assumes the epoch registry, leader
 schedule and capture layouts. Use an expected key and public statement.
 See [the application scope](../../crates/spliff-apps/README.md#solana-vm).
 
-## Measurement method
+## Original measurement method
 
 One fresh process per proof on a shared Linux x86-64 CPU with AVX2,
 16 Rayon threads, Rust 1.99.1 and the zero-abort profile. Proving time
@@ -87,7 +127,8 @@ both serialized keys and statements byte for byte. Proving times include
 the earlier selector evaluation. Proof randomness and machine load can
 change the results of a rerun.
 
-The original driver used the serialized key, statement and proof. Native verification uses the CLI's first timed
+The original driver used the serialized key, statement and proof.
+Native verification uses the CLI's first timed
 `vk.verify` after key preparation. Wasm measures the first call to
 `verify_receipt` after `init_vk` in a fresh zero-import instance on Node
 26.13.0. Both run pinned to one logical CPU. The driver checks the bank

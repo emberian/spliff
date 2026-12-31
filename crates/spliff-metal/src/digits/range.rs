@@ -40,14 +40,6 @@ struct Range<'a> {
     rings: usize,
 }
 
-// SAFETY: caller has waited for the last GPU writer. Every field element
-// consists of four u64s in the same order as the Metal struct.
-unsafe fn fields(buf: &Buffer, count: usize) -> &[E4] {
-    let ptr = buf.read(8 * count).as_ptr().cast::<E4>();
-    assert!(ptr.is_aligned());
-    std::slice::from_raw_parts(ptr, count)
-}
-
 fn physical_rings(w: &Radix4Weights<'_>) -> Proof<usize> {
     let rings = w.tau_hi.len();
     let data = w.linear.shape.data;

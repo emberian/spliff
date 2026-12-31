@@ -1,6 +1,8 @@
 //! One queue, one command pool, one arena. The enclosing mutex serializes submissions.
 //! All offsets exposed to the kernels and callers are in u32 words.
 mod profile;
+mod shards;
+pub(crate) use shards::ShardSets;
 use ash::{vk, Device, Entry, Instance};
 use spliff_core::PrivacyMode;
 use std::sync::{Mutex, MutexGuard};
@@ -528,6 +530,14 @@ impl Gpu {
                         | DIGIT_BINS
                         | DIGIT_GRID
                         | DIGIT_BIND
+                        | W0_GRAM
+                        | W0_GRID
+                        | W0_BIND
+                        | W0_MATRIX
+                        | W0_Z
+                        | W0_PROJECTION
+                        | W0_CONTRACT
+                        | B4_ADJOINT
                 )
             {
                 self.pipelines.push(vk::Pipeline::null());

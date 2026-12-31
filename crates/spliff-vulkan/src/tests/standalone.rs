@@ -13,7 +13,7 @@ use spliff_verify::{
 };
 
 const MODE: PrivacyMode = PrivacyMode::ZkConstantTime;
-struct Inputs(usize);
+pub(super) struct Inputs(pub(super) usize);
 
 fn row(i: usize) -> [u64; 2] {
     let a = (i % 2) as u64;
@@ -33,7 +33,7 @@ impl TableInputStream for Inputs {
     }
 }
 // The verifier binds each table's row count after the packed public bits.
-fn statement(s: &SrelBundle, rows: &[usize]) -> Vec<u8> {
+pub(super) fn statement(s: &SrelBundle, rows: &[usize]) -> Vec<u8> {
     let mut stmt = vec![0; rows.iter().sum::<usize>().div_ceil(8)];
     let mut pos = 0;
     for &n in rows {
@@ -52,7 +52,7 @@ fn statement(s: &SrelBundle, rows: &[usize]) -> Vec<u8> {
     stmt
 }
 
-fn instance(n: usize) -> (SrelBundle, Vec<u8>) {
+pub(super) fn instance(n: usize) -> (SrelBundle, Vec<u8>) {
     let t = TableSpec {
         name: "partial".into(),
         num_wires: 65,

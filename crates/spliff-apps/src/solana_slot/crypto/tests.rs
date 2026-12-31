@@ -1006,7 +1006,12 @@ fn fast_final_receipt() -> Result<()> {
     let msg = cert.message();
     let xmd = sha::Xmd::new(&mut sha, &msg);
     hashes::compressions(&mut w, Hash::Sha256, sha)?;
-    let c = Circuit::new(&w);
+    // Use the same registry lookup as the full slot and standalone verifier.
+    // The per-group matrices are exercised in recomputed_pairing_equation.
+    let c = Circuit {
+        registry_rom: true,
+        ..Circuit::new(&w)
+    };
     bls::prove(&c, &cert, &msg, &voters, 0, &xmd, 1)?;
     finish_single(c, &mut w, 0)?;
     // Bitmap, signed id, G2 signature and G1 aggregate.

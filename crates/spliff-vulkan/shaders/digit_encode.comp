@@ -1,8 +1,10 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x=128) in;
-layout(std430,binding=0) readonly buffer Arena { uint a[]; };
+layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(std430,binding=1) writeonly buffer Digits { uvec2 digits[]; };
-layout(push_constant) uniform Params { uint offset,narrow,count; } p;
+layout(push_constant) uniform Params { uint offset,narrow,count,flags; } p;
 
 // Four independent two-bit digits, biased into signed bytes.
 uint expand4(uint v) {
@@ -13,6 +15,14 @@ void main() {
     uint i=gl_GlobalInvocationID.x+128u*gl_NumWorkGroups.x*gl_WorkGroupID.y;
     if(i>=p.count) return;
     int x=bitfieldExtract(int(a[i/2]),int(16*(i&1)),16);
+    // Cached tree inputs are signed shorts. Two waves share a ring.
+    // Report both nonzero and out-of-range before the bias hides overflow.
+    if(p.flags!=0) {
+        uint ring=i/64;
+        uint bits=uint(subgroupAny(x!=0)) | (uint(subgroupAny(uint(x+16384)>=32768u))<<1);
+        if(gl_SubgroupInvocationID==0 && bits!=0)
+            atomicOr(a[p.flags+ring/16],bits<<(2*(ring%16)));
+    }
     // In the narrow case the top plane is unsigned. Flipping bit
     // 15 before expansion adds two to just that digit.
     uint code=uint(x)+(p.narrow!=0 ? 49152u : 32768u);

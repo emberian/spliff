@@ -1,7 +1,8 @@
 use super::*;
 mod bandwidth;
-mod digits;
+pub(crate) mod digits;
 mod standalone;
+mod stage2;
 use spliff_core::{srel::SparseRow, B4Ring, BitSliceOp::*, B4_P1, B4_P2};
 
 #[test]

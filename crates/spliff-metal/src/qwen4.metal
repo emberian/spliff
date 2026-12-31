@@ -99,3 +99,94 @@ kernel void qwen_margins(device const long* raw [[buffer(0)]],device const uchar
         atomic_store_explicit(invalid,1u,memory_order_relaxed);
     margins[j]=margin;
 }
+
+// Scores use signed order, then the smallest index. Every real key is
+// positive, including INT_MIN at the last valid vocabulary entry.
+kernel void qwen_argmax(device const uint* values [[buffer(0)]],
+        device ulong* best [[buffer(1)]], constant uint2& s [[buffer(2)]],
+        uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    ulong v=0;
+    uint end=s.y ? s.x : min(s.x,1024*(group+1));
+    for (uint i=1024*group+tid; i<end; i+=128) {
+        ulong key=s.y ? (ulong(values[2*i+1])<<32)|values[2*i]
+                      : (ulong(values[i]^0x80000000u)<<32)|(~i);
+        v=max(v,key);
+    }
+    threadgroup ulong top[4];
+    for (ushort step=16; step; step>>=1)
+        v=max(v,as_type<ulong>(simd_shuffle_xor(as_type<uint2>(v),step)));
+    if (!(tid&31)) top[tid/32]=v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) best[group]=max(max(top[0],top[1]),max(top[2],top[3]));
+}
+
+// Split a signed product before summing. Even 2^20 products fit in
+// each half. Carry once and round the full dot at the Q20 boundary.
+inline long2 qwen_product(int a,int b) {
+    long p=long(a)*b;
+    return long2(long(uint(p)),p>>32);
+}
+inline int qwen_round(long2 p) {
+    long hi=p.y+(p.x>>32);
+    long x=hi*4096+((long(uint(p.x))+524288-long(hi<0))>>20);
+    return int(clamp(x,-2147483648l,2147483647l));
+}
+struct QwenCausal { uint rows,delta,resume,last; };
+
+// One SIMD group per key and query head. DeltaNet's second bank of
+// sixteen heads shares the dot, with a different decay and value vector.
+kernel void qwen_scores(device const int* query [[buffer(0)]],
+        device const int* history [[buffer(1)]], device int* coeff [[buffer(2)]],
+        constant QwenCausal& s [[buffer(3)]], uint2 pos [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    uint h=pos.y, t=pos.x, dim=s.delta ? 128 : 256;
+    device const int* row=history+t*(s.delta ? 6176 : 1024);
+    uint kh=s.delta ? h : h/8;
+    long2 p=0;
+    for (uint i=lane; i<dim; i+=32) p+=qwen_product(query[h*dim+i],row[kh*dim+i]);
+    for (ushort step=16; step; step>>=1)
+        p+=as_type<long2>(simd_shuffle_xor(as_type<uint4>(p),step));
+    if (lane) return;
+    int score=qwen_round(p);
+    if (s.delta) {
+        coeff[h*s.rows+t]=qwen_round(qwen_product(score,row[6144+h]));
+        coeff[(h+16)*s.rows+t]=qwen_round(qwen_product(score,row[6144+h+16]));
+    } else {
+        coeff[h*s.rows+t]=int((long(score)+8-long(score<0))>>4);
+    }
+}
+
+kernel void qwen_softmax(device int* coeff [[buffer(0)]],
+        device const uint* lut [[buffer(1)]], constant QwenCausal& s [[buffer(2)]],
+        uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device int* a=coeff+h*s.rows;
+    int peak=-2147483647-1;
+    for (uint i=lane; i<s.rows; i+=32) peak=max(peak,a[i]);
+    peak=simd_max(peak);
+    ulong sum=0;
+    for (uint i=lane; i<s.rows; i+=32) {
+        uint x=uint(peak)-uint(a[i]), j=x>>14, f=x&16383u;
+        uint e=0;
+        if (j<1024) e=uint(((16384ul-f)*lut[j]+ulong(f)*lut[j+1]+8192)>>14);
+        a[i]=int(e);
+        sum+=e;
+    }
+    for (ushort step=16; step; step>>=1)
+        sum+=as_type<ulong>(simd_shuffle_xor(as_type<uint2>(sum),step));
+    for (uint i=lane; i<s.rows; i+=32)
+        a[i]=int(((ulong(a[i])<<20)+sum/2)/sum);
+}
+
+kernel void qwen_context(device const int* history [[buffer(0)]],
+        device const int* coeff [[buffer(1)]], device long2* carry [[buffer(2)]],
+        device int* out [[buffer(3)]], constant QwenCausal& s [[buffer(4)]],
+        uint c [[thread_position_in_grid]]) {
+    uint h=s.delta ? c/128 : c/256;
+    uint offset=s.delta ? 2048+c : 512+(h/8)*256+c%256;
+    uint stride=s.delta ? 6176 : 1024;
+    long2 p=s.resume ? carry[c] : long2(0);
+    for (uint t=0; t<s.rows; t++)
+        p+=qwen_product(coeff[h*s.rows+t],history[t*stride+offset]);
+    if (s.last) out[c]=qwen_round(p);
+    else carry[c]=p;
+}

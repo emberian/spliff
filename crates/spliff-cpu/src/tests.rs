@@ -226,7 +226,14 @@ fn stacked_columns_match_dense_across_key_tiles() {
         twist_memories: vec![],
         hotwire: None,
     };
-    let (layout, shape) = spliff_verify::b4_folded::layout(&bundle, 17, &[0; 3]).unwrap();
+    // Seventeen one-bit public rows, then the trailer with their count.
+    let mut statement = vec![0u8; 3];
+    statement.extend(b"SPLIFF-APP\x01");
+    statement.extend((bundle.name.len() as u32).to_le_bytes());
+    statement.extend(bundle.name.as_bytes());
+    statement.extend(0u64.to_le_bytes());
+    statement.extend(17u64.to_le_bytes());
+    let (layout, shape) = spliff_verify::b4_folded::layout(&bundle, 17, &statement).unwrap();
     let mut fl = FoldedLayout::for_schedule(&bundle, &layout, Some(&shape)).unwrap();
     // Force a tile boundary inside a row and a missing final panel,
     // with a small number of columns for the independent dense reference.

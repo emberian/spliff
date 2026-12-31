@@ -173,6 +173,50 @@ fn folded_layout_separates_live_y_rows_and_z_digit_count() {
 }
 
 #[test]
+fn retained_b4_trees_cover_ragged_tables_and_share_key_prefixes() {
+    use spliff_core::srel::{HotwireLinkSpec, Port, WireLink};
+    use spliff_verify::b4_folded::{bundle_layout, coefficients};
+
+    sample(&[65, 513, 129], &[17, 513, 65], |pw| {
+        let mut s = pw.s.clone();
+        s.hotwire = Some(HotwireLinkSpec {
+            regions: vec![],
+            bindings: vec![WireLink::Copy(Port(0, 0, 2), Port(1, 0, 2), 1)],
+            virtual_reads: vec![],
+        });
+        let mut stmt = b"SPLIFF-APP\x01".to_vec();
+        stmt.extend((s.name.len() as u32).to_le_bytes());
+        stmt.extend(s.name.as_bytes());
+        stmt.extend(0u64.to_le_bytes());
+        for &n in &pw.l.n {
+            stmt.extend((n as u64).to_le_bytes());
+        }
+        for wide in [false, true] {
+            let (l, shapes) = bundle_layout(&s, pw.l.n.clone(), &stmt, wide).unwrap();
+            let mut fl = FoldedLayout::with_shapes(&s, &l, Some(&shapes), 0).unwrap();
+            let mode = PrivacyMode::ZkStructuralZeroSkip;
+            assert!(retainable_b4_trees(&fl, mode));
+            assert!(!retainable_b4_trees(&fl, PrivacyMode::ZkConstantTime));
+            assert!(fl.c_total > fl.link_base);
+            assert_eq!(fl.w0_ygz_levels[0].2 == PCS_BLOCK, wide);
+            let key = b4_folded::linear_key(&shapes);
+            assert!(shapes[1].stride() * shapes[1].pack > shapes[0].stride() * shapes[0].pack);
+            for shape in &shapes {
+                let single = coefficients(shape.stride() / B4_N * shape.pack);
+                assert_eq!(&key[..single.len()], single);
+                assert!(shape.aux.offset + shape.aux.len <= fl.z_total);
+                assert!(shape.z.offset + shape.z.len <= fl.z_total);
+            }
+            fl.w0_z_levels[0].1 -= 1;
+            assert!(!retainable_b4_trees(&fl, mode));
+            fl.w0_z_levels[0].1 += 1;
+            fl.w0_c_levels[0].2 = PCS_BLOCK / 2;
+            assert!(!retainable_b4_trees(&fl, mode));
+        }
+    });
+}
+
+#[test]
 fn tiled_bin1_matches_signed_bits() {
     let mut tr = Transcript::new(&[49; 32], &[51; 32]);
     sample(&[65, 513], &[139, 9], |pw| {

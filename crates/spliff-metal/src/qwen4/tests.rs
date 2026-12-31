@@ -182,3 +182,155 @@ fn dominance_raw_matches_rounding_and_first_maximum() {
         );
     }
 }
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+fn argmax_signed_order_and_first_tie() {
+    use spliff_apps::qwen4_full::FullBackend;
+    let engine = MetalAmxEngine::new();
+    let mut gpu = &engine;
+    for n in [1, 1023, 1024, 1025, VOCAB] {
+        let mut scores = vec![i32::MIN; n];
+        assert_eq!(gpu.argmax(&scores).unwrap(), 0);
+        scores[n - 1] = -1;
+        assert_eq!(gpu.argmax(&scores).unwrap(), (n - 1) as u32);
+        scores[n - 1] = i32::MAX;
+        scores[n / 3] = i32::MAX;
+        assert_eq!(gpu.argmax(&scores).unwrap(), (n / 3) as u32);
+    }
+    assert!(gpu.argmax(&[]).is_err());
+    assert!(gpu.argmax(&vec![0; VOCAB + 1]).is_err());
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+fn causal_matches_integer_graph() {
+    use spliff_apps::qwen4_full::{fixed, Causal, FullBackend, Mixing};
+    let engine = MetalAmxEngine::new();
+    let mut gpu = &engine;
+    let make = |len, seed: usize| -> Vec<i32> {
+        (0..len)
+            .map(|i| {
+                let v = ((i + 131 * seed) as u32)
+                    .wrapping_mul(2654435761)
+                    .rotate_left(7) as i32;
+                if seed % 17 == 0 {
+                    v
+                } else {
+                    v >> 15
+                }
+            })
+            .collect()
+    };
+    for (delta, n) in [
+        (true, 0),
+        (true, 1),
+        (true, 513),
+        (false, 1),
+        (false, 17),
+        (false, 2051),
+    ] {
+        let (heads, d, qk, kv, vv) = if delta {
+            (32, 128, 2048, 2048, 4096)
+        } else {
+            (16, 256, 4096, 512, 512)
+        };
+        let query = make(qk, 1);
+        let keys: Vec<_> = (0..n).map(|i| make(kv, i + 2)).collect();
+        let values: Vec<_> = (0..n).map(|i| make(vv, i + 100)).collect();
+        let decays: Vec<_> = (0..n).map(|i| make(heads, i + 3)).collect();
+        let ids: Vec<_> = (0..n).filter(|i| delta || n != 17 || i % 3 != 1).collect();
+        let actual = gpu
+            .causal(Causal {
+                query: &query,
+                keys: &keys,
+                values: &values,
+                mixing: if delta {
+                    Mixing::Delta(&decays)
+                } else {
+                    Mixing::Attention(&ids)
+                },
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.len(), 4096);
+        for h in 0..heads {
+            let q = h % 16;
+            let k = if delta { q } else { h / 8 };
+            let v = if delta { h } else { k };
+            let mut coeff: Vec<_> = ids
+                .iter()
+                .map(|&j| {
+                    let score = fixed::dot(&query[q * d..][..d], &keys[j][k * d..][..d]);
+                    if delta {
+                        fixed::mul(score, decays[j][h])
+                    } else {
+                        fixed::round_div(score.into(), 16)
+                    }
+                })
+                .collect();
+            if !delta {
+                coeff = fixed::softmax(&coeff);
+            }
+            let mut col = Vec::with_capacity(ids.len());
+            for i in 0..d {
+                col.clear();
+                col.extend(ids.iter().map(|&j| values[j][v * d + i]));
+                assert_eq!(
+                    actual[h * d + i],
+                    fixed::dot(&coeff, &col),
+                    "delta={delta} n={n} head={h} i={i}"
+                );
+            }
+        }
+    }
+    assert!(gpu
+        .causal(Causal {
+            query: &[0; 2048],
+            keys: &[vec![0; 2048]],
+            values: &[vec![0; 4096]],
+            mixing: Mixing::Delta(&[vec![0; 31]])
+        })
+        .is_err());
+    assert!(gpu
+        .causal(Causal {
+            query: &[0; 4096],
+            keys: &[],
+            values: &[],
+            mixing: Mixing::Attention(&[0])
+        })
+        .is_err());
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+fn delta_carry_cancels_across_tiles_before_rounding() {
+    use spliff_apps::qwen4_full::{Causal, FullBackend, Mixing, SCALE};
+    let engine = MetalAmxEngine::new();
+    let mut gpu = &engine;
+    let query = vec![SCALE; 2048];
+    let mut keys = vec![vec![0; 2048]; 1025];
+    let mut values = vec![vec![0; 4096]; 1025];
+    let decays = vec![vec![SCALE; 32]; 1025];
+    for row in 0..1024 {
+        keys[row].fill(i32::MAX);
+        values[row].fill(if row < 512 { i32::MAX } else { -i32::MAX });
+    }
+    // Two huge opposing partials cancel, then a half-step must round away from zero.
+    for i in (0..2048).step_by(128) {
+        keys[1024][i] = 1;
+    }
+    for (i, x) in values[1024].iter_mut().enumerate() {
+        *x = if i % 2 == 0 { SCALE / 2 } else { -SCALE / 2 };
+    }
+    let out = gpu
+        .causal(Causal {
+            query: &query,
+            keys: &keys,
+            values: &values,
+            mixing: Mixing::Delta(&decays),
+        })
+        .unwrap()
+        .unwrap();
+    assert!(out.chunks_exact(2).all(|x| x == [1, -1]));
+}

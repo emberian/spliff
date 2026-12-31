@@ -8,7 +8,10 @@ use crate::{
 };
 use spliff_core::{PrivacyMode, E4};
 use spliff_prover::{
-    stage1::{BlockSpectrum, W0Contraction, W0Projection, W0Source, S1_RANK},
+    stage1::{
+        BlockSpectrum, DigitSource, DigitsHandle, FoldedLayout, W0Contraction, W0Projection,
+        W0Source, S1_RANK,
+    },
     ProveError::{Layout, Unsupported},
 };
 
@@ -105,7 +108,8 @@ struct Source<'a> {
 
 #[derive(Default)]
 pub struct Cache<'a> {
-    sources: [Option<Source<'a>>; 2],
+    // C and Z also serve PM60. Only B4 needs the Y/G tree.
+    sources: [Option<Source<'a>>; 3],
     next: Option<(usize, usize)>,
     initialized: bool,
 }
@@ -113,6 +117,11 @@ pub struct Cache<'a> {
 impl<'a> Cache<'a> {
     pub fn select(&mut self, source: W0Source, len: usize) {
         self.next = Some((source as usize, len));
+        self.initialized = false;
+    }
+
+    pub fn select_yg(&mut self, len: usize) {
+        self.next = Some((2, len));
         self.initialized = false;
     }
 
@@ -239,6 +248,31 @@ impl Drop for Pending<'_> {
 }
 
 impl W0Contraction for Pending<'_> {
+    fn encode<'a>(
+        self: Box<Self>,
+        source: DigitSource<'_>,
+        width: usize,
+        fl: &FoldedLayout,
+    ) -> Proof<Box<dyn DigitsHandle + 'a>>
+    where
+        Self: 'a,
+    {
+        if self.privacy != PrivacyMode::ZkStructuralZeroSkip {
+            return Err(Unsupported);
+        }
+        let lengths = [fl.c_total, fl.z_total, fl.ygz_total];
+        let [c, z, yg] = std::array::from_fn(|i| {
+            self.cache.sources[i]
+                .as_ref()
+                .filter(|d| d.len == lengths[i] && d.written == d.len.next_multiple_of(BLOCK))
+                .map(|d| &d.storage)
+        });
+        let (Some(c), Some(z)) = (c, z) else {
+            return Err(Unsupported);
+        };
+        crate::digits::cached(self.engine, source, width, fl, c, z, yg)
+    }
+
     fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
         let mut gpu = Lease::new(&self.engine.gpu, self.privacy).map_err(failure)?;
         let mode = gpu.zero_skip();

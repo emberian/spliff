@@ -566,6 +566,17 @@ fn adjoint(shifted: &[E4; B4_N], u: &[E4; PM60_D]) -> [E4; B4_N] {
     })
 }
 
+// Each table uses a prefix of the same public rejection stream. The
+// widest stack need not belong to the first table in a linked bundle.
+pub(crate) fn linear_key(shapes: &[Shape]) -> Vec<B4Ring> {
+    let blocks = shapes
+        .iter()
+        .map(|shape| shape.stride() / B4_N * shape.pack)
+        .max()
+        .unwrap_or(0);
+    protocol::coefficients(blocks)
+}
+
 pub(crate) fn linear_ops(
     ops: &mut Vec<RingOp>,
     shape: &Shape,
@@ -576,7 +587,7 @@ pub(crate) fn linear_ops(
     beta: &[E4; TAU],
     u: &[E4; PM60_D],
     factor: E4,
-    prepared_key: Option<Vec<B4Ring>>,
+    prepared_key: &[B4Ring],
     device: Option<&dyn crate::stage1::DigitsHandle>,
 ) -> Result<(), ProveError> {
     let [c, z, q] = shape.segments(fl);
@@ -608,7 +619,9 @@ pub(crate) fn linear_ops(
         });
     }
     let stride = shape.stride() / B4_N;
-    let key = prepared_key.unwrap_or_else(|| protocol::coefficients(stride * shape.pack));
+    let key = prepared_key
+        .get(..stride * shape.pack * B4_RANK)
+        .ok_or(ProveError::Layout)?;
     let wr = fl.w_pad_rings[shape.table];
     let shifted: Vec<_> = key
         .par_chunks_exact(B4_RANK)

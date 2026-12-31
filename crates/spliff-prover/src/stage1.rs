@@ -110,6 +110,10 @@ pub(crate) fn check_planes(
     ok.then_some(()).ok_or(ProveError::InvalidRow)
 }
 
+mod packed;
+pub(crate) use packed::PackedHints;
+pub use packed::{packed_hint_stride, packed_hints};
+
 /// Validated schedule and public input range for one table.
 pub(crate) struct Trace<'a> {
     pub spec: &'a TableSpec,
@@ -136,38 +140,22 @@ impl Trace<'_> {
         let pw = pt.div_ceil(32);
         let rows = dst.len() / wr;
         let batch = rows.clamp(1, 4096);
-        // An identity hint schedule can load full row words, including
-        // Qwen's very wide ports. Validate the mapping before bypassing it.
-        let packed = stream.packed_words().filter(|data| {
-            pt == 0 && nh == nw - 2 && nh != 0 &&
-            data.len() == self.layout.n[self.table] * nh.div_ceil(64) &&
-            spec.forward_schedule.len() == nh &&
-            spec.forward_schedule.iter().enumerate().all(|(i, op)| matches!(
-                *op, BitSliceOp::Hint{dst, hint_idx} if dst as usize == i + 2 && hint_idx as usize == i
-            ))
-        });
+        if self.try_packed(stream, first, dst)? {
+            return Ok(());
+        }
         let mut words = vec![0; batch * pw];
-        let mut hints = Zeroizing::new(vec![
-            0;
-            if packed.is_some() {
-                0
-            } else {
-                nh * batch.div_ceil(32)
-            }
-        ]);
+        let mut hints = Zeroizing::new(vec![0; nh * batch.div_ceil(32)]);
         for (i, out) in dst.chunks_mut(batch * wr).enumerate() {
             let start = first + i * batch;
             let count = out.len() / wr;
             let pitch = count.div_ceil(32);
             let public = &mut words[..count * pw];
-            if packed.is_none() {
-                let planes = &mut hints[..nh * pitch];
-                if i != 0 {
-                    planes.fill(0);
-                    public.fill(0);
-                }
-                stream.fill_batch(start as u64, count, public, planes);
+            let planes = &mut hints[..nh * pitch];
+            if i != 0 {
+                planes.fill(0);
+                public.fill(0);
             }
+            stream.fill_batch(start as u64, count, public, planes);
             out.par_chunks_mut(64 * wr).enumerate().try_for_each_init(
                 || Zeroizing::new(vec![0u64; nw]),
                 |wp, (b, rows)| {
@@ -175,25 +163,13 @@ impl Trace<'_> {
                     let len = rows.len() / wr;
                     let live_mask = u64::MAX >> (64 - len);
                     wp[1] = live_mask;
-                    if let Some(data) = packed {
-                        let stride = nh.div_ceil(64);
-                        for (j, group) in wp[2..].chunks_mut(64).enumerate() {
-                            let mut tile = [0; 64];
-                            for (r, v) in tile[..len].iter_mut().enumerate() {
-                                *v = data[(start + r0 + r) * stride + j];
-                            }
-                            transpose(&mut tile);
-                            group.copy_from_slice(&tile[..group.len()]);
-                        }
-                    } else {
-                        public_planes(
-                            &mut wp[2..2 + pt],
-                            &public[r0 * pw..(r0 + len) * pw],
-                            self.statement,
-                            self.public + (start + r0) * pt,
-                        )?;
-                        evaluate_u64_planes(spec, wp, &hints, pitch, r0, len, live_mask);
-                    }
+                    public_planes(
+                        &mut wp[2..2 + pt],
+                        &public[r0 * pw..(r0 + len) * pw],
+                        self.statement,
+                        self.public + (start + r0) * pt,
+                    )?;
+                    evaluate_u64_planes(spec, wp, &hints, pitch, r0, len, live_mask);
                     check_planes(spec, self.layout, self.table, wp, live_mask, count < 256)?;
                     for (j, src) in wp.chunks(64).enumerate() {
                         let mut tile = [0; 64];

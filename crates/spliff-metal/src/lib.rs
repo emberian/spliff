@@ -67,6 +67,7 @@ impl MetalAmxEngine {
                         include_str!("pm60.metal"),
                         include_str!("digits.metal"),
                         include_str!("range.metal"),
+                        include_str!("stage2.metal"),
                         include_str!("qwen4.metal"),
                     )
                 ))?,

@@ -23,7 +23,11 @@ fn receipt(w: &Witness, public: (SrelBundle, Vec<u8>), columns: u8) -> (Verifier
                 copied += count * u64::from(bits);
             }
         }
-        eprintln!("{} {wires} wires, {} links, {expanded} expanded, {copied} copied bits", s.name, hw.bindings.len());
+        eprintln!(
+            "{} {wires} wires, {} links, {expanded} expanded, {copied} copied bits",
+            s.name,
+            hw.bindings.len()
+        );
     }
     assert_eq!(w.srel.vk_digest(), s.vk_digest());
     assert_eq!(w.statement, stmt);
@@ -104,7 +108,7 @@ fn one_ethereum() -> Result<()> {
     let w = secp256k1(rows)?;
     let (vk, proof) = receipt(&w, ethereum_statement(rows)?, 5);
     let other = ethereum_demo(1)?;
-    for i in 0..6 {
+    for i in 0..8 {
         let mut bad = row.clone();
         match i {
             0 => bad.msg_hash[0] ^= 1,
@@ -112,7 +116,9 @@ fn one_ethereum() -> Result<()> {
             2 => bad.public_key.fill(0),
             3 => bad.signature[32..].fill(0),
             4 => bad.signature[32..].copy_from_slice(&high_s(&row.signature, false)),
-            _ => bad.v = 28,
+            5 => bad.v = 28,
+            6 => bad.signature[7] ^= 1,
+            _ => bad.signature[49] ^= 1,
         }
         let rows = std::slice::from_ref(&bad);
         assert!(secp256k1(rows).is_err());
@@ -245,7 +251,7 @@ fn scalar_ranges() {
 fn wrong_passkey_inputs() -> Result<()> {
     let (wallet, opening) = passkey::demo_row(0)?;
     let (_, other) = passkey::demo_row(1)?;
-    for i in 0..8 {
+    for i in 0..11 {
         let mut public = wallet;
         let mut bad = opening.clone();
         match i {
@@ -262,7 +268,10 @@ fn wrong_passkey_inputs() -> Result<()> {
             4 => bad.signature[32..].fill(0),
             5 => bad.signature[32..].copy_from_slice(&high_s(&opening.signature, true)),
             6 => bad.authenticator_data[32] = 1,
-            _ => bad.authenticator_data[0] ^= 1,
+            7 => bad.authenticator_data[0] ^= 1,
+            8 => bad.signature[7] ^= 1,
+            9 => bad.signature[49] ^= 1,
+            _ => bad.authenticator_data[36] ^= 1,
         }
         assert!(passkey::DEMO.passkeys(&[public], &[bad]).is_err());
     }

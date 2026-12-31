@@ -85,21 +85,27 @@ fn witness(name: &str, n: usize) -> Result<Witness> {
 
 // The scalar boundary is a reusable matrix. Signature limbs are little endian
 // in this table. On P-256 both scalars are private.
+#[cfg(test)]
 fn scalar_table(n: &Nat, public: bool) -> TableSpec {
     let mut t = if public {
         public_table("ecdsa_scalars", 512, 0)
     } else {
         table("ecdsa_scalars", 512)
     };
-    canonical(&mut t, 2, 256, n);
-    canonical(&mut t, 258, 256, &((n >> 1usize) + 1u8));
+    constrain_scalars(&mut t, n);
+    t
+}
+
+fn constrain_scalars(t: &mut TableSpec, n: &Nat) {
+    canonical(t, 2, 256, n);
+    canonical(t, 258, 256, &((n >> 1usize) + 1u8));
     for base in [2, 258] {
         // The OR of a group equals the OR of its population count bits.
         let mut wires: Vec<_> = (base..base + 256).collect();
         while wires.len() > 5 {
             wires = wires
                 .chunks(31)
-                .flat_map(|group| crate::Builder::new(&mut t).popcount(group))
+                .flat_map(|group| crate::Builder::new(t).popcount(group))
                 .collect();
         }
         let mut dag = SsaDag::new();
@@ -107,23 +113,9 @@ fn scalar_table(n: &Nat, public: bool) -> TableSpec {
             let bit = dag.external(w);
             dag.or(acc, bit)
         });
-        let wire = dag.lower_into(&mut t, &[nonzero])[0];
-        linear(&mut t, [(wire, 1), (1, -1)]);
+        let wire = dag.lower_into(t, &[nonzero])[0];
+        linear(t, [(wire, 1), (1, -1)]);
     }
-    t
-}
-
-fn scalars<'a>(f: &'a Field<'a>, sig: &[u8; 64], public: bool) -> [F<'a>; 2] {
-    let mut le = *sig;
-    le[..32].reverse();
-    le[32..].reverse();
-    let row = f.c.row("ecdsa_scalars", || scalar_table(&f.p, public), &le);
-    std::array::from_fn(|i| {
-        f.from_port(
-            at(row, i * 256),
-            Nat::from_bytes_le(&le[32 * i..32 * i + 32]),
-        )
-    })
 }
 
 fn ethereum(rows: &[Ethereum], proving: bool) -> Result<Witness> {
@@ -135,7 +127,7 @@ fn ethereum(rows: &[Ethereum], proving: bool) -> Result<Witness> {
     };
     let curve = curve::Curve::new(&c, false);
     for tx in rows {
-        let nonce = if proving { tx.nonce()? } else { [0; 64] };
+        let nonce = if proving { Some(tx.nonce()?) } else { None };
         let mut data = [0u8; 97];
         data[..32].copy_from_slice(&tx.msg_hash);
         data[32..96].copy_from_slice(&tx.public_key);
@@ -156,20 +148,17 @@ fn ethereum(rows: &[Ethereum], proving: bool) -> Result<Witness> {
             },
             &data,
         );
-        let sig = scalars(&curve.scalar, &tx.signature, true);
-        let q = curve.point(&tx.public_key);
-        let r = curve.point(&nonce);
         let (digest, z) = curve.reduce(&Nat::from_bytes_be(&tx.msg_hash));
+        let (q, r, scalar_r) = curve.verify(&tx.public_key, nonce.as_ref(), &tx.signature, z);
         for i in 0..32 {
             c.copy(at(row, 8 * (31 - i)), at(digest, 8 * i), 8);
             c.copy(at(row, 256 + 8 * (31 - i)), at(q.x.port, 8 * i), 8);
             c.copy(at(row, 512 + 8 * (31 - i)), at(q.y.port, 8 * i), 8);
         }
-        c.copy(r.x.port, sig[0].port, 256);
+        c.copy(r.x.port, scalar_r.port, 256);
         c.copy(r.y.port, at(row, 770), 1);
-        curve.verify(q, r, sig, z);
     }
-    c.finish(&mut w)?;
+    curve::finish(c, &mut w, false)?;
     Ok(w)
 }
 

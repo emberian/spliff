@@ -29,12 +29,14 @@ pub(super) struct Products {
 
 impl Products {
     pub fn new(width: usize, operands: [usize; 2], start: usize) -> Self {
+        let square = operands[0] == operands[1];
+        let digit = if square { 29 } else { DIGIT };
         let inputs: Vec<_> = (0..width)
-            .step_by(DIGIT)
+            .step_by(digit)
             .enumerate()
             .map(|(index, i)| Pair {
                 wire: operands.map(|offset| (2 + offset + i) as u32),
-                bits: (width - i).min(DIGIT) as u8,
+                bits: (width - i).min(digit) as u8,
                 index,
             })
             .collect();
@@ -44,7 +46,23 @@ impl Products {
             products: Vec::new(),
             end: start,
         };
-        plan.split(&inputs, &[(0, 1)], inputs.len());
+        if square {
+            // The upper triangle suffices. Double cross terms in the
+            // column equation, keeping every product link at most 58 bits.
+            for (i, &a) in inputs.iter().enumerate() {
+                for &b in &inputs[i..] {
+                    plan.products.push(Product {
+                        a,
+                        b,
+                        out: (2 + plan.end) as u32,
+                        shifts: vec![(digit * (i + b.index), if i == b.index { 1 } else { 2 })],
+                    });
+                    plan.end += usize::from(a.bits + b.bits);
+                }
+            }
+        } else {
+            plan.split(&inputs, &[(0, 1)], inputs.len());
+        }
         plan.inputs = inputs;
         // A shared digit can occur at opposite signs at the same power
         // of the radix. Combine first: those terms can extend beyond the

@@ -79,11 +79,11 @@ unsafe fn string(s: &str) -> Id {
 
 // Register each entry point with the fixed group size its indexing assumes.
 macro_rules! kernels {
-    ($($name:ident => $threads:literal),+ $(,)?) => {
+    ($($(#[$attr:meta])* $name:ident => $threads:literal),+ $(,)?) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone,Copy,Debug)]
-        pub(super) enum Kernel { $($name),+ }
-        const KERNELS: &[(&str, usize)] = &[$((stringify!($name), $threads)),+];
+        pub(super) enum Kernel { $($(#[$attr])* $name),+ }
+        const KERNELS: &[(&str, usize)] = &[$($(#[$attr])* (stringify!($name), $threads)),+];
     }
 }
 kernels! {
@@ -92,6 +92,8 @@ kernels! {
     pack_cone => 32,
     b4_ntt_commit_1pass => 512,
     gram_popcount_simd => 32,
+    packed_hint_rows => 128,
+    packed_hint_gram => 32,
     b4_reduce => 256,
     b4_ntt_stripe => 512,
     b4_rank_stripe => 256,
@@ -127,10 +129,31 @@ kernels! {
     range_grid => 32,
     range_bind => 128,
     range_restore => 128,
+    w0_codes => 32,
+    w0_signed => 32,
+    w0_contract => 32,
+    w0_grid => 32,
+    w0_bind => 128,
+    gram_wires => 128,
+    gram_forms => 128,
+    b4_adjoint => 128,
+    w0_matrix => 128,
+    w0_scatter => 128,
+    w0_z => 128,
+    w0_projection => 128,
+    w0_complete => 32,
     qwen_project => 32,
     qwen_merge => 128,
     qwen_matvec => 32,
     qwen_margins => 128,
+    #[cfg(feature = "spliff-apps")]
+    qwen_argmax => 128,
+    #[cfg(feature = "spliff-apps")]
+    qwen_scores => 32,
+    #[cfg(feature = "spliff-apps")]
+    qwen_softmax => 32,
+    #[cfg(feature = "spliff-apps")]
+    qwen_context => 128,
 }
 
 pub(super) struct Device {
@@ -357,12 +380,25 @@ impl Buffer {
                 .copy_from_nonoverlapping(data.as_ptr(), data.len())
         };
     }
+    /// Write a signed tree stripe, which only requires two-byte alignment.
+    pub fn write_rings(&mut self, first: usize, rings: &[[i16; 64]]) {
+        let capacity = self.words / 32;
+        assert!(self.owned && first <= capacity && rings.len() <= capacity - first);
+        // SAFETY: each ring is exactly 32 words. The source need not be u32 aligned.
+        unsafe {
+            self.ptr.as_ptr().cast::<[i16; 64]>().add(first)
+                .copy_from_nonoverlapping(rings.as_ptr(), rings.len());
+        }
+    }
     /// Initialize a prefix for streams that only set the live one bits.
     pub fn cleared(&mut self, n: usize) -> &mut [u32] {
-        assert!(self.owned && n <= self.words);
+        self.cleared_range(0, n)
+    }
+    pub fn cleared_range(&mut self, start: usize, n: usize) -> &mut [u32] {
+        assert!(self.owned && start <= self.words && n <= self.words - start);
         // SAFETY: exclusive access to owned storage, initialized before borrowing.
         unsafe {
-            let ptr = self.ptr.as_ptr();
+            let ptr = self.ptr.as_ptr().add(start);
             ptr.write_bytes(0, n);
             std::slice::from_raw_parts_mut(ptr, n)
         }
@@ -370,8 +406,12 @@ impl Buffer {
     /// Caller must have waited for the last GPU writer. Concurrent GPU
     /// readers are OK on unified shared storage.
     pub unsafe fn read(&self, n: usize) -> &[u32] {
-        assert!(n <= self.words);
-        std::slice::from_raw_parts(self.ptr.as_ptr(), n)
+        self.read_range(0, n)
+    }
+    /// The requested range must be initialized and all its GPU writers done.
+    pub unsafe fn read_range(&self, start: usize, n: usize) -> &[u32] {
+        assert!(start <= self.words && n <= self.words - start);
+        std::slice::from_raw_parts(self.ptr.as_ptr().add(start), n)
     }
     /// Same synchronization requirement as read. Signed and unsigned
     /// 32-bit integers have identical alignment and accept all bit patterns.

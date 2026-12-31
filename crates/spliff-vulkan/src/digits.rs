@@ -8,15 +8,23 @@ use crate::{
 };
 use spliff_core::{PrivacyMode, E4};
 use spliff_prover::{
-    stage1::{BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, S1_RANK},
+    stage1::{
+        BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind, W0Gram,
+        W0Linear, S1_RANK,
+    },
     ProveError::{Layout, Response, Unsupported},
 };
 use spliff_verify::pcs::layers::MAX_BLOCKS;
 
 mod range;
+mod retained;
+mod stage2;
+pub(super) use retained::cached;
 
+const MAX_SHARD: usize = 1 << 20;
 const MODE: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 const PRODUCT: u32 = S1_RANK as u32 * 256;
+const MAX_LOGICAL_RINGS: usize = 1 << 25;
 
 struct Shard<'a> {
     bytes: Storage<'a>,
@@ -35,39 +43,94 @@ struct Digits<'a> {
     live: Vec<bool>,
 }
 
+fn allocate<'a>(
+    engine: &'a VulkanRdnaEngine,
+    rings: usize,
+    width: usize,
+    mut capacity: usize,
+) -> Proof<(usize, Vec<Storage<'a>>)> {
+    if !matches!(width, 1024 | 2048 | 4096 | 8192)
+        || !capacity.is_power_of_two()
+        || !(width / 8..=MAX_SHARD).contains(&capacity)
+        || !(1..=MAX_LOGICAL_RINGS).contains(&rings)
+        || rings > width / 8 * MAX_BLOCKS
+    {
+        return Err(Unsupported);
+    }
+    // Leave space for the larger range workspace even on devices with
+    // small maxStorageBufferRange. Each logical ring has eight digit rings.
+    let gpu = Lease::new(&engine.gpu, MODE).map_err(failure)?;
+    if !gpu.int64 {
+        return Err(Unsupported);
+    }
+    while range::workspace_words(capacity, capacity + 2) * 4 > gpu.storage_limit() {
+        capacity /= 2;
+    }
+    let storage = (0..rings)
+        .step_by(capacity)
+        .map(|i| {
+            gpu.alloc((rings - i).min(capacity) * 128)
+                .map_err(|_| Unsupported)
+        })
+        .collect::<Proof<Vec<_>>>()?;
+    Ok((capacity, storage))
+}
+
+fn shard<'a>(bytes: Storage<'a>, live: &[bool], width: usize) -> Shard<'a> {
+    let mut ids = Vec::new();
+    let mut zero = None;
+    let map = live
+        .chunks(width / 8)
+        .enumerate()
+        .map(|(i, group)| {
+            let slot = ids.len();
+            if group.len() == width / 8 && !group.contains(&true) {
+                if let Some(s) = zero {
+                    return s;
+                }
+                zero = Some(slot);
+            }
+            ids.push(i as u32);
+            slot
+        })
+        .collect();
+    Shard {
+        bytes,
+        rings: live.len() as u32 * 8,
+        ids,
+        map,
+    }
+}
+
 pub(super) fn upload<'a>(
     engine: &'a VulkanRdnaEngine,
     source: DigitSource<'_>,
     width: usize,
     privacy: PrivacyMode,
 ) -> Proof<Box<dyn DigitsHandle + 'a>> {
-    if privacy != MODE
-        || !matches!(width, 1024 | 2048 | 4096 | 8192)
-        || !(1..=1 << 24).contains(&source.rings)
-        || source.rings > width / 8 * MAX_BLOCKS
-    {
+    if privacy != MODE {
         return Err(Unsupported);
     }
-    // Leave space for the larger range workspace even on devices with
-    // small maxStorageBufferRange. Each logical ring has eight digit rings.
-    let (capacity, storage) = {
-        let gpu = Lease::new(&engine.gpu, MODE).map_err(failure)?;
-        if !gpu.int64 {
-            return Err(Unsupported);
-        }
-        let mut capacity = 1 << 20;
-        while (capacity * 36 + 68) * 32 > gpu.storage_limit() {
-            capacity /= 2;
-        }
-        let storage = (0..source.rings)
-            .step_by(capacity)
-            .map(|i| {
-                gpu.alloc((source.rings - i).min(capacity) * 128)
-                    .map_err(|_| Unsupported)
-            })
-            .collect::<Proof<Vec<_>>>()?;
-        (capacity, storage)
-    };
+    upload_sharded(engine, source, width, MAX_SHARD)
+}
+
+pub(super) fn upload_sharded<'a>(
+    engine: &'a VulkanRdnaEngine,
+    source: DigitSource<'_>,
+    width: usize,
+    limit: usize,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    let (capacity, storage) = allocate(engine, source.rings, width, limit)?;
+    upload_shards(engine, source, width, capacity, storage)
+}
+
+fn upload_shards<'a>(
+    engine: &'a VulkanRdnaEngine,
+    source: DigitSource<'_>,
+    width: usize,
+    capacity: usize,
+    storage: Vec<Storage<'a>>,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
     // The reader uses Rayon and can re-enter an engine. Do not hold the
     // queue while reading and validating the signed coefficients.
     // Materialize only one shard, even when the full layer spans millions
@@ -78,23 +141,6 @@ pub(super) fn upload<'a>(
     source.stripes(capacity, |first, rows| {
         let bytes = storage.next().ok_or(Layout)?;
         live.extend(rows.iter().map(|r| *r != [0; 64]));
-        let mut ids = Vec::new();
-        let mut zero = None;
-        let map = live[first..]
-            .chunks(width / 8)
-            .enumerate()
-            .map(|(i, group)| {
-                let slot = ids.len();
-                if group.len() == width / 8 && !group.contains(&true) {
-                    if let Some(s) = zero {
-                        return s;
-                    }
-                    zero = Some(slot);
-                }
-                ids.push(i as u32);
-                slot
-            })
-            .collect();
         let gpu = Lease::new(&engine.gpu, MODE).map_err(failure)?;
         gpu.bind_aux(Some(&bytes));
         const BATCH: usize = 1 << 16;
@@ -110,18 +156,14 @@ pub(super) fn upload<'a>(
                     (i * BATCH * 64) as u32,
                     source.narrow as u32,
                     chunk.len() as u32 * 64,
+                    0,
                 ],
                 chunk.len().div_ceil(2) as u32,
                 1,
             );
             gpu.finish(0..0).map_err(failure)?;
         }
-        shards.push(Shard {
-            bytes,
-            rings: rows.len() as u32 * 8,
-            ids,
-            map,
-        });
+        shards.push(shard(bytes, &live[first..], width));
         Ok(())
     })?;
     Ok(Box::new(Digits {
@@ -135,6 +177,18 @@ pub(super) fn upload<'a>(
 }
 
 impl DigitsHandle for Digits<'_> {
+    fn gram(&self, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::gram(self, input, bind)
+    }
+
+    fn linear(&self, input: &W0Linear<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::linear(self, input, bind)
+    }
+
+    fn b4_adjoint(&self, shifted: &[[E4; 256]], u: &[E4; 64]) -> Proof<Vec<[E4; 256]>> {
+        stage2::adjoint(self, shifted, u)
+    }
+
     fn download(&self, out: &mut [i8]) -> Proof<()> {
         if out.len() != self.live.len() * 512 {
             return Err(Layout);
@@ -199,7 +253,14 @@ impl DigitsHandle for Digits<'_> {
                     gpu.barrier();
                     gpu.dispatch(
                         device::DIGIT_DOT,
-                        &[spec, partial, self.width, stride as u32, S1_RANK as u32, flags],
+                        &[
+                            spec,
+                            partial,
+                            self.width,
+                            stride as u32,
+                            S1_RANK as u32,
+                            flags,
+                        ],
                         n * self.width / 256,
                         S1_RANK as u32,
                     );
@@ -309,6 +370,30 @@ impl DigitsHandle for Digits<'_> {
     }
 
     fn range(&self, weights: Radix4Weights<'_>) -> Proof<Box<dyn DigitRange + '_>> {
-        range::prepare(self, weights)
+        range::prepare(
+            self,
+            weights.linear,
+            weights.low,
+            weights.tau_lo,
+            range::Weights::Dense(weights.high),
+            range::Weights::Dense(weights.tau_hi),
+        )
+    }
+
+    fn range_from_points(
+        &self,
+        linear: &spliff_verify::pcs::layers::Linear<'_>,
+        low: &[E4],
+        tau_lo: &[E4],
+        tau_point: &[E4],
+    ) -> Proof<Box<dyn DigitRange + '_>> {
+        range::prepare(
+            self,
+            linear,
+            low,
+            tau_lo,
+            range::Weights::point(linear.point.get(6..).ok_or(Layout)?)?,
+            range::Weights::point(tau_point)?,
+        )
     }
 }

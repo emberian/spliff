@@ -1,6 +1,7 @@
 //! Hiding radix-four commitments. The only public block evaluations
 //! are the padded partials of the final column fold.
 use super::*;
+use crate::folded::routes::Routes;
 use crate::{folded::Weight, range, ProveError};
 use spliff_core::TerminalProfile;
 use spliff_verify::{
@@ -248,6 +249,7 @@ fn expand_codes(src: range::CodeSource<'_>, start: usize, end: usize, dst: &mut 
 }
 
 pub(crate) struct Committed<'a> {
+    routes: Routes,
     pub(crate) resident: Option<Box<dyn crate::stage1::DigitsHandle + 'a>>,
     shape: Shape,
     digits: Zeroizing<Vec<i8>>,
@@ -336,6 +338,7 @@ impl<'a> Committed<'a> {
         repeated: &[bool],
         engine: Option<&dyn crate::FusedTableEngine>,
         resident: Option<&dyn crate::stage1::DigitsHandle>,
+        routes: Routes,
     ) -> Result<Levels> {
         let len = data.len() / PM60_D;
         let higher = |next| {
@@ -363,6 +366,8 @@ impl<'a> Committed<'a> {
                     {
                         return Err(ProveError::Layout);
                     }
+                    let path = if resident.is_some() { "resident" } else { "stripes" };
+                    routes.event("pcs_blocks", path, "accepted");
                     let next = spectrum_level(blocks, map, lay.mp);
                     if let Some(handle) = resident
                         .filter(|_| !lay.compact() && block_width_for_tree(next.len()) == PCS_BLOCK)
@@ -373,12 +378,15 @@ impl<'a> Committed<'a> {
                                 if rows.len() != n {
                                     return Err(ProveError::Layout);
                                 }
+                                routes.event("pcs_upper", "resident", "accepted");
                                 let upper = spectrum_level(rows, None, n.next_power_of_two());
                                 let mut levels = vec![Vec::new(), next];
                                 levels.extend(PcsTree::build_levels(key, upper, privacy));
                                 return Ok(levels);
                             }
-                            Err(ProveError::Unsupported) => {}
+                            Err(ProveError::Unsupported) => {
+                                routes.event("pcs_upper", "host", "unsupported");
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -390,6 +398,14 @@ impl<'a> Committed<'a> {
         }
         #[cfg(target_family = "wasm")]
         let _ = (engine, resident);
+        let reason = if engine.is_none() {
+            "no_engine"
+        } else if lay.r_blk < PCS_BLOCK {
+            "block_width"
+        } else {
+            "unsupported"
+        };
+        routes.event("pcs_blocks", "host", reason);
         let next = commit_level(len, lay.r_blk, lay.mp, repeated, |_scratch, range| {
             let rings = &data.as_chunks::<PM60_D>().0[range];
             let trim = skips_zero_rings(privacy);
@@ -424,6 +440,7 @@ impl<'a> Committed<'a> {
             &crate::stage1::FoldedLayout,
             Box<dyn crate::stage1::W0Contraction + 'a>,
         )>,
+        routes: Routes,
     ) -> Result<Self> {
         let (bank, linear) = pads(2 * vars(shape.data))?;
         let (mask_bank, masks) = pads(shape.masks())?;
@@ -444,17 +461,28 @@ impl<'a> Committed<'a> {
             },
         };
         let layer = Layer::new(shape);
+        let stage = if shape.narrow { "w0_digits" } else { "pcs_digits" };
         let resident = match (engine, layer.as_ref()) {
             (Some(device), Some(lay)) if privacy == PrivacyMode::ZkStructuralZeroSkip => {
+                let had_cache = cached.is_some();
                 let retained = match cached {
                     Some((layout, cache)) => cache.encode(source, lay.r_blk, layout),
                     None => Err(ProveError::Unsupported),
                 };
+                let retained_ok = retained.is_ok();
                 match retained.or_else(|e| match e {
                     ProveError::Unsupported => device.resident_digits(source, lay.r_blk, privacy),
                     e => Err(e),
                 }) {
-                    Ok(handle) => Some(handle),
+                    Ok(handle) => {
+                        if retained_ok {
+                            routes.event(stage, "resident_retained", "accepted");
+                        } else {
+                            let reason = if had_cache { "retention_declined" } else { "no_cache" };
+                            routes.event(stage, "resident_upload", reason);
+                        }
+                        Some(handle)
+                    }
                     Err(ProveError::Unsupported) => None,
                     Err(e) => return Err(e),
                 }
@@ -468,6 +496,19 @@ impl<'a> Committed<'a> {
         let can_replay =
             shape.data >= 262_144 && skips_zero_rings(privacy) && !cfg!(target_family = "wasm");
         let replay = resident.is_none() && can_replay;
+        if resident.is_none() {
+            let path = if replay { "host_replay" } else { "host_dense" };
+            let reason = if layer.is_none() {
+                "leaf"
+            } else if privacy != PrivacyMode::ZkStructuralZeroSkip {
+                "constant_time"
+            } else if engine.is_none() {
+                "no_engine"
+            } else {
+                "unsupported"
+            };
+            routes.event(stage, path, reason);
+        }
         if !replay && resident.is_none() {
             data.resize(shape.size * 64, 0i8);
             data.par_chunks_mut(64 * PLANES)
@@ -567,6 +608,7 @@ impl<'a> Committed<'a> {
                 }
             };
             let levels = if replay {
+                routes.event("pcs_blocks", "host_replay", "no_resident_digits");
                 streamed_levels()
             } else {
                 match Self::digit_levels(
@@ -577,15 +619,20 @@ impl<'a> Committed<'a> {
                     &repeated,
                     engine,
                     resident.as_deref(),
+                    routes,
                 ) {
-                    Err(ProveError::Unsupported) if can_replay => streamed_levels(),
+                    Err(ProveError::Unsupported) if can_replay => {
+                        routes.event("pcs_blocks", "host_replay", "unsupported");
+                        streamed_levels()
+                    }
                     Err(ProveError::Unsupported) => {
                         data.resize(shape.size * 64, 0);
                         resident
                             .as_ref()
                             .ok_or(ProveError::Layout)?
                             .download(&mut data)?;
-                        Self::digit_levels(key, &lay, &data, privacy, &repeated, None, None)?
+                        routes.event("pcs_blocks", "host_download", "unsupported");
+                        Self::digit_levels(key, &lay, &data, privacy, &repeated, None, None, Routes::default())?
                     }
                     other => other?,
                 }
@@ -596,6 +643,7 @@ impl<'a> Committed<'a> {
             (Some(tree), None, roots)
         };
         Ok(Self {
+            routes,
             shape,
             resident,
             digits: data,
@@ -890,6 +938,7 @@ pub(crate) fn prove<'a>(
     let mut previous: Option<Zeroizing<Vec<Ring>>> = None;
     loop {
         let shape = current.shape;
+        let routes = current.routes;
         let source = current.replay_bank.as_deref();
         let read = |i: usize| {
             let ring = if i >= shape.data {
@@ -916,6 +965,7 @@ pub(crate) fn prove<'a>(
             .as_ref()
             .map_or(&[][..], |c| c.partials.as_slice());
         let (r, last, w) = range::prove(
+            routes,
             engine.filter(|_| privacy == PrivacyMode::ZkStructuralZeroSkip),
             current.resident.as_deref(),
             privacy,
@@ -970,9 +1020,13 @@ pub(crate) fn prove<'a>(
                 .collect::<Vec<_>>()
         };
         let partials = match current.resident.as_ref().map(|h| h.partials(&weights)) {
-            Some(Ok(v)) if v.len() == lay.m => v,
+            Some(Ok(v)) if v.len() == lay.m => {
+                routes.event("partials", "resident", "accepted");
+                v
+            }
             Some(Ok(_)) => return Err(ProveError::Layout),
             None | Some(Err(ProveError::Unsupported)) if codes.is_some() => {
+                routes.event("partials", "host_replay", if current.resident.is_some() { "unsupported" } else { "no_resident_digits" });
                 let row = DigitWeights::new(&weights);
                 let width = lay.r_blk / PLANES;
                 (0..lay.m)
@@ -986,8 +1040,12 @@ pub(crate) fn prove<'a>(
                     )
                     .collect()
             }
-            None => cpu(&current.digits),
+            None => {
+                routes.event("partials", "host_dense", "no_resident_digits");
+                cpu(&current.digits)
+            }
             Some(Err(ProveError::Unsupported)) => {
+                routes.event("partials", "host_download", "unsupported");
                 current.digits.resize(shape.size * 64, 0);
                 current
                     .resident
@@ -1023,8 +1081,12 @@ pub(crate) fn prove<'a>(
             let mut out = Zeroizing::new(vec![[0; 64]; lay.r_blk]);
             h.fold(&c, &mut out).map(|()| out)
         }) {
-            Some(Ok(v)) => v,
+            Some(Ok(v)) => {
+                routes.event("fold_blocks", "resident", "accepted");
+                v
+            }
             None | Some(Err(ProveError::Unsupported)) if codes.is_some() => {
+                routes.event("fold_blocks", "host_replay", if current.resident.is_some() { "unsupported" } else { "no_resident_digits" });
                 let mut out = Zeroizing::new(vec![[0i64; PM60_D]; lay.r_blk]);
                 let mut buf = Zeroizing::new(Vec::new());
                 const BLOCKS: usize = 32;
@@ -1046,6 +1108,8 @@ pub(crate) fn prove<'a>(
                 out
             }
             None | Some(Err(ProveError::Unsupported)) => {
+                let path = if current.digits.is_empty() { "host_download" } else { "host_dense" };
+                routes.event("fold_blocks", path, if current.resident.is_some() { "unsupported" } else { "no_resident_digits" });
                 if current.digits.is_empty() {
                     current.digits.resize(shape.size * 64, 0);
                     current
@@ -1086,7 +1150,7 @@ pub(crate) fn prove<'a>(
             data[lay.low[i].offset..][..PCS_ULO_RINGS].copy_from_slice(lo);
         }
         drop(timer);
-        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy, engine, None)?;
+        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy, engine, None, routes.next(lay.next.data))?;
         roots.extend_from_slice(&next.roots);
         tr.absorb_rings(b"layer/next", &next.roots);
         let checks = Checks::new(tr, &lay, &c, &end, [&tree.root, &z.root]);
@@ -1301,6 +1365,7 @@ mod tests {
                 &repeated,
                 None,
                 None,
+                Routes::default(),
             )
             .unwrap();
             let dense = vec![

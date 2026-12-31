@@ -1,0 +1,20 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "w0_round.glsl"
+#include "radix_reduce.glsl"
+
+void main() {
+    F zero=F(0),two=F(0);
+    for(uint i=gl_GlobalInvocationID.x;i<p.count;i+=128*gl_NumWorkGroups.x) {
+        F l,r,u,v;
+        neighbors(i,l,r,u,v);
+        zero=plus(zero,times(l,r));
+        two=plus(two,times(minus(plus(u,u),l),minus(plus(v,v),r)));
+    }
+    emitGrid(zero,0);
+    barrier();
+    emitGrid(two,1);
+}

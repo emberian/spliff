@@ -8,9 +8,11 @@ use crate::{
 use spliff_core::{b4, Ring60, SrelBundle};
 use spliff_cpu::cone::{Cone, XOR};
 use spliff_prover::{
-    stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Source, BIN1_R},
+    stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Contraction, W0Source, BIN1_R},
     ProveError, TableInputStream,
 };
+
+mod wide_hints;
 
 type Proof<T> = Result<T, ProveError>;
 const STANDALONE: u32 = u32::MAX;
@@ -167,6 +169,7 @@ struct State<'a> {
     gram: Output<u64>,
     widths: Vec<usize>,
     pcs: Option<pm60::Plan>,
+    w0: crate::digits::Cache,
     projection_only: bool,
     b4: bool,
 }
@@ -260,7 +263,7 @@ pub(super) fn trace<'a>(
         let n = usize::try_from(stream.total_rows()).map_err(|_| ProveError::Size)?;
         let width = t.num_wires as usize;
         let (wr, np) = (fl.w_rings[i], fl.p_cnt[i]);
-        if !(2..=spliff_cpu::panel::MAX_WIDTH).contains(&width)
+        if width < 2
             || n == 0
             || n > u32::MAX as usize
             || n != fl.n[i]
@@ -289,9 +292,15 @@ pub(super) fn trace<'a>(
         if end.div_ceil(8) > statement.len() {
             return Err(ProveError::Layout);
         }
-        let (w, g) = trace_table(&d, t, *stream, statement, base, n, k)?;
+        let packed = spliff_prover::stage1::packed_hints(t, *stream, n)
+            .filter(|_| !b4 && t.constraints.iter().all(|row| row.is_linear()));
+        let (w, g) = match packed {
+            Some(rows) => wide_hints::trace(&d, rows, width, n, k)?,
+            None if width > spliff_cpu::panel::MAX_WIDTH => return Err(ProveError::Unsupported),
+            None => trace_table(&d, t, *stream, statement, base, n, k)?,
+        };
         if let Some(all) = &selectors {
-            // SAFETY: trace_table waited for the command. Check the
+            // SAFETY: both trace paths waited for the command. Check the
             // verifier's complete selectors in shared memory, including
             // implicit Shout, Twist and Hotwire addresses.
             let words = unsafe { w.read(w.len()) };
@@ -329,6 +338,7 @@ pub(super) fn trace<'a>(
         gram: gram.ok_or(ProveError::Layout)?,
         widths,
         pcs: None,
+        w0: Default::default(),
         projection_only: false,
         b4,
     }))
@@ -440,10 +450,26 @@ fn trace_table(
 }
 
 impl ResidentFold for State<'_> {
+    fn supports_b4_w0(&self) -> bool {
+        self.b4 && self.d.skip_zeros
+    }
+
+    fn retain_b4_yg(&mut self) {
+        if self.supports_b4_w0() {
+            self.w0.select_yg(&self.d, self.fl);
+        }
+    }
+
     fn retain_w0(&mut self, source: W0Source) {
-        // PM60 commits Z inside W0. Its separate Z batch is offered
-        // only for caching a later projection, which we leave on CPU.
         self.projection_only = !self.b4 && matches!(source, W0Source::Z);
+        self.w0.select(&self.d, self.fl, source);
+    }
+
+    fn finish_w0<'a>(self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
+    where
+        Self: 'a,
+    {
+        self.w0.detach(self.d)
     }
 
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
@@ -467,6 +493,11 @@ impl ResidentFold for State<'_> {
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Proof<Vec<[[u64; 128]; spliff_prover::stage1::S1_RANK]>> {
+        if let Some((buffer, first)) = self.w0.stripe(key.is_some(), digits)? {
+            return pm60::tree_buffer(
+                &self.d, &mut self.pcs, key, buffer, first, digits.len() / spliff_verify::pcs::PCS_BLOCK,
+            );
+        }
         if std::mem::take(&mut self.projection_only) {
             return Err(ProveError::Unsupported);
         }
@@ -643,7 +674,7 @@ fn public_words_ignore_padding_and_cross_byte_boundaries() {
 }
 
 #[cfg(test)]
-fn bind_public_rows(stmt: &mut Vec<u8>, s: &SrelBundle, counts: &[usize]) {
+pub(super) fn bind_public_rows(stmt: &mut Vec<u8>, s: &SrelBundle, counts: &[usize]) {
     stmt.extend(b"SPLIFF-APP\x01");
     stmt.extend((s.name.len() as u32).to_le_bytes());
     stmt.extend(s.name.as_bytes());

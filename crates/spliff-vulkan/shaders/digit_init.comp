@@ -5,15 +5,24 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "digits.glsl"
 #include "radix_reduce.glsl"
+
+// Dense vectors are streamed per shard. Equality factors stay resident
+// during preparation and use distinct splits when pads extend tau.
+F ringWeight(uint first,uint stride,uint r) {
+    if(stride==0) return a[first+r];
+    uint i=p.base+r;
+    return times(a[first+i%stride],a[first+stride+i/stride]);
+}
+
 // Scale high weights once. Reduce the two repeated classes before
 // expanding any of the 64 coefficient coordinates.
 void main() {
     uint t=gl_WorkGroupID.y;
     F sum=F(0);
     for(uint r=gl_GlobalInvocationID.x;r<p.n;r+=128*gl_NumWorkGroups.x) {
-        uint s=words[8*(SRC+2*p.n)+r];
-        F v=t==0 ? (p.base+r<p.data ? times(a[SRC+r],a[SCALE]) : F(0))
-                 : a[SRC+p.n+r];
+        uint s=words[8*(3*SRC)+r];
+        F v=t==0 ? (p.base+r<p.data ? times(ringWeight(SRC,p.high,r),a[SCALE]) : F(0))
+                 : ringWeight(2*SRC,p.tau,r);
         if(t==0) {
             row[4*r]=v;
             codes[32*r+24]=s;

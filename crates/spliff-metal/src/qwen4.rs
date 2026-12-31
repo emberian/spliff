@@ -96,6 +96,131 @@ impl MetalAmxEngine {
 
 #[cfg(feature = "spliff-apps")]
 impl spliff_apps::qwen4_full::FullBackend for &MetalAmxEngine {
+    fn argmax(&mut self, logits: &[i32]) -> spliff_apps::Result<u32> {
+        if !(1..=VOCAB).contains(&logits.len()) {
+            return Err("invalid logit count".into());
+        }
+        let pool = Pool::new();
+        let d = self.device.job(PrivacyMode::ZkConstantTime);
+        let groups = logits.len().div_ceil(1024);
+        let partial = d.buffer(2 * groups);
+        let best = d.buffer(2);
+        let first = d.upload(&[logits.len() as u32, 0]);
+        let second = d.upload(&[groups as u32, 1]);
+        // SAFETY: one u64 per group, including the final reduction. The
+        // borrowed logits stay live until both kernels have completed.
+        unsafe {
+            let input = d.input(logits).ok_or("Metal logit allocation failed")?;
+            let mut cmd = d.commands(&pool);
+            cmd.dispatch(
+                Kernel::qwen_argmax,
+                &[&input, &partial, &first],
+                [groups, 1, 1],
+            );
+            cmd.dispatch(Kernel::qwen_argmax, &[&partial, &best, &second], [1, 1, 1]);
+            cmd.commit().wait();
+            Ok(!best.read(2)[0])
+        }
+    }
+
+    fn causal(
+        &mut self,
+        rows: spliff_apps::qwen4_full::Causal<'_, i32>,
+    ) -> spliff_apps::Result<Option<Vec<i32>>> {
+        use spliff_apps::qwen4_full::{fixed, Mixing, CONTEXT};
+        let (n, delta, kw, vw, stride) = match rows.mixing {
+            Mixing::Delta(decays) if decays.len() == rows.keys.len() => {
+                (decays.len(), true, 2048, 4096, 6176)
+            }
+            Mixing::Attention(ids) if !ids.is_empty() => (ids.len(), false, 512, 512, 1024),
+            _ => return Err("invalid causal row selection".into()),
+        };
+        if rows.keys.len() != rows.values.len()
+            || rows.query.len() != if delta { 2048 } else { 4096 }
+            || n > CONTEXT
+        {
+            return Err("invalid causal dimensions".into());
+        }
+        if n == 0 {
+            return Ok(Some(vec![0; 4096]));
+        }
+        // The indexer selects at most 512 four-token blocks and three
+        // pending rows. GQA needs all selected scores for normalization.
+        if !delta && n > PANEL {
+            return Ok(None);
+        }
+        // Keep the DeltaNet staging buffer below 13 MiB at any history
+        // length. Carry both halves of the dot until the last tile.
+        let tile = if delta { n.min(512) } else { n };
+        let _pool = Pool::new();
+        let d = self.device.job(PrivacyMode::ZkConstantTime);
+        let mut history = d
+            .try_buffer(tile * stride)
+            .ok_or("Metal history allocation failed")?;
+        let coeff = d.buffer(tile * if delta { 32 } else { 16 });
+        let carry = d.buffer(4096 * 4);
+        let lut = (!delta).then(|| {
+            let table: [u32; 1025] =
+                std::array::from_fn(|i| fixed::sample(fixed::Lut::Exp, i) as u32);
+            d.upload(&table)
+        });
+        // SAFETY: i32 and u32 have identical layout. The typed query,
+        // history and four-word shape are valid through the synchronous
+        // dispatch. Each output coordinate has one writer.
+        unsafe {
+            let query = d.input(rows.query).ok_or("Metal query allocation failed")?;
+            let dst = d.buffer(4096);
+            for first in (0..n).step_by(tile) {
+                let count = tile.min(n - first);
+                for t in 0..count {
+                    let i = first + t;
+                    let (j, extra) = match rows.mixing {
+                        Mixing::Delta(f) => (i, f[i].as_slice()),
+                        Mixing::Attention(ids) => (ids[i], &[][..]),
+                    };
+                    if j >= rows.keys.len()
+                        || rows.keys[j].len() != kw
+                        || rows.values[j].len() != vw
+                        || kw + vw + extra.len() != stride
+                    {
+                        return Err("invalid causal history row".into());
+                    }
+                    let mut offset = t * stride;
+                    for field in [rows.keys[j].as_slice(), rows.values[j].as_slice(), extra] {
+                        history.write_at(
+                            offset,
+                            std::slice::from_raw_parts(field.as_ptr().cast(), field.len()),
+                        );
+                        offset += field.len();
+                    }
+                }
+                let pool = Pool::new();
+                let shape = d.upload(&[
+                    count as u32,
+                    u32::from(delta),
+                    u32::from(first != 0),
+                    u32::from(first + count == n),
+                ]);
+                let mut cmd = d.commands(&pool);
+                cmd.dispatch(
+                    Kernel::qwen_scores,
+                    &[&query, &history, &coeff, &shape],
+                    [count, 16, 1],
+                );
+                if let Some(table) = &lut {
+                    cmd.dispatch(Kernel::qwen_softmax, &[&coeff, table, &shape], [16, 1, 1]);
+                }
+                cmd.dispatch(
+                    Kernel::qwen_context,
+                    &[&history, &coeff, &carry, &dst, &shape],
+                    [32, 1, 1],
+                );
+                cmd.commit().wait();
+            }
+            Ok(Some(dst.read_signed(4096).to_vec()))
+        }
+    }
+
     fn matvec(
         &mut self,
         name: &str,

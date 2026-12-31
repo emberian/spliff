@@ -17,21 +17,27 @@ void main() {
     bool bin=row>=p.cols;
     if(!bin && gl_WorkGroupID.y>gl_WorkGroupID.x) return;
     uint i=bin?row-p.cols:row, words=bin?p.wWords:p.vWords;
-    uint left=(bin?p.positive:p.v)+i*words;
-    uint right=(bin?p.w:p.v)+(gl_WorkGroupID.x*16+y)*(bin && p.resident!=0 ? p.v:words);
+    // Mode 2 reads a stripe directly from the resident physical rows.
+    // The panel pitch stays fixed even on a short last stripe.
+    bool wide=p.resident==2;
+    bool complement=wide && p.mask!=0 && i<p.w && col<p.w;
+    uint pitch=wide ? p.wWords:words;
+    uint left=(bin?p.positive:p.v)+i*pitch;
+    uint right=(bin?p.w:p.v)+(gl_WorkGroupID.x*16+y)*(bin && p.resident!=0 ? p.v:pitch);
     int sum=0;
     for(uint start=0;start<words;start+=32) {
         for(uint k=x;k<32;k+=16) {
             uint t=start+k;
-            lhs[y][k^sy]=t<words && (!bin||i<p.jrows)?a[left+t]:0;
+            lhs[y][k^sy]=t<words && (!bin||i<p.jrows) ? (wide?w32[left+t]:a[left+t]):0;
             if(bin) minusJ[y][k^sy]=i<p.jrows && t<words?a[p.negative+i*words+t]:0;
             uint keep=bin && p.numChunks!=0 && t<words ? ~a[p.mask+t] : 0xffffffffu;
-            rhs[y][k^sy]=t<words ? (bin && p.resident!=0 ? w32[right+t] : a[right+t])&keep:0;
+            rhs[y][k^sy]=t<words ? (wide || (bin && p.resident!=0) ? w32[right+t] : a[right+t])&keep:0;
         }
         barrier();
         for(uint k=0;k<32;k++) {
             uint b=rhs[x][k^sx];
             sum+=bitCount(lhs[y][k^sy] & (bin ? b^minusJ[y][k^sy] : b));
+            if(complement) sum-=bitCount(lhs[y][k^sy] | b);
         }
         barrier();
     }
@@ -63,6 +69,9 @@ void main() {
             a[off+1]+=uint(sum>>31)+carry;
         }
     } else if(p.resident!=0) {
+        // On every panel of a partial table both live columns also
+        // contribute popcount(~(W_i | W_j)) over the unpadded width.
+        if(complement) sum+=int(p.mask);
         // Dispatches for consecutive panels are ordered by a buffer barrier.
         if(i<=col) {
             uint off=col*(col+1)+2*i, carry;

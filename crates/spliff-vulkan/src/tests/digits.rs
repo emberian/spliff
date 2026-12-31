@@ -66,7 +66,16 @@ fn resident_digit_passes() {
             }
         }
         if width <= 2048 {
-            check_range(&*handle, digits.as_flattened(), rings, narrow, width);
+            for factored in [false, true] {
+                check_range(
+                    &*handle,
+                    digits.as_flattened(),
+                    rings,
+                    narrow,
+                    width,
+                    factored,
+                );
+            }
         }
         let spectra = handle.blocks(key.freqs_for_width(width).0).unwrap();
         let weights: Vec<_> = (0..width).map(elem).collect();
@@ -114,35 +123,75 @@ fn evaluate([l, eq, w]: [E4; 3], alpha: E4, beta: E4) -> E4 {
     l.mul(w).add(eq.mul(alpha.mul(p4).add(beta.mul(p2))))
 }
 
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn factored_range_crosses_power_of_two() {
+    // Pad rings extend tau by a variable without changing the linear point.
+    let gpu = VulkanRdnaEngine::try_new().unwrap();
+    let source = DigitSource {
+        rings: 1024 + 2,
+        narrow: true,
+        read: &|i| if i % 7 == 0 {
+            [0; 64]
+        } else {
+            std::array::from_fn(|k| ((i * 64 + k) as i16 >> 1) as i32)
+        },
+    };
+    let handle = gpu.resident_digits(source, 2048, MODE).unwrap();
+    let mut digits = vec![0; source.rings * 512];
+    handle.download(&mut digits).unwrap();
+    check_range(&*handle, &digits, source.rings, true, 2048, true);
+}
+
 // Compare every grid and the final bound value with a dense scalar
 // evaluation. Include biased zeros, unstructured pads and absent rings.
-fn check_range(handle: &dyn DigitsHandle, bytes: &[i8], rings: usize, narrow: bool, width: usize) {
+pub(crate) fn check_range(
+    handle: &dyn DigitsHandle,
+    bytes: &[i8],
+    rings: usize,
+    narrow: bool,
+    width: usize,
+    factored: bool,
+) {
+    use spliff_verify::tensor_bin1::eq_e4;
     let data = rings - 2;
     let n = rings.next_power_of_two();
+    let bits = n.ilog2() as usize;
+    let point: Vec<_> = (0..6 + data.next_power_of_two().ilog2() as usize).map(elem).collect();
+    let tau: Vec<_> = (0..bits).map(|i| elem(i + 100)).collect();
     let linear = Linear {
         shape: Shape {
             data,
             size: rings * 8,
             narrow,
         },
-        point: &[],
+        point: &point,
         scale: elem(123),
         pads: vec![[elem(73); 64], std::array::from_fn(elem)],
         target: E4::ZERO,
     };
-    let high: Vec<_> = (0..data).map(elem).collect();
-    let tau_hi: Vec<_> = (0..n).map(|i| elem(i + 100)).collect();
+    let (high, tau_hi) = if factored {
+        (eq_e4(&point[6..]), eq_e4(&tau))
+    } else {
+        (
+            (0..data).map(elem).collect(),
+            (0..n).map(|i| elem(i + 100)).collect(),
+        )
+    };
     let low: [E4; 64] = std::array::from_fn(elem);
     let tau_lo: [E4; 64] = std::array::from_fn(|i| elem(i + 61));
-    let range = handle
-        .range(Radix4Weights {
+    let range = if factored {
+        handle.range_from_points(&linear, &low, &tau_lo, &tau)
+    } else {
+        handle.range(Radix4Weights {
             linear: &linear,
             high: &high,
             low: &low,
             tau_lo: &tau_lo,
             tau_hi: &tau_hi,
         })
-        .unwrap();
+    }
+    .unwrap();
     let mut quads = vec![[E4::ZERO; 2]; 512];
     let table = std::array::from_fn(|j| elem(j + 2048));
     let factors = std::array::from_fn(|t| std::array::from_fn(|i| elem(71 + 3 * t + i)));

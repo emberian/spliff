@@ -65,12 +65,26 @@ impl Witness {
     }
 
     fn push(&mut self, spec: TableSpec, stream: impl TableInputStream + 'static) -> u16 {
+        self.push_linked(spec, stream, &[])
+    }
+
+    fn push_linked(
+        &mut self,
+        spec: TableSpec,
+        stream: impl TableInputStream + 'static,
+        links: &[spliff_core::srel::WireLink],
+    ) -> u16 {
+        use spliff_core::srel::WireLink;
+        let index = u16::try_from(self.srel.tables.len()).expect("too many application tables");
         assert!(
-            !spec.constraints.is_empty() || !spec.onehot_chunks.is_empty(),
-            "application table {} has no equations or one-hot constraints",
+            !spec.constraints.is_empty()
+                || !spec.onehot_chunks.is_empty()
+                || links.iter().any(|link| {
+                    matches!(link, WireLink::Xor { table, bits, .. } if *table == index && *bits > 0)
+                }),
+            "application table {} has no equations, one-hot constraints or XOR links",
             spec.name
         );
-        let index = u16::try_from(self.srel.tables.len()).expect("too many application tables");
         self.statement
             .extend_from_slice(&stream.total_rows().to_le_bytes());
         self.srel.tables.push(spec);

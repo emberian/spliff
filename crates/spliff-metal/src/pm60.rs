@@ -16,7 +16,7 @@ type Image = [Spectrum; S1_RANK];
 type Proof<T> = Result<T, ProveError>;
 enum Input {
     Columns([usize; 6]),
-    Signed16,
+    Signed16(usize),
     Signed8(usize),
     Signed32(usize),
 }
@@ -91,7 +91,7 @@ impl Plan {
                 let [_, k, wr, _, np, _] = layout;
                 (layout, np * k * wr * 2, 0)
             }
-            Input::Signed16 => ([0; 6], count * self.rings * 32, 2),
+            Input::Signed16(first) => ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 32, 2),
             Input::Signed8(first) => ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 16, 1),
             Input::Signed32(first) => {
                 ([first, 0, 0, 0, 0, 0], (first + count) * self.rings * 64, 4)
@@ -157,40 +157,31 @@ pub(super) fn tree(
     if digits.is_empty() || digits.len() % PCS_BLOCK != 0 || digits.len() > 64 * PCS_BLOCK {
         return Err(ProveError::Layout);
     }
-    let pool = Pool::new();
-    let blocks = digits.len() / PCS_BLOCK;
+    let _pool = Pool::new();
+    // SAFETY: each signed ring has no padding. The synchronous dispatch
+    // releases the read-only mapping before the caller reuses its stripe.
+    let data = unsafe { d.input(digits) }.ok_or(ProveError::Unsupported)?;
+    tree_buffer(d, plan, key, &data, 0, digits.len() / PCS_BLOCK)
+}
+
+/// A retained stripe is already in its final source allocation.
+pub(super) fn tree_buffer(
+    d: &Job<'_>,
+    plan: &mut Option<Plan>,
+    key: Option<&[Spectrum]>,
+    data: &Buffer,
+    first: usize,
+    blocks: usize,
+) -> Proof<Vec<Image>> {
+    let _pool = Pool::new();
     if let Some(key) = key {
         *plan = Some(Plan::new(d, key, PCS_BLOCK, PCS_BLOCK, blocks)?);
     }
-    let src = digits.as_flattened();
-    let ptr = src.as_ptr().cast::<u32>();
-    // SAFETY: Metal only reads this slice and compute waits for completion.
-    let shared = unsafe { d.shared(ptr.cast_mut(), src.len() / 2) };
-    if std::env::var_os("SPLIFF_METAL_TIMINGS").is_some() {
-        eprintln!(
-            "metal pm60_input blocks={blocks} shared={}",
-            shared.is_some()
-        );
-    }
-    let data = shared.unwrap_or_else(|| {
-        // An arbitrary i16 slice need not be aligned for a u32 borrow.
-        let mut data = d.buffer(src.len() / 2);
-        let dst = data.cleared(src.len() / 2);
-        // SAFETY: the writable allocation is disjoint and has exactly src.len() shorts.
-        unsafe {
-            dst.as_mut_ptr()
-                .cast::<i16>()
-                .copy_from_nonoverlapping(src.as_ptr(), src.len());
-        }
-        data
-    });
-    let images = plan
+    Ok(plan
         .as_mut()
         .ok_or(ProveError::Layout)?
-        .compute(d, &data, blocks, Input::Signed16)?
-        .to_vec();
-    drop(pool);
-    Ok(images)
+        .compute(d, data, blocks, Input::Signed16(first))?
+        .to_vec())
 }
 
 /// Read the prover's radix-four bytes in key order. A single plan holds

@@ -109,9 +109,9 @@ impl RelyingParty<'_> {
                 if wallet.commitment != com.digest {
                     return Err("passkey commitment mismatch".into());
                 }
-                data.nonce(&signed.digest)?
+                Some(data.nonce(&signed.digest)?)
             } else {
-                [0; 64]
+                None
             };
             traces.push((client, signed, com, nonce, encoded));
         }
@@ -131,13 +131,13 @@ impl RelyingParty<'_> {
             bytes[64..107].copy_from_slice(encoded.as_bytes());
             bytes[107] = data.authenticator_data[32];
             let row = c.row("webauthn", wallet_table, &bytes);
-            let q = curve.point(&data.public_key);
-            let r = curve.point(&nonce);
-            let sig = scalars(&curve.scalar, &data.signature, false);
+            let (digest, z) = curve.reduce(&Nat::from_bytes_be(&signed.digest));
+            let (q, r, scalar_r) =
+                curve.verify(&data.public_key, nonce.as_ref(), &data.signature, z);
             let (rx, reduced) = curve.reduce(&r.x.val());
             c.copy(r.x.port, rx, 256);
-            reduced.eq(sig[0]);
-            let (digest, z) = curve.reduce(&Nat::from_bytes_be(&signed.digest));
+            reduced.eq(scalar_r);
+            // Bind all three hash inputs except the counter and salt.
             for hash in [&client, &signed, &com] {
                 hash.bind(&c);
             }
@@ -160,10 +160,8 @@ impl RelyingParty<'_> {
                 );
                 c.copy(com.output(j), at(row, 256 + 8 * j), 8);
             }
-            // Only the counter and salt remain free in the three hash inputs.
-            curve.verify(q, r, sig, z);
         }
-        c.finish(&mut w)?;
+        curve::finish(c, &mut w, true)?;
         Ok(w)
     }
 }

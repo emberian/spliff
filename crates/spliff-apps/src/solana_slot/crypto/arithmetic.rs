@@ -12,6 +12,7 @@ use products::Products;
 enum Op {
     Add,
     Mul,
+    Square,
     Reduce,
     Pair(i8),
 }
@@ -56,6 +57,7 @@ impl Equation {
         let pair = matches!(op, Op::Pair(_));
         let outputs = if pair { 2 } else { 1 };
         let result = match op {
+            Op::Square => width,
             Op::Reduce => 512,
             Op::Pair(_) => 4 * width,
             _ => 2 * width,
@@ -70,6 +72,7 @@ impl Equation {
         let mut carries = sums;
         let operands: &[[usize; 2]] = match op {
             Op::Mul => &[[0, width]],
+            Op::Square => &[[0, 0]],
             Op::Pair(_) => {
                 carries += 2 * width;
                 &[[0, 2 * width], [width, 3 * width], [sums, sums + width]]
@@ -439,6 +442,7 @@ pub(crate) struct Field<'a> {
     constants: RefCell<HashMap<Nat, (Port, usize)>>,
     add: Equation,
     mul: Equation,
+    square: OnceCell<Equation>,
     reduce: Equation,
     pair: OnceCell<Equation>,
 }
@@ -458,6 +462,7 @@ impl<'a> Field<'a> {
             n,
             add: Equation::new(format!("{prefix}_add"), Op::Add, &p, n),
             mul: Equation::new(format!("{prefix}_mul"), Op::Mul, &p, n),
+            square: OnceCell::new(),
             reduce: Equation::new(format!("{prefix}_reduce"), Op::Reduce, &p, n),
             p,
             values: RefCell::default(),
@@ -562,6 +567,23 @@ impl<'a> F<'a> {
     }
     pub fn sq(self) -> Self {
         self * self
+    }
+    // A separate table pays off for long chains of squares. Keep the
+    // existing multiplication table for callers with only a few squares.
+    pub fn symmetric_square(self) -> Self {
+        let f = self.f;
+        let eq = f.square.get_or_init(|| {
+            Equation::new(format!("{}_square", f.prefix), Op::Square, &f.p, f.n)
+        });
+        let x = self.val();
+        let (q, r) = (&x * &x).div_rem(&f.p);
+        let row = eq.emit(f.c, |out| {
+            for v in [&x, &r, &q] {
+                put_nat(out, v, eq.width);
+            }
+        });
+        f.c.copy(self.port, row, eq.width);
+        f.from_port(at(row, eq.result), r)
     }
     pub fn twice(self) -> Self {
         self + self

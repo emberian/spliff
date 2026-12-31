@@ -14,6 +14,13 @@ const HIST: u32 = 2097152;
 const SRC: u32 = 1048576 * 8;
 const _: () =
     assert!(OUT + 512 * 16 <= BINS && BINS + BIN_WORDS <= HIST && HIST + 98304 * 24 <= SRC);
+const _: () = assert!(3 * SRC + (1 << 20) <= ARENA_WORDS);
+
+// Four E4s for each high row and its maps, four for the two common
+// slots' weights, then 16 E4s per active slot after the second bind.
+pub(super) fn workspace_words(rows: usize, active: usize) -> usize {
+    (4 * rows + 4 + 16 * active) * 8
+}
 
 struct Work<'a> {
     rows: Storage<'a>,
@@ -39,6 +46,11 @@ impl Work<'_> {
     }
 
     fn bind(&self, gpu: &Gpu, width: u32, count: u32, low: bool) {
+        // The shared low pass saves the first coin. Grid 32 and bind 32
+        // regenerate each pair from the LUT without a width-64 output.
+        if width == 64 && !low {
+            return;
+        }
         let mut p = self.params(width, count);
         p[3] = low as u32;
         let groups = count.div_ceil(128);
@@ -51,6 +63,7 @@ impl Work<'_> {
 
 struct Range<'a> {
     engine: &'a VulkanRdnaEngine,
+    sets: Option<device::ShardSets<'a>>,
     shards: Vec<Work<'a>>,
     params: Vec<E4>,
     bins: Storage<'a>,
@@ -69,22 +82,87 @@ fn grid(gpu: &mut Gpu, groups: u32) -> Proof<[E4; 6]> {
     Ok(std::array::from_fn(|i| radix4::read(&raw[8 * i..])))
 }
 
+// The two expanded vectors cost 2 GiB at 2^25 rings. Only the factors
+// cross the bus for a point. The shader expands them directly into the
+// shard's high rows, using the global ring index.
+pub(super) enum Weights<'a> {
+    Dense(&'a [E4]),
+    Product(Vec<E4>, Vec<E4>),
+}
+
+impl Weights<'_> {
+    pub(super) fn point(point: &[E4]) -> Proof<Self> {
+        use spliff_verify::tensor_bin1::eq_e4;
+        if point.len() > MAX_LOGICAL_RINGS.ilog2() as usize {
+            return Err(Unsupported);
+        }
+        let (lo, hi) = point.split_at(point.len() / 2);
+        Ok(Self::Product(eq_e4(lo), eq_e4(hi)))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(v) => v.len(),
+            Self::Product(lo, hi) => lo.len() * hi.len(),
+        }
+    }
+
+    // Called during preparation while the same lease spans all shards.
+    // Return the low factor length, or zero for already-dense weights.
+    fn upload(&self, gpu: &Gpu, dst: u32, start: usize, end: usize) -> u32 {
+        match self {
+            Self::Dense(v) => {
+                if start < end {
+                    let stop = gpu.upload_e4(dst, &v[start..end]);
+                    gpu.copy_upload(dst..stop);
+                }
+                0
+            }
+            Self::Product(lo, hi) => {
+                if start == 0 {
+                    let mid = gpu.upload_e4(dst, lo);
+                    let stop = gpu.upload_e4(mid, hi);
+                    gpu.copy_upload(dst..stop);
+                }
+                lo.len() as u32
+            }
+        }
+    }
+}
+
+#[test]
+fn factored_weights_match_dense_shards() {
+    for bits in [0, 1, 9, 14] {
+        let point: Vec<_> = (0..bits).map(|i| E4([i + 2, 3, 4, i])).collect();
+        let expected = spliff_verify::tensor_bin1::eq_e4(&point);
+        let weights = Weights::point(&point).unwrap();
+        assert_eq!(weights.len(), expected.len());
+        let Weights::Product(lo, hi) = weights else { unreachable!() };
+        for (i, &value) in expected.iter().enumerate() {
+            assert_eq!(lo[i % lo.len()].mul(hi[i / lo.len()]), value);
+        }
+    }
+    assert!(matches!(Weights::point(&[E4::ONE; 26]), Err(Unsupported)));
+    let Weights::Product(lo, hi) = Weights::point(&[E4::ONE; 25]).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(lo.len() + hi.len(), 12_288);
+    assert_eq!(workspace_words(1 << 20, (1 << 20) + 2) * 4, (640 << 20) + 1152);
+}
+
 pub(super) fn prepare<'a>(
     digits: &'a Digits<'_>,
-    weights: Radix4Weights<'_>,
+    linear: &spliff_verify::pcs::layers::Linear<'_>,
+    low: &[E4],
+    tau_lo: &[E4],
+    high: Weights<'_>,
+    tau_hi: Weights<'_>,
 ) -> Proof<Box<dyn DigitRange + 'a>> {
-    let Radix4Weights {
-        linear,
-        high,
-        low,
-        tau_hi,
-        tau_lo,
-    } = weights;
     let rings = tau_hi.len();
     let data = linear.shape.data;
     let pads = linear.pads.len();
     if !rings.is_power_of_two()
-        || !(128..=1 << 24).contains(&rings)
+        || !(128..=MAX_LOGICAL_RINGS).contains(&rings)
         || low.len() != 64
         || tau_lo.len() != 64
         || !(data..=rings).contains(&high.len())
@@ -105,6 +183,11 @@ pub(super) fn prepare<'a>(
     let mut shards = Vec::new();
     let size = rings.min(digits.capacity);
     let n = size as u32;
+    // The histogram is no longer needed at OUT in the tail. Each shard
+    // writes six field elements there before the single round readback.
+    if rings / size > ((BINS - OUT) / 48) as usize {
+        return Err(Unsupported);
+    }
     // Nothing is returned to the transcript until all workspace is reserved.
     for (j, base) in (0..rings).step_by(size).enumerate() {
         let mut active = 2;
@@ -121,7 +204,7 @@ pub(super) fn prepare<'a>(
             })
             .collect();
         let rows = gpu
-            .alloc((4 * size + 4 + 32 * active as usize) * 8)
+            .alloc(workspace_words(size, active as usize))
             .map_err(|_| Unsupported)?;
         let work = Work {
             rows,
@@ -140,23 +223,15 @@ pub(super) fn prepare<'a>(
             0..0
         };
         let end = gpu.upload_e4(LOW, &params);
-        let high_end = if base < data {
-            gpu.upload_e4(SRC, &high[base..(base + size).min(data)])
-        } else {
-            SRC
-        };
-        let tau = SRC + n * 8;
-        let ids = gpu.upload_e4(tau, &tau_hi[base..base + size]);
-        gpu.upload(ids, &slots);
         gpu.begin(LOW..end, clear).map_err(failure)?;
-        if high_end > SRC {
-            gpu.copy_upload(SRC..high_end);
-        }
-        gpu.copy_upload(tau..ids + n);
+        let mut p = work.params(0, active);
+        p[3] = high.upload(&gpu, SRC, base, (base + size).min(data));
+        p[4] = tau_hi.upload(&gpu, 2 * SRC, base, base + size);
+        gpu.upload(3 * SRC, &slots);
+        gpu.copy_upload(3 * SRC..3 * SRC + n);
         gpu.barrier();
         gpu.stamp(1);
         let groups = (n / 128).min(4096);
-        let p = work.params(0, active);
         gpu.dispatch(device::DIGIT_INIT, &p, groups, 3);
         reduce(&gpu, groups, 3);
         gpu.store(&work.rows, n * 32, OUT..OUT + 24);
@@ -179,8 +254,13 @@ pub(super) fn prepare<'a>(
         .chunks_exact(16)
         .map(|v| [radix4::read(v), radix4::read(&v[8..])])
         .collect();
+    // Reserve the descriptor pool before returning any transcript input.
+    let sets = gpu
+        .shard_sets(shards.iter().skip(1).map(|s| (&s.rows, s.digits)))
+        .map_err(|_| Unsupported)?;
     Ok(Box::new(Range {
         engine: digits.engine,
+        sets,
         shards,
         params,
         bins,
@@ -217,13 +297,21 @@ impl DigitRange for Range<'_> {
         // same submission. Low factors are shared across all shards.
         let n = first.n;
         let mut last = Vec::with_capacity(self.shards.len());
-        for round in 0..=6 + n.ilog2() {
-            let mut total = [E4::ZERO; 6];
+        let final_round = 6 + n.ilog2();
+        // begin binds the ordinary set (shard zero). All additional sets
+        // are immutable, including while the command buffer is recorded.
+        first.select(&gpu);
+        for round in 0..=final_round {
+            let end = gpu.upload_e4(0, &fixed);
+            gpu.begin(0..end, 0..0).map_err(failure)?;
+            gpu.stamp(1);
             for (j, work) in self.shards.iter().enumerate() {
-                work.select(&gpu);
-                let end = if j == 0 { gpu.upload_e4(0, &fixed) } else { 0 };
-                gpu.begin(0..end, 0..0).map_err(failure)?;
-                gpu.stamp(1);
+                if j != 0 {
+                    // The previous reduction must finish reading PARTIAL
+                    // before the next shard overwrites that shared area.
+                    gpu.barrier();
+                    self.sets.as_ref().expect("reserved shard sets").bind(&gpu, j - 1);
+                }
                 if round == 0 {
                     if j == 0 {
                         work.bind(&gpu, 0, 65536, false);
@@ -256,24 +344,70 @@ impl DigitRange for Range<'_> {
                 } else {
                     let pairs = n >> (round - 5);
                     if pairs == 0 {
-                        gpu.load(&work.rows, 0..24, OUT);
-                        gpu.finish(OUT..OUT + 24).map_err(failure)?;
-                        let raw = gpu.read(OUT..OUT + 24);
-                        last.push(std::array::from_fn(|i| radix4::read(&raw[8 * i..])));
+                        gpu.load(&work.rows, 0..24, OUT + 24 * j as u32);
                         continue;
                     }
                     let groups = pairs.div_ceil(128).min(4096);
                     gpu.dispatch(device::RADIX_GRID, &[n, round - 4, pairs], groups, 6);
                     groups
                 };
-                for (dst, value) in total.iter_mut().zip(grid(&mut gpu, groups)?) {
-                    *dst = dst.add(value);
+                gpu.barrier();
+                gpu.dispatch(device::RADIX_GRID, &[0, 6 * j as u32, groups], 1, 6);
+            }
+            let stride = if round == final_round { 24 } else { 48 };
+            let output = OUT..OUT + stride * self.shards.len() as u32;
+            gpu.finish(output.clone()).map_err(failure)?;
+            let raw = gpu.read(output);
+            if round == final_round {
+                for row in raw.chunks_exact(24) {
+                    last.push(std::array::from_fn(|i| radix4::read(&row[8 * i..])));
+                }
+                break;
+            }
+            let mut total = [E4::ZERO; 6];
+            for row in raw.chunks_exact(48) {
+                for (dst, value) in total.iter_mut().zip(row.chunks_exact(8)) {
+                    *dst = dst.add(radix4::read(value));
                 }
             }
-            if last.is_empty() {
-                fixed[4] = bind(total).ok_or(Sumcheck)?[0];
-            }
+            fixed[4] = bind(total).ok_or(Sumcheck)?[0];
         }
         radix4::finish(last, fixed[2], fixed[3], bind)
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn batched_shard_rounds_match_dense() {
+    const WIDTH: usize = 1024;
+    const CAPACITY: usize = WIDTH / 8;
+    let engine = VulkanRdnaEngine::try_new().unwrap();
+    // Four descriptors, including a fully absent shard. The second
+    // case puts the two fresh pads on opposite sides of a boundary.
+    for (rings, narrow) in [(3 * CAPACITY - 17, true), (2 * CAPACITY + 1, false)] {
+        let source = DigitSource {
+            rings,
+            narrow,
+            read: &|i| {
+                if i % 7 == 0 {
+                    [0; 64]
+                } else {
+                    std::array::from_fn(|k| ((i * 193 + k * 97) as i16 >> 1) as i32)
+                }
+            },
+        };
+        let storage = {
+            let gpu = Lease::new(&engine.gpu, MODE).unwrap();
+            (0..rings)
+                .step_by(CAPACITY)
+                .map(|i| gpu.alloc(CAPACITY.min(rings - i) * 128).unwrap())
+                .collect()
+        };
+        let handle = upload_shards(&engine, source, WIDTH, CAPACITY, storage).unwrap();
+        let mut digits = vec![0; rings * 512];
+        handle.download(&mut digits).unwrap();
+        for factored in [false, true] {
+            crate::tests::digits::check_range(&*handle, &digits, rings, narrow, WIDTH, factored);
+        }
     }
 }

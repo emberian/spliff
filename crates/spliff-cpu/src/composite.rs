@@ -1,12 +1,14 @@
 //! Heterogeneous Stage 1. One scoped thread owns each device's native
 //! context for the table. Only the coordinator mutates the ordered fold.
+#[cfg(test)]
+mod projection_tests;
 mod transcript;
 use crate::{
     panel::{self, Panel, Products, Reduction, Session},
     CpuEngine, Scratch,
 };
 use rayon::prelude::*;
-use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, SrelBundle, TableSpec};
+use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, SrelBundle, TableSpec, E4};
 use spliff_prover::{
     stage1::{FoldedLayout, ResidentFold},
     FoldedTableState, FusedTableEngine, ProveError, TableInputStream,
@@ -16,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
-        mpsc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -38,6 +40,25 @@ pub trait PanelWorker: Send + Sync {
         input: &dyn TableInputStream,
         lane: &mut Lane<'_>,
     ) -> Result<(), String>;
+}
+
+// A model worker can be shared with the forward pass without duplicating
+// its queue, immutable panels or cache directory.
+impl<W: PanelWorker + ?Sized> PanelWorker for Arc<W> {
+    fn shared_engine(&self) -> Option<&dyn FusedTableEngine> {
+        self.as_ref().shared_engine()
+    }
+    fn label(&self) -> &'static str {
+        self.as_ref().label()
+    }
+    fn run(
+        &self,
+        s: &Session,
+        input: &dyn TableInputStream,
+        lane: &mut Lane<'_>,
+    ) -> Result<(), String> {
+        self.as_ref().run(s, input, lane)
+    }
 }
 
 /// Folded with the *global* beta signs. One unpadded fragment per panel.
@@ -269,6 +290,7 @@ pub struct CompositeEngine {
     workers: Vec<Worker>,
     cpu_threads: usize,
     history: Mutex<History>,
+    model_owner: Option<Arc<dyn FusedTableEngine>>,
 }
 impl CompositeEngine {
     /// One CPU job per requested thread. Use `for_host` to reserve
@@ -280,6 +302,7 @@ impl CompositeEngine {
             workers: vec![],
             cpu_threads,
             history: Mutex::default(),
+            model_owner: None,
         };
         let isa = crate::Isa::detect();
         for _ in 0..cpu_threads {
@@ -299,6 +322,17 @@ impl CompositeEngine {
             backend: Box::new(backend),
             initial_us: initial.as_micros().clamp(1, 1u128 << 60) as u64,
         });
+    }
+    /// Register the device used for the forward pass. Only the last
+    /// explicitly registered model owner answers cache queries, even if
+    /// another worker has an identically named and shaped panel.
+    pub fn add_model_worker<W: PanelWorker + FusedTableEngine + 'static>(
+        &mut self,
+        backend: Arc<W>,
+        initial: Duration,
+    ) {
+        self.model_owner = Some(backend.clone());
+        self.add(backend, initial);
     }
     pub fn last_stats(&self) -> Vec<WorkerStats> {
         self.history
@@ -573,6 +607,52 @@ impl FusedTableEngine for CompositeEngine {
 
     fn name(&self) -> &'static str {
         "spliff-composite"
+    }
+
+    // Projection can run while a resident trace owns its device queue.
+    // Use the backend's independent model hooks directly, without taking
+    // the replay scheduler lock or opening another trace session.
+    fn project_cached_i16(
+        &self,
+        name: &str,
+        first: usize,
+        cols: usize,
+        r: &[E4],
+    ) -> Result<Vec<E4>, ProveError> {
+        let owner = self.model_owner.as_ref().ok_or(ProveError::Unsupported)?;
+        let values = owner.project_cached_i16(name, first, cols, r)?;
+        if values.len() != cols {
+            return Err(ProveError::Layout);
+        }
+        Ok(values)
+    }
+
+    fn project_i16(&self, weights: &[i16], r: &[E4]) -> Result<Vec<E4>, ProveError> {
+        if r.is_empty() || weights.is_empty() || !weights.len().is_multiple_of(r.len()) {
+            return Err(ProveError::Layout);
+        }
+        let values = self.try_shared(|e| e.project_i16(weights, r))?;
+        if values.len() != weights.len() / r.len() {
+            return Err(ProveError::Layout);
+        }
+        Ok(values)
+    }
+
+    fn dominance_raw(
+        &self,
+        raw: &[i64],
+        shifts: &[u8],
+        winner: usize,
+        winner_q20: i32,
+    ) -> Result<Vec<i64>, ProveError> {
+        if raw.len() != shifts.len() || winner >= raw.len() {
+            return Err(ProveError::Layout);
+        }
+        let margins = self.try_shared(|e| e.dominance_raw(raw, shifts, winner, winner_q20))?;
+        if margins.len() != raw.len() - 1 {
+            return Err(ProveError::Layout);
+        }
+        Ok(margins)
     }
 
     fn resident_digits(

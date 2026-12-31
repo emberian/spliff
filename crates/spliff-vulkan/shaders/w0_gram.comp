@@ -1,0 +1,44 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+#include "w0.glsl"
+#include "w0_dot.glsl"
+layout(push_constant) uniform Params {
+    uint start,panel,plane,wires,rows,forms,shorts,virtuals;
+} p;
+
+void main() {
+    uint panel=gl_WorkGroupID.y, dst=panel*p.rows;
+    F diag=a[2*TAU];
+    for(uint i=gl_GlobalInvocationID.x;i<(p.virtuals==0?p.wires:p.rows-p.wires);i+=128*gl_NumWorkGroups.x) {
+        if(p.virtuals==0) {
+            Dot l=emptyDot(),r=emptyDot();
+            for(uint j=0;j<TAU;j++) {
+                int x=coefficient(p.start+panel*p.panel+i+j*p.plane,p.shorts);
+                if(x!=0) {
+                    addTerm(l,x,a[j]);
+                    addTerm(r,x,a[TAU+j]);
+                }
+            }
+            pairs[dst+i]=Pair(result(l),minus(result(r),diag));
+        } else {
+            uint terms=p.forms+p.rows-p.wires+1;
+            F l=F(0),r=F(0);
+            for(uint j=words[p.forms+i];j<words[p.forms+i+1];j++) {
+                uint code=words[terms+j];
+                Pair v=pairs[dst+(code>>4)];
+                // Remove the diagonal shift on each input wire, then
+                // apply it exactly once on the virtual row.
+                v.right=plus(v.right,diag);
+                for(uint k=(code>>1)&7;k>0;k--) {
+                    v.left=plus(v.left,v.left);
+                    v.right=plus(v.right,v.right);
+                }
+                if((code&1)!=0) { l=minus(l,v.left); r=minus(r,v.right); }
+                else { l=plus(l,v.left); r=plus(r,v.right); }
+            }
+            pairs[dst+p.wires+i]=Pair(l,minus(r,diag));
+        }
+    }
+}

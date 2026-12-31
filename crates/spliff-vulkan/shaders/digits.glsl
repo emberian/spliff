@@ -14,14 +14,16 @@ uint hotBase(uint id) { return 65536+((id>>14)*32+shard(id))*256; }
 uint original(uint s) { return codes[32*(s-2)+25]; }
 uint slotOf(uint r) { return codes[32*r+24]; }
 uint extra() { return p.n*4; }
-uint boundAt(uint s,uint k) { return extra()+4+s*32+k/2; }
+uint boundAt(uint s,uint k) { return extra()+4+s*16+k/4; }
 uint pattern(uint s,uint k) {
     if(s<2) return s==0 ? p.digits : 0xaaaau;
     uint i=2*(64*original(s)+k);
     return four(d[i])|(four(d[i+1])<<8);
 }
 F valueAt(uint s,uint k,uint width) {
-    return width==64 ? a[BOUND+pattern(s,k)] : row[boundAt(s,k)];
+    if(width==64) return a[BOUND+pattern(s,k)];
+    if(width==32) return interpolate(a[BOUND+pattern(s,k)],a[BOUND+pattern(s,k+1)],a[TABLE]);
+    return row[boundAt(s,k)];
 }
 void weights(uint s,uint k,out F l,out F eq) {
     if(s<2) {

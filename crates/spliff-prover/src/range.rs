@@ -393,6 +393,7 @@ fn tail_grid(items: &[Item], a: E4, b: E4, tau: E4) -> Grid {
 }
 
 pub(crate) fn prove(
+    routes: crate::folded::routes::Routes,
     engine: Option<&dyn crate::FusedTableEngine>,
     resident: Option<&dyn crate::stage1::DigitsHandle>,
     privacy: spliff_core::PrivacyMode,
@@ -466,6 +467,31 @@ pub(crate) fn prove(
             None => packed::Packed::new(digits, linear, &high, &tau_hi),
             Some(source) => packed::Packed::from_codes(source, linear, v),
         });
+    let host_path = if codes.is_some() {
+        "host_replay"
+    } else if !recovered.is_empty() {
+        "host_download"
+    } else if packed.is_some() {
+        "host_packed"
+    } else {
+        "host_dense"
+    };
+    let mut reason = if leaf {
+        "leaf"
+    } else if privacy != spliff_core::PrivacyMode::ZkStructuralZeroSkip {
+        "constant_time"
+    } else if engine.is_none() {
+        "no_engine"
+    } else if resident.is_none() {
+        "no_resident_digits"
+    } else {
+        "unsupported"
+    };
+    if device_range.is_some() {
+        routes.event("range_buckets", "resident", "accepted");
+    } else {
+        routes.event("range_buckets", host_path, reason);
+    }
     let mut items = if device_range.is_some() || packed.is_some() {
         Vec::new()
     } else {
@@ -549,13 +575,18 @@ pub(crate) fn prove(
         };
         match result {
             Ok(w) if mask.r.len() == mask.rounds => {
+                let path = if prepared { "resident" } else { "engine_tail" };
+                routes.event("range_tail", path, "accepted");
                 sink.push_e4(w);
                 return Some((mask.r, mask.claim, w));
             }
-            Err(crate::ProveError::Unsupported) if mask.r.len() == 2 && !prepared => {}
+            Err(crate::ProveError::Unsupported) if mask.r.len() == 2 && !prepared => {
+                reason = "unsupported";
+            }
             _ => return None,
         }
     }
+    routes.event("range_tail", host_path, reason);
     let grid = if let Some(p) = &packed {
         p.third(&halves.map(|v| v.add(shift)), &fs)
     } else {
@@ -717,6 +748,7 @@ mod tests {
                 let mut sink = E4Sink::default();
                 let read = |i: usize| codes[i];
                 let end = prove(
+                    crate::folded::routes::Routes::default(),
                     None,
                     None,
                     privacy,

@@ -58,6 +58,21 @@ fn assignments(w: &Witness) -> Rows {
     rows
 }
 #[test]
+fn shake_absorb_ml_dsa_blocks() -> Result<()> {
+    let w = batch(None, 1)?;
+    let rows = assignments(&w);
+    let id = w.srel.tables.iter().position(|t| t.name == "shake256_absorb").unwrap();
+    assert_eq!(rows[id].len(), 7);
+    check_stage1(&w, id);
+    let first = rows[KECCAK as usize].len() - 7;
+    for (i, row) in rows[id].iter().enumerate() {
+        let state = &rows[KECCAK as usize][first + i];
+        assert_eq!(&row[XOR as usize..], &state[INPUT as usize..][..RATE as usize]);
+    }
+    Ok(())
+}
+
+#[test]
 fn signature_record() -> Result<()> {
     let w = batch(None, 1)?;
     assert_eq!(w.streams()[0].total_rows(), 8);

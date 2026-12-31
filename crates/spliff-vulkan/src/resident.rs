@@ -19,6 +19,13 @@ use spliff_prover::{
 
 pub type Proof<T> = Result<T, ProveError>;
 
+mod wide;
+
+enum Writer<'a> {
+    Scheduled(Box<Plan>),
+    Packed(&'a [u64]),
+}
+
 // pm60.comp indexes 512 rings per key row and reduces two chunks.
 const _: () = assert!(S1_BLOCK == 512);
 
@@ -125,7 +132,14 @@ pub fn trace<'a>(
     let gram_words = k * (k + 1);
     let mut len = gram_words;
     for (t, spec) in s.tables.iter().enumerate() {
-        if !(2..=panel::MAX_WIDTH).contains(&spec.num_wires) {
+        // A packed identity-hint trace has no gate program or full-panel
+        // scratch. Only this path may exceed the general writer's limit.
+        let hints = if b4 {
+            None
+        } else {
+            wide::hints(spec, streams[t], fl.n[t])
+        };
+        if !(2..=panel::MAX_WIDTH).contains(&spec.num_wires) && hints.is_none() {
             return Err(Unsupported);
         }
         if !spec.check_schedule() {
@@ -160,12 +174,15 @@ pub fn trace<'a>(
             .and_then(|words| len.checked_add(words))
             .filter(|&n| n <= u32::MAX as usize / 4)
             .ok_or(Unsupported)?;
-        let program = Program::new(spec).map_err(|_| Unsupported)?;
-        let chunks = selectors.as_ref().map_or(&[][..], |all| &all[t]);
-        plans.push(
-            Plan::resident(program, k as u32, fl.has_partial[t], chunks)
-                .map_err(|_| Unsupported)?,
-        );
+        plans.push(if let Some(rows) = hints {
+            Writer::Packed(rows)
+        } else {
+            let program = Program::new(spec).map_err(|_| Unsupported)?;
+            let chunks = selectors.as_ref().map_or(&[][..], |all| &all[t]);
+            let plan = Plan::resident(program, k as u32, fl.has_partial[t], chunks)
+                .map_err(|_| Unsupported)?;
+            Writer::Scheduled(Box::new(plan))
+        });
     }
     if b4 {
         for t in 0..nt {
@@ -194,7 +211,16 @@ pub fn trace<'a>(
     state.gpu.store(storage, 0, 0..gram_words as u32);
     state.gpu.finish(0..0).map_err(failure)?;
     let mut public_base = 0usize;
-    for (t, plan) in plans.iter_mut().enumerate() {
+    for (t, writer) in plans.iter_mut().enumerate() {
+        let plan = match writer {
+            Writer::Scheduled(plan) => plan,
+            Writer::Packed(rows) => {
+                let chunks = selectors.as_ref().map_or(&[][..], |all| &all[t]);
+                wide::trace(&mut state.gpu, &state.tables[t], k, fl.n[t], rows, chunks)?;
+                // Packed hint tables have no public ties.
+                continue;
+            }
+        };
         let spec = &s.tables[t];
         let ties = spec.public_ties as usize;
         let end = fl.n[t]
@@ -347,6 +373,14 @@ impl ResidentFold for State<'_> {
         self.cache.batch(&mut self.gpu, key, digits)
     }
 
+    fn supports_b4_w0(&self) -> bool {
+        self.b4 && self.gpu.int64 && self.gpu.privacy == PrivacyMode::ZkStructuralZeroSkip
+    }
+
+    fn retain_b4_yg(&mut self) {
+        self.cache.select_yg(self.fl.ygz_total);
+    }
+
     fn retain_w0(&mut self, source: W0Source) {
         let len = match source {
             W0Source::C => self.fl.c_total,
@@ -369,9 +403,6 @@ impl ResidentFold for State<'_> {
     fn b4_table_images(&mut self, table: usize) -> Proof<Vec<u32>> {
         if !self.b4 {
             return Err(Unsupported);
-        }
-        if table == 0 {
-            self.retain_w0(W0Source::C);
         }
         self.cache.invalidate();
         let t = self.tables.get(table).ok_or(Layout)?;
@@ -476,14 +507,18 @@ impl ResidentFold for State<'_> {
         gpu.begin(0..y, y..gram).map_err(failure)?;
         gpu.stamp(1);
         for (t, table) in self.tables.iter().enumerate() {
-            let words = self.fl.w_rings[t] as u32 * 2;
-            let neg = support + words * rows;
-            if neg + words * rows + rows > ARENA_WORDS {
-                return Err(Layout);
-            }
-            for panel in 0..self.fl.p_cnt[t] {
+            let total = self.fl.w_rings[t] as u32 * 2;
+            // Positive/negative masks fill a bounded stripe. Each pass
+            // accumulates into the same signed 64-bit column projection.
+            let stripe = (ARENA_WORDS - support - rows) / (2 * rows);
+            let slices = (0..self.fl.p_cnt[t]).flat_map(|panel| {
+                (0..total).step_by(stripe as usize).map(move |first| (panel, first))
+            });
+            for (panel, first) in slices {
+                let words = stripe.min(total - first);
+                let neg = support + words * rows;
                 // Split the 38-bit coordinate before narrowing to shader words.
-                let base = self.fl.j_base(t, panel);
+                let base = self.fl.j_base(t, panel) + u64::from(first) * 32;
                 let inner_bits = j.l2 + j.l3;
                 let outer = (base >> inner_bits) as u32;
                 let inner = ((base & ((1 << inner_bits) - 1)) >> 5) as u32;
@@ -506,7 +541,7 @@ impl ResidentFold for State<'_> {
                     1,
                 );
                 gpu.barrier();
-                let w = table.offset + panel as u32 * k * table.pitch;
+                let w = table.offset + panel as u32 * k * table.pitch + first;
                 gpu.dispatch(
                     device::GRAM_BIN1,
                     &[
@@ -548,9 +583,6 @@ impl ResidentFold for State<'_> {
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {
         self.cache.invalidate();
-        if self.b4 {
-            self.retain_w0(W0Source::Z);
-        }
         let gpu = &mut self.gpu;
         let k = self.fl.k as u32;
         if alpha.len() != k as usize || alpha.iter().flatten().any(|v| !(-127..=127).contains(v)) {
@@ -571,26 +603,29 @@ impl ResidentFold for State<'_> {
         gpu.upload(0, &init);
         let mut result = Vec::with_capacity(self.tables.len());
         for (t, table) in self.tables.iter().enumerate() {
-            let width = table.width;
-            let z = planes + width * (k / 32);
-            // Each table has its own pitch, so recompute the available
-            // output rows after reserving its transposed planes.
-            let batch =
-                (ARENA_WORDS.checked_sub(z).ok_or(Unsupported)? / (9 * width)).min(64) as usize;
-            if batch == 0 {
-                return Err(Unsupported);
-            }
+            // A wide panel needs 9 output words and K/32 planes per
+            // wire. Split on whole 256-bit tiles while keeping the
+            // original pitch. Finish every stripe before the next panel.
+            let limit = ((ARENA_WORDS - planes) / (k / 32 + 9)) & !255;
+            let stripe = table.width.min(limit);
+            let z = planes + stripe * (k / 32);
+            let batch = ((ARENA_WORDS - z) / (9 * stripe)).min(64) as usize;
+            debug_assert!(batch == 1 || stripe == table.width);
             let np = self.fl.p_cnt[t];
-            let mut rows = Vec::with_capacity(np * width as usize);
-            for first in (0..np).step_by(batch) {
+            let mut rows = Vec::with_capacity(np * table.width as usize);
+            let slices = (0..np).step_by(batch).flat_map(|first| {
+                (0..table.width).step_by(stripe as usize).map(move |off| (first, off))
+            });
+            for (first, off) in slices {
+                let width = stripe.min(table.width - off);
                 let count = (np - first).min(batch) as u32;
                 gpu.begin(0..invalid, invalid..planes).map_err(failure)?;
                 gpu.stamp(1);
                 for i in 0..count {
-                    let src = table.offset + (first as u32 + i) * k * table.pitch;
+                    let src = table.offset + (first as u32 + i) * k * table.pitch + off / 32;
                     gpu.dispatch(
                         device::TRACE_BITSLICE,
-                        &[6, width, k, 1, 0, gpu.zero_skip(), 0, 0, planes, src],
+                        &[6, width, k, 1, 0, gpu.zero_skip(), table.pitch, 0, planes, src],
                         width.div_ceil(256) * 2,
                         k / 32,
                     );

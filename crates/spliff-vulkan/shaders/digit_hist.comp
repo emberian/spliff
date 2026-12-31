@@ -5,7 +5,8 @@
 
 // Three 32-bit atomics implement an exact 96-bit sum without requiring
 // shaderBufferInt64Atomics. Each carry is counted once even if other
-// lanes interleave. Fewer than 2^31 canonical terms contribute.
+// lanes interleave. At most 64*(2^25 + 2*128) terms, including both
+// sentinel slots per shard, contribute below 2^92 to any bin.
 void accumulate(uint pos,uint64_t x) {
     uvec2 v=unpackUint2x32(x);
     uint lo=atomicAdd(words[pos],v.x);

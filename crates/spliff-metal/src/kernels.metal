@@ -422,6 +422,61 @@ kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint
     }
 }
 
+// A packed hint row excludes the two constant wires. Add them while
+// copying into the PM60 row layout and discard any high padding bits.
+kernel void packed_hint_rows(constant uint* dims [[buffer(0)]],
+        device const ulong* src [[buffer(1)]], device ulong* w [[buffer(2)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    uint wr=dims[0], pitch=dims[1], width=dims[2], j=pos.x;
+    if(j>=wr) return;
+    ulong x=0;
+    if(pos.y<dims[3]) {
+        device const ulong* row=src+pos.y*pitch;
+        x=j ? row[j-1]>>62 : 2ul;
+        if(j<pitch) x|=row[j]<<2;
+        if(j+1==wr) x&=~0ul>>((0u-width)&63u);
+    }
+    w[(dims[4]+pos.y)*wr+j]=x;
+}
+
+// With only linear gates, V consists of W and, for a partial final
+// panel, active-W. The sum of the two AND counts for a live pair is
+// width minus their XOR count. Read W directly in its physical order.
+kernel void packed_hint_gram(constant uint* dims [[buffer(0)]],
+        device const uint* w [[buffer(1)]], device ulong* gram [[buffer(2)]],
+        uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint k=dims[0], n=dims[1], width=dims[2], stride=dims[3];
+    uint row=4*pos.x, col=4*pos.y;
+    if(row>col) return;
+    bool partial=(n%k)!=0;
+    uint4 sums[4]={};
+    for(uint base=0;base+col<n;base+=k) {
+        uint4 live=uint4(base+col+uint4(0,1,2,3)<n);
+        for(uint word=lane;word<stride;word+=32) {
+            uint4 y;
+            #pragma unroll
+            for(uint j=0;j<4;j++)
+                y[j]=w[(base+min(k-1,col+j))*stride+word];
+            #pragma unroll
+            for(uint i=0;i<4;i++) {
+                uint x=w[(base+min(k-1,row+i))*stride+word];
+                if(partial) sums[i]+=popcount(x^y)*live;
+                else sums[i]+=popcount(x&y);
+            }
+        }
+    }
+    #pragma unroll
+    for(uint i=0;i<4;i++) {
+        uint4 v=simd_sum(sums[i]);
+        if(!lane) for(uint j=0;j<4 && col+j<k;j++) {
+            uint a=row+i,b=col+j;
+            if(a>b) continue;
+            uint common=n/k+uint(b<n%k);
+            gram[b*(b+1)/2+a]=partial ? common*width-v[j] : v[j];
+        }
+    }
+}
+
 // The stream supplies bits, not decoded addresses. Decode each packed
 // pointer once per column. The final partial column has zero selectors
 // for absent rows. All memory addresses here depend only on the layout.

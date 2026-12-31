@@ -94,12 +94,7 @@ pub(super) fn record(rec: &[u8]) -> Result<Record> {
                     last = padded(tail);
                     &last[..]
                 };
-                let mut words = [0; 34];
-                for (j, part) in block.chunks_exact(8).enumerate() {
-                    words[17 + j] = u64::from_le_bytes(part.try_into().unwrap());
-                    words[j] = state[j] ^ words[17 + j];
-                }
-                r.blocks.push(words);
+                r.blocks.push(operands(state, block));
             }
             let out = node(output.map(u64::to_le_bytes).as_flattened());
             if typ == 0 {
@@ -342,10 +337,8 @@ pub(super) fn assemble(public: Vec<u8>, records: Vec<Record>) -> Witness {
         },
     );
     let fixed = hw.bindings.len();
-    let id = absorb(&mut hw.bindings, |t| {
-        w.packed(t, n * ABSORBS, move |out| {
-            out.generated(|i| records[i / ABSORBS].blocks[i % ABSORBS]);
-        })
+    let id = absorb(&mut w, &mut hw.bindings, n * ABSORBS, move |i| {
+        records[i / ABSORBS].blocks[i % ABSORBS]
     });
     assert_eq!(id, ABSORB);
     // The XOR link already applies to every record.

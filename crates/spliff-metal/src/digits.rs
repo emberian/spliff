@@ -7,7 +7,7 @@ use crate::{
 use rayon::prelude::*;
 use spliff_core::E4;
 use spliff_prover::{
-    stage1::{BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights},
+    stage1::{BlockSpectrum, DigitRange, DigitSource, DigitsHandle, Radix4Weights, W0Bind, W0Gram, W0Linear},
     ProveError,
 };
 use spliff_verify::pcs::layers::MAX_BLOCKS;
@@ -33,11 +33,27 @@ fn words(values: &[E4]) -> &[u32] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 8) }
 }
 
+// SAFETY: caller has waited for the last GPU writer. Every field element
+// consists of four u64s in the same order as the Metal struct.
+unsafe fn fields(buf: &Buffer, count: usize) -> &[E4] {
+    let ptr = buf.read(8 * count).as_ptr().cast::<E4>();
+    assert!(ptr.is_aligned());
+    std::slice::from_raw_parts(ptr, count)
+}
+
 pub(super) fn prepare<'a>(
     job: Job<'a>,
     source: DigitSource<'_>,
     width: usize,
 ) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    let _pool = Pool::new();
+    let mut codes = allocate(&job, source, width)?;
+    let mut live = vec![false; source.rings];
+    fill_host(source, &mut codes, &mut live, 0)?;
+    encode(job, source, width, codes, live)
+}
+
+fn allocate(job: &Job<'_>, source: DigitSource<'_>, width: usize) -> Proof<Buffer> {
     if !job.skip_zeros
         || !matches!(width, 1024 | 2048 | 4096 | 8192)
         || !(1..=1 << 24).contains(&source.rings)
@@ -45,32 +61,41 @@ pub(super) fn prepare<'a>(
     {
         return Err(ProveError::Unsupported);
     }
-    let _pool = Pool::new();
-    let mut codes = job
-        .try_buffer(source.rings * 32)
-        .ok_or(ProveError::Unsupported)?;
-    let mut live = vec![false; source.rings];
+    job.try_buffer(source.rings * 32).ok_or(ProveError::Unsupported)
+}
+
+fn fill_host(source: DigitSource<'_>, codes: &mut Buffer, live: &mut [bool], first: usize) -> Proof<()> {
     let bias = if source.narrow { 16384 } else { 32768 };
     let zero = if source.narrow { 0xc000 } else { 0x8000 };
     // Write the checked reader directly into MTLStorageModeShared. The
     // code of zero includes the unsigned top plane on a narrow layer.
-    let dst = codes.cleared(codes.len());
+    let dst = codes.cleared_range(first * 32, live.len() * 32);
     // SAFETY: exactly 128 bytes per ring, u32 alignment suffices for u16.
     let rows = unsafe {
-        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<[u16; 64]>(), source.rings)
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<[u16; 64]>(), live.len())
     };
     rows.par_iter_mut()
-        .zip(&mut live)
+        .zip(live)
         .enumerate()
         .try_for_each(|(i, (dst, flag))| {
-            let row = (source.read)(i);
+            let row = (source.read)(first + i);
             if row.iter().any(|x| !(-bias..bias).contains(x)) {
                 return Err(ProveError::InvalidRow);
             }
             *flag = row != [0; 64];
             *dst = row.map(|x| (x + zero) as u16);
             Ok(())
-        })?;
+        })
+}
+
+fn encode<'a>(
+    job: Job<'a>,
+    source: DigitSource<'_>,
+    width: usize,
+    codes: Buffer,
+    live: Vec<bool>,
+) -> Proof<Box<dyn DigitsHandle + 'a>> {
+    let _pool = Pool::new();
     let mut ids = Vec::new();
     let mut zero = None;
     let map = live
@@ -123,6 +148,18 @@ pub(super) fn prepare<'a>(
 }
 
 impl DigitsHandle for Digits<'_> {
+    fn gram(&self, input: &W0Gram<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::gram(self, input, bind)
+    }
+
+    fn linear(&self, input: &W0Linear<'_>, bind: &mut W0Bind<'_>) -> Proof<[E4; 2]> {
+        stage2::linear(self, input, bind)
+    }
+
+    fn b4_adjoint(&self, shifted: &[[E4; 256]], u: &[E4; 64]) -> Proof<Vec<[E4; 256]>> {
+        stage2::adjoint(self, shifted, u)
+    }
+
     fn download(&self, out: &mut [i8]) -> Proof<()> {
         if out.len() != self.live.len() * 512 {
             return Err(ProveError::Layout);
@@ -249,6 +286,9 @@ impl DigitsHandle for Digits<'_> {
 }
 
 mod range;
+mod stage2;
+mod w0;
+pub(super) use w0::Cache;
 pub(super) use range::radix4_tail;
 #[cfg(test)]
 mod tests;

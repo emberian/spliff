@@ -80,12 +80,27 @@ impl VerifierKey {
     /// Check a large folded opening relative to an independent backend
     /// replay. The ordinary verifier always rejects unpinned cascades.
     pub fn verify_folded(&self, statement: &[u8], bytes: &[u8], binding: &FoldBinding) -> bool {
-        !self.srel.has_uniform_columns()
-            && binding.vk_digest == self.vk_digest
-            && binding.tables.len() == self.srel.tables.len()
-            && binding
-                .check(&self.terminal_key_slots, statement, bytes)
-                .is_some()
+        let check = || {
+            if self.srel.has_uniform_columns()
+                || binding.vk_digest != self.vk_digest
+                || binding.tables.len() != self.srel.tables.len()
+            {
+                return None;
+            }
+            let mut active = Vec::with_capacity(binding.tables.len());
+            let mut public = 0usize;
+            for (spec, (idx, t)) in self.srel.tables.iter().zip(binding.tables.iter().enumerate()) {
+                if usize::from(t.table_idx) != idx {
+                    return None;
+                }
+                let n = usize::try_from(t.active_rows).ok()?;
+                public = public.checked_add(n.checked_mul(spec.public_ties as usize)?)?;
+                active.push(n);
+            }
+            crate::relation::check_app_statement(&self.srel, &active, public, statement)?;
+            binding.check(&self.terminal_key_slots, statement, bytes)
+        };
+        check().is_some()
     }
 }
 
