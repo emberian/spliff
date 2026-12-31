@@ -6,7 +6,7 @@
 //! SPLIFF_FRESH_POINTS=1 clears public matrix projections between samples.
 use spliff_apps::{hashes, pq_sigs, rv64im, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
-use spliff_prover::{folded, prove_b4_standalone_with_engine};
+use spliff_prover::{folded, prove_b4_standalone_with_engine, FusedTableEngine};
 use spliff_verify::pcs::{
     layers::{logup, Layer, Shape, LEAF_LOW_RINGS},
     PCS_RANK,
@@ -125,7 +125,16 @@ fn verify(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)] // Also included as a module by spliff-cli's fleet_profile.
 fn main() -> Result<()> {
+    // Preserve the original CPU baselines, including PM60 for wide.
+    run(|mode| match mode {
+        "b4" => Ok(Some(Box::new(spliff_cpu::CpuEngine::new()))),
+        _ => Ok(None),
+    })
+}
+
+pub fn run(open: impl FnOnce(&str) -> Result<Option<Box<dyn FusedTableEngine>>>) -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if let [op, dir] = args.as_slice() {
         if op == "verify" {
@@ -153,7 +162,7 @@ fn main() -> Result<()> {
     };
     println!("prepare_ms={:.3}", prepare.elapsed().as_secs_f64() * 1e3);
     let streams = w.streams();
-    let rows = streams.iter().map(|s| s.total_rows() as usize).collect();
+    let rows: Vec<_> = streams.iter().map(|s| s.total_rows() as usize).collect();
     println!(
         "job={job} count={n} mode={mode} profile={tag} threads={} tables={} wires={} stmt_bytes={}",
         rayon::current_num_threads(),
@@ -161,18 +170,23 @@ fn main() -> Result<()> {
         w.srel.tables[0].num_wires,
         w.statement.len()
     );
-    let proof_columns = match mode.as_str() {
-        "b4" => 5,
-        "pm60" | "wide" => 3,
+    let backend = open(mode)?;
+    let engine = backend.as_deref();
+    let b4 = match mode.as_str() {
+        "b4" => true,
+        "pm60" => false,
+        // Match prove_folded_1024_with_engine before computing the PCS sizes.
+        "wide" => {
+            engine.is_some_and(|e| e.accelerated_b4()) && b4_folded::bundle_eligible(&w.srel, &rows)
+        }
         _ => return Err("mode".into()),
     };
-    let fl = folded_layout(
-        &w.srel,
-        rows,
-        &w.statement,
-        mode == "wide",
-        proof_columns == 5,
-    )?;
+    let proof_columns = if b4 { 5 } else { 3 };
+    println!(
+        "selected={} columns={proof_columns}",
+        engine.map_or("host", |e| e.name())
+    );
+    let fl = folded_layout(&w.srel, rows, &w.statement, mode == "wide", b4)?;
     println!(
         "k={} c={} yg={} z={} w0={} link_pads={} leaf={}",
         fl.k,
@@ -222,19 +236,36 @@ fn main() -> Result<()> {
     let profile = TerminalProfile::from_tag(tag.parse()?).ok_or("profile")?;
     let bytes = w.srel.encode();
     let vk = VerifierKey::from_srel(SrelBundle::decode(&bytes).ok_or("srel")?);
-    let engine = spliff_cpu::CpuEngine::new();
+    let privacy = PrivacyMode::default();
     let start = Instant::now();
     let proof = match mode.as_str() {
         "b4" => prove_b4_standalone_with_engine(
-            &engine,
+            engine.ok_or("B4 requires an engine")?,
             &vk,
             &w.statement,
             &streams,
-            PrivacyMode::default(),
+            privacy,
             profile,
         ),
-        "wide" => folded::prove_folded_1024(&vk, &w.statement, &streams, profile),
-        _ => folded::prove_folded_standalone(&vk, &w.statement, &streams, profile),
+        "wide" => match engine {
+            Some(e) => spliff_prover::prove_folded_1024_with_engine(
+                e,
+                &vk,
+                &w.statement,
+                &streams,
+                privacy,
+                profile,
+            ),
+            None => folded::prove_folded_1024(&vk, &w.statement, &streams, profile),
+        },
+        _ => folded::prove_folded_standalone_with_engine(
+            engine,
+            &vk,
+            &w.statement,
+            &streams,
+            privacy,
+            profile,
+        ),
     }
     .map_err(|e| format!("prove {e:?}"))?;
     let ms = start.elapsed().as_secs_f64() * 1e3;
@@ -262,6 +293,10 @@ fn main() -> Result<()> {
         proof.len() as f64 / 1024.0
     );
     assert_eq!(p.columns, proof_columns);
+    assert_eq!(p.tables.len(), fl.p_cnt.len());
+    for (t, &panels) in p.tables.iter().zip(&fl.p_cnt) {
+        assert_eq!(t.num_panels as usize, panels);
+    }
     assert_eq!(p.profile, profile);
     assert!(!p.needs_replay());
     assert!(p.rice_response.len() >= response_floor(profile));

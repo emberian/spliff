@@ -13,6 +13,13 @@ path = "src/lib.rs"
 name = "spliff"
 path = "src/main.rs"
 
+[features]
+folded-profile = ["spliff-prover/folded-profile"]
+
+[[example]]
+name = "fleet_profile"
+required-features = ["folded-profile"]
+
 [dependencies]
 spliff-apps = { workspace = true }
 spliff-core = { workspace = true, features = ["std"] }
