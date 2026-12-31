@@ -62,7 +62,9 @@ Each reader accepted the same packet on a single pinned Linux CPU. The [same-VM 
 
 On the 48-vCPU Linux build host, the CPU worker in mistral.rs also generated its own compact receipt for the same request with four Rayon threads. It took 363.227423 s to generate and prove one token (0.0027531 tok/s) and 117.459747 s for self-verification. Its 24,234,997-byte receipt has SHA-256 `5b00345bdc44505eace0f899760644422fc57394f357e5f243e74ba9cf3d32fc`. Its statement was byte-identical to the CUDA statement. The Spliff CLI independently accepted that CPU receipt in 139.449235 s on one core and rejected 25/25 receipt mutations. These runs used the same proof layout and separate randomness.
 
-The pinned `6cc65e7` build of mistral.rs also encoded the raw text `Hello` as [9419] and decoded [11] as a comma. With five Rayon threads the worker took 287.052082 s for generation and proof, and 82.618234 s for self-verification. Its 24,032,615-byte optimized receipt verified in 107.380179 s using one native CPU core and 132.008889 s in Wasm32 SIMD128. Each rejected 25/25 changes. The statement remained byte-identical.
+The mistral.rs build pinned to Spliff `6cc65e7` also encoded the raw text `Hello` as [9419] and decoded [11] as a comma. With five Rayon threads the worker took 287.052082 s for generation and proof, and 82.618234 s for self-verification. Its 24,032,615-byte optimized receipt verified in 107.380179 s using one native CPU core and 132.008889 s in Wasm32 SIMD128. Each rejected 25/25 changes. The statement remained byte-identical.
+
+Using this same Git revision, the GPU CLI generated the same token with all 1,535 CUDA projections and 70 causal calls enabled. Generation took 9.928765 s and proof took 327.457484 s (0.00296396 proved tok/s combined). This supplemental trial overlapped another GPU job. The 24,032,864-byte receipt was accepted by mistral.rs, native Rust (110.257967 s) and Wasm32 SIMD128 (140.896857 s), with 25/25 mutations rejected by each standalone reader. Its SHA-256 is `c545f1c66b4a5905cee3fe4dfccc0a89a03239d4375a2066bb88e193b8f7fb98`.
 
 The explicit token format costs `40 + 4 × (prompt length + T)` bytes. The maximum total length below 1 KiB is 245 IDs. For this prompt, T = 256 and 1,024 would need 1,068 and 4,140 bytes. Even packing arbitrary vocabulary indices into 18 bits requires 2,304 bytes for 1,024 output IDs alone.
 
@@ -106,6 +108,8 @@ RUSTFLAGS='-C target-feature=+simd128 -C embed-bitcode=yes --cfg getrandom_backe
 taskset -c 19 node --single-threaded "$b/qwen4_proof.mjs" \
   target/wasm64-unknown-unknown/release/examples/qwen4_proof.wasm "$MODEL" "$RESULTS/1"
 ```
+
+For a memory64 module that needs more than the Node runtime limit, install `wasmtime==51.0.0` in a Python environment and use `--wasmtime --wasm PATH_TO_MEMORY64_READER` with the verification driver. The [Wasmtime reader](qwen4_proof_memory64.py) exposes the same single page callback. A trial with the T = 1 packet verified all 4,086 pages in 266.722934 s and rejected 25/25 mutations.
 
 The matching mistral.rs build used the `spliff-co-prove` feature with `spliff-apps`, `spliff-core` and `spliff-cuda` all resolved to the same checkout. Both commands below use a sidecar named `answer.spliff.stmt`.
 

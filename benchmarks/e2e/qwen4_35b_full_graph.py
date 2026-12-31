@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 FIELDS = (
     "T", "native_mean_tok_s", "native_sd_tok_s", "native_trial_ns",
     "status", "generated_ids", "proved_tok_s", "generation_and_proof_ms",
+    "matvec_calls", "cached_calls", "causal_calls",
     "init_ms", "forward_ms", "embedding_ms", "ple_ms", "hc_ms", "gdn_ms",
     "gqa_ms", "moe_ms", "head_ms", "prove_ms", "folded_openings_ms",
     "resident_segments", "first_segment_packed_bits", "receipt_bytes", "statement_bytes",
@@ -44,7 +45,7 @@ def collect(args):
         if args.mode == "prove":
             cmd = [*common, "--engine", "cuda", "--tokens", str(t), "--out", d / "proof"]
             env = dict(os.environ, SPLIFF_QWEN_LOG="1", SPLIFF_FOLDED_TIMINGS="1",
-                       RAYON_NUM_THREADS="6")
+                       RAYON_NUM_THREADS=str(args.threads))
             failed |= bool(invoke(cmd, d / "prove.json", d / "prove.log", env=env))
         else:
             env = dict(os.environ, RAYON_NUM_THREADS="1")
@@ -53,8 +54,9 @@ def collect(args):
             if invoke(command, d / "verify.json", d / "verify.log", env=env):
                 failed = True
                 continue
-            wasm = [*pin, "node", "--single-threaded", HERE / "qwen4_proof.mjs",
-                    args.wasm, args.model, d]
+            loader = ([sys.executable, HERE / "qwen4_proof_memory64.py"] if args.wasmtime
+                      else ["node", "--single-threaded", HERE / "qwen4_proof.mjs"])
+            wasm = [*pin, *loader, args.wasm, args.model, d]
             failed |= bool(invoke(wasm, d / "wasm.txt", d / "wasm.log", env=env))
     return int(failed)
 
@@ -77,6 +79,8 @@ def report(folder):
             run = json.loads(p.read_text())
             assert run["mode"] == "prove" and run["engine"] == "cuda" and run["profile"] == "compact"
             assert run["prompt"] == [9419] and len(run["generated"]) == t
+            assert run["statement_bytes"] == 40 + 4 * (1 + t)
+            assert abs(run["proved_tok_s"] * run["generation_and_proof_ms"] - 1000*t) < 1e-6
             assert (d / "proof").stat().st_size == run["receipt_bytes"]
             assert (d / "statement").stat().st_size == run["statement_bytes"]
             times = re.findall(r"^folded terminal ms=[0-9.]+ elapsed_ms=([0-9.]+)", log, re.M)
@@ -85,7 +89,8 @@ def report(folder):
             row.update(status="self_verified", resident_segments=count,
                        generated_ids=" ".join(map(str, run["generated"])),
                        folded_openings_ms=round(sum(map(float, times)), 3), self_verify_ms=run["verify_ms"])
-            for key in ("proved_tok_s", "generation_and_proof_ms", "init_ms", "forward_ms",
+            row["causal_calls"] = run.get("causal_calls", 0)
+            for key in ("matvec_calls", "cached_calls", "proved_tok_s", "generation_and_proof_ms", "init_ms", "forward_ms",
                         "prove_ms", "statement_bytes", "receipt_bytes"):
                 row[key] = run[key]
             for name in ("embedding", "ple", "hc", "gdn", "gqa", "moe", "head"):
@@ -121,6 +126,8 @@ if __name__ == "__main__":
     ap.add_argument("--llama", default="llama-bench")
     ap.add_argument("--wasm", default="target/wasm32-unknown-unknown/release/examples/qwen4_proof.wasm")
     ap.add_argument("--core", type=int, default=0)
+    ap.add_argument("--threads", type=int, default=6, help="Rayon workers during generation and proof")
+    ap.add_argument("--wasmtime", action="store_true", help="use Wasmtime with a memory64 reader")
     ap.add_argument("--lengths", nargs="+", type=int, choices=LENGTHS, default=LENGTHS)
     opt = ap.parse_args()
     if opt.mode == "report":
