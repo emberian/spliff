@@ -1,10 +1,10 @@
 # co-SPLIFF communication experiment
 
-The [measurements](co_spliff.csv) include an archived M2 Max cohort (rustc 1.98.0-nightly) and a separate SIMON128/128 run on a shared AMD EPYC Milan (rustc 1.99.1, release, one Rayon thread, phase timings enabled). The SIMON run used the v3 folded verifier and a rank-24 statistical terminal. Compare timings only within a cohort. Each case runs the three parties sequentially within one process. Use synthetic data only. The simulator assumes private point-to-point links, authenticated broadcast, fresh pairwise keys, and at most one passive observer. It provides neither process isolation nor network security.
+The [measurements](co_spliff.csv) are one cohort, taken at commit `34cf267` on 2026-12-31 on one pinned performance core of a Core i9-12900 (rustc 1.100.0-nightly, release, one Rayon thread, one-minute load 0.8). Each case runs the three parties sequentially within one process. Use synthetic data only. The simulator assumes private point-to-point links, authenticated broadcast, fresh pairwise keys, and at most one passive observer. It provides neither process isolation nor network security.
 
 ```sh
 cargo build --release --locked -p spliff-cli --bin spliff
-RAYON_NUM_THREADS=1 target/release/spliff cospliff all --csv > target/co_spliff.csv
+RAYON_NUM_THREADS=1 taskset -c 2 target/release/spliff cospliff all --csv > target/co_spliff.csv
 cargo test --locked -p spliff-apps --lib co_spliff::
 demo=$(mktemp -d)
 target/release/spliff cospliff shielded --srel "$demo/note.srel" \
@@ -14,10 +14,11 @@ target/release/spliff verify "$demo/note.srel" "$demo/note.pub" "$demo/note.proo
 
 ## Reading the rows
 
-* **shielded** in the archived CSV measured the earlier short commitment circuit. The current `rep3_trace_owner_pcs` workload evaluates all four BLAKE3 blocks under REP3. This exceeds the 13,312-coordinate direct limit. Each party sends one bit-packed component privately to the original input owner. The owner combines the three components, checks the row and supplies it to the standalone folded prover. The proof traffic column counts that return round. Only the trace uses three parties. Here `n` counts wires.
-* **simon128** evaluates 68 rounds of SIMON128/128 on one block. Its 128 output bits are public. The compact relation fits a direct tag-5 receipt. The archived measurement used owner finalization with a wider relation. Run `spliff cospliff simon128 --csv` for a fresh measurement.
+* **spl** shares the one-row SPL transfer relation and produces a direct tag-5 receipt.
+* **shielded** evaluates all four BLAKE3 blocks of the shielded transfer under REP3 (`rep3_trace_owner_pcs`). Its 60,427 wires exceed the 13,312-coordinate direct limit. Each party sends one bit-packed component privately to the original input owner. The owner combines the three components, checks the row and supplies it to the standalone folded prover. The proof traffic column counts that return round. Only the trace uses three parties. Here `n` counts wires.
+* **simon128** evaluates 68 rounds of SIMON128/128 on one block. Its 128 output bits are public. The compact relation fits a direct tag-5 receipt.
 * **gram128** and **gram1024** measure a separate arithmetic stage on a synthetic binary matrix with `n` rows and `k` columns. The owner provides replicated additive shares modulo 2^32. The parties broadcast commitments to the shares and derive 18 signed projections from the transcript. They open the masked differences between the two ways of folding the Gram matrix. After timing, the harness reconstructs the triangle to check it against independent packed popcounts. The fold produces no public receipt.
-* **blake3** and **sha256** evaluate the full compression schedules. Here `n` counts wires. At 16,090 and 20,562 wires they exceed the 13,312-coordinate single-table direct limit. Unit tests compare all output wires with the scalar interpreter. Empty receipt or timing cells mean that operation was absent.
+* **blake3** and **sha256** evaluate the full compression schedules. Here `n` counts wires. At 15,962 and 20,465 wires they exceed the 13,312-coordinate single-table direct limit. Unit tests compare all output wires with the scalar interpreter. Empty receipt or timing cells mean that operation was absent.
 
 ## Accounting
 

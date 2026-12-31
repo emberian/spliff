@@ -1,0 +1,7 @@
+workload,trial,engine,threads,profile,columns,table_rows,prove_ms,verify_ms,proof_bytes,peak_rss_kib,load1,command
+spl-transfer-1,1,spliff-cpu-avx2-vnni,6,zero-abort,1,1,16.192,3.106,23161,12324,0.73,spliff contract spl --rows 1 --engine cpu
+shielded-transfer-1,1,spliff-cpu-avx2-vnni,6,compact,3,1,658.816,33.082,323636,367776,0.73,spliff contract shielded-transfer --engine cpu
+spl-transfer-1,2,spliff-cpu-avx2-vnni,6,zero-abort,1,1,9.442,1.330,23150,12308,0.73,spliff contract spl --rows 1 --engine cpu
+shielded-transfer-1,2,spliff-cpu-avx2-vnni,6,compact,3,1,638.370,33.973,323629,363408,0.73,spliff contract shielded-transfer --engine cpu
+spl-transfer-1,3,spliff-cpu-avx2-vnni,6,zero-abort,1,1,9.376,1.265,23168,12248,0.76,spliff contract spl --rows 1 --engine cpu
+shielded-transfer-1,3,spliff-cpu-avx2-vnni,6,compact,3,1,652.223,33.484,323606,371412,0.76,spliff contract shielded-transfer --engine cpu

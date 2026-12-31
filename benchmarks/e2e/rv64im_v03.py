@@ -16,7 +16,7 @@ GUESTS = ("fibonacci", "sha256", "chacha20", "ipv4", "mul_chain50", "mul_chain88
 HEADER = ("guest", "relation", "blocks", "instructions", "fold_k", "threads", "verify_cpu",
           "rows", "wires", "hints", "committed_bits_per_instruction", "prepare_ms",
           "prove_ms", "prove_mhz", "effective_mhz", "proof_bytes", "peak_rss_kib",
-          "verify_1core_ms", "verify_process_1core_ms", "load1")
+          "verify_1core_ms", "verify_process_1core_ms", "load1", "columns", "resident", "trial")
 
 
 def run(cmd, threads):
@@ -47,7 +47,8 @@ def tamper_sweep(cmd, proof, receipt):
     return 25
 
 
-def measure(cli, guest, n, k, threads, cpu, tamper=False, engine="cpu", allow_host_fold=False):
+def measure(cli, guest, n, wide, threads, cpu, tamper=False, engine="cpu", allow_host_fold=False,
+            trial=1):
     blocks = n if guest == "state_rollup" else 0
     kind = "compiled" if blocks else "loop" if guest == "fibonacci" else "trace"
     with tempfile.TemporaryDirectory(dir=".") as directory:
@@ -59,20 +60,19 @@ def measure(cli, guest, n, k, threads, cpu, tamper=False, engine="cpu", allow_ho
                    "--out", proof, "--statement", public]
         if not blocks:
             options.extend(["--srel", key])
-        if k == 1024:
+        if wide:
             options.extend(["--fold-k", "1024"])
         load = os.getloadavg()[0]
-        cmd = [cli, "rv64im", *workload, *options]
-        if engine != "cpu":
-            cmd = ["env", "SPLIFF_FOLDED_TIMINGS=1", *cmd]
+        cmd = ["env", "SPLIFF_FOLDED_TIMINGS=1", cli, "rv64im", *workload, *options]
         out = run(["/usr/bin/time", "-f", "RSS=%M", *cmd], threads)
-        residency = ()
-        if engine != "cpu":
-            flag = re.search(r"folded resident=(true|false) ", out)
-            if not flag or (flag[1] != "true" and not allow_host_fold):
-                raise RuntimeError(f"{engine} did not run a resident fold: {out[-1500:]}")
-            residency = (flag[1],)
-        if "standalone verify" not in out or (k == 1024 and "Fold K=1024" not in out):
+        # The prover selects the fold arity. Its report is checked against the receipt below.
+        fold = re.search(r"folded resident=(true|false) k=(\d+) ", out)
+        if not fold:
+            raise RuntimeError(f"expected a folded receipt: {out[-1500:]}")
+        resident, k = fold[1], int(fold[2])
+        if engine != "cpu" and resident != "true" and not allow_host_fold:
+            raise RuntimeError(f"{engine} did not run a resident fold: {out[-1500:]}")
+        if "standalone verify" not in out or (wide and (k != 1024 or "Fold K=1024" not in out)):
             raise RuntimeError(out[-1000:])
         cols = re.findall(r"rows=(\d+) wires=(\d+) hints=(\d+)", out)
         rows, widths, hints = zip(*cols)
@@ -81,12 +81,13 @@ def measure(cli, guest, n, k, threads, cpu, tamper=False, engine="cpu", allow_ho
         prep = float(re.search(r"prepared in ([.\d]+) ms", out)[1])
         prove = float(re.search(r"prove ([.\d]+) ms", out)[1])
         rss = int(re.search(r"RSS=(\d+)", out)[1])
-        if k != min(1 << (max(map(int, rows)) - 1).bit_length(), 1024 if k == 1024 else 128):
+        if k not in (1 << i for i in range(11)):
             raise ValueError("unexpected fold arity")
         # Validate the actual folded table summaries in the SPLF60 v2 header.
         receipt = proof.read_bytes()
         count = struct.unpack_from("<H", receipt, 74)[0]
-        if receipt[:8] != b"SPLF60\x02\x00" or receipt[73] not in (4, 5) or count != len(rows):
+        columns = receipt[73] - 1
+        if receipt[:8] != b"SPLF60\x02\x00" or columns not in (3, 5) or count != len(rows):
             raise ValueError("expected a standalone folded receipt")
         for i, r in enumerate(rows):
             summary = struct.unpack_from("<HQIH", receipt, 76 + i * 48)
@@ -107,48 +108,53 @@ def measure(cli, guest, n, k, threads, cpu, tamper=False, engine="cpu", allow_ho
                 prove, f"{instructions/(1000*prove):.6f}",
                 f"{instructions/(1000*(prep+prove)):.6f}", proof.stat().st_size,
                 rss, f"{median(durations):.4f}", f"{median(elapsed):.3f}", f"{load:.2f}",
-                *extra, *residency)
+                columns, resident, trial, *extra)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("cli", type=Path)
     p.add_argument("--threads", type=int, default=8)
-    p.add_argument("--engine", choices=("cpu", "vulkan", "cuda"), default="cpu",
+    p.add_argument("--engine", choices=("cpu", "vulkan", "cuda", "metal"), default="cpu",
                    help="GPU runs require a resident fold")
     p.add_argument("--allow-host-fold", action="store_true",
                    help="record GPU fallback when measuring an older baseline")
     p.add_argument("--guest", choices=(*GUESTS, "state_rollup"), action="append")
-    p.add_argument("--fold-k", type=int, choices=(1, 4, 128, 1024), help="only measure this arity")
+    p.add_argument("--route", choices=("auto", "wide"),
+                   help="only the prover's own schedule, or only --fold-k 1024")
+    p.add_argument("--rows", type=int, action="append",
+                   help="only these instruction or block counts")
+    p.add_argument("--trials", type=int, default=1, help="fresh proving processes per workload")
     p.add_argument("--tamper", action="store_true", help="require 25 single-bit rejections per proof")
     allowed = sorted(os.sched_getaffinity(0))
     p.add_argument("--verify-cpu", type=int, default=allowed[len(allowed) // 2])
     args = p.parse_args()
-    if args.engine != "cpu" and args.fold_k != 128:
-        p.error("use --fold-k 128 for resident GPU measurements")
-    if args.verify_cpu not in allowed or args.threads < 1:
-        p.error("use an allowed verification CPU and a positive thread count")
+    if args.verify_cpu not in allowed or args.threads < 1 or args.trials < 1:
+        p.error("use an allowed verification CPU and positive thread and trial counts")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(HEADER + (("tamper_rejections",) if args.tamper else ())
-                    + (("resident",) if args.engine != "cpu" else ()))
+    writer.writerow(HEADER + (("tamper_rejections",) if args.tamper else ()))
     # The chase first builds 8192 nodes at ten retirements per node.
     # Compact Fibonacci and the longer multiply loop have fewer than
-    # 513 active rows at 8192 instructions, too few for K=1024.
-    jobs = [(g, n, 128) for g in GUESTS
+    # 513 active rows at 8192 instructions, too few for --fold-k 1024.
+    jobs = [(g, n, False) for g in GUESTS
             for n in ((131072,) if g == "ram_pointer_chase" else (8192, 65536))]
     wide_rows = {"ram_pointer_chase": 131072, "fibonacci": 65536, "mul_chain88": 65536,
                  "chacha20": 65536, "ipv4": 65536}
-    jobs.extend((g, wide_rows.get(g, 8192), 1024) for g in GUESTS)
-    jobs.extend([("state_rollup", 1, 1), ("state_rollup", 3, 4),
-                 ("state_rollup", 1024, 128), ("state_rollup", 1024, 1024)])
-    for guest, n, k in jobs:
-        if args.guest and guest not in args.guest:
-            continue
-        if args.fold_k is not None and args.fold_k != k:
-            continue
-        writer.writerow(measure(args.cli.resolve(), guest, n, k, args.threads, args.verify_cpu,
-                                args.tamper, args.engine, args.allow_host_fold))
-        sys.stdout.flush()
+    jobs.extend((g, wide_rows.get(g, 8192), True) for g in GUESTS)
+    jobs.extend([("state_rollup", 1, False), ("state_rollup", 3, False),
+                 ("state_rollup", 1024, False), ("state_rollup", 1024, True)])
+    for trial in range(1, args.trials + 1):
+        for guest, n, wide in jobs:
+            if args.guest and guest not in args.guest:
+                continue
+            if args.route is not None and (args.route == "wide") != wide:
+                continue
+            if args.rows and n not in args.rows:
+                continue
+            writer.writerow(measure(args.cli.resolve(), guest, n, wide, args.threads,
+                                    args.verify_cpu, args.tamper, args.engine,
+                                    args.allow_host_fold, trial))
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":

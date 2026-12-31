@@ -1,5 +1,11 @@
 # Standalone proving and verification
 
+The current measurements are the [RX 6750 XT samples](rx6750xt_standalone.md)
+of 15 workloads, the [general RV64IM guests](rx6750xt_rv64im.md) on the
+same host and [two contract proofs](i9_12900_contracts.md) on its CPU.
+All three use receipts with the LogUp leaf. The records below it are
+earlier unless they say otherwise.
+
 The [full Qwen4 greedy generation proof](qwen4_proof.md) connects token
 embeddings, PLE, all 40 decoder layers and the vocabulary argmax. Its
 52-byte example statement contains the model root and token IDs. The
