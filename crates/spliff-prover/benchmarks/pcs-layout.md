@@ -1,11 +1,11 @@
 # Standalone folded receipts with 8,192-ring blocks
 
 For 65,536 SHA-256 rows, B4 dropped from 1,405,056 to **534,850 bytes**
-(522.31 KiB). The last fold now sends 174,080 bytes of images and partials,
+(522.31 KiB). The measured fold sent 174,080 bytes of images and partials,
 down from 1,166,720. The largest remaining item is Whiteout. Its response
 alone exceeds 90 KiB in every ordinary profile.
 
-## B4 v4 and PM60 v6 measurements
+## B4 v4 and PM60 v6 measurements before packing the high bits
 
 | Workload | Family | Reductions | Leaf columns | Proof bytes | KiB | Prove s | Warm verify ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -79,6 +79,12 @@ digit rings or 21 columns. See `Stepped.next_size_floor` in
 [FastHidingPcs](../../../lean/Spliff/FastHidingPcs.lean).
 
 ## Where the bytes go
+
+The table records the earlier layout. The current encoding packs each
+52-bit index without per-image padding. A batch of 25 images now takes
+488 cascade rings (124,928 bytes), saving 3,072 bytes. With partials the
+leaf messages total 171,008 bytes. The terminal response length varies
+with the transcript, so the table retains the measured whole-receipt size.
 
 | B4 SHA-256 component | Calculation | Bytes |
 | --- | --- | ---: |

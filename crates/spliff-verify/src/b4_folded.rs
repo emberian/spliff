@@ -32,6 +32,11 @@ const MAX_STACK: usize = 1 << 20;
 const MAX_K: usize = 1024;
 const LIMIT: i128 = 1 << 14;
 
+/// Honest B4 folds must fit the single response digit on either side of zero.
+pub fn response_fits(z: i16) -> bool {
+    z.unsigned_abs() < LIMIT as u16
+}
+
 // Bound the full residual, including the worst allowed reconstructed
 // digits on both sides. C need not be canonical here. Its class modulo
 // each prime is what the column commitment fixes.

@@ -12,8 +12,8 @@ Every standalone format finishes with a single terminal column over $R_{60}=\F_p
 \texttt{columns} & Input, commitments, and checks & Field rounds and terminal opening\\\midrule
 0 & Pinned replay opening when cascade is nonempty; requires an independently supplied \texttt{FoldBinding} (exposes unblinded panel digest). & Replay-bound path, one terminal column.\\
 1 & Standalone direct packed matrix (optionally after masked small link checks); also used by three-party \texttt{CoSpliffZk} (tag 5) on unlinked single tables. & Masked \texttt{Slot8} quadratic rounds, one Whiteout terminal column.\\
-3 & Standalone PM60 folded proof: rank-12 Stage-1 block roots, 768-row $\binlaw^{\otimes 3}$ projection, masked link/Gram checks, hiding radix-4 PCS. & Masked \texttt{E4} Gram and degree-9/5 PCS rounds, one $\le 256$-ring Whiteout leaf.\\
-5 & Standalone rank-6 B4 folded proof: split-key two-identity B4-to-$P_{60}$ integer quotient lift ($\le 131{,}072$ wires), 768-row $\binlaw^{\otimes 3}$ projection, hiding radix-4 PCS. & Masked \texttt{E4} Gram, B4 bridge, and degree-9/5 PCS rounds, one $\le 256$-ring Whiteout leaf.\\
+3 & Standalone PM60 folded proof: rank-12 Stage-1 block roots, 768-row $\binlaw^{\otimes 3}$ projection, masked link/Gram checks, hiding radix-4 PCS. & Masked \texttt{E4} Gram and degree-9/5 PCS rounds, one $1{,}152$-ring Whiteout column.\\
+5 & Standalone rank-6 B4 folded proof: split-key two-identity B4-to-$P_{60}$ integer quotient lift ($\le 131{,}072$ wires), 768-row $\binlaw^{\otimes 3}$ projection, hiding radix-4 PCS. & Masked \texttt{E4} Gram, B4 bridge, and degree-9/5 PCS rounds, one $1{,}152$-ring Whiteout column.\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -22,7 +22,7 @@ Every standalone format finishes with a single terminal column over $R_{60}=\F_p
 
 An equality in a large prime field certifies a smaller-modulus congruence once the prover supplies the integer quotient: bounding the signed residual strictly below half the large modulus forces its centered lift to vanish over $\Z$.
 Set $p=P_{60}=2^{60}-399=1{,}152{,}921{,}504{,}606{,}846{,}577$ and $R_{60}=\F_p[X]/(X^{64}+1)$.
-Because $p\equiv 17\pmod{128}$ has multiplicative order $8$ modulo $128$, and the independently checked root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials:
+Because $p\equiv 113\pmod{128}$ (hence $p\equiv17\pmod{32}$) has multiplicative order $8$ modulo $128$, and the independently checked root $\zeta=155{,}081{,}206{,}635{,}847{,}819\in\F_p^\times$ has exact order $16$ ($\zeta^8\equiv -1\pmod p$), $X^{64}+1$ factors into eight irreducible degree-eight polynomials:
 \[
  X^{64}+1 = \prod_{j=0}^{7} (X^8 - \zeta^{2j+1}),
  \qquad
@@ -90,7 +90,7 @@ On internal layers, adding one committed quadratic pad $q_0 X_0(X_0-1)$ leaves $
 Checking leftover-hash~\cite{lhl} surplus only on the full eight-slot CRT support ($46{,}344$ bits) would admit $49$ fifteen-bit blinding rings, which falls short on a singleton CRT slot ($5{,}880<6{,}024$ bits; Ex.~15).
 Tree tops therefore append $51$ fifteen-bit zero-weight blinding rings covering all $255$ nonempty CRT slot supports (while leaves use $64$ two-bit rings for Dual-MLWE, $\mathrm{BKZ}=1{,}008$, or $377$ two-bit rings for statistical LHL).
 Skipping identically zero rings in \code{ZkStructuralZeroSkip} yields byte-identical transcripts and receipts on every random tape as dense \code{ZkConstantTime} execution.
-Across $8{,}192$ blocks, signed 2-bit digits shrink the $8\sigma$ quinary fold bound by $1{,}024\times$ to $2^{14}=16{,}384$, giving bottom-up extracted collision norm $\beta_\infty\le 66{,}048<P_{60}/2$ ($\mathrm{BKZ}\in[874.9,1{,}093]$~\cite{chennguyen}, $>200$-bit quantum Core-SVP Module-SIS at rank~$12$) and closing in a single $\le 256$-ring ($244$ data plus $12$ low-root) Whiteout terminal column ($\mathrm{BKZ}\ge 491.8$, $>130$-bit quantum Module-SIS).
+Across $8{,}192$ blocks, signed 2-bit digits shrink the $8\sigma$ quinary fold bound by $1{,}024\times$ to $2^{14}=16{,}384$, giving bottom-up extracted collision norm $\beta_\infty\le 66{,}048<P_{60}/2$ ($\mathrm{BKZ}\in[874.9,1{,}093]$~\cite{chennguyen}, $>200$-bit quantum Core-SVP Module-SIS at rank~$12$) and closing in a single Whiteout column of $1{,}152$ rings before the terminal bank. These comprise $1{,}024$ data rings, $24$ partials, $64$ blinds, $28$ masks and $12$ low-root remainders. The folded terminal bound checks no wraparound. Concrete hardness at this width remains an assumption.
 A separate public-coin homogeneous cone extraction model and two-column quinary hop identity are recorded in \cref{app:statements}.
 
 \subsection{Invertibility of Challenge Differences and Terminal Profiles}

@@ -1268,7 +1268,7 @@ theorem folded_z_single_digit (K : Nat) (hk : K ≤ 128) (α w : Nat → Int)
   exact ⟨by simp [zPlanes, hk], by omega⟩
 
 /-- Wider PM60 folds require an explicit range check before splitting.
-B4 applies the same acceptance interval and stores the unsplit value. -/
+B4 stores the unsplit value and checks its single digit separately. -/
 theorem folded_z_balanced_digits (z : Int) (fit : z.natAbs ≤ 16380) :
     let x := z + 90 + 90 * 181
     let lo := x % 181 - 90
@@ -1283,9 +1283,9 @@ At K ≤ 128 the binary fold bound implies the host acceptance test.
 For wider panels the host checks that bound separately after narrowing. -/
 theorem b4_resident_z (K : Nat) (α w : Nat → Int)
     (ha : ∀ a, a < K → (α a).natAbs ≤ 127) (hw : ∀ a, a < K → IsBit1Int (w a))
-    (wide : 128 < K → (sumR K (fun a => α a * w a)).natAbs ≤ 16380) :
+    (wide : 128 < K → (sumR K (fun a => α a * w a)).natAbs < 16384) :
     let z := sumR K (fun a => α a * w a)
-    zPlanes true K = 1 ∧ z.natAbs ≤ 16380 ∧ -32768 ≤ z ∧ z < 32768 := by
+    zPlanes true K = 1 ∧ z.natAbs < 16384 ∧ -32768 ≤ z ∧ z < 32768 := by
   intro z
   refine ⟨by simp [zPlanes], ?_⟩
   by_cases hk : K ≤ 128
@@ -2899,7 +2899,7 @@ def MAX_BLOCKS_STEPPED : Nat := 65536
 /-- Column count of the expanded matrix used by the stepped schedule. -/
 def R_BLK_STEPPED : Nat := 8192
 /-- Folded data, partials, blinds, pads and low remainders, before the terminal bank. -/
-def LEAF_RINGS_STEPPED : Nat := 1024 + 24 + 64 + 28 + 12
+def LEAF_RINGS_STEPPED : Nat := V03.foldedLeafRings
 /-- Stripe width and block width of the original fixed-width schedule. -/
 def R_BLK_FAST : Nat := 2048
 /-- Original fixed-width leaf limit, including 12 low remainders. -/
@@ -2915,6 +2915,9 @@ def decodeLeafWord (lo hi : Nat) : Option Nat :=
   else none
 
 theorem leaf_image_limits :
+    (64 + 64*20/32) * PCS_RANK_FAST = 1248 ∧
+    (25 * 1248 + 63) / 64 * 256 = 124928 ∧
+    LEAF_RINGS_STEPPED = V03.dataRings ∧
     (P60 - 1) / 256 = 2^52 - 2 ∧
     decodeLeafWord (2^32 - 2) (2^20 - 1) = some 15 ∧
     decodeLeafWord (2^32 - 1) (2^20 - 1) = none ∧

@@ -2429,12 +2429,10 @@ fn prove_with_ports(
     mark("fold");
     drop(pw);
     if z_tables.len() != s.tables.len()
-        || z_tables.iter().enumerate().any(|(t, v)| {
-            v.len() != fl.p_cnt[t] * s.tables[t].num_wires as usize
-                || (use_b4
-                    && v.par_iter()
-                        .any(|row| row.iter().any(|&x| decomp_z_181(x).is_none())))
-        })
+        || z_tables
+            .iter()
+            .enumerate()
+            .any(|(t, v)| v.len() != fl.p_cnt[t] * s.tables[t].num_wires as usize)
     {
         return Err(ProveError::InvalidRow);
     }

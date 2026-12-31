@@ -327,6 +327,23 @@ fn image_response(cm: &Columns, alpha: &[Row]) -> Vec<[i64; B4_N]> {
         .collect()
 }
 
+// B4 uses one signed digit. Fail the attempt before any contractions,
+// without resampling a witness-dependent challenge.
+fn check_response(z: &[Row]) -> Result<(), ProveError> {
+    // Scan every coordinate even if an earlier wire overflowed.
+    let fits = z
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .fold(true, |ok, &x| ok & protocol::response_fits(x))
+        })
+        .reduce(|| true, |a, b| a & b);
+    if !fits {
+        return Err(ProveError::InvalidRow);
+    }
+    Ok(())
+}
+
 pub(crate) struct Responses {
     aux: Zeroizing<Vec<[i32; AUX]>>,
 }
@@ -339,6 +356,7 @@ impl Responses {
         privacy: PrivacyMode,
         device: impl FnOnce() -> Result<Vec<Split>, ProveError>,
     ) -> Result<Self, ProveError> {
+        check_response(z)?;
         let count = shape
             .groups
             .checked_mul(shape.image_words())
@@ -607,6 +625,32 @@ pub(crate) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_digit_response_bound() {
+        let mut z = [[0; TAU]; 2];
+        for v in [-16383, -16381, 16381, 16383] {
+            z[1][TAU - 1] = v;
+            check_response(&z).unwrap();
+        }
+        for v in [i16::MIN, -16384, 16384, i16::MAX] {
+            z[1][TAU - 1] = v;
+            assert!(matches!(check_response(&z), Err(ProveError::InvalidRow)));
+        }
+    }
+
+    #[test]
+    fn full_panel_fold_rejects_overflow_before_encoding() {
+        let mut z = [[0; TAU]; 1];
+        for sign in [-1, 1] {
+            let mut alpha = vec![[16 * sign; TAU]; 1024];
+            crate::binary::fold_word(&mut z, &alpha, |_| 1).unwrap();
+            assert_eq!(z[0][0], 16384 * sign);
+            assert!(matches!(check_response(&z), Err(ProveError::InvalidRow)));
+            alpha.fill([127 * sign; TAU]);
+            assert!(crate::binary::fold_word(&mut z, &alpha, |_| 1).is_none());
+        }
+    }
 
     #[test]
     fn grouped_contractions_match_wide_products() {

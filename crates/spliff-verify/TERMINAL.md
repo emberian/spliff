@@ -141,8 +141,13 @@ of a pair enter the same root before the verifier draws the matrix challenges.
 The transcript binds the key, statement, profile, column tag, table
 summaries and roots. Terminal roots use 42-bit bin indices, dropping
 18 low bits in coefficient order. The separate PCS roots in the folded
-format use 32-bit indices for trees and pairs of words (32 and 20 bits)
-for the last column fold. The largest legal leaf index is
+format use 32-bit indices for trees and 52-bit indices for the last
+column fold. Each row sends 64 low words followed by the 64 high parts
+packed consecutively, low bit first, into 40 more 32-bit words. The
+12 rows of each image occupy 1,248 words. Concatenate the data images
+and the mask image, then pad the batch with zero words to a multiple of
+64. The verifier rejects nonzero padding and the former per-image layout.
+The largest legal leaf index is
 `(P60 - 1) >> 8`. Ordinary field elements use canonical 60-bit packing.
 
 Every profile uses the same **32-byte lift**. The nonce digest supplies

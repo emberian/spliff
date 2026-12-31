@@ -153,7 +153,7 @@ fn image(
     rows: &[Ring],
     offset: usize,
     privacy: PrivacyMode,
-) -> ([Ring60; IMAGE], [Ring; PCS_RANK]) {
+) -> ([u64; IMAGE_WORDS], [Ring; PCS_RANK]) {
     let input = std::iter::repeat_n([0; 64], offset).chain(rows.iter().copied());
     let full = BlockScratch::default().commit(key, input, privacy);
     let words = leaf_image(&full);
@@ -173,11 +173,11 @@ impl Columns {
         let mut data = Zeroizing::new(vec![[0; 64]; n * MASK_START]);
         let mut partials = Zeroizing::new(vec![[E4::ZERO; 64]; n]);
         let mut low = Zeroizing::new(vec![[0; 64]; (n + 1) * PCS_RANK]);
-        let mut images = vec![[0; 64]; (n + 1) * IMAGE];
+        let mut images = vec![[0; 64]; image_rings(n + 1)];
         data.par_chunks_mut(MASK_START)
             .zip(partials.par_iter_mut())
             .zip(low.par_chunks_mut(PCS_RANK))
-            .zip(images.par_chunks_mut(IMAGE))
+            .zip(images.as_flattened_mut().par_chunks_exact_mut(IMAGE_WORDS))
             .enumerate()
             .try_for_each(|(j, (((rows, q), lo), words))| {
                 for (dst, &d) in rows[..COLUMN]
@@ -211,7 +211,7 @@ impl Columns {
         pads[..bank.len()].copy_from_slice(bank);
         blind(blind_rows, profile, BLIND_PACK)?;
         let (words, lo) = image(key, &masks, BLIND_START, privacy);
-        images[n * IMAGE..].copy_from_slice(&words);
+        images.as_flattened_mut()[n * IMAGE_WORDS..][..IMAGE_WORDS].copy_from_slice(&words);
         low[n * PCS_RANK..].copy_from_slice(&lo);
         Ok((
             Self {

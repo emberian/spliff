@@ -46,9 +46,16 @@ const _: () = {
     assert!(terms * 2 * 2048 + 16_384 <= i32::MAX as usize);
 };
 pub const DROP: u32 = 8;
-// Store three 20-bit high parts in two 32-bit words.
-const _: () = assert!(PCS_RANK % 3 == 0 && DROP == 8);
-pub const IMAGE: usize = PCS_RANK + 2 * (PCS_RANK / 3);
+// A row holds 64 low words followed by 64 packed 20-bit high parts.
+// Only the complete batch is padded to a cascade ring boundary.
+const HIGH_BITS: usize = 20;
+const ROW_WORDS: usize = PM60_D + PM60_D * HIGH_BITS / 32;
+pub const IMAGE_WORDS: usize = PCS_RANK * ROW_WORDS;
+const _: () = assert!(DROP == 8 && PM60_D * HIGH_BITS % 32 == 0);
+
+pub const fn image_rings(count: usize) -> usize {
+    (count * IMAGE_WORDS).div_ceil(PM60_D)
+}
 
 pub fn blind_rings(profile: TerminalProfile) -> usize {
     match profile {
@@ -104,7 +111,7 @@ impl Shape {
     }
     pub fn roots(self) -> usize {
         if self.leaf() {
-            (1 + self.size.div_ceil(COLUMN)) * IMAGE
+            image_rings(1 + self.size.div_ceil(COLUMN))
         } else {
             PCS_RANK
         }
@@ -577,70 +584,92 @@ pub struct Leaf {
 }
 
 /// Encode the 52-bit indices without changing the rounding interval.
-pub fn leaf_image(full: &[Ring60; PCS_RANK]) -> [Ring60; IMAGE] {
-    let mut words = [[0; PM60_D]; IMAGE];
-    for (k, row) in full.iter().enumerate() {
+pub fn leaf_image(full: &[Ring60; PCS_RANK]) -> [u64; IMAGE_WORDS] {
+    let mut words = [0; IMAGE_WORDS];
+    for (row, dst) in full.iter().zip(words.chunks_exact_mut(ROW_WORDS)) {
+        let (low, high) = dst.split_at_mut(PM60_D);
         for (i, &v) in row.iter().enumerate() {
             let index = v >> DROP;
-            words[k][i] = index & 0xffff_ffff;
-            let hi = (index >> 32) << (20 * (k % 3));
-            let j = PCS_RANK + 2 * (k / 3);
-            words[j][i] |= hi & 0xffff_ffff;
-            words[j + 1][i] |= hi >> 32;
+            low[i] = index & 0xffff_ffff;
+            let bit = i * HIGH_BITS;
+            let hi = (index >> 32) << (bit % 32);
+            high[bit / 32] |= hi & 0xffff_ffff;
+            if bit % 32 + HIGH_BITS > 32 {
+                high[bit / 32 + 1] |= hi >> 32;
+            }
         }
     }
     words
 }
 
-fn leaf_index(words: &[Ring60], k: usize, i: usize) -> u64 {
-    let j = PCS_RANK + 2 * (k / 3);
-    let high = words[j][i] | (words[j + 1][i] << 32);
-    words[k][i] | (((high >> (20 * (k % 3))) & 0xf_ffff) << 32)
+fn leaf_index(row: &[u64], i: usize) -> u64 {
+    let bit = i * HIGH_BITS;
+    let j = PM60_D + bit / 32;
+    let mut high = row[j];
+    if bit % 32 + HIGH_BITS > 32 {
+        high |= row[j + 1] << 32;
+    }
+    row[i] | (((high >> (bit % 32)) & 0xf_ffff) << 32)
 }
 
-fn valid_leaf_image(words: &[Ring60]) -> bool {
-    const LAST: u64 = (P60 - 1) >> DROP;
-    words.len() == IMAGE
-        && words.as_flattened().iter().all(|&v| v <= u32::MAX as u64)
-        && words[PCS_RANK + 1..]
-            .iter()
-            .step_by(2)
-            .flatten()
-            .all(|&v| v < 1 << 28)
-        && (0..PCS_RANK).all(|k| (0..PM60_D).all(|i| leaf_index(words, k, i) <= LAST))
+fn leaf_words(images: &[Ring60], count: usize) -> Option<&[u64]> {
+    if images.len() != image_rings(count) {
+        return None;
+    }
+    let (words, pad) = images.as_flattened().split_at(count * IMAGE_WORDS);
+    let last = (P60 - 1) >> DROP;
+    (pad.iter().all(|&v| v == 0)
+        && words.iter().all(|&v| v <= u32::MAX as u64)
+        && words
+            .chunks_exact(ROW_WORDS)
+            .all(|row| (0..PM60_D).all(|i| leaf_index(row, i) <= last)))
+    .then_some(words)
 }
 
-fn leaf_row(words: &[Ring60], k: usize) -> Ring60 {
-    core::array::from_fn(|i| {
-        let index = leaf_index(words, k, i);
-        canon60((index << DROP) + (1 << (DROP - 1)))
-    })
+fn leaf_row(words: &[u64], k: usize) -> Ring60 {
+    let row = &words[k * ROW_WORDS..][..ROW_WORDS];
+    core::array::from_fn(|i| canon60((leaf_index(row, i) << DROP) + (1 << (DROP - 1))))
 }
 
 #[test]
 fn leaf_words_are_canonical_truncations() {
     let mut full = [[0; PM60_D]; PCS_RANK];
     for (k, r) in full.iter_mut().enumerate() {
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = ((k * PM60_D + i) as u64 * 0x1234_5678_9abcd) % P60;
+        }
         r[0] = P60 - 1;
-        r[2] = (k as u64 + 1) * 0x1234_5678_9abcde;
+        r[1] = 0;
     }
-    let mut image = leaf_image(&full);
-    assert!(valid_leaf_image(&image));
-    for (k, r) in full.iter().enumerate() {
-        for (i, &v) in r.iter().enumerate() {
-            assert_eq!(leaf_index(&image, k, i), v >> DROP);
+    let image = leaf_image(&full);
+    for (row, src) in image.chunks_exact(ROW_WORDS).zip(full) {
+        for (i, v) in src.into_iter().enumerate() {
+            assert_eq!(leaf_index(row, i), v >> DROP);
         }
     }
     assert_eq!(leaf_row(&image, 0)[0], 15);
     assert_eq!(leaf_row(&image, 0)[1], 128);
-    image[0][0] += 1;
-    assert!(!valid_leaf_image(&image));
-    image[0][0] = 0;
-    image[PCS_RANK + 1][0] = 1 << 28;
-    assert!(!valid_leaf_image(&image));
-    image[PCS_RANK + 1][0] = 0;
-    image[0][0] = 1 << 32;
-    assert!(!valid_leaf_image(&image));
+    assert_eq!(image_rings(25) * PM60_D * 4, 124_928);
+    for count in [2, 3, 25] {
+        let mut batch = vec![[0; PM60_D]; image_rings(count)];
+        for dst in batch.as_flattened_mut().chunks_exact_mut(IMAGE_WORDS) {
+            dst.copy_from_slice(&image);
+        }
+        assert_eq!(
+            leaf_words(&batch, count).unwrap().len(),
+            count * IMAGE_WORDS
+        );
+        assert!(leaf_words(&batch[1..], count).is_none());
+        if count % 2 == 1 {
+            batch.as_flattened_mut()[count * IMAGE_WORDS] = 1;
+            assert!(leaf_words(&batch, count).is_none());
+            batch.as_flattened_mut()[count * IMAGE_WORDS] = 0;
+        }
+        batch[0][0] += 1;
+        assert!(leaf_words(&batch, count).is_none());
+        batch[0][0] = 1 << 32;
+        assert!(leaf_words(&batch, count).is_none());
+    }
 }
 
 /// Last masking variable x: (1-x) F(W+xQ). Each column has a fresh
@@ -662,11 +691,10 @@ pub fn finish_leaf(
     if !linear.shape.leaf()
         || point.len() != linear.shape.rounds()
         || n != linear.shape.size.div_ceil(COLUMN)
-        || images.len() != (n + 1) * IMAGE
-        || !images.chunks_exact(IMAGE).all(valid_leaf_image)
     {
         return None;
     }
+    let images = leaf_words(images, n + 1)?;
     let cols = eq_e4(&r[COLUMN_VARS..]);
     let coeff = eq_e4(&r[..6]);
     let w = partials
@@ -680,9 +708,12 @@ pub fn finish_leaf(
     let coins = fold_challenges(tr, b"radix/leaf-fold", n);
     let mut fold = LeafProduct::new(&coins);
     // Decode directly into the transform scratch, one key row at a time.
-    let (data, mask) = images.split_at(n * IMAGE);
+    let (data, mask) = images.split_at(n * IMAGE_WORDS);
     let root = core::array::from_fn(|k| {
-        let f = fold.product(data.chunks_exact(IMAGE).map(|words| leaf_row(words, k)));
+        let f = fold.product(
+            data.chunks_exact(IMAGE_WORDS)
+                .map(|words| leaf_row(words, k)),
+        );
         let m = leaf_row(mask, k);
         core::array::from_fn(|i| add60(f[i], m[i]))
     });

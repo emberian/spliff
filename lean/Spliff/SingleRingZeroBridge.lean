@@ -546,24 +546,7 @@ private theorem fraction (s : Strict p) {v : Vec} (x : RefPair)
     rw [u] at nd
     exact nd (by simp)
   have ref := hr.resolve_left nonunit
-  have two : 2 ≤ x.1 := by
-    have pos : 1 ≤ x.1 := ref.pos
-    omega
-  have bc := s.col
-  have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
-    (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
-  have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M x.1 i
-    p.deltaMax p.bProj (bCol p) x.2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
-    coord nd s.margin).2.2.1.2
-  refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p x))) ≤
-    p.bProj * p.bProj),fun B h => decide_eq_true ((rewind% frac_iff _ _ _).mp h).2,?_⟩
-  rw [projections, rewind% matProb _ _ _ (by decide), rewind% nbin, Nat.mul_comm p.M,show bin.length = 4 from rfl]
-  apply ratLE.mp
-  have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
-  rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
-    simp only [Frac.ofDiv,pos,↓reduceDIte,Frac.twoNeg]]
-  exact bd
-
+  exact ⟨fracTest p x, fun _ h => h, ratLE.mp ((denseClearing s).2 ref)⟩
 
 private theorem fracMass (s : Strict p) (x : Sample)
     (h : ∀ b, b < g.B → ∀ a, a < p.K → let r := refs (p := p) x b a

@@ -1686,7 +1686,7 @@ theorem stepped_terminal_budget (lo : 1 ≤ tag) (hi : tag ≤ 4)
   have casesTag : tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases casesTag with rfl | rfl | rfl | rfl <;>
     simp [directOpeningSq, directPrefix, profileRank, profileMaxOp, profileRiceK, LEAF_RINGS_STEPPED,
-      bankWidth, profileSecretRings] at widthOk bOk ⊢ <;> omega
+      bankWidth, profileSecretRings, V03.foldedLeafRings, V03.pcsRank] at widthOk bOk ⊢ <;> omega
 
 /-- Every node opens its own commitments. A different valid opening at
 any recursive node gives a collision on the same 8192-column key.

@@ -1048,7 +1048,17 @@ structure Coins where
   M : Mat
   rs : Mat
 
-def projections (p : GramParams) := draw (matrices bin p.M p.nProj)
+/-- A uniform finite draw with multiplicities. The same draw feeds acceptance,
+the whole-attempt mode, and each reset of the ideal and finite-fuel runners. -/
+class ProjectionLaw (p : GramParams) where
+  samples : List Mat
+  nonempty : 0 < samples.length
+
+instance (priority := low) denseBin1 (p : GramParams) : ProjectionLaw p where
+  samples := matrices bin p.M p.nProj
+  nonempty := by rw [matSize]; exact Nat.pow_pos (by decide)
+
+def projections (p : GramParams) [law : ProjectionLaw p] := draw law.samples
 def challenges (p : GramParams) (S : List Int) := draw (matrices S p.K p.tau)
 
 def rowCost (S : List Int) (p : GramParams) (acc : Mat → Bool) (B : Mat) (a : Nat) :=
@@ -1061,6 +1071,9 @@ def afterAnchor (S : List Int) (g : InteractiveResamplingGame p) (A J M : Mat) :
     (⟨(fibers S p.tau acc M p.K).support, expectRowFibers S p.tau acc M p.K, 0⟩ : Experiment Mat)
     else Experiment.pure (fun _ _ => 0)
   { rows with calls := 1 + sumFrac p.K (rowCost S p acc M) }
+
+section
+variable [law : ProjectionLaw p]
 
 def attempts (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) : Experiment Coins :=
   (projections p).bind fun J => (challenges p S).bind fun M =>
@@ -1078,13 +1091,14 @@ def repeated (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) :=
 def complete (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) :=
   accepts g A c && !anyRangeBool p.K (repeats p c)
 
-private theorem projLaw (p : GramParams) : (projections p).Law :=
-  lawDraw (by rw [matSize]; exact Nat.pow_pos (by decide))
+private theorem projLaw (p : GramParams) [law : ProjectionLaw p] : (projections p).Law :=
+  lawDraw law.nonempty
 
 private theorem chalLaw (p : GramParams) (hs : ChallengeAlphabet p S) :
     (challenges p S).Law :=
   lawDraw (by rw [matSize]; exact Nat.pow_pos (Nat.lt_of_lt_of_le (by decide) hs.2.1))
 
+omit law in
 private theorem afterE {J : Mat} (ok : gameAnchorAcceptBool p g A J M) (f : Mat → Frac) :
     (afterAnchor S g A J M).E f = (fibers S p.tau (gameAnchorAcceptBool p g A J) M p.K).E f := by
   have e := (Frac.eqv_iff_le_and_ge _ _).mp
@@ -1092,6 +1106,7 @@ private theorem afterE {J : Mat} (ok : gameAnchorAcceptBool p g A J M) (f : Mat 
   simp only [afterAnchor,ok,↓reduceIte,E]
   exact Rat.le_antisymm (valLE.mp e.1) (valLE.mp e.2)
 
+omit law in
 private theorem afterLaw (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
     (A J : Mat) (hm : M ∈ (challenges p S).support) : (afterAnchor S g A J M).Law := by
   by_cases ok : gameAnchorAcceptBool p g A J M
@@ -1297,6 +1312,7 @@ def columns (p : GramParams) (f : Nat → Code) (a : Nat) : RefPair :=
 
 def candidates (p : GramParams) (t : Transcript) := columns p (candidate p t)
 
+omit law in
 theorem candidate_spec (s : Strict p) (h : Verified g A t) :
     (∀ a, a < p.K → Reference p A (g.commit A a) (candidates p t a)) ∧
     Matches p t (candidates p t) := by
@@ -1336,6 +1352,7 @@ def witnessCheck (g : InteractiveResamplingGame p) (A W : Mat) : Bool :=
     allRangeBool g.N (fun r => decide (wires g W a r = 0 ∨ wires g W a r = 1)) &&
     allRangeBool g.nPub (fun r => decide (ip p.M (g.O r) (W a) = g.U a r))
 
+omit law in
 private theorem check_iff (g : InteractiveResamplingGame p) (A W : Mat) :
     witnessCheck g A W ↔ Witness g A W := by
   simp only [witnessCheck, Witness, Short, allRangeBool_eq_true_iff, Bool.and_eq_true,
@@ -1357,6 +1374,7 @@ def extract (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) : Option Mat
 def runExtractor (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) :=
   (attempts S g A).bind fun c => Experiment.pure (extract g A c)
 
+omit law in
 theorem extract_spec {c : Coins} {W : Mat} (hw : extract g A c = some W) :
     complete g A c ∧ Cleared p (transcript g A c) W ∧ Witness g A W := by
   unfold extract at hw
@@ -1405,6 +1423,7 @@ def won (p : GramParams) (A : Mat) (b : Int) : Option Vec → Bool
   | none => false
   | some e => msisCollisionLeBool p A b e
 
+omit law in
 private theorem consWins {c : Coins} (ok : complete g A c)
     (cl : Cleared p (transcript g A c) (integralCols (candidates p (transcript g A c))))
     (ex : ∃ j, j < p.tau ∧ MSISCollisionLe p A (betaConsUncond p)
@@ -1421,6 +1440,7 @@ private theorem consWins {c : Coins} (ok : complete g A c)
       ((msisCollisionLeBool_eq_true_iff ..).mpr col))
   | some j => have h := List.find?_some he; exact h
 
+omit law in
 private theorem disagree {u v : Transcript} (s : Strict p) (hu : Verified g A u)
     (hv : Verified g A v) (ha : a < p.K) (ne : candidate p u a ≠ candidate p v a) :
     MSISCollisionLe p A (betaUniq p) (cross (delta v a) (delta u a) (dz v a) (dz u a)) := by
@@ -1793,6 +1813,7 @@ private theorem frac_iff (p : GramParams) (x : RefPair) (J : Mat) :
   simp only [fracTest,fractionalCheck,Bool.and_eq_true,anyRangeBool_eq_true_iff,
     decide_eq_true_eq,Fractional,Pass]
 
+omit law in
 private theorem gram_iff (g : InteractiveResamplingGame p) (x : Nat → RefPair) (G M : Mat) :
     gramTest g x G M ↔ Integral p x ∧ GramEscape p (gramError g (integralCols x) G) M := by
   simp only [gramTest,integralCheck,Integral,GramEscape,gramZeroBool,IsSymm,IsNonzeroMat,
@@ -1800,10 +1821,123 @@ private theorem gram_iff (g : InteractiveResamplingGame p) (x : Nat → RefPair)
   exact ⟨fun ⟨i,s,n,z⟩ => ⟨i,fun a b ha hb => s a ha b hb,n,z⟩,
     fun ⟨i,s,n,z⟩ => ⟨i,fun a ha b hb => s a b ha hb,n,z⟩⟩
 
+omit law in
 private theorem port_iff (g : InteractiveResamplingGame p) (x : Nat → RefPair) (M : Mat) :
     portTest g x M ↔ Integral p x ∧ PortEscape g (portError g (integralCols x)) M := by
   simp only [portTest,integralCheck,Integral,PortEscape,nzRow,IsNonzeroVec,
     Bool.and_eq_true,allRangeBool_eq_true_iff,anyRangeBool_eq_true_iff,decide_eq_true_eq,and_assoc]
+
+end
+
+/-- A bound on a fixed reference, chosen independently of the fresh draw.
+No conditioning on the header or the success of the prover is permitted. -/
+def Clearing (p : GramParams) [ProjectionLaw p] (num den : Nat) : Prop :=
+  0 < den ∧ ∀ {A c x}, Reference p A c x →
+    (projections p).prob (fracTest p x) ≤ Frac.ofDiv num den
+
+private theorem clearingUnion [ProjectionLaw p] {num den : Nat} (clear : Clearing p num den)
+    (x : Nat → RefPair) {C : Mat} (refs : ∀ i, i < p.K → Reference p A (C i) (x i)) :
+    (projections p).prob (anyFrac p x) ≤ Frac.ofDiv (p.K * num) den :=
+  unionBound (projLaw p) p.K num den clear.1 (anyFrac p x) (fun i => fracTest p (x i))
+    (fun _ _ h => (anyRangeBool_eq_true_iff _ _).mp h)
+    (fun i hi => valLE.mp (clear.2 (refs i hi)))
+
+/-- Outer-to-inner order as in the CPU contraction. -/
+def tensorMatrix (n₂ n₃ : Nat) (U V W : Mat) : Mat :=
+  fun r i => U r (i / n₃ / n₂) * V r (i / n₃ % n₂) * W r (i % n₃)
+
+private def tensorSamples (n₁ n₂ n₃ R : Nat) : List Mat :=
+  (matrices bin n₁ R).flatMap fun U => (matrices bin n₂ R).flatMap fun V =>
+    (matrices bin n₃ R).map (tensorMatrix n₂ n₃ U V)
+
+private theorem tensorSize (a b c r : Nat) :
+    (tensorSamples a b c r).length = 4 ^ (r * (a+b+c)) := by
+  simp only [tensorSamples, List.length_flatMap, List.length_map, matSize, nconst,
+    show bin.length = 4 from rfl, Nat.mul_add, Nat.pow_add, Nat.mul_assoc,
+    Nat.mul_comm r a, Nat.mul_comm r b, Nat.mul_comm r c]
+
+/-- Three independent matrices. Multiplicities of zero and repeated
+tensor products are retained by the finite draw. -/
+@[instance_reducible] def tensorBin1 (p : GramParams) (a b c : Nat) : ProjectionLaw p where
+  samples := tensorSamples a b c p.nProj
+  nonempty := by rw [tensorSize]; exact Nat.pow_pos (by decide)
+
+private theorem mapSumMono (xs : List α) (f g : α → Nat) (h : ∀ x, f x ≤ g x) :
+    (xs.map f).sum ≤ (xs.map g).sum := by
+  induction xs with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih => exact Nat.add_le_add (h x) ih
+
+/-- Transfer a product count to the actual probability in the rewinding
+experiment. The cover only has to hold for a fractional fixed reference. -/
+theorem tensorClearingOfCount (p : GramParams) (a b c : Nat)
+    (pass : RefPair → Mat → Mat → Mat → Bool)
+    (cover : ∀ x U V W, Pass p x (tensorMatrix b c U V W) → pass x U V W)
+    (bound : ∀ {A C x}, Reference p A C x → Fractional p x →
+      Frac.ofDiv (sumBin1MatNat a p.nProj fun U => sumBin1MatNat b p.nProj fun V =>
+        sumBin1MatNat c p.nProj fun W => if pass x U V W then 1 else 0)
+          (4 ^ (p.nProj * (a+b+c))) ≤ Frac.ofDiv (7^p.nProj) (8^p.nProj)) :
+    @Clearing p (tensorBin1 p a b c) (7^p.nProj) (8^p.nProj) := by
+  letI := tensorBin1 p a b c
+  refine ⟨Nat.pow_pos (by decide), ?_⟩
+  intro A C x ref
+  apply valLE.mpr
+  apply testBound (projLaw p)
+  rintro ⟨J,hJ⟩
+  refine ⟨fracTest p x, fun _ h => h, ?_⟩
+  apply valLE.mp
+  change (draw (tensorSamples a b c p.nProj)).prob _ ≤ _
+  apply Frac.le_trans _ (bound ref ((frac_iff ..).mp hJ).1)
+  apply valLE.mpr
+  rw [drawProb _ _ (by rw [tensorSize]; exact Nat.pow_pos (by decide)), countMap, tensorSize]
+  apply valLE.mp
+  have mono {m n d : Nat} (h : m ≤ n) : Frac.ofDiv m d ≤ Frac.ofDiv n d := by
+    unfold Frac.ofDiv
+    split
+    · exact Nat.mul_le_mul_right _ h
+    · exact Frac.le_refl _
+  apply mono
+  simp only [tensorSamples, nflat, List.map_map, Function.comp_def]
+  simp only [← nbin, ← nmat]
+  apply mapSumMono
+  intro U
+  apply mapSumMono
+  intro V
+  apply mapSumMono
+  intro W
+  split
+  · rename_i h
+    simp only [cover x U V W ((frac_iff ..).mp h).2, ↓reduceIte, Nat.le_refl]
+  · exact Nat.zero_le _
+
+theorem denseClearing (s : Strict p) : Clearing p 1 (2 ^ p.nProj) := by
+  refine ⟨Nat.pow_pos (by decide), ?_⟩
+  intro A c x ref
+  apply valLE.mpr
+  apply testBound (projLaw p)
+  rintro ⟨J, hj⟩
+  obtain ⟨i, hi, nd⟩ := ((frac_iff ..).mp hj).1
+  have nonunit : x.1 ≠ 1 := by
+    intro u
+    change ¬ ((x.1 : Int) ∣ x.2 i) at nd
+    rw [u] at nd
+    exact nd (by simp)
+  have two : 2 ≤ x.1 := by have pos := ref.pos; omega
+  have bc := s.col
+  have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
+    (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
+  have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M x.1 i
+    p.deltaMax p.bProj (bCol p) x.2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
+    coord nd s.margin).2.2.1.2
+  refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p x))) ≤
+    p.bProj * p.bProj), fun B h => decide_eq_true ((frac_iff ..).mp h).2, ?_⟩
+  rw [projections, show (denseBin1 p).samples = matrices bin p.M p.nProj from rfl,
+    matProb _ _ _ (by decide), nbin, Nat.mul_comm p.M, show bin.length = 4 from rfl]
+  apply valLE.mp
+  have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
+  rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
+    simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.twoNeg]]
+  exact bd
 
 theorem fracRowBound (s : Strict p) (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A : Mat) (ha : a < p.K) :
@@ -1820,23 +1954,7 @@ theorem fracRowBound (s : Strict p) (hs : ChallengeAlphabet p S)
     rw [u] at nd
     exact nd (by simp)
   obtain ⟨ref,_⟩ := (modalReference_spec s hs g A ha).resolve_left fun e => nonunit e.2
-  have two : 2 ≤ x.1 := by
-    have pos : 1 ≤ x.1 := ref.pos
-    omega
-  have bc := s.col
-  have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
-    (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
-  have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M x.1 i
-    p.deltaMax p.bProj (bCol p) x.2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
-    coord nd s.margin).2.2.1.2
-  refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p x))) ≤
-    p.bProj * p.bProj),fun B h => decide_eq_true ((frac_iff ..).mp h).2,?_⟩
-  rw [projections, matProb _ _ _ (by decide), nbin, Nat.mul_comm p.M,show bin.length = 4 from rfl]
-  apply valLE.mp
-  have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
-  rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
-    simp only [Frac.ofDiv,pos,↓reduceDIte,Frac.twoNeg]]
-  exact bd
+  exact ⟨fracTest p x, fun _ h => h, valLE.mp ((denseClearing s).2 ref)⟩
 
 theorem fracBound (s : Strict p) (hs : ChallengeAlphabet p S)
     (g : InteractiveResamplingGame p) (A : Mat) :
@@ -1920,7 +2038,7 @@ theorem accepting_attempt_cases (s : Strict p) (hs : ChallengeAlphabet p S)
   · exact .inr (.inr (.inr (.inl ((gram_iff ..).mpr gram))))
   exact .inr (.inr (.inr (.inr (.inl ((port_iff ..).mpr port)))))
 
-def acceptance (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) :=
+def acceptance [ProjectionLaw p] (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) :=
   (projections p).eval fun J => (challenges p S).prob (gameAnchorAcceptBool p g A J)
 
 def concreteKeyAccount (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
@@ -2012,8 +2130,11 @@ private theorem finishCalls {d : Experiment α} (h : d.Law) (f : α → β) :
   change val (d.calls + d.eval (fun _ => 0)) = _
   rw [vAdd,show val (d.eval (fun _ => 0)) = _ from h.const 0,vZero,Rat.add_zero]
 
-private def anchors (p : GramParams) (S : List Int) :=
+private def anchors (p : GramParams) [ProjectionLaw p] (S : List Int) :=
   (projections p).bind fun J => (challenges p S).bind fun M => Experiment.pure (J,M)
+
+section
+variable [law : ProjectionLaw p]
 
 private theorem attemptCost (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
     (A : Mat) : val (attempts S g A).calls = val (expectedCalls S g A) := by
@@ -2059,6 +2180,8 @@ theorem run_calls (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
   unfold Experiment.E at second
   rw [vAdd,second,vNat,Nat.two_mul,Rat.natCast_add,← vNat]
   exact plus one one
+
+end
 
 def keyAvg (keys : List Mat) (f : Mat → Frac) :=
   Frac.ofDiv 1 keys.length * sumFrac keys.length (fun i => f (keys[i]?.getD (fun _ _ => 0)))
@@ -2296,6 +2419,9 @@ theorem wald_linear_disagreement_frac (ms : List Frac) :
     rw [hsub2, ← hprod]
     exact Rat.add_le_add_right.mpr hle_prod
   exact (Rat.add_le_add_left (c := val sumSq)).mp hlin
+
+section
+variable [law : ProjectionLaw p]
 
 /-- Conditional experiment on completion. For positive completion
 mass `π`, charge the cost of one attempt divided by `π`. -/
@@ -2540,6 +2666,7 @@ private abbrev JointCode := List Code
 private def jointCode (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) : JointCode :=
   (List.range p.K).map (fun a => codeAt g A a c)
 
+omit law in
 private theorem jointCode_ne_iff {c u : Coins} :
     jointCode g A c ≠ jointCode g A u ↔ ∃ a, a < p.K ∧ codeAt g A a c ≠ codeAt g A a u := by
   constructor
@@ -2758,10 +2885,11 @@ private theorem jointWaldOffLe (s : Strict p) (hs : ChallengeAlphabet p S)
       grind only
     exact Rat.le_trans (Rat.le_trans hle (leEq hpi0)) (valNN advWald)
 
-private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+private theorem perKeyLinear {num den : Nat} (clear : Clearing p num den)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
     (g : InteractiveResamplingGame p) (A : Mat) :
     let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
-      Frac.ofDiv p.K (2 ^ p.nProj)
+      Frac.ofDiv (p.K * num) den
     acceptance S g A ≤
       (runExtractor S g A).prob Option.isSome + err +
       (runBcons S g A).prob (won p A (betaConsUncond p)) +
@@ -2803,7 +2931,7 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
     simp only [vAdd]
     have hnn1 := valNN ((runExtractor S g A).prob Option.isSome)
     have hnn2 := valNN (epsGramExact S.length p.tau)
-    have hnn3 := valNN (Frac.ofDiv p.K (2 ^ p.nProj))
+    have hnn3 := valNN (Frac.ofDiv (p.K * num) den)
     have hnn4 := valNN ((runBcons S g A).prob (won p A (betaConsUncond p)))
     have hnn5 := valNN ((runBuniqWald S g A).prob (won p A (betaUniq p)))
     grind only
@@ -2814,38 +2942,7 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
     let x := candidates p (transcript g A c0)
     have href : ∀ a, a < p.K → Reference p A (g.commit A a) (x a) :=
       (candidate_spec s (realized hs hc0 oc0)).1
-    have hfracRow (a : Nat) (ha : a < p.K) :
-        (projections p).prob (fracTest p (x a)) ≤ Frac.ofDiv 1 (2 ^ p.nProj) := by
-      apply valLE.mpr
-      apply testBound (projLaw p)
-      rintro ⟨J, hj⟩
-      obtain ⟨i, hi, nd⟩ := ((frac_iff ..).mp hj).1
-      have ref := href a ha
-      have nonunit : (x a).1 ≠ 1 := by
-        intro u
-        change ¬ (((x a).1 : Int) ∣ (x a).2 i) at nd
-        rw [u] at nd
-        exact nd (by simp)
-      have two : 2 ≤ (x a).1 := by have pos := ref.pos; omega
-      have bc := s.col
-      have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
-        (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
-      have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M (x a).1 i
-        p.deltaMax p.bProj (bCol p) (x a).2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
-        coord nd s.margin).2.2.1.2
-      refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p (x a)))) ≤
-        p.bProj * p.bProj), fun B h => decide_eq_true ((frac_iff ..).mp h).2, ?_⟩
-      rw [projections, matProb _ _ _ (by decide), nbin, Nat.mul_comm p.M, show bin.length = 4 from rfl]
-      apply valLE.mp
-      have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
-      rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
-        simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.twoNeg]]
-      exact bd
-    have hfrac : (projections p).prob (anyFrac p x) ≤ Frac.ofDiv p.K (2 ^ p.nProj) := by
-      have bd := unionBound (projLaw p) p.K 1 (2 ^ p.nProj) (Nat.pow_pos (by decide))
-        (anyFrac p x) (fun i => fracTest p (x i))
-        (fun _ _ h => (anyRangeBool_eq_true_iff _ _).mp h) (fun _ hi => valLE.mp (hfracRow _ hi))
-      rwa [Nat.mul_one] at bd
+    have hfrac := clearingUnion clear x href
     have hcases : ∀ c ∈ d.support, accepts g A c →
         (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
         gramTest g x (g.header A c.J).2 c.M ∨ portTest g x c.M ∨
@@ -2899,7 +2996,7 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
       simpa only [sumFrac, vAdd, vZero, Rat.zero_add] using z
     have hac : d.E (fun c => hit (accepts g A c)) = val (acceptance S g A) :=
       anchorE hs g A (fun J M => hit (gameAnchorAcceptBool p g A J M))
-    have hfr : d.E (fun c => hit (anyFrac p x c.J)) ≤ val (Frac.ofDiv p.K (2 ^ p.nProj)) := by
+    have hfr : d.E (fun c => hit (anyFrac p x c.J)) ≤ val (Frac.ofDiv (p.K * num) den) := by
       have e := (anchorE hs g A (fun J _ => hit (anyFrac p x J))).trans
         ((projLaw p).congr fun J _ => (chalLaw p hs).const _)
       exact Rat.le_trans (leEq e) (valLE.mp hfrac)
@@ -2927,7 +3024,7 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
     have hre :
         val ((runExtractor S g A).prob Option.isSome) +
           val (Frac.ofDiv p.K (S.length ^ p.tau)) +
-          val (Frac.ofDiv p.K (2 ^ p.nProj)) +
+          val (Frac.ofDiv (p.K * num) den) +
           val (epsGramExact S.length p.tau) +
           val (Frac.ofDiv 1 (S.length ^ p.tau)) +
           val ((runBcons S g A).prob (won p A (betaConsUncond p))) +
@@ -2935,7 +3032,7 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
         val ((runExtractor S g A).prob Option.isSome) +
           (val (Frac.ofDiv (p.K + 1) (S.length ^ p.tau)) +
             val (epsGramExact S.length p.tau) +
-            val (Frac.ofDiv p.K (2 ^ p.nProj))) +
+            val (Frac.ofDiv (p.K * num) den)) +
           val ((runBcons S g A).prob (won p A (betaConsUncond p))) +
           val ((runBuniqWald S g A).prob (won p A (betaUniq p))) := by
       rw [← hK1]; ac_rfl
@@ -2944,8 +3041,8 @@ private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1
 /-- Using the joint witness mode, the key-averaged bound charges
 the conditional uniqueness probability once. The cost bounds refer to
 the `Experiment.calls` fields of these idealized experiments. -/
-theorem theorem3_wald_linear_knowledge_soundness
-    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+theorem theorem3_wald_linear_knowledge_soundness_of_clearing
+    (p : GramParams) [ProjectionLaw p] {num den : Nat} (clear : Clearing p num den) (S : List Int) (g : InteractiveResamplingGame p)
     (keys : List Mat) (hk : 0 < keys.length)
     (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau) :
     let eps := keyAvg keys (acceptance S g)
@@ -2953,7 +3050,7 @@ theorem theorem3_wald_linear_knowledge_soundness
     let advCons := keyAvg keys (fun A => (runBcons S g A).prob (won p A (betaConsUncond p)))
     let advUniqWald := keyAvg keys (fun A => (runBuniqWald S g A).prob (won p A (betaUniq p)))
     let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
-      Frac.ofDiv p.K (2 ^ p.nProj)
+      Frac.ofDiv (p.K * num) den
     (∀ A, (runExtractor S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
       (runBcons S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
       (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac)) ∧
@@ -2962,7 +3059,7 @@ theorem theorem3_wald_linear_knowledge_soundness
   refine ⟨fun A => ⟨(run_calls hs g A).1, (run_calls hs g A).2.1, runBuniqWald_calls_le hs g A⟩,
     fun _ _ hw => extractor_sound hw, ?_⟩
   let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
-    Frac.ofDiv p.K (2 ^ p.nProj)
+    Frac.ofDiv (p.K * num) den
   have havgAdd (f h : Mat → Frac) :
       val (keyAvg keys (fun A => f A + h A)) = val (keyAvg keys f) + val (keyAvg keys h) := by
     unfold keyAvg
@@ -2988,11 +3085,32 @@ theorem theorem3_wald_linear_knowledge_soundness
       (runBcons S g A).prob (won p A (betaConsUncond p)) +
       (runBuniqWald S g A).prob (won p A (betaUniq p))) :=
     Frac.mul_le_mul (Frac.le_refl _) (sumFrac_le fun i _ =>
-      perKeyLinear s hs ht g (keys[i]?.getD (fun _ _ => 0)))
+      perKeyLinear clear s hs ht g (keys[i]?.getD (fun _ _ => 0)))
   apply valLE.mpr
   have h1 := valLE.mp hmono
   rw [havgAdd, havgAdd, havgAdd, havgConst] at h1
   simpa only [err, vAdd] using h1
+
+end
+
+/-- Independent-entry Bin1 specialization. -/
+theorem theorem3_wald_linear_knowledge_soundness
+    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau) :
+    let eps := keyAvg keys (acceptance S g)
+    let epsExt := keyAvg keys (fun A => (runExtractor S g A).prob Option.isSome)
+    let advCons := keyAvg keys (fun A => (runBcons S g A).prob (won p A (betaConsUncond p)))
+    let advUniqWald := keyAvg keys (fun A => (runBuniqWald S g A).prob (won p A (betaUniq p)))
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+      Frac.ofDiv p.K (2 ^ p.nProj)
+    (∀ A, (runExtractor S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
+      (runBcons S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
+      (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac)) ∧
+    (∀ A W, some W ∈ (runExtractor S g A).support → Witness g A W) ∧
+    eps ≤ epsExt + err + advCons + advUniqWald := by
+  simpa only [Nat.mul_one] using theorem3_wald_linear_knowledge_soundness_of_clearing
+    p (denseClearing s) S g keys hk s hs ht
 
 /-! ## Reply queries and finite-fuel resampling
 
@@ -3970,11 +4088,14 @@ def uniqVectorFromOp (p : GramParams) (att1 att2 : OpAttempt) : Option Vec :=
       fun a => cross (delta v a) (delta u a) (dz v a) (dz u a)
   else none
 
+section
+variable [law : ProjectionLaw p]
+
 /-- Full operational single-attempt black-box program with per-row resampling fuel `T`.
     Takes ONLY `v : ProverView p` (no access to `g.reply`). -/
-def attemptProg (p : GramParams) (v : ProverView p) (S : List Int)
+def attemptProg (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) (S : List Int)
     (A : Mat) (T : Nat) : ReplyProg (Option OpAttempt) :=
-  .sampleMat (matrices bin p.M p.nProj) fun J =>
+  .sampleMat law.samples fun J =>
     .sampleMat (matrices S p.K p.tau) fun M =>
       .queryReply J M fun Z =>
         if checkAnchorReply p v A J M Z then
@@ -3986,7 +4107,7 @@ def attemptProg (p : GramParams) (v : ProverView p) (S : List Int)
           .ret (some ⟨⟨J, M, fun _ _ => 0⟩, Z, fun _ _ _ => 0, false⟩)
 
 /-- Operational black-box extractor `runExtractorOp` (zero extra `g.reply` calls). -/
-def runExtractorOp (p : GramParams) (v : ProverView p) (S : List Int)
+def runExtractorOp (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) (S : List Int)
     (A : Mat) (T : Nat) : ReplyProg (Option Mat) :=
   (attemptProg p v S A T).bind fun optAtt =>
     match optAtt with
@@ -3994,7 +4115,7 @@ def runExtractorOp (p : GramParams) (v : ProverView p) (S : List Int)
     | none => .ret none
 
 /-- Operational black-box consistency adversary `runBconsOp` (zero extra `g.reply` calls). -/
-def runBconsOp (p : GramParams) (v : ProverView p) (S : List Int)
+def runBconsOp (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) (S : List Int)
     (A : Mat) (T : Nat) : ReplyProg (Option Vec) :=
   (attemptProg p v S A T).bind fun optAtt =>
     match optAtt with
@@ -4002,7 +4123,7 @@ def runBconsOp (p : GramParams) (v : ProverView p) (S : List Int)
     | none => .ret none
 
 /-- Operational fuel-bounded repeat-until-complete loop (`W` attempts max). -/
-def repeatCompleteProg (p : GramParams) (v : ProverView p) (S : List Int)
+def repeatCompleteProg (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) (S : List Int)
     (A : Mat) (T : Nat) : Nat → ReplyProg (Option OpAttempt)
   | 0 => .ret none
   | W + 1 =>
@@ -4014,7 +4135,7 @@ def repeatCompleteProg (p : GramParams) (v : ProverView p) (S : List Int)
         | none => repeatCompleteProg p v S A T W
 
 /-- Operational black-box Wald uniqueness adversary `runBuniqWaldOp` (zero extra `g.reply` calls). -/
-def runBuniqWaldOp (p : GramParams) (v : ProverView p) (S : List Int)
+def runBuniqWaldOp (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) (S : List Int)
     (A : Mat) (T W : Nat) : ReplyProg (Option Vec) :=
   (attemptProg p v S A T).bind fun optAtt1 =>
     match optAtt1 with
@@ -4027,10 +4148,10 @@ def runBuniqWaldOp (p : GramParams) (v : ProverView p) (S : List Int)
         else .ret none
     | none => .ret none
 
-private theorem attemptProg_nonempty (p : GramParams) (v : ProverView p) {S : List Int}
+private theorem attemptProg_nonempty (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) {S : List Int}
     (sp : 0 < S.length) (A : Mat) (T : Nat) :
     (attemptProg p v S A T).Nonempty := by
-  refine .sampleMat (by rw [matSize]; exact Nat.pow_pos (by decide)) fun J _ =>
+  refine .sampleMat law.nonempty fun J _ =>
     .sampleMat (by rw [matSize]; exact Nat.pow_pos sp) fun M _ =>
       .queryReply J M fun Z => ?_
   split
@@ -4038,7 +4159,7 @@ private theorem attemptProg_nonempty (p : GramParams) (v : ProverView p) {S : Li
     cases optRs <;> exact .ret _
   · exact .ret _
 
-private theorem repeatCompleteProg_nonempty (p : GramParams) (v : ProverView p) {S : List Int}
+private theorem repeatCompleteProg_nonempty (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) {S : List Int}
     (sp : 0 < S.length) (A : Mat) (T W : Nat) :
     (repeatCompleteProg p v S A T W).Nonempty := by
   induction W with
@@ -4052,17 +4173,17 @@ private theorem repeatCompleteProg_nonempty (p : GramParams) (v : ProverView p) 
           · simp only [hc, ↓reduceIte]; exact .ret _
           · simp only [hc, Bool.false_eq_true, ↓reduceIte]; exact ih
 
-private theorem runExtractorOp_nonempty (p : GramParams) (v : ProverView p) {S : List Int}
+private theorem runExtractorOp_nonempty (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) {S : List Int}
     (sp : 0 < S.length) (A : Mat) (T : Nat) :
     (runExtractorOp p v S A T).Nonempty :=
   (attemptProg_nonempty p v sp A T).bind fun optAtt => by cases optAtt <;> exact .ret _
 
-private theorem runBconsOp_nonempty (p : GramParams) (v : ProverView p) {S : List Int}
+private theorem runBconsOp_nonempty (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) {S : List Int}
     (sp : 0 < S.length) (A : Mat) (T : Nat) :
     (runBconsOp p v S A T).Nonempty :=
   (attemptProg_nonempty p v sp A T).bind fun optAtt => by cases optAtt <;> exact .ret _
 
-private theorem runBuniqWaldOp_nonempty (p : GramParams) (v : ProverView p) {S : List Int}
+private theorem runBuniqWaldOp_nonempty (p : GramParams) [law : ProjectionLaw p] (v : ProverView p) {S : List Int}
     (sp : 0 < S.length) (A : Mat) (T W : Nat) :
     (runBuniqWaldOp p v S A T W).Nonempty := by
   refine (attemptProg_nonempty p v sp A T).bind fun optAtt1 => ?_
@@ -4117,6 +4238,7 @@ private theorem attemptProg_support (g : InteractiveResamplingGame p) (S : List 
       List.mem_flatMap.mpr ⟨fun _ _ => 0, by simp [afterAnchor, ok, Experiment.pure],
         List.mem_singleton.mpr rfl⟩⟩⟩
 
+omit law in
 private theorem opAttempt_post_eq (g : InteractiveResamplingGame p) (A : Mat) {att : OpAttempt}
     (hok : att.anchorOk = accepts g A att.coins)
     (hZ : att.anchorReply = g.reply A att.coins.J (matOfCols att.coins.M))
@@ -4700,10 +4822,11 @@ theorem extractorOp_sound (g : InteractiveResamplingGame p) (S : List Int) (A : 
       exact (extract_spec hEq.symm).2.2
 
 /-- Per-key finite-fuel bound for the operational runners. -/
-private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+private theorem perKeyOperationalLinear {num den : Nat} (clear : Clearing p num den)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
     (g : InteractiveResamplingGame p) (A : Mat) (T W : Nat) :
     let F := S.length ^ p.tau
-    let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv p.K (2 ^ p.nProj)
+    let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv (p.K * num) den
     acceptance S g A ≤
       opProb g A (runExtractorOp p (proverView g) S A T) Option.isSome + err +
       Frac.ofDiv p.K 1 * (Frac.ofDiv (F - 1) F) ^ T +
@@ -5035,7 +5158,7 @@ private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p
     simp only [vAdd]
     have hnn1 := valNN (opProb g A (runExtractorOp p (proverView g) S A T) Option.isSome)
     have hnn2 := valNN (epsGramExact S.length p.tau)
-    have hnn3 := valNN (Frac.ofDiv p.K (2 ^ p.nProj))
+    have hnn3 := valNN (Frac.ofDiv (p.K * num) den)
     have hnn4 := valNN (Frac.ofDiv 1 F)
     have hnn5 := valNN (opProb g A (runBconsOp p (proverView g) S A T) (won p A (betaConsUncond p)))
     have hnn6 := valNN (opProb g A (runBuniqWaldOp p (proverView g) S A T W) (won p A (betaUniq p)))
@@ -5055,35 +5178,7 @@ private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p
         let x := candidates p (transcript g A att0.coins)
         have href : ∀ a, a < p.K → Reference p A (g.commit A a) (x a) :=
           (candidate_spec s (realized hs hc0 hoc0)).1
-        have hfracRow (a : Nat) (ha : a < p.K) :
-            (projections p).prob (fracTest p (x a)) ≤ Frac.ofDiv 1 (2 ^ p.nProj) := by
-          apply valLE.mpr
-          apply testBound (projLaw p)
-          rintro ⟨J, hj⟩
-          obtain ⟨i, hi, nd⟩ := ((frac_iff ..).mp hj).1
-          have ref := href a ha
-          have nonunit : (x a).1 ≠ 1 := by
-            intro u; change ¬ (((x a).1 : Int) ∣ (x a).2 i) at nd; rw [u] at nd; exact nd (by simp)
-          have two : 2 ≤ (x a).1 := by have pos := ref.pos; omega
-          have bc := s.col
-          have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
-            (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
-          have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M (x a).1 i
-            p.deltaMax p.bProj (bCol p) (x a).2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
-            coord nd s.margin).2.2.1.2
-          refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p (x a)))) ≤
-            p.bProj * p.bProj), fun B h => decide_eq_true ((frac_iff ..).mp h).2, ?_⟩
-          rw [projections, matProb _ _ _ (by decide), nbin, Nat.mul_comm p.M, show bin.length = 4 from rfl]
-          apply valLE.mp
-          have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
-          rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
-            simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.twoNeg]]
-          exact bd
-        have hfrac : (projections p).prob (anyFrac p x) ≤ Frac.ofDiv p.K (2 ^ p.nProj) := by
-          have bd := unionBound (projLaw p) p.K 1 (2 ^ p.nProj) (Nat.pow_pos (by decide))
-            (anyFrac p x) (fun i => fracTest p (x i))
-            (fun _ _ h => (anyRangeBool_eq_true_iff _ _).mp h) (fun _ hi => valLE.mp (hfracRow _ hi))
-          rwa [Nat.mul_one] at bd
+        have hfrac := clearingUnion clear x href
         have hstep : (evalOracleReply g A attP).E
             (fun res => match res.1 with | some att => hit (accepts g A att.coins) | none => 1) ≤
             (evalOracleReply g A attP).E (fun res =>
@@ -5161,7 +5256,7 @@ private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p
             val (Frac.ofDiv p.K F) :=
           Rat.le_trans (valLE.mp (hAttSpec.2.2.1 (repeated g A))) (valLE.mp (repeatBound hs g A))
         have hFr : (evalOracleReply g A attP).E (fun res => hit (match res.1 with | some att => anyFrac p x att.coins.J | none => false)) ≤
-            val (Frac.ofDiv p.K (2 ^ p.nProj)) :=
+            val (Frac.ofDiv (p.K * num) den) :=
           Rat.le_trans (valLE.mp (hAttSpec.2.2.1 (fun c => anyFrac p x c.J)))
             (Rat.le_trans (leEq ((anchorE hs g A (fun J _ => hit (anyFrac p x J))).trans
               ((projLaw p).congr fun J _ => (chalLaw p hs).const _))) (valLE.mp hfrac))
@@ -5183,8 +5278,8 @@ private theorem perKeyOperationalLinear (s : Strict p) (hs : ChallengeAlphabet p
 finite-fuel runners and certify every returned witness. In the average
 acceptance bound the timeout terms are `K * ((F - 1)/F)^T` and `1/(W + 1)`,
 with `F = |S|^τ`. Both reduction probabilities remain on the right. -/
-theorem theorem3_operational_wald_linear_knowledge_soundness
-    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+theorem theorem3_operational_wald_linear_knowledge_soundness_of_clearing
+    (p : GramParams) [ProjectionLaw p] {num den : Nat} (clear : Clearing p num den) (S : List Int) (g : InteractiveResamplingGame p)
     (keys : List Mat) (hk : 0 < keys.length)
     (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau) (T W : Nat) :
     let F := S.length ^ p.tau
@@ -5192,7 +5287,7 @@ theorem theorem3_operational_wald_linear_knowledge_soundness
     let epsExtOp := keyAvg keys (fun A => opProb g A (runExtractorOp p (proverView g) S A T) Option.isSome)
     let advConsOp := keyAvg keys (fun A => opProb g A (runBconsOp p (proverView g) S A T) (won p A (betaConsUncond p)))
     let advUniqWaldOp := keyAvg keys (fun A => opProb g A (runBuniqWaldOp p (proverView g) S A T W) (won p A (betaUniq p)))
-    let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv p.K (2 ^ p.nProj)
+    let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv (p.K * num) den
     let fuelSlack := Frac.ofDiv p.K 1 * (Frac.ofDiv (F - 1) F) ^ T + Frac.ofDiv 1 (W + 1)
     (∀ A, opExpectedCalls g A (runExtractorOp p (proverView g) S A T) ≤ ((p.K + 1 : Nat) : Frac) ∧
       opExpectedCalls g A (runBconsOp p (proverView g) S A T) ≤ ((p.K + 1 : Nat) : Frac) ∧
@@ -5203,7 +5298,7 @@ theorem theorem3_operational_wald_linear_knowledge_soundness
   refine ⟨fun A => op_runners_calls_le hs g A T W,
     fun A _ _ hw => extractorOp_sound g S A T hw, ?_⟩
   let F := S.length ^ p.tau
-  let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv p.K (2 ^ p.nProj)
+  let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv (p.K * num) den
   have havgAdd (f h : Mat → Frac) :
       val (keyAvg keys (fun A => f A + h A)) = val (keyAvg keys f) + val (keyAvg keys h) := by
     unfold keyAvg
@@ -5229,12 +5324,35 @@ theorem theorem3_operational_wald_linear_knowledge_soundness
       opProb g A (runBuniqWaldOp p (proverView g) S A T W) (won p A (betaUniq p)) +
       Frac.ofDiv 1 (W + 1)) :=
     Frac.mul_le_mul (Frac.le_refl _) (sumFrac_le fun i _ =>
-      perKeyOperationalLinear s hs ht g (keys[i]?.getD (fun _ _ => 0)) T W)
+      perKeyOperationalLinear clear s hs ht g (keys[i]?.getD (fun _ _ => 0)) T W)
   apply valLE.mpr
   have h1 := valLE.mp hmono
   rw [havgAdd, havgAdd, havgAdd, havgAdd, havgAdd, havgConst, havgConst, havgConst] at h1
   simp only [err, F, vAdd] at h1 ⊢
   grind only
+
+end
+
+/-- Independent-entry Bin1 specialization. -/
+theorem theorem3_operational_wald_linear_knowledge_soundness
+    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau) (T W : Nat) :
+    let F := S.length ^ p.tau
+    let eps := keyAvg keys (acceptance S g)
+    let epsExtOp := keyAvg keys (fun A => opProb g A (runExtractorOp p (proverView g) S A T) Option.isSome)
+    let advConsOp := keyAvg keys (fun A => opProb g A (runBconsOp p (proverView g) S A T) (won p A (betaConsUncond p)))
+    let advUniqWaldOp := keyAvg keys (fun A => opProb g A (runBuniqWaldOp p (proverView g) S A T W) (won p A (betaUniq p)))
+    let err := Frac.ofDiv (p.K + 1) F + epsGramExact S.length p.tau + Frac.ofDiv p.K (2 ^ p.nProj)
+    let fuelSlack := Frac.ofDiv p.K 1 * (Frac.ofDiv (F - 1) F) ^ T + Frac.ofDiv 1 (W + 1)
+    (∀ A, opExpectedCalls g A (runExtractorOp p (proverView g) S A T) ≤ ((p.K + 1 : Nat) : Frac) ∧
+      opExpectedCalls g A (runBconsOp p (proverView g) S A T) ≤ ((p.K + 1 : Nat) : Frac) ∧
+      opExpectedCalls g A (runBuniqWaldOp p (proverView g) S A T W) ≤ ((2 * (p.K + 1) : Nat) : Frac)) ∧
+    (∀ A Wmat n, (some Wmat, n) ∈ (evalOracleReply g A (runExtractorOp p (proverView g) S A T)).support →
+      Witness g A Wmat) ∧
+    eps ≤ epsExtOp + err + advConsOp + advUniqWaldOp + fuelSlack := by
+  simpa only [Nat.mul_one] using theorem3_operational_wald_linear_knowledge_soundness_of_clearing
+    p (denseClearing s) S g keys hk s hs ht T W
 
 /-! ## Finite fuel budgets -/
 
@@ -5294,6 +5412,46 @@ theorem operational_error_lt_2neg133 {K R T W : Nat}
   · exact fraction_mono hk (by decide) (Nat.le_refl _)
   · exact fraction_mono (Nat.le_refl _) (by decide) hw
 
+theorem operational_wald_133_of_clearing
+    (p : GramParams) [ProjectionLaw p] {num den : Nat} (clear : Clearing p num den) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S)
+    (hS : S.length = 255) (hTau : p.tau = 18) (hK : p.K ≤ 1024)
+    (T W : Nat)
+    (budget : (Frac.ofDiv (p.K + 1) (255^18) + epsGramExact 255 18 + Frac.ofDiv (p.K*num) den) +
+      (Frac.ofDiv p.K 1 * (Frac.ofDiv (255^18 - 1) (255^18)) ^ T + Frac.ofDiv 1 (W + 1)) <
+      Frac.twoNeg 133) :
+    let ext := runExtractorOp p (proverView g) S
+    let cons := runBconsOp p (proverView g) S
+    let uniq := runBuniqWaldOp p (proverView g) S
+    (∀ A, opExpectedCalls g A (ext A T) + opExpectedCalls g A (cons A T) +
+      opExpectedCalls g A (uniq A T W) ≤ (4100 : Frac)) ∧
+    (∀ A w n, (some w, n) ∈ (evalOracleReply g A (ext A T)).support → Witness g A w) ∧
+    keyAvg keys (acceptance S g) <
+      keyAvg keys (fun A => opProb g A (ext A T) Option.isSome) +
+      keyAvg keys (fun A => opProb g A (cons A T) (won p A (betaConsUncond p))) +
+      keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
+      Frac.twoNeg 133 := by
+  obtain ⟨calls, sound, bound⟩ := theorem3_operational_wald_linear_knowledge_soundness_of_clearing
+    p clear S g keys hk s hs (by omega) T W
+  refine ⟨fun A => ?_, sound, ?_⟩
+  · obtain ⟨e, c, u⟩ := calls A
+    apply Frac.le_trans (Frac.add_le_add (Frac.add_le_add e c) u)
+    simp only [Frac.le_def, Frac.add_num, Frac.add_den, Nat.mul_one]
+    change (p.K + 1 + (p.K + 1) + 2 * (p.K + 1)) * 1 ≤ 4100
+    omega
+  · have combine (a x e c u f b : Frac) (h : a ≤ x + e + c + u + f) (he : e + f < b) :
+        a < x + c + u + b := by
+      apply Frac.lt_of_le_of_lt h
+      have order (r t : Frac) : r < t ↔ ¬ t ≤ r := by
+        rw [Frac.lt_def, Frac.le_def]
+        omega
+      rw [order, valLE] at he ⊢
+      simp only [vAdd] at he ⊢
+      grind only
+    simp only [hS, hTau] at bound
+    exact combine _ _ _ _ _ _ _ bound budget
+
 /-- Compose finite-fuel Theorem 3 with the numerical budget. For the
 independent-row game this covers 256 or more projection rows. All three
 runners together use at most 4100 expected reply queries per key. The
@@ -5316,26 +5474,9 @@ theorem operational_wald_knowledge_soundness_133
       keyAvg keys (fun A => opProb g A (cons A T) (won p A (betaConsUncond p))) +
       keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
       Frac.twoNeg 133 := by
-  obtain ⟨calls, sound, bound⟩ := theorem3_operational_wald_linear_knowledge_soundness
-    p S g keys hk s hs (by omega) T W
-  refine ⟨fun A => ?_, sound, ?_⟩
-  · obtain ⟨e, c, u⟩ := calls A
-    apply Frac.le_trans (Frac.add_le_add (Frac.add_le_add e c) u)
-    simp only [Frac.le_def, Frac.add_num, Frac.add_den, Nat.mul_one]
-    change (p.K + 1 + (p.K + 1) + 2 * (p.K + 1)) * 1 ≤ 4100
-    omega
-  · have budget := operational_error_lt_2neg133 hK hR hT hW
-    have combine (a x e c u f b : Frac) (h : a ≤ x + e + c + u + f) (he : e + f < b) :
-        a < x + c + u + b := by
-      apply Frac.lt_of_le_of_lt h
-      have order (r t : Frac) : r < t ↔ ¬ t ≤ r := by
-        rw [Frac.lt_def, Frac.le_def]
-        omega
-      rw [order, valLE] at he ⊢
-      simp only [vAdd] at he ⊢
-      grind only
-    simp only [hS, hTau] at bound
-    exact combine _ _ _ _ _ _ _ bound budget
+  apply operational_wald_133_of_clearing p (denseClearing s) S g keys hk s hs hS hTau hK T W
+  rw [Nat.mul_one]
+  exact operational_error_lt_2neg133 hK hR hT hW
 
 end Spliff.InteractiveRewinding
 
@@ -5348,6 +5489,8 @@ open PositiveConeGram.AxiomAudit in
   Spliff.InteractiveRewinding.wald_linear_disagreement_frac
   Spliff.InteractiveRewinding.runBuniqWald_calls_le
   Spliff.InteractiveRewinding.wald_repeat_until_complete_linear_uniqueness
+  Spliff.InteractiveRewinding.theorem3_wald_linear_knowledge_soundness_of_clearing
+  Spliff.InteractiveRewinding.theorem3_operational_wald_linear_knowledge_soundness_of_clearing
   Spliff.InteractiveRewinding.theorem3_wald_linear_knowledge_soundness
   Spliff.InteractiveRewinding.evalOracleReply_calls_eq_opExpectedCalls
   Spliff.InteractiveRewinding.opExpectedCalls_bind

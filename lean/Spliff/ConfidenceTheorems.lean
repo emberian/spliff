@@ -4303,7 +4303,155 @@ theorem deployed_b4_and_pm60_strict_radii_certified :
   exact ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by constructor <;> decide +kernel⟩
 
-open PositiveConeGram.GameExtractor in
+open PositiveConeGram.GameExtractor
+
+private theorem splitRows (a b : Nat) (f : Vec) :
+    sumR (a*b) f = sumR a (fun i => sumR b (fun j => f (i*b+j))) := by
+  have split (m n : Nat) :
+      sumR (m+n) f = sumR m f + sumR n (fun j => f (m+j)) := by
+    induction n with
+    | zero => simp [sumR]
+    | succ n ih => rw [← Nat.add_assoc]; simp only [sumR, ih]; omega
+  induction a with
+  | zero => simp [sumR]
+  | succ a ih => rw [Nat.succ_mul, split, ih]; rfl
+
+private def grid (b c : Nat) (v : Vec) (i j k : Nat) := v ((i*b+j)*c+k)
+
+private theorem tensorIp {a b c : Nat} (U V W : Mat) (r : Nat) (v : Vec) :
+    ip (a*b*c) (tensorMatrix b c U V W r) v =
+      tensorDot3 a b c (U r) (V r) (W r) (grid b c v) := by
+  rw [tensorDot3_cpu]
+  unfold ip
+  rw [splitRows (a*b), splitRows a]
+  apply sumR_congr_ext
+  intro i _
+  apply sumR_congr_ext
+  intro j hj
+  rw [← sumR_mul_left_ext]
+  apply sumR_congr_ext
+  intro k hk
+  have parts (m n d : Nat) (h : n < d) :
+      (m*d+n)/d = m ∧ (m*d+n)%d = n := by
+    rw [Nat.mul_comm m, Nat.add_comm, Nat.add_mul_div_left _ _ (by omega),
+      Nat.div_eq_of_lt h, Nat.zero_add, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt h]
+    exact ⟨rfl, rfl⟩
+  simp only [tensorMatrix, grid, (parts _ _ _ hk).1, (parts _ _ _ hk).2,
+    (parts _ _ _ hj).1, (parts _ _ _ hj).2, Int.mul_assoc]
+
+/-- For the norm test in the interactive game we use the full Euclidean
+cap on each projected entry, and bound numerator entries by twice bCol.
+This needs no additional digit constraints on the prover. -/
+theorem tensor_bin1_reference_clearing {p : GramParams} (s : Strict p)
+    (a b c : Nat) (hb : 0 < b) (hc : 0 < c) (shape : p.M = a*b*c)
+    (margin : p.deltaMax.toNat * p.bProj.toNat + p.M * (2*bCol p).toNat < p.q) :
+    @Clearing p (tensorBin1 p a b c) (7^p.nProj) (8^p.nProj) := by
+  apply tensorClearingOfCount p a b c (fun x U V W => allRangeBool p.nProj fun r =>
+    passV1Row3D p.q a b c p.bProj.toNat (grid b c (modImage p x)) (U r) (V r) (W r))
+  · intro x U V W h
+    apply (allRangeBool_eq_true_iff ..).mpr
+    intro r hr
+    have coord := abs_le_of_sq_le _ _ s.proj (Int.le_trans (coord_sq_le_sq _ _ r hr) h)
+    rw [shape, tensorIp] at coord
+    unfold passV1Row3D
+    exact decide_eq_true (by omega)
+  intro A C x ref fr
+  obtain ⟨l,hl,nd⟩ := fr
+  have idx (m n d : Nat) (h : m < n*d) : m/d < n :=
+    (Nat.div_lt_iff_lt_mul (by cases d <;> simp_all)).mpr h
+  rw [shape] at hl
+  have ij := idx _ _ _ hl
+  have ii := idx _ _ _ ij
+  have unpack (m d : Nat) : m/d*d + m%d = m := by
+    rw [Nat.mul_comm, Nat.div_add_mod]
+  have frac : ¬ (x.1 : Int) ∣ grid b c x.2 (l/c/b) (l/c%b) (l%c) := by
+    rwa [grid, unpack, unpack]
+  have congruence (i j k : Nat) :
+      (x.1 * grid b c (modImage p x) i j k : Int) % (p.q : Int) =
+        grid b c x.2 i j k % (p.q : Int) := by
+    have hn : Nat.gcd (x.1 : Int).natAbs p.q = 1 := by simpa using ref.unit
+    have hu := Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
+      (Int.emod_eq_zero_of_dvd (modInv_mul_dvd_sub_one _ _ hn))
+    have mul (z : Int) {u v : Int} (e : u % (p.q : Int) = v % (p.q : Int)) :
+        z*u % (p.q : Int) = z*v % (p.q : Int) := by rw [Int.mul_emod, e, ← Int.mul_emod]
+    unfold grid modImage
+    rw [mul _ (ctrMod_emod_eq _ _ (Nat.zero_lt_of_lt margin)), ← Int.mul_assoc,
+      Int.mul_comm _ (x.2 _), mul _ hu, Int.mul_one]
+  have inside {i j n m : Nat} (hi : i < n) (hj : j < m) : i*m+j < n*m := by
+    have h := Nat.mul_le_mul_right m hi
+    rw [Nat.succ_mul] at h
+    omega
+  have bounded (i j k : Nat) (hi : i < a) (hj : j < b) (hk : k < c) :
+      (grid b c x.2 i j k).natAbs ≤ (2*bCol p).toNat := by
+    have hi' : (i*b+j)*c+k < p.M := shape.symm ▸ inside (inside hi hj) hk
+    have h := abs_le_of_sq_le _ _ (Int.mul_nonneg (by decide) s.col)
+      (Int.le_trans (coord_sq_le_sq _ _ _ hi') ref.norm)
+    unfold grid
+    omega
+  have small : x.1 ≤ p.deltaMax.toNat := by have := ref.small; omega
+  have h := tensor_bin1_fractional_clearing.2.2.1 p.q x.1 a b c p.bProj.toNat (2*bCol p).toNat
+    _ _ _ (grid b c (modImage p x)) (grid b c x.2) (Nat.zero_lt_of_lt margin)
+    ii (Nat.mod_lt _ hb) (Nat.mod_lt _ hc) frac (fun i j k _ _ _ => congruence i j k) bounded
+    (by
+      rw [← shape]
+      exact Nat.lt_of_le_of_lt (Nat.add_le_add (Nat.mul_le_mul_right _ small) (Nat.le_refl _)) margin)
+  exact (h.2.2.1 p.nProj).2.2
+
+private theorem b4Alphabet : ChallengeAlphabet (deployedB4GramParams 1024) int8ChallengeAlphabet := by
+  have cert := deployed_b4_and_pm60_strict_radii_certified
+  apply ChallengeAlphabet.ofValid
+  refine ⟨int8ChallengeAlphabet_nodup, by rw [int8ChallengeAlphabet_length]; decide,
+    fun x hx => (mem_symmBoxList_iff 127 x).mp hx, by decide, ?_⟩
+  intro d hd hmax
+  have units := cert.1.2.1
+  have mem : d - 1 ∈ List.range (deployedB4GramParams 1024).deltaMax.toNat := by
+    apply List.mem_range.mpr
+    change d ≤ 254 at hmax
+    change d - 1 < 254
+    omega
+  have unit := List.all_eq_true.mp units (d - 1) mem
+  rw [Nat.sub_add_cancel hd] at unit
+  exact beq_iff_eq.mp unit
+
+set_option exponentiation.threshold 4096 in
+/-- Interactive B4 at M = 2^20. Each fresh attempt draws 768 rows from three
+independent Bin1 factors of widths 128, 128 and 64. The statistical
+term includes both timeout events. This is a clear-message theorem,
+with no Fiat–Shamir or folded PCS parser in its hypotheses. -/
+theorem theorem3_tensor_bin1_wald_linear_knowledge_soundness
+    (g : InteractiveResamplingGame (deployedB4GramParams 1024))
+    (keys : List Mat) (hk : 0 < keys.length)
+    (T W : Nat) (hT : 255 ^ 18 * 146 ≤ T) (hW : 2 ^ 136 ≤ W + 1) :
+    let p := deployedB4GramParams 1024
+    letI := tensorBin1 p 128 128 64
+    let ext := runExtractorOp p (proverView g) int8ChallengeAlphabet
+    let cons := runBconsOp p (proverView g) int8ChallengeAlphabet
+    let uniq := runBuniqWaldOp p (proverView g) int8ChallengeAlphabet
+    (∀ A, opExpectedCalls g A (ext A T) + opExpectedCalls g A (cons A T) +
+      opExpectedCalls g A (uniq A T W) ≤ (4100 : Frac)) ∧
+    (∀ A w n, (some w, n) ∈ (evalOracleReply g A (ext A T)).support → Witness g A w) ∧
+    keyAvg keys (acceptance int8ChallengeAlphabet g) <
+      keyAvg keys (fun A => opProb g A (ext A T) Option.isSome) +
+      keyAvg keys (fun A => opProb g A (cons A T) (won p A (betaConsUncond p))) +
+      keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
+      Frac.twoNeg 133 := by
+  let p := deployedB4GramParams 1024
+  letI := tensorBin1 p 128 128 64
+  have s : Strict p := deployed_b4_and_pm60_strict_radii_certified.1.1
+  have clear := tensor_bin1_reference_clearing s 128 128 64 (by decide) (by decide) rfl
+    (by decide +kernel)
+  apply operational_wald_133_of_clearing p clear int8ChallengeAlphabet g keys hk s b4Alphabet
+    int8ChallengeAlphabet_length rfl (by decide) T W
+  have repeatSlack : Frac.ofDiv 1 (W+1) ≤ Frac.ofDiv 1 (2^136) := by
+    simp only [Frac.ofDiv, Nat.succ_pos, show 0 < 2^136 by decide, ↓reduceDIte, Frac.le_def]
+    simpa using hW
+  have numerical :
+      (Frac.ofDiv 1025 (255^18) + epsGramExact 255 18 + Frac.ofDiv (1024 * 7^768) (8^768)) +
+      (Frac.ofDiv 1024 1 * Frac.twoNeg 146 + Frac.ofDiv 1 (2^136)) < Frac.twoNeg 133 :=
+    by decide +kernel
+  exact Frac.lt_of_le_of_lt (Frac.add_le_add (Frac.le_refl _) (Frac.add_le_add
+    (Frac.mul_le_mul (Frac.le_refl _) (geometric_timeout_le_twoNeg (by decide) hT)) repeatSlack)) numerical
+
 /-- Instantiate the independent-row game at the explicit B4 parameters.
 The rank-six strict margins and the 255-element alphabet are discharged
 here. The large fuel floors control the two timeout terms in the proof.
@@ -4325,21 +4473,7 @@ theorem explicit_b4_operational_rewinding
       keyAvg keys (fun A => opProb g A (uniq A T W) (won p A (betaUniq p))) +
       Frac.twoNeg 133 := by
   have cert := deployed_b4_and_pm60_strict_radii_certified
-  have alphabet : ChallengeAlphabet explicitB4GramParams int8ChallengeAlphabet := by
-    apply ChallengeAlphabet.ofValid
-    refine ⟨int8ChallengeAlphabet_nodup, by rw [int8ChallengeAlphabet_length]; decide,
-      fun x hx => (mem_symmBoxList_iff 127 x).mp hx, by decide, ?_⟩
-    intro d hd hmax
-    have units := cert.1.2.1
-    have mem : d - 1 ∈ List.range (deployedB4GramParams 1024).deltaMax.toNat := by
-      apply List.mem_range.mpr
-      change d ≤ 254 at hmax
-      change d - 1 < 254
-      omega
-    have unit := List.all_eq_true.mp units (d - 1) mem
-    rw [Nat.sub_add_cancel hd] at unit
-    exact beq_iff_eq.mp unit
-  exact operational_wald_knowledge_soundness_133 _ _ g keys hk cert.2.2.2.2 alphabet
+  exact operational_wald_knowledge_soundness_133 _ _ g keys hk cert.2.2.2.2 b4Alphabet
     int8ChallengeAlphabet_length rfl (by decide) (by decide) T W hT hW
 
 /-- Pin both rank and radius. The first pair of radii uses the common
@@ -4455,5 +4589,7 @@ open PositiveConeGram.AxiomAudit in
   Spliff.ConfidenceTheorems.deployed_b4_and_pm60_strict_radii_certified
   Spliff.ConfidenceTheorems.tensor_bin1_deployed_margin
   Spliff.ConfidenceTheorems.b4_rank6_unconditioned_radii
+  Spliff.ConfidenceTheorems.tensor_bin1_reference_clearing
+  Spliff.ConfidenceTheorems.theorem3_tensor_bin1_wald_linear_knowledge_soundness
   Spliff.ConfidenceTheorems.explicit_b4_operational_rewinding
   Spliff.ConfidenceTheorems.closed_world_k1024_tau18_lt_2neg133

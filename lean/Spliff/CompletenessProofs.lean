@@ -1594,6 +1594,450 @@ theorem b4_honest_aux_complete (lo hi image p : Int)
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
   rcases hz with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
 
+/-! ## Single-digit B4 completeness
+
+The exponential bound is applied to the exact signed-byte law. A sum of
+uniform centered boxes preserves comparisons of centered interval sums.
+This lets the score just below the digit limit pay for part of the tail.
+-/
+namespace B4Tail
+
+open PositiveConeGram.GameExtractor
+set_option maxRecDepth 4096
+set_option maxHeartbeats 1200000
+
+-- Sum a payoff over an integer interval. A centered box of radius r
+-- contains 2r+1 points, with both endpoints included.
+private def band : Nat → (Int → Nat) → Int → Nat
+  | 0, _, _ => 0
+  | n+1, f, z => band n f z + f (z+n)
+
+private def box (r : Nat) (f : Int → Nat) (z : Int) := band (2*r+1) f (z-r)
+
+private theorem bandHead (m : Nat) (f : Int → Nat) (z : Int) :
+    band (m+1) f z = f z + band m f (z+1) := by
+  induction m with
+  | zero => simp [band]
+  | succ m ih =>
+    rw [band, ih, band.eq_2 f (z+1) m, show z + (↑(m+1 : Nat) : Int) = z+1+m by omega, Nat.add_assoc]
+
+private theorem bandSplit (m n : Nat) (f : Int → Nat) (z : Int) :
+    band (m+n) f z = band m f z + band n f (z+m) := by
+  induction n with
+  | zero => simp [band]
+  | succ n ih => rw [← Nat.add_assoc, band, band.eq_2 f (z+m) n, ih, Int.natCast_add, Int.add_assoc,
+      Nat.add_assoc]
+
+private theorem bandAdd (n : Nat) (f g : Int → Nat) (z : Int) :
+    band n (fun x => f x + g x) z = band n f z + band n g z := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [band, ih]; omega
+
+private theorem bandMul (n : Nat) (f : Int → Nat) (z : Int) (c : Nat) :
+    band n (fun x => f x * c) z = band n f z * c := by
+  induction n with
+  | zero => simp [band]
+  | succ n ih => simp only [band, ih, Nat.add_mul]
+
+private theorem bandShift (n : Nat) (f : Int → Nat) (z c : Int) :
+    band n (fun x => f (x+c)) z = band n f (z+c) := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [band, ih, Int.add_right_comm z (n : Int) c]
+
+-- Peel a row and the opposite column from a rectangle, grouping by
+-- the sum of the two indices. Peeling twice restores odd side lengths.
+private theorem peel (m n : Nat) (f : Int → Nat) (z : Int) :
+    band (m+1) (band (n+1) f) z = band (m+n+1) f z + band m (band n f) (z+1) := by
+  rw [bandHead, show (band (n+1) f) = (fun x => band n f x + f (x+n)) from rfl,
+    bandAdd, bandShift, show m+n+1 = n+1+m by omega, bandSplit]
+  rw [show z + 1 + n = z + (↑(n+1 : Nat) : Int) by omega, band.eq_2 f z n]
+  dsimp only
+  omega
+
+private theorem boxCompare {f g : Int → Nat} (h : ∀ r, box r f 0 ≤ box r g 0)
+    (m n : Nat) : box m (box n f) 0 ≤ box m (box n g) 0 := by
+  have recEq (a b : Nat) (u : Int → Nat) :
+      box (a+1) (box (b+1) u) 0 =
+      box (a+b+2) u 0 + (box (a+b+1) u 0 + box a (box b u) 0) := by
+    unfold box
+    simp only [Int.sub_eq_add_neg, bandShift]
+    rw [show 2*(a+1)+1 = 2*a+1+1+1 by omega, show 2*(b+1)+1 = 2*b+1+1+1 by omega,
+      peel, peel]
+    congr 2 <;> try congr 1
+    all_goals omega
+  have empty (u : Int → Nat) : box 0 u = u := by funext x; simp [box, band]
+  induction m generalizing n with
+  | zero => simpa [box, band] using h n
+  | succ m ih =>
+    cases n with
+    | zero => simpa only [empty] using h (m+1)
+    | succ n =>
+      rw [recEq, recEq]
+      exact Nat.add_le_add (h _) (Nat.add_le_add (h _) (ih n))
+
+private def total (w : Vec) (n : Nat) (f : Int → Nat) (z : Int) :=
+  sumOverVec int8ChallengeAlphabet n (fun α => f (z + ip n w α))
+
+private theorem bandList (f : Int → Nat) (z : Int) (n : Nat) :
+    listSumNat ((List.range n).map fun (i : Nat) => f (z+i)) = band n f z := by
+  have eq (xs : List Nat) : listSumNat xs = xs.sum := by induction xs <;> simp_all [listSumNat]
+  rw [eq]
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [List.range_succ, List.map_append, List.sum_append, ih,
+      List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero, band]
+
+private theorem totalStep (w : Vec) (n : Nat) (f : Int → Nat) (z : Int) :
+    total w (n+1) f z = if w n = 0 then total w n f z * 255
+      else band 255 (fun a => total w n f (z + w n * a)) (-127) := by
+  have ipStep (v : Vec) (x : Int) :
+      ip (n+1) w (updateAt v n x) = ip n w v + w n * x := by
+    unfold ip
+    rw [sumR, show updateAt v n x n = x by simp [updateAt]]
+    congr 1
+    exact sumR_congr_ext _ _ _ fun i hi => by simp [updateAt, Nat.ne_of_lt hi]
+  have aux (x : Int) : sumOverVec int8ChallengeAlphabet n
+      (fun v => f (z + ip (n+1) w (updateAt v n x))) = total w n f (z + w n * x) := by
+    simp only [total, ipStep, ← Int.add_assoc, Int.add_right_comm z _ (w n * x)]
+  unfold total at *
+  rw [sumOverVec]
+  simp only [aux]
+  split
+  · rename_i hz
+    simp only [hz, Int.zero_mul, Int.add_zero]
+    rw [listSumNat_const, int8ChallengeAlphabet_length, Nat.mul_comm]
+  · conv => lhs; arg 1; arg 2; unfold int8ChallengeAlphabet symmBoxList
+    rw [List.map_map]
+    simpa only [Function.comp_def, Int.sub_eq_add_neg, Int.add_comm _ (-(↑(127 : Nat) : Int))] using!
+      bandList (fun a => sumOverVec int8ChallengeAlphabet n (fun α => f (z + w n * a + ip n w α)))
+        (-127) 255
+
+
+private theorem stepOne (w : Vec) (n : Nat) (h : w n = 1) (f : Int → Nat) :
+    total w (n+1) f = box 127 (total w n f) := by
+  funext z
+  rw [totalStep, h, ite_eq_right (by decide : ¬ (1 : Int) = 0)]
+  simp only [Int.one_mul, Int.add_comm z, bandShift, box]
+  congr 1
+  omega
+
+private theorem totalCompare (w : Vec) (n : Nat) (hw : ∀ i, i < n → w i = 0 ∨ w i = 1)
+    {f g : Int → Nat} (h : ∀ r, box r f 0 ≤ box r g 0) (r : Nat) :
+    box r (total w n f) 0 ≤ box r (total w n g) 0 := by
+  induction n generalizing r with
+  | zero =>
+    have eq (u : Int → Nat) : total w 0 u = u := by funext z; simp [total, sumOverVec, ip, sumR]
+    rw [eq, eq]; exact h r
+  | succ n ih =>
+    have step := ih (fun i hi => hw i (by omega))
+    rcases hw n (by omega) with e|e
+    · have eq (u : Int → Nat) : total w (n+1) u = fun z => total w n u z * 255 := by
+        funext z; rw [totalStep, ite_eq_left e]
+      rw [eq, eq, box, box, bandMul, bandMul]
+      exact Nat.mul_le_mul_right _ (step r)
+    · rw [stepOne w n e, stepOne w n e]
+      exact boxCompare step _ _
+
+private theorem reflect (r : Nat) (f : Int → Nat) :
+    box r (fun z => f (-z)) 0 = box r f 0 := by
+  have rev (n : Nat) (z : Int) :
+      band n (fun x => f (-x)) z = band n f (-z-n+1) := by
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      rw [band, ih, bandHead, show -z - (↑(n+1 : Nat) : Int) + 1 = -(z+n) by omega,
+          show -(z+n)+1 = -z-n+1 by omega, Nat.add_comm]
+  unfold box
+  rw [rev]
+  congr 1
+  omega
+
+-- The ordinary two-sided exponential Markov bound loses close to a factor
+-- of two here. Compare cumulative mass on centered intervals instead.
+-- The tilted score has ratio 339/338, with denominators cleared.
+private def score (m : Nat) (x : Int) :=
+  339^((m : Int) + x).toNat * 338^((m : Int) - x).toNat
+
+private theorem scoreStep (m i : Nat) (hi : i < m) :
+    338 * score m (↑(i+1 : Nat)) = 339 * score m i := by
+  unfold score
+  rw [show ((m : Int) + (↑(i+1 : Nat))).toNat = ((m : Int) + i).toNat+1 by omega,
+    show ((m : Int) - i).toNat = ((m : Int) - (↑(i+1 : Nat))).toNat+1 by omega,
+    Nat.pow_succ, Nat.pow_succ]
+  ac_rfl
+
+private theorem scoreMono (m i j : Nat) (h : i ≤ j) : score m i ≤ score m j := by
+  induction h with
+  | refl => exact Nat.le_refl _
+  | @step j _ ih =>
+    apply Nat.le_trans ih
+    by_cases hj : j < m
+    · apply Nat.le_of_mul_le_mul_left (c := 338) _ (by decide)
+      rw [scoreStep m j hj]
+      exact Nat.mul_le_mul_right _ (by decide)
+    · simp only [score, show ((m : Int) - (↑(j+1 : Nat))).toNat = 0 by omega,
+        show ((m : Int) - j).toNat = 0 by omega, Nat.pow_zero, Nat.mul_one]
+      exact Nat.pow_le_pow_right (by decide) (by omega)
+
+private theorem geom (m n : Nat) (hn : n ≤ m) :
+    band n (score m) 0 + 338 * score m 0 = 338 * score m n := by
+  induction n with
+  | zero => simp [band]
+  | succ n ih =>
+    rw [band, Int.zero_add, scoreStep m n hn]
+    have := ih (by omega)
+    omega
+
+private def upper (z : Int) : Nat := if 16384 ≤ z then 1 else 0
+
+private theorem upperCount (n : Nat) (z : Int) (hz : z ≤ 16384) :
+    band n upper z = (z + n - 16384).toNat := by
+  induction n with
+  | zero => simp only [band]; omega
+  | succ n ih => rw [band, ih, upper]; split <;> omega
+
+set_option exponentiation.threshold 20000 in
+private theorem headroom (m : Nat) (hm : 16684 ≤ m) :
+    301 * score m 16684 ≤ band 16684 (score m) 0 := by
+  have h : 338 * score m 0 ≤ 37 * score m 16684 := by
+    have small : 338 * 338^16684 ≤ 37 * 339^16684 := by decide +kernel
+    have mul := Nat.mul_le_mul_right (339^m * 338^(m-16684)) small
+    unfold score
+    rw [show ((m : Int)+0).toNat = m by omega, show ((m : Int)-0).toNat = m by omega,
+        show ((m : Int)+16684).toNat = m+16684 by omega,
+        show ((m : Int)-16684).toNat = m-16684 by omega,
+        Nat.pow_add, show 338^m = 338^16684 * 338^(m-16684) by
+          rw [← Nat.pow_add, Nat.add_sub_of_le hm]]
+    have algebra (a b c d : Nat) (le : 338 * a * (c*d) ≤ 37 * b * (c*d)) :
+        338 * (c * (a*d)) ≤ 37 * (c*b*d) := by
+      exact Nat.le_trans (Nat.le_of_eq (by ac_rfl)) (Nat.le_trans le (Nat.le_of_eq (by ac_rfl)))
+    exact algebra _ _ _ _ mul
+  have g := geom m 16684 hm
+  change band 16684 (score m) 0 + 338 * score m 0 = 338 * score m 16684 at g
+  omega
+
+private theorem bandLe (n : Nat) (z : Int) {f g : Int → Nat}
+    (h : ∀ x, z ≤ x → x < z+n → f x ≤ g x) : band n f z ≤ band n g z := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ n ih =>
+    rw [band, band]
+    exact Nat.add_le_add (ih (fun x a b => h x a (by omega))) (h _ (by omega) (by omega))
+
+private theorem bandConst (n c : Nat) (z : Int) : band n (fun _ => c) z = n*c := by
+  induction n with
+  | zero => simp [band]
+  | succ n ih => rw [band, ih, Nat.succ_mul]
+
+-- Below 16684, extending the sum to 16684 costs at most the last
+-- score per added point. Beyond it, every new point pays at least that
+-- score. It therefore suffices to check the one geometric sum above.
+private theorem tiltedPrefix (m n : Nat) (hm : 16684 ≤ m) :
+    (n-16384) * score m 16684 ≤ band n (score m) 0 := by
+  let c := score m 16684
+  have reserve : 300 * c ≤ band 16684 (score m) 0 :=
+    Nat.le_trans (Nat.mul_le_mul_right _ (by decide)) (headroom m hm)
+  by_cases hn : 16684 ≤ n
+  · have tail : (n-16684)*c ≤ band (n-16684) (score m) 16684 := by
+      rw [← bandConst _ _ 16684]
+      apply bandLe
+      intro x hx _
+      have h := scoreMono m 16684 x.toNat (by omega)
+      rw [Int.toNat_of_nonneg (by omega : 0 ≤ x)] at h
+      exact h
+    conv => rhs; rw [← Nat.add_sub_of_le hn, bandSplit]
+    rw [show n-16384 = 300 + (n-16684) by omega, Nat.add_mul]
+    exact Nat.add_le_add reserve tail
+  by_cases lo : n ≤ 16384
+  · rw [Nat.sub_eq_zero_of_le lo, Nat.zero_mul]; exact Nat.zero_le _
+  have tail : band (16684-n) (score m) (0+n) ≤ (16684-n)*c := by
+    rw [← bandConst _ _ (0+n)]
+    apply bandLe
+    intro x hx hi
+    have h := scoreMono m x.toNat 16684 (by omega)
+    rw [Int.toNat_of_nonneg (by omega : 0 ≤ x)] at h
+    exact h
+  have sum := bandSplit n (16684-n) (score m) 0
+  rw [Nat.add_sub_of_le (by omega)] at sum
+  rw [show 300 = (n-16384)+(16684-n) by omega, Nat.add_mul, sum] at reserve
+  exact Nat.le_of_add_le_add_right (Nat.le_trans reserve (Nat.add_le_add (Nat.le_refl _) tail))
+
+private def bad (x : Int) : Nat := if 16384 ≤ x.natAbs then 1 else 0
+
+private theorem tiltedBox (m : Nat) (hm : 16684 ≤ m) (r : Nat) :
+    box r (fun z => bad z * score m 16684) 0 ≤
+      box r (fun z => score m z + score m (-z)) 0 := by
+  have rhs : box r upper 0 * score m 16684 ≤ box r (score m) 0 := by
+    unfold box
+    rw [upperCount _ _ (by omega), show 2*r+1 = r+(r+1) by omega, bandSplit,
+      show (0 : Int) - r + r = 0 by omega,
+      show ((0 : Int) - r + (↑(r+(r+1) : Nat)) - 16384).toNat = r+1-16384 by omega]
+    exact Nat.le_trans (tiltedPrefix m (r+1) hm) (Nat.le_add_left ..)
+  have eq : bad = fun x => upper x + upper (-x) := by
+    funext x; unfold bad upper; split <;> split <;> split <;> omega
+  have add (u v : Int → Nat) : box r (fun x => u x + v x) 0 = box r u 0 + box r v 0 :=
+    bandAdd _ _ _ _
+  have mul (u : Int → Nat) (c : Nat) : box r (fun x => u x * c) 0 = box r u 0 * c :=
+    bandMul _ _ _ _
+  rw [mul, eq, add, add, reflect, reflect, Nat.add_mul]
+  exact Nat.add_le_add rhs rhs
+
+private theorem shift (m : Nat) (x y : Int) (hx : x.natAbs ≤ m) (hy : y.natAbs ≤ 127) :
+    score (m+127) (x+y) = score m x * score 127 y := by
+  unfold score
+  rw [show ((↑(m+127 : Nat) : Int)+ (x+y)).toNat =
+        ((m : Int)+x).toNat + (127+y).toNat by omega,
+      show ((↑(m+127 : Nat) : Int)- (x+y)).toNat =
+        ((m : Int)-x).toNat + (127-y).toNat by omega, Nat.pow_add, Nat.pow_add]
+  ac_rfl
+
+private def step := box 127 (score 127) 0
+
+private theorem moment (w : Vec) (n : Nat) (hw : ∀ i, i < n → w i = 0 ∨ w i = 1)
+    (m : Nat) (z : Int) (hz : z.natAbs ≤ m) :
+    total w n (score (m+127*n)) z ≤ score m z * step^n := by
+  induction n generalizing m z with
+  | zero => simp [total, ip, sumR, sumOverVec]
+  | succ n ih =>
+    rw [show m + 127*(n+1) = m+127+127*n by omega, Nat.pow_succ', ← Nat.mul_assoc]
+    have sub (x : Int) (hx : x.natAbs ≤ m+127) :=
+      ih (fun i hi => hw i (by omega)) (m+127) x hx
+    rcases hw n (by omega) with e|e
+    · rw [totalStep, ite_eq_left e]
+      apply Nat.le_trans (Nat.mul_le_mul_right 255 (sub z (by omega)))
+      rw [Nat.mul_right_comm]
+      apply Nat.mul_le_mul_right
+      rw [show score (m+127) z = score m z * score 127 0 by
+        simpa using shift m z 0 hz (by decide), Nat.mul_assoc]
+      exact Nat.mul_le_mul_left _ (by decide +kernel : score 127 0 * 255 ≤ step)
+    rw [totalStep, ite_eq_right (by omega : w n ≠ 0)]
+    have bd : band 255 (fun a => total w n (score (m+127+127*n)) (z + w n * a)) (-127) ≤
+        band 255 (fun a => score 127 a * (score m z * step^n)) (-127) := by
+      apply bandLe
+      intro a ha hb
+      rw [e, Int.one_mul]
+      apply Nat.le_trans (sub (z+a) (by omega))
+      rw [shift m z a hz (by omega), Nat.mul_comm (score m z), Nat.mul_assoc]
+      exact Nat.le_refl _
+    rw [bandMul] at bd
+    exact Nat.le_trans bd (Nat.le_of_eq (by
+      change step * (score m z * step^n) = _
+      ac_rfl))
+
+private theorem compareAtZero (w : Vec) (n : Nat) (hw : ∀ i, i < n → w i = 0 ∨ w i = 1)
+    {f g : Int → Nat} (h : ∀ r, box r f 0 ≤ box r g 0) :
+    total w n f 0 ≤ total w n g 0 := by
+  have empty (u : Int → Nat) : box 0 u 0 = u 0 := by simp [box, band]
+  simpa only [empty] using totalCompare w n hw h 0
+
+private theorem tail (w : Vec) (n : Nat) (hw : ∀ i, i < n → w i = 0 ∨ w i = 1)
+    (hm : 16684 ≤ 127*n)
+    (rate : (step^n + step^n) * 2^35 < 255^n * score (127*n) 16684) :
+    countVec int8ChallengeAlphabet n (fun α => decide (16384 ≤ (ip n w α).natAbs)) * 2^35 <
+      255^n := by
+  let m := 127*n
+  have h := compareAtZero w n hw (tiltedBox m hm)
+  have right : total w n (score m) 0 ≤ step^n := by
+    have h0 : score 0 0 = 1 := rfl
+    simpa only [Nat.zero_add, h0, Nat.one_mul] using moment w n hw 0 0 (by decide)
+  have left : total w n (fun x => score m (-x)) 0 ≤ step^n :=
+    Nat.le_trans (compareAtZero w n hw (fun r => Nat.le_of_eq (reflect r (score m)))) right
+  have lhs : (countVec int8ChallengeAlphabet n (fun α => decide (16384 ≤ (ip n w α).natAbs))) *
+      score m 16684 ≤ step^n + step^n := by
+    simp only [total, sumOverVec_mul_right, sumOverVec_add, Int.zero_add] at h left right
+    simpa only [countVec, bad, decide_eq_true_eq] using Nat.le_trans h (Nat.add_le_add right left)
+  apply Nat.lt_of_mul_lt_mul_right (a := score m 16684)
+  rw [Nat.mul_right_comm]
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ lhs) rate
+
+set_option exponentiation.threshold 200000 in
+/-- Under the uniform product law on the 255 signed bytes, the probability
+that one honest binary fold reaches either excluded endpoint is below 2⁻³⁵.
+Both sides count strings, including the coins at zero-weight positions. -/
+theorem b4_k1024_per_coordinate_completeness (w : Vec)
+    (hw : ∀ i, i < 1024 → w i = 0 ∨ w i = 1) :
+    countVec int8ChallengeAlphabet 1024 (fun α => decide (16384 ≤ (ip 1024 w α).natAbs)) *
+      2^35 < 255^1024 := by
+  exact tail w 1024 hw (by decide) (by decide +kernel)
+
+private def fits (w : Mat) (rows : Nat) (α : Vec) :=
+  allRangeBool rows (fun i => decide ((ip 1024 (w i) α).natAbs < 16384))
+
+-- Wires and panels reuse the same column of challenges.
+set_option exponentiation.threshold 2048 in
+private theorem sharedColumn (w : Mat) (rows : Nat)
+    (hw : ∀ i, i < rows → ∀ a, a < 1024 → w i a = 0 ∨ w i a = 1) :
+    countVec int8ChallengeAlphabet 1024 (fun α => !(fits w rows α)) * 2^35 ≤ rows * 255^1024 := by
+  induction rows with
+  | zero => simp [countVec, fits, allRangeBool, sumOverVec_const]
+  | succ n ih =>
+    let p := fun α => !(fits w n α)
+    let q := fun α => decide (16384 ≤ (ip 1024 (w n) α).natAbs)
+    have le : countVec int8ChallengeAlphabet 1024 (fun α => !(fits w (n+1) α)) ≤
+        countVec int8ChallengeAlphabet 1024 p + countVec int8ChallengeAlphabet 1024 q := by
+      unfold countVec
+      rw [← sumOverVec_add]
+      apply sumOverVec_le
+      intro α
+      change (if !(fits w n α && decide ((ip 1024 (w n) α).natAbs < 16384)) then 1 else 0) ≤ _
+      unfold p q
+      cases fits w n α <;> simp <;> split <;> omega
+    rw [Nat.succ_mul]
+    apply Nat.le_trans (Nat.mul_le_mul_right _ le)
+    rw [Nat.add_mul]
+    exact Nat.add_le_add (ih (fun i hi => hw i (by omega)))
+      (Nat.le_of_lt (b4_k1024_per_coordinate_completeness (w n) (hw n (by omega))))
+
+private theorem powUnion (a b c d t : Nat) (le : a ≤ b) (h : (b-a)*d ≤ c*b) :
+    (b^t-a^t)*d ≤ t*c*b^t := by
+  induction t with
+  | zero => simp
+  | succ t ih =>
+    have l := Nat.pow_le_pow_left le t
+    have eq : b^(t+1) - a^(t+1) = (b^t-a^t)*a + b^t*(b-a) := by
+      rw [Nat.pow_succ, Nat.pow_succ, Nat.sub_mul, Nat.mul_sub]
+      have := Nat.mul_le_mul_right a l
+      have := Nat.mul_le_mul_left (b^t) le
+      omega
+    rw [eq, Nat.add_mul, Nat.succ_mul, Nat.add_mul, Nat.pow_succ, Nat.mul_right_comm _ a d,
+      Nat.mul_assoc (b^t), ← Nat.mul_assoc (t*c), Nat.mul_comm c (b^t*b), Nat.mul_right_comm (b^t) b]
+    exact Nat.add_le_add (Nat.mul_le_mul ih le) (by rw [Nat.mul_assoc]; exact Nat.mul_le_mul_left _ h)
+
+set_option exponentiation.threshold 20000 in
+/-- Union bound over all live response coordinates, including the shared
+challenge columns across panels. Only the 18 challenge vectors are iid. -/
+theorem b4_k1024_response_completeness (w : Mat) (rows : Nat)
+    (hw : ∀ i, i < rows → ∀ a, a < 1024 → w i a = 0 ∨ w i a = 1) :
+    (sumOverMat int8ChallengeAlphabet 1024 18 fun α =>
+      if allRangeBool 18 (fun j => allRangeBool rows fun i =>
+        decide ((ip 1024 (w i) (α j)).natAbs < 16384)) then 0 else 1) * 2^35 ≤
+      18 * rows * 255^(1024*18) := by
+  let p := fits w rows
+  let b := 255^1024
+  let a := countVec int8ChallengeAlphabet 1024 p
+  have eq : countVec int8ChallengeAlphabet 1024 (fun α => !(p α)) + a = b := by
+    unfold a countVec
+    rw [← sumOverVec_add, sumOverVec_congr _ _ _ (fun _ => 1)
+      (fun α => by cases e : p α <;> simp [e]), sumOverVec_const, int8ChallengeAlphabet_length, Nat.one_mul]
+  have bd := sharedColumn w rows hw
+  change countVec int8ChallengeAlphabet 1024 (fun α => !(p α)) * 2^35 ≤ rows * b at bd
+  have h := powUnion a b rows (2^35) 18 (by omega) (by rwa [show b-a =
+    countVec int8ChallengeAlphabet 1024 (fun α => !(p α)) by omega])
+  let check := fun α : Mat => allRangeBool 18 (fun j => p (α j))
+  have complements :
+      (sumOverMat int8ChallengeAlphabet 1024 18 fun α => if check α then 0 else 1) + a^18 = b^18 := by
+    unfold a
+    rw [← sumOverMat_prod_pred, ← sumOverMat_add, sumOverMat_congr _ _ _ _ (fun _ => 1)
+      (fun α => by change (if check α then 0 else 1) + (if check α then 1 else 0) = 1
+                   cases check α <;> decide), sumOverMat_total, int8ChallengeAlphabet_length, Nat.pow_mul]
+  rw [← Nat.eq_sub_of_add_eq complements] at h
+  rw [Nat.pow_mul]
+  exact h
+
+end B4Tail
+
 namespace QuinaryFold
 
 /-- Sum one signed convolution coordinate against all quinary strings.
@@ -2193,4 +2637,6 @@ end Spliff.CompletenessProofs
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.CompletenessProofs.B4Tail.b4_k1024_per_coordinate_completeness
+  Spliff.CompletenessProofs.B4Tail.b4_k1024_response_completeness
   Spliff.CompletenessProofs.QuinaryFold.stepped_narrowing_bound

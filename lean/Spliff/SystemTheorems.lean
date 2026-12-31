@@ -4590,9 +4590,13 @@ def b4Image : Nat := 2 * b4Rank * 256
 def gramDigits : Nat := 4
 def tensorRows : Nat := 768
 
+/-- Folded data, partials, blinds, masks and the low image remainders. -/
+def foldedLeafRings : Nat := 1024 + 2 * pcsRank + 64 + 28 + pcsRank
+
 /-- `TERMINAL_DATA_RINGS` and the largest non-identity key stride in
 `spliff-verify/src/lib.rs`. The 128 extra columns include the entire bank. -/
-def dataRings : Nat := max (max (1024 + 2 * pcsRank) (128 + 2 * pcsRank)) (13312 / 64)
+def dataRings : Nat :=
+  max (max (1024 + 2 * pcsRank) (128 + 2 * pcsRank)) (max (13312 / 64) foldedLeafRings)
 def terminalWidth : Nat := dataRings + 128
 
 inductive Ordinary where
@@ -4652,7 +4656,7 @@ theorem spliff_v03_receipt_layout :
     decodeColumns 0 = some 0 ∧ masksHeader 0 = false ∧
     pcsRank = 12 ∧ b4Rank = 6 ∧ b4Image = 3072 ∧
     gramDigits * 15 = 60 ∧ tensorRows = 768 ∧ tensorRows ∈ [768, 1024] ∧
-    dataRings = 1048 ∧ terminalWidth + 26 = 1202 := by
+    dataRings = 1152 ∧ terminalWidth + 26 = 1306 := by
   refine ⟨?_, ?_, by decide⟩
   · intro r
     cases r with

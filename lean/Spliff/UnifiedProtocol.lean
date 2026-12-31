@@ -3587,7 +3587,7 @@ def Splf60V03LinkedInstance.B_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
 
 /-- Exact infinity-norm relaxed opening bound `B_inf_relaxed` (`2 * B_inf_relaxed < P60`). -/
 def Splf60V03LinkedInstance.B_inf_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
-  786 * 2 ^ inst.riceK + 64 * (62 * 2 ^ 17)
+  818 * 2 ^ inst.riceK + 64 * (62 * 2 ^ 17)
 
 /-- Global Gram column blocks derived directly from `W`. -/
 def Splf60V03LinkedInstance.blocks (inst : Splf60V03LinkedInstance) : List (List Int) :=
@@ -3831,7 +3831,7 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     unfold l2Sq at hb1 hb2
     unfold l2Sq Splf60V03LinkedInstance.B_relaxed
     omega
-  -- Exact `< P60` non-wrap infinity bounds from `riceK ≤ 30` and `width + rank ≤ 1202`
+  -- Exact `< P60` non-wrap infinity bounds from `riceK ≤ 30` and `width + rank ≤ 1306`
   have hpowK : 2 ^ inst.riceK ≤ 2 ^ 30 := Nat.pow_le_pow_right (by decide) hv.riceKBound
   have hBinfNoWrap : 2 * inst.B_inf_relaxed < P60 := by
     unfold Splf60V03LinkedInstance.B_inf_relaxed P60
@@ -3858,29 +3858,29 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     exact ⟨hle, hlt, hintHomSub (inst.z1Int_1 col) (inst.z1Int_2 col) k⟩
   have hz2CoordLe (z1 : Fin inst.width → Fin 64 → Int) (z2 : Fin inst.rank → Fin 64 → Int)
       (hl2 : l2Sq z1 z2 ≤ inst.termNormBoundSq) (r : Fin inst.rank) (k : Fin 64) :
-      (z2 r k).natAbs ≤ 393 * 2 ^ inst.riceK := by
+      (z2 r k).natAbs ≤ 409 * 2 ^ inst.riceK := by
     have hcsq : (z2 r k).natAbs * (z2 r k).natAbs ≤ vecSq64 z2 := coord_sq_le_vecSq64 z2 r k
     have hleTot : vecSq64 z2 ≤ inst.termNormBoundSq := by
       unfold l2Sq at hl2; omega
-    have hdim : inst.width + inst.rank ≤ 1202 := hv.dimBound
-    have htermLe : inst.termNormBoundSq ≤ 153856 * (2 ^ inst.riceK * 2 ^ inst.riceK) := by
+    have hdim : inst.width + inst.rank ≤ 1306 := hv.dimBound
+    have htermLe : inst.termNormBoundSq ≤ 167168 * (2 ^ inst.riceK * 2 ^ inst.riceK) := by
       unfold Splf60V03LinkedInstance.termNormBoundSq
       rw [Nat.two_mul inst.riceK, Nat.pow_add]
-      have h1 : 2 * (inst.width + inst.rank) * 64 ≤ 153856 := by omega
+      have h1 : 2 * (inst.width + inst.rank) * 64 ≤ 167168 := by omega
       exact Nat.mul_le_mul_right _ h1
     have hsqLt : (z2 r k).natAbs * (z2 r k).natAbs <
-        (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) := by
-      have hSquare : 153856 * (2 ^ inst.riceK * 2 ^ inst.riceK) <
-          (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) := by
+        (409 * 2 ^ inst.riceK + 1) * (409 * 2 ^ inst.riceK + 1) := by
+      have hSquare : 167168 * (2 ^ inst.riceK * 2 ^ inst.riceK) <
+          (409 * 2 ^ inst.riceK + 1) * (409 * 2 ^ inst.riceK + 1) := by
         have hpos : 0 < 2 ^ inst.riceK := Nat.pow_pos (by decide)
-        have hexp : (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) =
-            154449 * (2 ^ inst.riceK * 2 ^ inst.riceK) + 786 * 2 ^ inst.riceK + 1 := by
+        have hexp : (409 * 2 ^ inst.riceK + 1) * (409 * 2 ^ inst.riceK + 1) =
+            167281 * (2 ^ inst.riceK * 2 ^ inst.riceK) + 818 * 2 ^ inst.riceK + 1 := by
           grind only
         rw [hexp]; omega
       exact Nat.lt_of_le_of_lt (Nat.le_trans hcsq (Nat.le_trans hleTot htermLe)) hSquare
     apply Classical.byContradiction
     intro hgt
-    have hge : 393 * 2 ^ inst.riceK + 1 ≤ (z2 r k).natAbs := by omega
+    have hge : 409 * 2 ^ inst.riceK + 1 ≤ (z2 r k).natAbs := by omega
     have := Nat.mul_le_mul hge hge
     omega
   have hΔz2Props : ∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧
