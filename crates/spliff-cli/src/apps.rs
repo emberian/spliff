@@ -43,13 +43,14 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH]
   hashes     sha256 | blake3 | simon128 | keccak [--fastbool]
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
+             --fold-k 1024   experimental wide fold for large linked batches
   rv64im     fibonacci | sha256 | chacha20 | ipv4 | mul_chain50 | mul_chain88 | ram_pointer_chase
              image --input IMAGE --rows N   flat RV64IM binary linked at 0x10000
              verify-image N IMAGE STATEMENT RECEIPT   derive the key by re-execution
              rollup-block [--input FILE] | rollup-chain [--blocks N] [--input FILE]
              One folded execution proof. Input has two u32 balances, a 32-byte
              sibling and two u32 transfers per block (little endian).
-             --fold-k 1024   experimental CPU fold (at least 513 active rows)
+             --fold-k 1024   experimental wide fold (CPU by default, at least 513 active rows)
              verify-rollup N STATEMENT RECEIPT   derive the key from the guest
   solana     482653434 | 482658242    --input SOLCAP_DIR [--full-trace FILE]
              Prove the signed ledger, certificate, bank and one sBPF transfer.
@@ -612,7 +613,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--sample" => sample = true,
             "--trace" => trace = true,
             "--fastbool" if suite == "hashes" => fast = true,
-            "--fold-k" if suite == "rv64im" => {
+            "--fold-k" if matches!(suite.as_str(), "rv64im" | "pq") => {
                 if val()? != "1024" {
                     return Err("expected --fold-k 1024".into());
                 }
@@ -711,15 +712,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         engine = "cpu".into();
     }
     if wide {
-        if !matches!(engine.as_str(), "auto" | "cpu")
+        if !matches!(engine.as_str(), "auto" | "cpu" | "cuda" | "metal")
             || stage1
             || sample
             || trace
             || replay.is_some()
         {
-            return Err("--fold-k 1024 requires CPU proof generation".into());
+            return Err("--fold-k 1024 requires CPU, CUDA or Metal proof generation".into());
         }
-        engine = "cpu".into();
+        if engine == "auto" {
+            engine = "cpu".into();
+        }
     }
     let mut outputs = Outputs::open(srel, statement, out)?;
     outputs.protect_inputs(&[input.as_deref(), full_trace.as_deref(), replay.as_deref()])?;
@@ -957,9 +960,15 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!("  Fold K=1024");
         let start = Instant::now();
         let vk = VerifierKey::from_srel_with_digest(w.srel.clone(), *digest.as_bytes());
-        let proof = spliff_prover::folded::prove_folded_1024_with_privacy(
-            &vk, &w.statement, &w.streams(), privacy, profile,
-        )
+        let proof = if engine == "cpu" {
+            spliff_prover::folded::prove_folded_1024_with_privacy(
+                &vk, &w.statement, &w.streams(), privacy, profile,
+            )
+        } else {
+            spliff_prover::prove_folded_1024_with_engine(
+                backend, &vk, &w.statement, &w.streams(), privacy, profile,
+            )
+        }
         .map_err(|e| format!("K=1024 fold failed ({e:?})"))?;
         verify(&vk, &w.statement, &proof, Some(start.elapsed()), Some(profile))?;
         return outputs.publish(&proof);

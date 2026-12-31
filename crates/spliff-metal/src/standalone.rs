@@ -231,11 +231,12 @@ pub(super) fn trace<'a>(
     {
         return Err(ProveError::Layout);
     }
-    // The project kernel indexes 32-bit words. Fold returns one signed
-    // digit per wire. Wider PM60 responses still use the host path.
+    // Fold returns a checked signed i16 per wire. The shared prover
+    // splits it into two PM60 digits for the wide linked opening.
+    let wide = !b4 && k == 1024;
     if !k.is_power_of_two()
         || k > 1024
-        || fl.z_digits != 1
+        || fl.z_digits != 1 + usize::from(wide)
         || !(6..=37).contains(&fl.log_j)
         || !(6..=fl.log_j).contains(&fl.w_bits_max)
         || fl.t_bits > fl.log_j
@@ -247,7 +248,7 @@ pub(super) fn trace<'a>(
     }
     if b4 {
         b4_geometry(fl)?;
-    } else if k > 128 {
+    } else if k > 128 && !wide {
         return Err(ProveError::Unsupported);
     }
     let selectors = if s.has_link_protocol()
@@ -258,7 +259,7 @@ pub(super) fn trace<'a>(
         if b4 {
             return Err(ProveError::Unsupported);
         }
-        let l = spliff_verify::links::fold::Layout::for_folded(s, fl.n.clone(), statement, false)
+        let l = spliff_verify::links::fold::Layout::for_folded(s, fl.n.clone(), statement, wide)
             .ok_or(ProveError::Unsupported)?;
         if !l.windows.is_empty() {
             return Err(ProveError::Unsupported);

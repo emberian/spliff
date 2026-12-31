@@ -319,6 +319,21 @@ pub fn try_prove_relation_with_profile(
     prove_routed(engine, srel, statement, streams, privacy, profile, None)
 }
 
+/// Use a device for the same wide linked opening as [folded::prove_folded_1024].
+/// As for ordinary folds, unsupported resident layouts use host contractions.
+pub fn prove_folded_1024_with_engine(
+    engine: &dyn FusedTableEngine,
+    vk: &VerifierKey,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+) -> Result<Vec<u8>, ProveError> {
+    folded::prove_with_width(
+        Some(engine), vk, statement, streams, privacy, profile, true, false, None,
+    )
+}
+
 /// Support for negative tests of the verifier. Runs the ordinary prover on
 /// `proved`, the statement the streams satisfy, and binds the digest of
 /// `claimed` in its place, in the transcript and in the receipt. No local
